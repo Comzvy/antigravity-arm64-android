@@ -1,13 +1,13 @@
 # Core Runtime Module (`modules/core`)
 
-Manages extraction, ELF64/AArch64 validation, glibc dependency packaging, Linux environment shims, and SHA-256 manifest verification for the Antigravity **v2.35.0** `language_server` binary.
+Manages extraction, ELF64/AArch64 validation, glibc dependency packaging, Linux environment shims, and SHA-256 manifest verification for the Antigravity **v2.36.0** `language_server` binary.
 
 ## Directory Structure
 
 | Path | Responsibility |
 | :--- | :--- |
-| `spec/` | `version.env` (`CORE_VERSION=2.35.0`, `go1.28-20261102-RC01`), `checksums.json` (expected pristine SHA-256 `eac9fe86ffcdd807af0843fd18bd2735e38884907bbdc3535641932fe9279f0b`, `216,421,040` bytes), `glibc_deps.list`, `shims.list`. |
-| `pristine/` | Stores upstream `language_server.tar.gz` (gitignored; hydrated automatically in CI from `2.35.0-6394266482769920/unsigned/language_server-linux-arm64`). |
+| `spec/` | `version.env` (`CORE_VERSION=2.36.0`, `go1.28-20261102-RC01`), `checksums.json` (expected pristine SHA-256 `55a576b25af47332e8523031d7feb44e0dbefc219289dae6c593534802e73e49`, `222,450,352` bytes), `glibc_deps.list`, `shims.list`. |
+| `pristine/` | Stores upstream `language_server.tar.gz` (gitignored; hydrated automatically in CI from `2.36.0-5596661662220288/unsigned/language_server-linux-arm64`). |
 | `unpack/` | `archive_detector.py`, `extractor.py`, `permissions.py` for extracting and preparing the ARM64 ELF binary. |
 | `validate/` | `elf_header.py`, `elf_arch.py` (`EM_AARCH64`), `elf_compat.py`, `checksum_checker.py`, and end-to-end `verify_pipeline.py`. |
 | `manifest/` | Streaming SHA-256 `file_hasher.py`, `manifest_builder.py`, and `manifest_verifier.py` (`manifest.json`). |

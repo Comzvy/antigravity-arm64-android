@@ -106,6 +106,10 @@ rm -rf "$BUILD_DIR/gen" "$BUILD_DIR/res" "$BUILD_DIR/obj" "$BUILD_DIR/dex" "$BUI
        "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/res" "$BUILD_DIR/obj" "$BUILD_DIR/dex" "$BUILD_DIR/staging" "$DIST_DIR"
 
+# Phase 00: Build Native Rust Binaries & JNI Library
+echo -e "\n>>> [0/8] Building Native Rust Runtime..."
+bash "$SCRIPT_DIR/00_build_rust.sh"
+
 # Phase 01: Config Generation (creates BuildConfig.java, gen.xml, and build/AndroidManifest.xml)
 echo -e "\n>>> [1/8] Generating Configs..."
 python3 "$SCRIPT_DIR/01_gen_config.py" "$BUILD_DIR"

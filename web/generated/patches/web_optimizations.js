@@ -261,7 +261,17 @@ function isEditableInputTarget(el) {
 function installAndroidBackHandler(global, doc) {
   global.__agHandleAndroidBack = function () {
     try {
-      // 1. Close Skills & Plugins Catalogue or AI Models modal if open
+      // 1. Close Remote Desktop, Skills & Plugins Catalogue, or AI Models modal if open
+      var remoteBackdrop = doc.querySelector('.agy-remote-backdrop');
+      if (remoteBackdrop) {
+        if (global.__agRemoteDesktop && typeof global.__agRemoteDesktop.closeModal === 'function') {
+          global.__agRemoteDesktop.closeModal();
+          return true;
+        }
+        remoteBackdrop.remove();
+        return true;
+      }
+
       var catBackdrop = doc.querySelector('.agy-cat-backdrop');
       if (catBackdrop) {
         if (global.__agCatalogue && typeof global.__agCatalogue.closeModal === 'function') {

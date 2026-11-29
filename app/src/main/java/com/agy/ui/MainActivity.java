@@ -74,6 +74,7 @@ public class MainActivity extends Activity
     private WebViewHost webViewHost;
     private SplashController splash;
     private FrameLayout rootLayout;
+    private com.agy.remote.RemoteSessionHost remoteSessionHost;
 
     private boolean appLoaded = false;
     private boolean activityResumed = false;
@@ -183,6 +184,9 @@ public class MainActivity extends Activity
 
         rootLayout.addView(webViewHost.getWebView(), ViewParams.full());
 
+        remoteSessionHost = new com.agy.remote.RemoteSessionHost(this, themeManager, this);
+        remoteSessionHost.attachTo(rootLayout);
+
         splash = new SplashController(this, themeManager, rootLayout);
         splash.setRetryListener(this::retryCore);
         rootLayout.addView(splash.view(), ViewParams.full());
@@ -248,6 +252,28 @@ public class MainActivity extends Activity
         return webViewHost != null ? webViewHost.getWebView() : null;
     }
 
+    public void openRemoteDesktopSession(final String url, final String name) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (remoteSessionHost != null) {
+                    remoteSessionHost.connect(url, name);
+                }
+            }
+        });
+    }
+
+    public void closeRemoteDesktopSession() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (remoteSessionHost != null) {
+                    remoteSessionHost.disconnect();
+                }
+            }
+        });
+    }
+
     public boolean isDesktopMode() {
         return webViewHost != null ? webViewHost.isDesktopMode() : DesktopModePrefs.isDesktopMode(this);
     }
@@ -271,6 +297,10 @@ public class MainActivity extends Activity
         AppLifecycle.destroy(handler);
         if (androidBridge != null) {
             androidBridge.setActivity(null);
+        }
+        if (remoteSessionHost != null) {
+            remoteSessionHost.destroy();
+            remoteSessionHost = null;
         }
         if (rootLayout != null) {
             rootLayout.removeAllViews();
@@ -362,6 +392,9 @@ public class MainActivity extends Activity
 
     private void refreshTheme() {
         ThemeRefresher.refresh(this, themeManager, rootLayout, splash, webViewHost);
+        if (remoteSessionHost != null) {
+            remoteSessionHost.applyTheme(themeManager);
+        }
         if (themeManager != null) {
             com.agy.theme.LauncherIconSwitcher.scheduleSwitch(themeManager.isDark());
         }
@@ -380,6 +413,9 @@ public class MainActivity extends Activity
 
     @Override
     public void onBackPressed() {
+        if (remoteSessionHost != null && remoteSessionHost.onBackPressed()) {
+            return;
+        }
         WebView wv = webViewHost != null ? webViewHost.getWebView() : null;
         if (!BackNavigator.handle(this, wv, new Runnable() {
             @Override

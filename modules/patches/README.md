@@ -1,6 +1,6 @@
 # Core Binary Patch Pipeline (`modules/patches`)
 
-Modular AArch64 ELF binary patcher for Adapting the Linux ARM64 `language_server` binary (**v2.35.0**) to run directly under Android's seccomp policy, Bionic filesystem layout, and ARMv8.0-A CPUs.
+Modular AArch64 ELF binary patcher for Adapting the Linux ARM64 `language_server` binary (**v2.36.0**) to run directly under Android's seccomp policy, Bionic filesystem layout, and ARMv8.0-A CPUs.
 
 ## Architecture
 

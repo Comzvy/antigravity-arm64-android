@@ -17,8 +17,8 @@ sys.path.insert(0, os.path.join(MODULES_ROOT, "core", "unpack"))
 import pipeline
 import extractor
 
-EXPECTED_FINAL_SHA = "d402e79163c27b9a75dec1d3441cc4786169a70e68d3794ea9eaa656539981fc"
-EXPECTED_NO_GATES_SHA = "7e0e65b112734b7b97692bf0a42111a2e8ef6a7afdbbf53f24f71621d05c5d1c"
+EXPECTED_FINAL_SHA = "8b4aaf34fce89109b7435a72ecc6cc33fd4dcebfa3cfe57687e80aa72c42e91d"
+EXPECTED_NO_GATES_SHA = "3ad2be173539edf98f04c7593c19799b0b61fe017f97a35ea39806697ce405bf"
 
 class TestFullPipeline(unittest.TestCase):
     def setUp(self):

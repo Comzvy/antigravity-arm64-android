@@ -166,9 +166,19 @@ public final class EnvInstaller {
 
         boolean prefixMoved = !targetPrefix.equals(oldPath);
         if (prefixMoved || overlayChanged || pkgChanged) {
-            TermuxSymlinkFixer.fix(prefix, targetPrefix);
-            TermuxShebangRewriter.rewrite(prefix, targetPrefix);
-            TermuxPrefixRewriter.rewrite(prefix, targetPrefix);
+            if (com.agy.nativebridge.AgyNative.isAvailable()) {
+                int nativeFixed = com.agy.nativebridge.AgyNative.nativePrepareEnvTree(
+                        prefix.getAbsolutePath(), targetPrefix);
+                if (nativeFixed < 0) {
+                    TermuxSymlinkFixer.fix(prefix, targetPrefix);
+                    TermuxShebangRewriter.rewrite(prefix, targetPrefix);
+                    TermuxPrefixRewriter.rewrite(prefix, targetPrefix);
+                }
+            } else {
+                TermuxSymlinkFixer.fix(prefix, targetPrefix);
+                TermuxShebangRewriter.rewrite(prefix, targetPrefix);
+                TermuxPrefixRewriter.rewrite(prefix, targetPrefix);
+            }
         }
         if (overlayChanged || pkgChanged) {
             FileModeUtil.recursiveSetExec(new File(prefix, "bin"));
@@ -190,9 +200,16 @@ public final class EnvInstaller {
 
     private static void prepareTree(AssetManager assets, File root, String targetPrefix) {
         // Repair every path representation before anything can execute from the prefix.
-        TermuxSymlinkFixer.fix(root, targetPrefix);
-        TermuxShebangRewriter.rewrite(root, targetPrefix);
-        TermuxPrefixRewriter.rewrite(root, targetPrefix);
+        boolean nativeOk = false;
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            nativeOk = com.agy.nativebridge.AgyNative.nativePrepareEnvTree(
+                    root.getAbsolutePath(), targetPrefix) >= 0;
+        }
+        if (!nativeOk) {
+            TermuxSymlinkFixer.fix(root, targetPrefix);
+            TermuxShebangRewriter.rewrite(root, targetPrefix);
+            TermuxPrefixRewriter.rewrite(root, targetPrefix);
+        }
         FileModeUtil.recursiveSetExec(new File(root, "bin"));
         FileModeUtil.setExec(new File(root, "libexec/pkg/pkg"));
         File fixPaths = new File(root, EnvPaths.FIX_PATHS_REL);

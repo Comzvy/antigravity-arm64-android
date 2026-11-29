@@ -12,11 +12,18 @@ CPU_EPILOGUE = bytes.fromhex("f30b40f9fd7bc2a8c0035fd6")
 REPLACEMENT_CPU = bytes.fromhex("190000141f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d5")
 
 # Preinit atomic flag check invariant core (after adrp x8; add x8, x8, #imm):
-#   mov w9, #1; ldaddal x9, x8, [x8]; cbz x8, +8; ret; nop
+#   mov w9, #1; ldaddal x9, x8, [x8]; cbz x8, +8; ret; nop  (v2.34-v2.35, 20 bytes)
 ATOMIC_TAIL_RAW = bytes.fromhex("290080520801e9f8480000b4c0035fd61f2003d5")
 # Replacement preserves adrp+add and replaces ldaddal with ldr/cbz/ret/str:
 #   ldr x9, [x8]; mov w10, #1; cbz x9, +8; ret; str x10, [x8]
 ATOMIC_TAIL_PATCHED = bytes.fromhex("090140f92a008052490000b4c0035fd60a0100f9")
+
+# v2.36.0+ omits the trailing nop after ret (16 bytes):
+#   mov w9, #1; ldaddal x9, x8, [x8]; cbz x8, +8; ret
+ATOMIC_TAIL_RAW_V236 = bytes.fromhex("290080520801e9f8480000b4c0035fd6")
+# Replacement stores non-zero pointer x8 into [x8] on first init:
+#   ldr x9, [x8]; str x8, [x8]; cbz x9, +8; ret
+ATOMIC_TAIL_PATCHED_V236 = bytes.fromhex("090140f9080100f9490000b4c0035fd6")
 
 
 def _exec_ranges(data: Union[bytes, bytearray, memoryview]) -> List[Tuple[int, int]]:
@@ -74,7 +81,7 @@ def _scan_cpu(data: Union[bytes, bytearray, memoryview], ranges: List[Tuple[int,
     return raw_cpu, repl_cpu
 
 
-def _scan_atomic(data: Union[bytes, bytearray, memoryview], ranges: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+def _scan_atomic(data: Union[bytes, bytearray, memoryview], ranges: List[Tuple[int, int]]) -> Tuple[List[int], List[int], bytes]:
     def filter_adrp_add(tail_matches: List[int]) -> List[int]:
         out = []
         for pos in tail_matches:
@@ -90,13 +97,18 @@ def _scan_atomic(data: Union[bytes, bytearray, memoryview], ranges: List[Tuple[i
 
     raw_atomic = filter_adrp_add(_find_in_ranges(data, ATOMIC_TAIL_RAW, ranges))
     repl_atomic = filter_adrp_add(_find_in_ranges(data, ATOMIC_TAIL_PATCHED, ranges))
-    return raw_atomic, repl_atomic
+    if raw_atomic or repl_atomic:
+        return raw_atomic, repl_atomic, ATOMIC_TAIL_PATCHED
+
+    raw_v236 = filter_adrp_add(_find_in_ranges(data, ATOMIC_TAIL_RAW_V236, ranges))
+    repl_v236 = filter_adrp_add(_find_in_ranges(data, ATOMIC_TAIL_PATCHED_V236, ranges))
+    return raw_v236, repl_v236, ATOMIC_TAIL_PATCHED_V236
 
 
 def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_missing: bool = False) -> Tuple[bool, Dict[str, Any]]:
     ranges = _exec_ranges(data)
     raw_cpu, repl_cpu = _scan_cpu(data, ranges)
-    raw_atomic, repl_atomic = _scan_atomic(data, ranges)
+    raw_atomic, repl_atomic, atomic_patched_bytes = _scan_atomic(data, ranges)
 
     info = {
         "name": "failfast_cpu_and_atomic",
@@ -133,7 +145,7 @@ def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_mi
         for start in raw_cpu:
             data[start:start + len(REPLACEMENT_CPU)] = REPLACEMENT_CPU
         for start in raw_atomic:
-            data[start + 8:start + 8 + len(ATOMIC_TAIL_PATCHED)] = ATOMIC_TAIL_PATCHED
+            data[start + 8:start + 8 + len(atomic_patched_bytes)] = atomic_patched_bytes
         info["status"] = "patched"
     else:
         info["status"] = "dry_run"

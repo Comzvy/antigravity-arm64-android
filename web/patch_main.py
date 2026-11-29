@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-web/patch_main.py - Dynamic patcher for web/main.js (supports v2.35.0, v2.34.0, and v2.33.0).
+web/patch_main.py - Dynamic patcher for web/main.js (supports v2.36.0, v2.35.0, v2.34.0, and v2.33.0).
 
 Locates and patches:
 1. Appearance settings: Desktop Mode toggle (leaving AI Models & Catalogue in Settings nav / Customizations).
@@ -11,7 +11,8 @@ Locates and patches:
 6. Remote project loading & default feature flags (__agRemoteStartupPatch).
 7. Agent state stream resync on resume/online/stall (__agStreamResyncPatch).
 8. Composer '+' Add context bottom sheet IME focus conflict fix (__agComposerPlusPatch).
-9. Sidebar conversation drag-and-drop into folders on touch and desktop (__agDragFoldersPatch).
+9. Default new project folder picker directory to /storage/emulated/0 (__agDefaultProjectDirPatch).
+10. Mobile Project Settings routing & touch-hold Project Settings support (__agMobileProjectSettingsPatch).
 """
 
 import sys
@@ -28,7 +29,7 @@ def patch_appearance(content):
         r'(var\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==3,\s*[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==2,\s*[A-Za-z0-9_$]+=[A-Za-z0-9_$]+=>\s*[A-Za-z0-9_$]+=>\{[^}]{0,400}\};)'
     )
     hook_pattern_v233 = re.compile(
-        r'([A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==3;var\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==2;)(?=return\s+[A-Za-z0-9_$]+\.createElement\([^,]+,null,[A-Za-z0-9_$]+\.createElement\([^,]+,\{title:"Appearance"\})'
+        r'([A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==3;(?:var\s+)?[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==2;)(?=return\s+[A-Za-z0-9_$]+\.createElement\([^,]+,null,[A-Za-z0-9_$]+\.createElement\([^,]+,\{title:"Appearance")'
     )
 
     theme_idx = content.find('{label:"Theme"')
@@ -108,7 +109,7 @@ def patch_voice_input(content):
         fn_id, arg_id = m_exp.group(1), m_exp.group(2)
         repl = (
             f'c||(c={fn_id}(a.stateProvider,{arg_id}=>({arg_id}={arg_id}[b])?!{arg_id}.disabled:'
-            '(b==="enable-audio-transcription"||b==="enable-remote-ai"||b==="enable-github-decorator"||b==="enable-voice-relay"||b==="enable-move-conversation-to-project")),'
+            '(b==="enable-audio-transcription"||b==="enable-remote-ai"||b==="enable-github-decorator"||b==="enable-voice-relay")),'
             'a.experimentEnabledProviders.set(b,c))'
         )
         content = content[:m_exp.start()] + repl + content[m_exp.end():]
@@ -199,7 +200,7 @@ def patch_mcp_plugins_fallback(content):
 
     plug_re = re.compile(
         r'getAvailableCascadePlugins:async\s+([A-Za-z0-9_$]+)=>f\(([A-Za-z0-9_$]+)=>\2\.getAvailableCascadePlugins\(([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),\1\)\)\),\s*'
-        r'getBuildWithGooglePlugins:async\(\)=>f\(([A-Za-z0-9_$]+)=>\5\.getBuildWithGooglePlugins\(\3\(([A-Za-z0-9_$]+),\{\}\)\)\),\s*'
+        r'getBuildWithGooglePlugins:async\(\)=>f\(([A-Za-z0-9_$]+)=>\5\.getBuildWithGooglePlugins\(\3\(([A-Za-z0-9_$]+),\s*\{\}\)\)\),\s*'
         r'downloadBuildWithGooglePlugin:async\s+([A-Za-z0-9_$]+)=>f\(async\s+([A-Za-z0-9_$]+)=>\{var\s+([A-Za-z0-9_$]+)=\3\(([A-Za-z0-9_$]+)\);\9\.pluginId=\7\.uid;return\s+\8\.downloadBuildWithGooglePlugin\(\9\)\}\),\s*'
         r'deletePlugin:async\s+([A-Za-z0-9_$]+)=>f\(async\s+([A-Za-z0-9_$]+)=>\{var\s+([A-Za-z0-9_$]+)=\3\(([A-Za-z0-9_$]+)\);\s*\13\.pluginId=\11\.pluginId;return\s+\12\.deletePlugin\(\13\)\}\)'
     )
@@ -304,7 +305,7 @@ def patch_remote_projects_startup(content):
             hdr, a_var, b_var = m_ui.groups()
             repl = (
                 f'{hdr}/*__agRemoteStartupPatch*/var _x={a_var}.experiments[{b_var}];return _x?!_x.disabled:'
-                f'({b_var}==="enable-audio-transcription"||{b_var}==="enable-remote-ai"||{b_var}==="enable-github-decorator"||{b_var}==="enable-voice-relay"||{b_var}==="enable-move-conversation-to-project")}}'
+                f'({b_var}==="enable-audio-transcription"||{b_var}==="enable-remote-ai"||{b_var}==="enable-github-decorator"||{b_var}==="enable-voice-relay")}}'
             )
             content = content[:ui_start + m_ui.start()] + repl + content[ui_start + m_ui.end():]
             modified = True
@@ -322,7 +323,7 @@ def patch_remote_projects_startup(content):
             hdr, _a_var, b_var, c_var = m_af.groups()
             repl = (
                 f'{hdr}var _k=Object.keys({b_var}).filter({c_var}=>!{b_var}[{c_var}]?.disabled);'
-                f'for(var _f of["enable-audio-transcription","enable-remote-ai","enable-github-decorator","enable-voice-relay","enable-move-conversation-to-project"])'
+                f'for(var _f of["enable-audio-transcription","enable-remote-ai","enable-github-decorator","enable-voice-relay"])'
                 f'!{b_var}[_f]&&!_k.includes(_f)&&_k.push(_f);return _k}}'
             )
             content = content[:af_start + m_af.start()] + repl + content[af_start + m_af.end():]
@@ -558,179 +559,148 @@ def patch_composer_plus_button(content):
     return content, True
 
 
-def patch_conversation_drag_folders(content):
-    """Enable touch & desktop drag-and-drop to move conversations into any available folder."""
-    if "__agDragFoldersPatch" in content:
-        print("[web-patch] Conversation folder drag-and-drop already present in main.js")
+def patch_default_project_dir(content):
+    """Default new project folder picker to /storage/emulated/0."""
+    if "__agDefaultProjectDirPatch" in content:
+        print("[web-patch] Default project directory patch already present in main.js")
         return content, False
 
     modified = False
 
-    # 1. Enable moveConversationToProject feature default so Workspace/Project folder drops & moves work
-    cfg_orig = 'moveConversationToProject:{feature:{enabled:!1}'
-    cfg_repl = 'moveConversationToProject:{/*__agDragFoldersPatch*/feature:{enabled:!0}'
-    if cfg_orig in content:
-        content = content.replace(cfg_orig, cfg_repl, 1)
+    # 1. Override Open Folder (Interactive) initialPath calculation to /storage/emulated/0
+    open_re = re.compile(
+        r'(let ([A-Za-z0-9_$]+)=c\.showInteractiveFolderPicker,\s*([A-Za-z0-9_$]+)=c\.recordError,\s*)([A-Za-z0-9_$]+)=b\?[A-Za-z0-9_$]+\(b\):"/",'
+    )
+    m_open = open_re.search(content)
+    if m_open:
+        prefix, _g_var, _h_var, k_var = m_open.groups()
+        repl = f'{prefix}/*__agDefaultProjectDirPatch*/{k_var}="/storage/emulated/0",'
+        content = content[:m_open.start()] + repl + content[m_open.end():]
         modified = True
 
-    # 2. Unlock ALL non-placeholder, non-coordinator Workspace/Project folders (local + cloud)
-    t9c_anchor = content.find('a.project.id!=="outside-of-project"}')
-    if t9c_anchor != -1:
-        ts = max(0, t9c_anchor - 220)
-        te = min(len(content), t9c_anchor + 600)
-        twin = content[ts:te]
-        t9c_re = re.compile(
-            r'function ([A-Za-z0-9_$]+)\(a\)\{return [A-Za-z0-9_$]+\(a\)&&!a\.project\.coordinator&&a\.project\.id!=="outside-of-project"\}'
-            r'function ([A-Za-z0-9_$]+)\(a,b,c,d\)\{a=a&&a!=="outside-of-project"\?a:void 0;return a!==void 0\?c\.has\(a\):b\|\|d\}'
+    # 2. Guard inside interactive folder picker component so "/" or app-private paths default to /storage/emulated/0
+    picker_re = re.compile(
+        r'(\(\{isOpen:a,initialPath:b,onSelectFolder:c,onClose:d,fetchDirectoryContents:f,statPath:g,createDirectory:h\}\)=>\{)'
+        r'var \[k,l\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(b\),\[m,n\]=\(0,\2\.useState\)\(([A-Za-z0-9_$]+)\(b\)\),'
+    )
+    m_pick = picker_re.search(content)
+    if m_pick:
+        hdr, react_id, fmt_fn = m_pick.groups()
+        repl = (
+            f'{hdr}var _agInit=(!b||b==="/"||/^\\/data\\/(data|user\\/\\d+)\\//.test(b))?"/storage/emulated/0":b;'
+            f'var [k,l]=(0,{react_id}.useState)(_agInit),[m,n]=(0,{react_id}.useState)({fmt_fn}(_agInit)),'
         )
-        m_t = t9c_re.search(twin)
-        if m_t:
-            fn1, fn2 = m_t.groups()
-            repl = (
-                f'function {fn1}(a){{/*__agDragFoldersPatch*/return!!a?.project?.id&&!a.isPlaceholder&&!a.project.coordinator&&a.project.id!=="outside-of-project"}}'
-                f'function {fn2}(a,b,c,d){{a=a&&a!=="outside-of-project"?a:void 0;return a!==void 0?c.has(a):c.size>0||b||d}}'
-            )
-            twin = twin[:m_t.start()] + repl + twin[m_t.end():]
-            content = content[:ts] + twin + content[te:]
-            modified = True
-
-        # Update submenu icon from "cloud" to "folder" since local workspaces are also included
-        mv_anchor = content.find('id:"move-to-project"')
-        if mv_anchor != -1:
-            ms = mv_anchor
-            me = min(len(content), mv_anchor + 180)
-            mwin = content[ms:me]
-            mwin_new = re.sub(r'([A-Za-z0-9_$]+)\("cloud"\)', r'\1("folder")', mwin, count=1)
-            if mwin_new != mwin:
-                content = content[:ms] + mwin_new + content[me:]
-                modified = True
-
-    # 3. Allow sidebar row drag handlers on mobile too (remove !isMobile gate on Xb.type==="row")
-    row_gate_re = re.compile(r'if\(![A-Za-z0-9_$]+&&([A-Za-z0-9_$]+)\.type==="row"\)return ([A-Za-z0-9_$]+)\(\1\);')
-    m_rg = row_gate_re.search(content)
-    if m_rg:
-        row_var, prop_fn = m_rg.groups()
-        content = content[:m_rg.start()] + f'if({row_var}.type==="row")return {prop_fn}({row_var});' + content[m_rg.end():]
+        content = content[:m_pick.start()] + repl + content[m_pick.end():]
         modified = True
-
-    # 4. Upgrade i6c pointer drag hook with touch long-press / drag-handle support
-    i6c_anchor = content.find('dataset.testid="pointer-drag-shield"')
-    if i6c_anchor != -1:
-        is_start = max(0, i6c_anchor - 2000)
-        is_end = min(len(content), i6c_anchor + 1000)
-        iwin = content[is_start:is_end]
-        i6c_re = re.compile(
-            r'(w=\(0,([A-Za-z0-9_$]+)\.useRef\)\(null\),x=\(0,\2\.useCallback\)\(\(\)=>\{q\.current\?\.remove\(\);q\.current=null\},\[\]\),'
-            r'y=\(0,\2\.useCallback\)\(\(\)=>\s*\{r\.current&&window\.removeEventListener\("pointermove",r\.current\);'
-            r'u\.current&&window\.removeEventListener\("pointerup",u\.current\);'
-            r'v\.current&&window\.removeEventListener\("pointercancel",v\.current\);'
-            r'w\.current&&window\.removeEventListener\("keydown",w\.current,!0\);'
-            r'r\.current=null;u\.current=null;v\.current=null;w\.current=null\},\[\]\);)'
-            r'(.*?\},\[y,x\]\);a=\(0,\2\.useCallback\)\(\(A,\s*B\)=>\{if\(B\.button===0&&!\(p\.current\|\|B\.target\?\.closest\?\.\("\[data-no-drag\]"\)\|\|'
-            r'B\.target\?\.closest\?\.\(\'input, textarea, \[contenteditable="true"\]\'\)\|\|document\.querySelector\([^)]+\)\)\)\{)'
-            r'y\(\);var C=n\.current,D=m\.current\.indexOf\(A\);if\(D!==-1\)\{'
-            r'var F=C\.getCoord\(B\),H=B\.clientX,I=B\.clientY,J=C\.threshold\?\?5,L=!1;'
-            r'k\.current&&\(clearTimeout\(k\.current\),k\.current=null,h\(!1\)\);'
-            r'B=P=>\{.*?\};'
-            r'var M=P=>\{.*?\};'
-            r'C=\(\)=>\{M\(!0\)\};var N=\(\)=>\{M\(!1\)\},O=P=>\{P\.key==="Escape"&&L&&\(P\.preventDefault\(\),P\.stopPropagation\(\),M\(!1\)\)\};'
-            r'r\.current=B;u\.current=C;v\.current=N;w\.current=O;'
-            r'window\.addEventListener\("pointermove",\s*B\);window\.addEventListener\("pointerup",C\);window\.addEventListener\("pointercancel",N\);window\.addEventListener\("keydown",O,!0\)\}\}',
-            re.DOTALL,
-        )
-        m_i = i6c_re.search(iwin)
-        if m_i:
-            y_block, react_id, mid_and_pd_header = m_i.groups()
-            y_new = re.sub(
-                r'r\.current=null;u\.current=null;v\.current=null;w\.current=null\},\[\]\);$',
-                f'r.current=null;u.current=null;v.current=null;w.current=null;_tc.current?.();_tc.current=null}},[]);var _tc=(0,{react_id}.useRef)(null);',
-                y_block,
-                count=1,
-            )
-            new_pd_body = (
-                'y();var C=n.current,D=m.current.indexOf(A);if(D!==-1){'
-                'var F=C.getCoord(B),H=B.clientX,I=B.clientY,J=C.threshold??5,L=!1,'
-                '_isT=B.pointerType==="touch",_dh=!!B.target?.closest?.("[data-agy-drag-handle]"),'
-                '_arm=!_isT||_dh,_tmr=null,_hb=!1;'
-                'k.current&&(clearTimeout(k.current),k.current=null,h(!1));'
-                'var _start=(P)=>{L=!0;p.current=!0;h(!0);'
-                'if(_isT&&!_hb){_hb=!0;try{window.Android?.performHapticFeedback?.("long_press")}catch(_){}}'
-                'document.body.style.cursor="grabbing";document.body.style.userSelect="none";x();'
-                'var R=document.createElement("div");R.dataset.testid="pointer-drag-shield";R.style.position="fixed";'
-                'R.style.inset="0";R.style.zIndex="9999";R.style.cursor="grabbing";R.style.touchAction="none";'
-                'document.body.appendChild(R);q.current=R;window.getSelection()?.removeAllRanges();'
-                'f(n.current.beginDrag({index:D,itemId:A,itemRefs:l.current,items:m.current,startCoord:F,startX:H,startY:I,event:P}))};'
-                'B=P=>{if(P.buttons===0)M(!1);else{var R=n.current.getCoord(P);'
-                'if(L)d.current!=null&&f(n.current.updateDrag(d.current,R,P));'
-                'else if(n.current.use2dThreshold?Math.max(Math.abs(P.clientX-H),Math.abs(P.clientY-I))>=J:Math.abs(R-F)>=J)_start(P)}};'
-                'var M=P=>{_tmr&&(clearTimeout(_tmr),_tmr=null);y();x();document.body.style.cursor="";document.body.style.userSelect="";'
-                'n.current.onDragEnd?.();if(L){if(P&&(P=d.current,P!=null&&(P=n.current.getReorder(P,m.current))))n.current.onReorder(P);'
-                'f(null);k.current=setTimeout(()=>{h(!1);k.current=null},100)}p.current=!1};'
-                'C=()=>{M(!0)};var N=()=>{M(!1)},O=P=>{P.key==="Escape"&&L&&(P.preventDefault(),P.stopPropagation(),M(!1))};'
-                'if(_isT){'
-                'if(!_arm){_tmr=setTimeout(()=>{_tmr=null;_arm=!0},170)}'
-                'var _tm=ev=>{var t=ev.touches?.[0];if(!t)return;'
-                'var se={clientX:t.clientX,clientY:t.clientY,buttons:1,target:ev.target,pointerType:"touch"},'
-                'dx=t.clientX-H,dy=t.clientY-I,dist=Math.hypot(dx,dy);'
-                'if(!L){if(!_arm){if(dist>9){M(!1)}return}if(dist<(_dh?2:6))return;'
-                'if(ev.cancelable)ev.preventDefault();_start(se);return}'
-                'if(ev.cancelable)ev.preventDefault();B(se)},'
-                '_te=ev=>{if(L&&ev.cancelable)ev.preventDefault();C()},'
-                '_tx=()=>{N()},'
-                '_cm=ev=>{if(!L)N();else{ev.preventDefault();ev.stopPropagation()}};'
-                '_tc.current=()=>{_tmr&&(clearTimeout(_tmr),_tmr=null);'
-                'window.removeEventListener("touchmove",_tm,{capture:!0});'
-                'window.removeEventListener("touchend",_te,{capture:!0});'
-                'window.removeEventListener("touchcancel",_tx,{capture:!0});'
-                'window.removeEventListener("contextmenu",_cm,{capture:!0})};'
-                'w.current=O;window.addEventListener("touchmove",_tm,{passive:!1,capture:!0});'
-                'window.addEventListener("touchend",_te,{passive:!1,capture:!0});'
-                'window.addEventListener("touchcancel",_tx,{capture:!0});'
-                'window.addEventListener("contextmenu",_cm,{capture:!0});window.addEventListener("keydown",O,!0)'
-                '}else{r.current=B;u.current=C;v.current=N;w.current=O;'
-                'window.addEventListener("pointermove",B);window.addEventListener("pointerup",C);window.addEventListener("pointercancel",N);window.addEventListener("keydown",O,!0)}}}'
-            )
-            iwin_new = iwin[:m_i.start()] + y_new + mid_and_pd_header + new_pd_body + iwin[m_i.end():]
-            content = content[:is_start] + iwin_new + content[is_end:]
-            modified = True
-
-    # 5. Render a touch drag handle grip on mobile sidebar conversation rows (b$c)
-    ts_anchor = content.find('timestamp:b==="sidebar"?"idleOnly":"always"')
-    if ts_anchor != -1:
-        rs = max(0, ts_anchor - 350)
-        re_pos = min(len(content), ts_anchor + 150)
-        rwin = content[rs:re_pos]
-        grip_re = re.compile(
-            r'(\(([A-Za-z0-9_$]+)\)\?([A-Za-z0-9_$]+):([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{cascadeId:a,timestamp:b==="sidebar"\?"idleOnly":"always"\}\)\)\))'
-            r'(?=,U\?\4\.createElement)'
-        )
-        # Simpler direct pattern around ce?se:E.createElement(da,...)
-        grip_re2 = re.compile(
-            r'(([A-Za-z0-9_$]+)\?([A-Za-z0-9_$]+):([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{cascadeId:a,timestamp:b==="sidebar"\?"idleOnly":"always"\}\))\)\)(?=,)'
-        )
-        m_g = grip_re2.search(rwin)
-        if m_g:
-            orig_ts = m_g.group(1)
-            r_id = m_g.group(4)
-            # Detect icon component (Ew / sx) nearby in b$c
-            icon_m = re.search(r'([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{name:"keep"', content[max(0, ts_anchor - 500):ts_anchor])
-            icon_comp = icon_m.group(2) if icon_m else "sx"
-            grip_jsx = (
-                f'{orig_ts},y&&b==="sidebar"&&!fd&&!h&&{r_id}.createElement("span",'
-                f'{{"data-agy-drag-handle":"true","aria-hidden":"true",'
-                f'onClick:ve=>{{ve.preventDefault();ve.stopPropagation()}},'
-                f'style:{{touchAction:"none"}},'
-                f'className:"pointer-events-auto flex items-center justify-center w-6 h-6 -my-1 -mr-1 rounded text-muted-foreground/50 active:text-foreground cursor-grab"}},'
-                f'{r_id}.createElement({icon_comp},{{name:"drag_indicator",size:15}}))))'
-            )
-            rwin_new = rwin[:m_g.start()] + grip_jsx + rwin[m_g.end():]
-            content = content[:rs] + rwin_new + content[re_pos:]
-            modified = True
 
     if modified:
-        print("[web-patch] Successfully patched conversation folder drag-and-drop (__agDragFoldersPatch)")
+        print("[web-patch] Successfully patched default project directory to /storage/emulated/0 (__agDefaultProjectDirPatch)")
     else:
-        print("[web-patch] WARNING: conversation folder drag-and-drop patterns did not match", file=sys.stderr)
+        print("[web-patch] WARNING: default project directory patterns did not match in main.js", file=sys.stderr)
+    return content, modified
+
+
+def patch_mobile_project_settings(content):
+    """Make Project Settings work on mobile Settings and via touch-hold on project folders."""
+    if "__agMobileProjectSettingsPatch" in content:
+        print("[web-patch] Mobile Project Settings patch already present in main.js")
+        return content, False
+
+    modified = False
+
+    # 1. Add Project General / Folders / Agent / project:<id> handling to mobile settings screen switcher (tec)
+    tec_re = re.compile(
+        r'(function [A-Za-z0-9_$]+\(a,b=!0\)\{)(if\([A-Za-z0-9_$]+\.includes\(a\)\)return ([A-Za-z0-9_$]+)\.createElement\([A-Za-z0-9_$]+,\{screen:a\}\);switch\(a\)\{case "Account":)'
+    )
+    m_tec = tec_re.search(content)
+    # Find Ugc (Project Settings component) right after tG/uG selector
+    ugc_m = re.search(r'function ([A-Za-z0-9_$]+)\(\)\{var a=Bl\(([A-Za-z0-9_$]+)\),b=Bl\(([A-Za-z0-9_$]+)\),c=wp\(\)', content)
+    if m_tec and ugc_m:
+        tec_hdr, tec_body, react_id = m_tec.groups()
+        ugc_fn, tg_sel, _ug_sel = ugc_m.groups()
+        tec_repl = (
+            f'{tec_hdr}/*__agMobileProjectSettingsPatch*/'
+            f'if(typeof a==="string"&&a.startsWith("project:"))return {react_id}.createElement({ugc_fn},null);'
+            f'{tec_body}'
+        )
+        content = content[:m_tec.start()] + tec_repl + content[m_tec.end():]
+        # Also handle "Project General" / "Project Folders" / "Project Agent" inside the switch
+        content = content.replace(
+            'case "Provide Feedback":',
+            f'case "Project General":case "Project Folders":case "Project Agent":return {react_id}.createElement({ugc_fn},null);case "Provide Feedback":',
+            1,
+        )
+        modified = True
+
+    # 2. Wire selectedProjectId / contextProjectId & Projects list into mobile settings container (xec)
+    xec_anchor = content.find('isScreenVisible("Provide Feedback")')
+    m_xec_hdr = None
+    m_xec_ws = None
+    xec_ws = 0
+    xec_we = len(content)
+    xec_hdr_re = re.compile(
+        r'(var [A-Za-z0-9_$]+=\(\)=>\{var a=[A-Za-z0-9_$]+\(\),b=([A-Za-z0-9_$]+)\(\),c=lk\(\)\.settings\.isScreenVisible\("Provide Feedback"\),\{sharedNavItems:d,globalScreens:f,workspaces:g,showWorkspacesSection:h\}=([A-Za-z0-9_$]+)\(\);'
+        r'c=\[\.\.\.d\.filter\(w=>w!=="Account"\),\.\.\.f,\.\.\.\(c\?\["Provide Feedback"\]:\[\]\)\];'
+        r'var k=([A-Za-z0-9_$]+)\(!0\),l=Bl\(([A-Za-z0-9_$]+)\),m=Bl\(([A-Za-z0-9_$]+)\),\[n,p\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(void 0\),q=c\.includes\(l\)\|\|d\.includes\(l\);'
+        r'm===void 0&&n!==void 0\?p\(void 0\):m!==void 0&&m!==n&&q&&\(p\(m\),k\.path\[0\]!==l&&k\.replace\(\[l\]\)\);)'
+        r'l=k\.path\.length;q=l===0;var r=k\.path\[0\]\?\?k\.exiting\[0\],t=r\?\.startsWith\("workspace:"\),v=\s*\(\)=>\{m!==void 0&&b\(([A-Za-z0-9_$]+)\(void 0\)\);k\.pop\(\)\};'
+    )
+    xec_ws_re = re.compile(
+        r'h&&([A-Za-z0-9_$]+)\.createElement\(\1\.Fragment,null,\1\.createElement\(([A-Za-z0-9_$]+),\{text:"Workspaces"\}\)'
+    )
+    if xec_anchor != -1:
+        xec_ws = max(0, xec_anchor - 200)
+        xec_we = min(len(content), xec_anchor + 2400)
+        xec_win = content[xec_ws:xec_we]
+        m_xec_hdr = xec_hdr_re.search(xec_win)
+        m_xec_ws = xec_ws_re.search(xec_win)
+    # Find sG, gbb, pG, mG, po, El, uec using anchored windows
+    sg_anc = content.find('a=>a.settingsScreen.selectedProjectId')
+    sg_win = content[max(0, sg_anc - 400):sg_anc + 120] if sg_anc != -1 else ''
+    sg_m = re.search(r'var ([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\.setActiveScreen,[^;]+,([A-Za-z0-9_$]+)=\2\.navigateToProjectScreen,([A-Za-z0-9_$]+)=\2\.setContextProjectId,[^;]+,([A-Za-z0-9_$]+)=a=>a\.settingsScreen\.selectedProjectId,([A-Za-z0-9_$]+)=a=>a\.settingsScreen\.contextProjectId', sg_win)
+    po_win = content[ugc_m.start():ugc_m.start() + 600] if ugc_m else ''
+    po_m = re.search(r'([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\(\),\{owningSidecar:[^;]+?([A-Za-z0-9_$]+)\(\1\.projectsStateProvider\)', po_win)
+    uec_anc = content.find('`settings-nav-item-${a}`')
+    uec_win = content[max(0, uec_anc - 140):uec_anc + 40] if uec_anc != -1 else ''
+    uec_m = re.search(r'function ([A-Za-z0-9_$]+)\(\{text:a,label:b,onClick:c\}\)\{return [A-Za-z0-9_$]+\.createElement\("button",\{type:"button","data-testid":`settings-nav-item-\$\{a\}`', uec_win)
+    if m_xec_hdr and m_xec_ws and sg_m and po_m and uec_m:
+        xec_p1, _b_fn, _pec_fn, _tfb_fn, _qg_sel, _vg_sel, react_id, og_fn = m_xec_hdr.groups()
+        _r2, vec_fn = m_xec_ws.groups()
+        mg_fn, _lg_obj, pg_fn, gbb_fn, sg_sel, tg_sel = sg_m.groups()
+        _m_var, po_fn, el_fn = po_m.groups()
+        uec_fn = uec_m.group(1)
+
+        proj_hook = (
+            f'var _agPid=Bl({tg_sel})||Bl({sg_sel});'
+            f'var _agProjRaw={el_fn}({po_fn}()?.projectsStateProvider)||[];'
+            f'var _agProjs=_agProjRaw.filter(function(x){{return x&&x.project&&!x.project.archived&&!x.project.isWorkspaceOnly}});'
+            f'var _agIsProjScreen=l==="Project General"||l==="Project Folders"||l==="Project Agent";'
+            f'(0,{react_id}.useEffect)(function(){{if(_agPid&&_agIsProjScreen){{var _pk="project:"+_agPid;if(k.path[0]!==_pk)k.replace([_pk])}}}},[_agPid,_agIsProjScreen]);'
+        )
+        v_new = (
+            f'l=k.path.length;q=l===0;var r=k.path[0]??k.exiting[0],t=r?.startsWith("workspace:"),'
+            f'v=()=>{{m!==void 0&&b({og_fn}(void 0));if(r&&r.startsWith("project:"))b({mg_fn}("General"));k.pop()}};'
+        )
+        proj_section = (
+            f'_agProjs.length>0&&{react_id}.createElement({react_id}.Fragment,null,'
+            f'{react_id}.createElement({vec_fn},{{text:"Projects"}}),'
+            f'_agProjs.map(function(x){{var pid=x.project.id,pname=x.project.name||pid;'
+            f'return {react_id}.createElement({uec_fn},{{key:pid,text:"project-"+pid,label:pname,'
+            f'onClick:function(){{b({gbb_fn}(pid));b({pg_fn}({{projectId:pid}}));k.push("project:"+pid)}}}})}})),'
+        )
+        new_win = (
+            xec_win[:m_xec_hdr.start()]
+            + xec_p1 + proj_hook + v_new
+            + xec_win[m_xec_hdr.end():m_xec_ws.start()]
+            + proj_section + xec_win[m_xec_ws.start():]
+        )
+        content = content[:xec_ws] + new_win + content[xec_we:]
+        modified = True
+
+    if modified:
+        print("[web-patch] Successfully patched mobile Project Settings (__agMobileProjectSettingsPatch)")
+    else:
+        print("[web-patch] WARNING: mobile Project Settings patterns did not match in main.js", file=sys.stderr)
     return content, modified
 
 
@@ -750,9 +720,10 @@ def patch_main(file_path):
     content, mod6 = patch_remote_projects_startup(content)
     content, mod7 = patch_agent_stream_resync(content)
     content, mod8 = patch_composer_plus_button(content)
-    content, mod9 = patch_conversation_drag_folders(content)
+    content, mod9 = patch_default_project_dir(content)
+    content, mod10 = patch_mobile_project_settings(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -766,9 +737,11 @@ def patch_main(file_path):
         and "__agRemoteStartupPatch" in content
         and "__agStreamResyncPatch" in content
         and "__agComposerPlusPatch" in content
-        and "__agDragFoldersPatch" in content
-        and "_isT=B.pointerType" in content
-        and "data-agy-drag-handle" in content
+        and "__agDefaultProjectDirPatch" in content
+        and "__agMobileProjectSettingsPatch" in content
+        and "_agPid=" in content
+        and "__agDragFoldersPatch" not in content
+        and "moveConversationToProject:{feature:{enabled:!1}" in content
     )
 
 

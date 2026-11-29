@@ -39,3 +39,4 @@ standalone_runtime/
 *~
 .idea/
 .vscode/
+rust/target/

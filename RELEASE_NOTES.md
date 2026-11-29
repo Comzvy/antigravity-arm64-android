@@ -1,5 +1,23 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## v2.36.0
+
+### Core Runtime & Web Sync
+- **Upstream Antigravity v2.36.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`222,450,352` bytes, Go `go1.28-20261102-RC01`, build `2.36.0-5596661662220288`) and updated web workbench assets (`main.js`, `compiled_tailwind.css`, `prism/`, `symbols-icons/`, `page_agent_bundle.js`, `page_facade_bundle.js`).
+- **Updated `crash_suppressor.py`:** Added v2.36.0 16-byte preinit atomic pattern (`ATOMIC_TAIL_RAW_V236` / `ATOMIC_TAIL_PATCHED_V236`) while preserving v2.34–v2.35 compatibility.
+
+### Native Rust Runtime (`rust/`)
+- **Rust CLI Binaries:** Replaced Python `agy-daemon` (`env/overlay/lib/daemon/`) and Bash `agy-fix-paths` / `agy-notify` with native ARMv8.0-A (`-lse`) Rust binaries (`Bionic`-only `libc.so`/`libdl.so`/`libm.so`).
+- **Rust JNI Accelerator (`libagy_native.so`):** Added `com.agy.nativebridge.AgyNative` for streaming SHA-256 verification (`Sha256.of`), `/proc` orphan core cleanup (`CoreLauncher`), and single-pass env tree preparation (`EnvInstaller`), with automatic Java fallbacks.
+
+### Remote Desktop, Project Settings & Folder Picker
+- **Remote Desktop (QR Scanner) in Settings:** Added **Settings ➔ Remote** (and an inline card in **Settings ➔ Application**) backed by `RemoteDesktopManager` and isolated `RemoteSessionHost` WebView overlay, allowing live camera QR/barcode scanning or pasting a Desktop Remote Control URL to run desktop projects directly.
+- **Working Touch-Hold Project Settings (`__agMobileProjectSettingsPatch`):** Wired mobile `xec`/`tec` Settings navigation to handle `Project General`, `Project Folders`, `Project Agent`, and `project:<id>` so long-pressing a project folder and tapping **Project Settings** opens Project Settings cleanly.
+- **Default Project Folder (`/storage/emulated/0/`):** Defaulted the interactive folder picker (`__agDefaultProjectDirPatch`) to `/storage/emulated/0/`.
+- **Removed Conversation-to-Project Move:** Removed `__agDragFoldersPatch` and `enable-move-conversation-to-project` overrides.
+
+---
+
 ## v2.35.0
 
 ### Core Runtime & Web Sync

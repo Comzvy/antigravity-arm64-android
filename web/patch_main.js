@@ -17,7 +17,7 @@ function patchAppearance(content) {
   if (tIdx !== -1) {
     winStart = Math.max(0, tIdx - 600);
     const win = content.slice(winStart, Math.min(content.length, tIdx + 500));
-    const hookReV233 = /([A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==3;var\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==2;)(?=return\s+[A-Za-z0-9_$]+\.createElement\([^,]+,null,[A-Za-z0-9_$]+\.createElement\([^,]+,\{title:"Appearance"\})/;
+    const hookReV233 = /([A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==3;(?:var\s+)?[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==2;)(?=return\s+[A-Za-z0-9_$]+\.createElement\([^,]+,null,[A-Za-z0-9_$]+\.createElement\([^,]+,\{title:"Appearance")/;
     const hookReV211 = /(var\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==3,\s*[A-Za-z0-9_$]+=[A-Za-z0-9_$]+!==2,\s*[A-Za-z0-9_$]+=[A-Za-z0-9_$]+=>\s*[A-Za-z0-9_$]+=>\{[^}]{0,400}\};)/;
     hm = hookReV233.exec(win) || hookReV211.exec(win);
     tm = /([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{label:"Theme",.*?onSelect:[A-Za-z0-9_$]+\}\)/.exec(win);
@@ -54,7 +54,7 @@ function patchVoiceInput(content) {
     /c\|\|\(c=([A-Za-z0-9_$]+)\(a\.stateProvider,([A-Za-z0-9_$]+)=>\(\2=\2\[b\]\)\?!\2\.disabled:!1\),a\.experimentEnabledProviders\.set\(b,c\)\)/,
     (_, fnId, argId) => {
       mod = true;
-      return `c||(c=${fnId}(a.stateProvider,${argId}=>(${argId}=${argId}[b])?!${argId}.disabled:(b==="enable-audio-transcription"||b==="enable-remote-ai"||b==="enable-github-decorator"||b==="enable-voice-relay"||b==="enable-move-conversation-to-project")),a.experimentEnabledProviders.set(b,c))`;
+      return `c||(c=${fnId}(a.stateProvider,${argId}=>(${argId}=${argId}[b])?!${argId}.disabled:(b==="enable-audio-transcription"||b==="enable-remote-ai"||b==="enable-github-decorator"||b==="enable-voice-relay")),a.experimentEnabledProviders.set(b,c))`;
     }
   );
   const micOrig = 'var h=g(await f(navigator.mediaDevices.enumerateDevices())).some(k=>k.kind==="audioinput");b(h)}else b(!1)';
@@ -111,7 +111,7 @@ function patchMcpPluginsFallback(content) {
   if (content.includes('__agMcpPluginsFallback')) return [content, false];
   let mod = false;
   content = content.replace(
-    /getAvailableCascadePlugins:async\s+([A-Za-z0-9_$]+)=>f\(([A-Za-z0-9_$]+)=>\2\.getAvailableCascadePlugins\(([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),\1\)\)\),\s*getBuildWithGooglePlugins:async\(\)=>f\(([A-Za-z0-9_$]+)=>\5\.getBuildWithGooglePlugins\(\3\(([A-Za-z0-9_$]+),\{\}\)\)\),\s*downloadBuildWithGooglePlugin:async\s+([A-Za-z0-9_$]+)=>f\(async\s+([A-Za-z0-9_$]+)=>\{var\s+([A-Za-z0-9_$]+)=\3\(([A-Za-z0-9_$]+)\);\9\.pluginId=\7\.uid;return\s+\8\.downloadBuildWithGooglePlugin\(\9\)\}\),\s*deletePlugin:async\s+([A-Za-z0-9_$]+)=>f\(async\s+([A-Za-z0-9_$]+)=>\{var\s+([A-Za-z0-9_$]+)=\3\(([A-Za-z0-9_$]+)\);\s*\13\.pluginId=\11\.pluginId;return\s+\12\.deletePlugin\(\13\)\}\)/,
+    /getAvailableCascadePlugins:async\s+([A-Za-z0-9_$]+)=>f\(([A-Za-z0-9_$]+)=>\2\.getAvailableCascadePlugins\(([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),\1\)\)\),\s*getBuildWithGooglePlugins:async\(\)=>f\(([A-Za-z0-9_$]+)=>\5\.getBuildWithGooglePlugins\(\3\(([A-Za-z0-9_$]+),\s*\{\}\)\)\),\s*downloadBuildWithGooglePlugin:async\s+([A-Za-z0-9_$]+)=>f\(async\s+([A-Za-z0-9_$]+)=>\{var\s+([A-Za-z0-9_$]+)=\3\(([A-Za-z0-9_$]+)\);\9\.pluginId=\7\.uid;return\s+\8\.downloadBuildWithGooglePlugin\(\9\)\}\),\s*deletePlugin:async\s+([A-Za-z0-9_$]+)=>f\(async\s+([A-Za-z0-9_$]+)=>\{var\s+([A-Za-z0-9_$]+)=\3\(([A-Za-z0-9_$]+)\);\s*\13\.pluginId=\11\.pluginId;return\s+\12\.deletePlugin\(\13\)\}\)/,
     (_, u1, v1, cfn, tAvail, u2, tBwg, u3, v3, w3, tDl, u4, v4, w4, tDel) => {
       mod = true;
       return (
@@ -168,7 +168,7 @@ function patchRemoteProjectsStartup(content) {
     const m = /(function [A-Za-z0-9_$]+\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{)return\(\2=\2\.experiments\[\3\]\)\?!\2\.disabled:!1\}/.exec(uw);
     if (m) {
       const [full, hdr, aVar, bVar] = m;
-      const repl = `${hdr}/*__agRemoteStartupPatch*/var _x=${aVar}.experiments[${bVar}];return _x?!_x.disabled:(${bVar}==="enable-audio-transcription"||${bVar}==="enable-remote-ai"||${bVar}==="enable-github-decorator"||${bVar}==="enable-voice-relay"||${bVar}==="enable-move-conversation-to-project")}`;
+      const repl = `${hdr}/*__agRemoteStartupPatch*/var _x=${aVar}.experiments[${bVar}];return _x?!_x.disabled:(${bVar}==="enable-audio-transcription"||${bVar}==="enable-remote-ai"||${bVar}==="enable-github-decorator"||${bVar}==="enable-voice-relay")}`;
       content = content.slice(0, us + m.index) + repl + content.slice(us + m.index + full.length);
       mod = true;
     }
@@ -181,7 +181,7 @@ function patchRemoteProjectsStartup(content) {
     const m = /(function [A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\)\{var ([A-Za-z0-9_$]+)=\2\.experiments;)return Object\.keys\(\3\)\.filter\(([A-Za-z0-9_$]+)=>!\3\[\4\]\?\.disabled\)\}/.exec(aw);
     if (m) {
       const [full, hdr, , bVar, cVar] = m;
-      const repl = `${hdr}var _k=Object.keys(${bVar}).filter(${cVar}=>!${bVar}[${cVar}]?.disabled);for(var _f of["enable-audio-transcription","enable-remote-ai","enable-github-decorator","enable-voice-relay","enable-move-conversation-to-project"])!${bVar}[_f]&&!_k.includes(_f)&&_k.push(_f);return _k}`;
+      const repl = `${hdr}var _k=Object.keys(${bVar}).filter(${cVar}=>!${bVar}[${cVar}]?.disabled);for(var _f of["enable-audio-transcription","enable-remote-ai","enable-github-decorator","enable-voice-relay"])!${bVar}[_f]&&!_k.includes(_f)&&_k.push(_f);return _k}`;
       content = content.slice(0, as + m.index) + repl + content.slice(as + m.index + full.length);
       mod = true;
     }
@@ -279,119 +279,98 @@ function patchComposerPlusButton(content) {
   return [content.slice(0, ws) + win + content.slice(we), true];
 }
 
-function patchConversationDragFolders(content) {
-  if (content.includes('__agDragFoldersPatch')) return [content, false];
+function patchDefaultProjectDir(content) {
+  if (content.includes('__agDefaultProjectDirPatch')) return [content, false];
   let mod = false;
 
-  const cfgOrig = 'moveConversationToProject:{feature:{enabled:!1}';
-  if (content.includes(cfgOrig)) {
-    content = content.replace(cfgOrig, 'moveConversationToProject:{/*__agDragFoldersPatch*/feature:{enabled:!0}');
+  const openRe = /(let ([A-Za-z0-9_$]+)=c\.showInteractiveFolderPicker,\s*([A-Za-z0-9_$]+)=c\.recordError,\s*)([A-Za-z0-9_$]+)=b\?[A-Za-z0-9_$]+\(b\):"\/",/;
+  const mOpen = openRe.exec(content);
+  if (mOpen) {
+    const [full, prefix, , , kVar] = mOpen;
+    const repl = `${prefix}/*__agDefaultProjectDirPatch*/${kVar}="/storage/emulated/0",`;
+    content = content.slice(0, mOpen.index) + repl + content.slice(mOpen.index + full.length);
     mod = true;
   }
 
-  const t9cAnchor = content.indexOf('a.project.id!=="outside-of-project"}');
-  if (t9cAnchor !== -1) {
-    const ts = Math.max(0, t9cAnchor - 220), te = Math.min(content.length, t9cAnchor + 600);
-    let twin = content.slice(ts, te);
-    const re = /function ([A-Za-z0-9_$]+)\(a\)\{return [A-Za-z0-9_$]+\(a\)&&!a\.project\.coordinator&&a\.project\.id!=="outside-of-project"\}function ([A-Za-z0-9_$]+)\(a,b,c,d\)\{a=a&&a!=="outside-of-project"\?a:void 0;return a!==void 0\?c\.has\(a\):b\|\|d\}/;
-    const m = re.exec(twin);
-    if (m) {
-      twin = twin.slice(0, m.index) +
-        `function ${m[1]}(a){/*__agDragFoldersPatch*/return!!a?.project?.id&&!a.isPlaceholder&&!a.project.coordinator&&a.project.id!=="outside-of-project"}function ${m[2]}(a,b,c,d){a=a&&a!=="outside-of-project"?a:void 0;return a!==void 0?c.has(a):c.size>0||b||d}` +
-        twin.slice(m.index + m[0].length);
-      content = content.slice(0, ts) + twin + content.slice(te);
-      mod = true;
-    }
-    const mv = content.indexOf('id:"move-to-project"');
-    if (mv !== -1) {
-      const mwin = content.slice(mv, Math.min(content.length, mv + 180));
-      const mwinNew = mwin.replace(/([A-Za-z0-9_$]+)\("cloud"\)/, '$1("folder")');
-      if (mwinNew !== mwin) {
-        content = content.slice(0, mv) + mwinNew + content.slice(mv + mwin.length);
-        mod = true;
-      }
-    }
-  }
-
-  const mRg = /if\(![A-Za-z0-9_$]+&&([A-Za-z0-9_$]+)\.type==="row"\)return ([A-Za-z0-9_$]+)\(\1\);/.exec(content);
-  if (mRg) {
-    content = content.slice(0, mRg.index) + `if(${mRg[1]}.type==="row")return ${mRg[2]}(${mRg[1]});` + content.slice(mRg.index + mRg[0].length);
+  const pickerRe = /(\(\{isOpen:a,initialPath:b,onSelectFolder:c,onClose:d,fetchDirectoryContents:f,statPath:g,createDirectory:h\}\)=>\{)var \[k,l\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(b\),\[m,n\]=\(0,\2\.useState\)\(([A-Za-z0-9_$]+)\(b\)\),/;
+  const mPick = pickerRe.exec(content);
+  if (mPick) {
+    const [full, hdr, reactId, fmtFn] = mPick;
+    const repl =
+      `${hdr}var _agInit=(!b||b==="/"||/^\\/data\\/(data|user\\/\\d+)\\//.test(b))?"/storage/emulated/0":b;` +
+      `var [k,l]=(0,${reactId}.useState)(_agInit),[m,n]=(0,${reactId}.useState)(${fmtFn}(_agInit)),`;
+    content = content.slice(0, mPick.index) + repl + content.slice(mPick.index + full.length);
     mod = true;
   }
 
-  const i6cAnc = content.indexOf('dataset.testid="pointer-drag-shield"');
-  if (i6cAnc !== -1) {
-    const is = Math.max(0, i6cAnc - 2000), ie = Math.min(content.length, i6cAnc + 1000);
-    const iwin = content.slice(is, ie);
-    const i6cRe = /(w=\(0,([A-Za-z0-9_$]+)\.useRef\)\(null\),x=\(0,\2\.useCallback\)\(\(\)=>\{q\.current\?\.remove\(\);q\.current=null\},\[\]\),y=\(0,\2\.useCallback\)\(\(\)=>\s*\{r\.current&&window\.removeEventListener\("pointermove",r\.current\);u\.current&&window\.removeEventListener\("pointerup",u\.current\);v\.current&&window\.removeEventListener\("pointercancel",v\.current\);w\.current&&window\.removeEventListener\("keydown",w\.current,!0\);r\.current=null;u\.current=null;v\.current=null;w\.current=null\},\[\]\);)(.*?\},\[y,x\]\);a=\(0,\2\.useCallback\)\(\(A,\s*B\)=>\{if\(B\.button===0&&!\(p\.current\|\|B\.target\?\.closest\?\.\("\[data-no-drag\]"\)\|\|B\.target\?\.closest\?\.\('input, textarea, \[contenteditable="true"\]'\)\|\|document\.querySelector\([^)]+\)\)\)\{)y\(\);var C=n\.current,D=m\.current\.indexOf\(A\);if\(D!==-1\)\{var F=C\.getCoord\(B\),H=B\.clientX,I=B\.clientY,J=C\.threshold\?\?5,L=!1;k\.current&&\(clearTimeout\(k\.current\),k\.current=null,h\(!1\)\);B=P=>\{.*?\};var M=P=>\{.*?\};C=\(\)=>\{M\(!0\)\};var N=\(\)=>\{M\(!1\)\},O=P=>\{P\.key==="Escape"&&L&&\(P\.preventDefault\(\),P\.stopPropagation\(\),M\(!1\)\)\};r\.current=B;u\.current=C;v\.current=N;w\.current=O;window\.addEventListener\("pointermove",\s*B\);window\.addEventListener\("pointerup",C\);window\.addEventListener\("pointercancel",N\);window\.addEventListener\("keydown",O,!0\)\}\}/s;
-    const mi = i6cRe.exec(iwin);
-    if (mi) {
-      const [full, yBlock, reactId, midAndPdHdr] = mi;
-      const yNew = yBlock.replace(
-        /r\.current=null;u\.current=null;v\.current=null;w\.current=null\},\[\]\);$/,
-        `r.current=null;u.current=null;v.current=null;w.current=null;_tc.current?.();_tc.current=null},[]);var _tc=(0,${reactId}.useRef)(null);`
-      );
-      const newPdBody =
-        'y();var C=n.current,D=m.current.indexOf(A);if(D!==-1){' +
-        'var F=C.getCoord(B),H=B.clientX,I=B.clientY,J=C.threshold??5,L=!1,' +
-        '_isT=B.pointerType==="touch",_dh=!!B.target?.closest?.("[data-agy-drag-handle]"),' +
-        '_arm=!_isT||_dh,_tmr=null,_hb=!1;' +
-        'k.current&&(clearTimeout(k.current),k.current=null,h(!1));' +
-        'var _start=(P)=>{L=!0;p.current=!0;h(!0);' +
-        'if(_isT&&!_hb){_hb=!0;try{window.Android?.performHapticFeedback?.("long_press")}catch(_){}}' +
-        'document.body.style.cursor="grabbing";document.body.style.userSelect="none";x();' +
-        'var R=document.createElement("div");R.dataset.testid="pointer-drag-shield";R.style.position="fixed";' +
-        'R.style.inset="0";R.style.zIndex="9999";R.style.cursor="grabbing";R.style.touchAction="none";' +
-        'document.body.appendChild(R);q.current=R;window.getSelection()?.removeAllRanges();' +
-        'f(n.current.beginDrag({index:D,itemId:A,itemRefs:l.current,items:m.current,startCoord:F,startX:H,startY:I,event:P}))};' +
-        'B=P=>{if(P.buttons===0)M(!1);else{var R=n.current.getCoord(P);' +
-        'if(L)d.current!=null&&f(n.current.updateDrag(d.current,R,P));' +
-        'else if(n.current.use2dThreshold?Math.max(Math.abs(P.clientX-H),Math.abs(P.clientY-I))>=J:Math.abs(R-F)>=J)_start(P)}};' +
-        'var M=P=>{_tmr&&(clearTimeout(_tmr),_tmr=null);y();x();document.body.style.cursor="";document.body.style.userSelect="";' +
-        'n.current.onDragEnd?.();if(L){if(P&&(P=d.current,P!=null&&(P=n.current.getReorder(P,m.current))))n.current.onReorder(P);' +
-        'f(null);k.current=setTimeout(()=>{h(!1);k.current=null},100)}p.current=!1};' +
-        'C=()=>{M(!0)};var N=()=>{M(!1)},O=P=>{P.key==="Escape"&&L&&(P.preventDefault(),P.stopPropagation(),M(!1))};' +
-        'if(_isT){' +
-        'if(!_arm){_tmr=setTimeout(()=>{_tmr=null;_arm=!0},170)}' +
-        'var _tm=ev=>{var t=ev.touches?.[0];if(!t)return;' +
-        'var se={clientX:t.clientX,clientY:t.clientY,buttons:1,target:ev.target,pointerType:"touch"},' +
-        'dx=t.clientX-H,dy=t.clientY-I,dist=Math.hypot(dx,dy);' +
-        'if(!L){if(!_arm){if(dist>9){M(!1)}return}if(dist<(_dh?2:6))return;' +
-        'if(ev.cancelable)ev.preventDefault();_start(se);return}' +
-        'if(ev.cancelable)ev.preventDefault();B(se)},' +
-        '_te=ev=>{if(L&&ev.cancelable)ev.preventDefault();C()},' +
-        '_tx=()=>{N()},' +
-        '_cm=ev=>{if(!L)N();else{ev.preventDefault();ev.stopPropagation()}};' +
-        '_tc.current=()=>{_tmr&&(clearTimeout(_tmr),_tmr=null);' +
-        'window.removeEventListener("touchmove",_tm,{capture:!0});' +
-        'window.removeEventListener("touchend",_te,{capture:!0});' +
-        'window.removeEventListener("touchcancel",_tx,{capture:!0});' +
-        'window.removeEventListener("contextmenu",_cm,{capture:!0})};' +
-        'w.current=O;window.addEventListener("touchmove",_tm,{passive:!1,capture:!0});' +
-        'window.addEventListener("touchend",_te,{passive:!1,capture:!0});' +
-        'window.addEventListener("touchcancel",_tx,{capture:!0});' +
-        'window.addEventListener("contextmenu",_cm,{capture:!0});window.addEventListener("keydown",O,!0)' +
-        '}else{r.current=B;u.current=C;v.current=N;w.current=O;' +
-        'window.addEventListener("pointermove",B);window.addEventListener("pointerup",C);window.addEventListener("pointercancel",N);window.addEventListener("keydown",O,!0)}}}' + '';
-      content = content.slice(0, is + mi.index) + yNew + midAndPdHdr + newPdBody + content.slice(is + mi.index + full.length);
-      mod = true;
-    }
+  return [content, mod];
+}
+
+function patchMobileProjectSettings(content) {
+  if (content.includes('__agMobileProjectSettingsPatch')) return [content, false];
+  let mod = false;
+
+  const tecRe = /(function [A-Za-z0-9_$]+\(a,b=!0\)\{)(if\([A-Za-z0-9_$]+\.includes\(a\)\)return ([A-Za-z0-9_$]+)\.createElement\([A-Za-z0-9_$]+,\{screen:a\}\);switch\(a\)\{case "Account":)/;
+  const mTec = tecRe.exec(content);
+  const ugcM = /function ([A-Za-z0-9_$]+)\(\)\{var a=Bl\(([A-Za-z0-9_$]+)\),b=Bl\(([A-Za-z0-9_$]+)\),c=wp\(\)/.exec(content);
+  if (mTec && ugcM) {
+    const [full, tecHdr, tecBody, reactId] = mTec;
+    const ugcFn = ugcM[1];
+    const tecRepl = `${tecHdr}/*__agMobileProjectSettingsPatch*/if(typeof a==="string"&&a.startsWith("project:"))return ${reactId}.createElement(${ugcFn},null);${tecBody}`;
+    content = content.slice(0, mTec.index) + tecRepl + content.slice(mTec.index + full.length);
+    content = content.replace(
+      'case "Provide Feedback":',
+      `case "Project General":case "Project Folders":case "Project Agent":return ${reactId}.createElement(${ugcFn},null);case "Provide Feedback":`
+    );
+    mod = true;
   }
 
-  const tsAnc = content.indexOf('timestamp:b==="sidebar"?"idleOnly":"always"');
-  if (tsAnc !== -1) {
-    const rs = Math.max(0, tsAnc - 350), rePos = Math.min(content.length, tsAnc + 150);
-    const rwin = content.slice(rs, rePos);
-    const mG = /(([A-Za-z0-9_$]+)\?([A-Za-z0-9_$]+):([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{cascadeId:a,timestamp:b==="sidebar"\?"idleOnly":"always"\}\))\)\)(?=,)/.exec(rwin);
-    if (mG) {
-      const [full, origTs, , , rId] = mG;
-      const iconM = /([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{name:"keep"/.exec(content.slice(Math.max(0, tsAnc - 500), tsAnc));
-      const iconComp = iconM ? iconM[2] : 'sx';
-      const gripJsx =
-        `${origTs},y&&b==="sidebar"&&!fd&&!h&&${rId}.createElement("span",{"data-agy-drag-handle":"true","aria-hidden":"true",onClick:ve=>{ve.preventDefault();ve.stopPropagation()},style:{touchAction:"none"},className:"pointer-events-auto flex items-center justify-center w-6 h-6 -my-1 -mr-1 rounded text-muted-foreground/50 active:text-foreground cursor-grab"},${rId}.createElement(${iconComp},{name:"drag_indicator",size:15}))))`;
-      content = content.slice(0, rs + mG.index) + gripJsx + content.slice(rs + mG.index + full.length);
-      mod = true;
-    }
+  const xecAnc = content.indexOf('isScreenVisible("Provide Feedback")');
+  const xecWs = xecAnc !== -1 ? Math.max(0, xecAnc - 200) : 0;
+  const xecWe = xecAnc !== -1 ? Math.min(content.length, xecAnc + 2400) : content.length;
+  const xecWin = xecAnc !== -1 ? content.slice(xecWs, xecWe) : '';
+  const xecHdrRe = /(var [A-Za-z0-9_$]+=\(\)=>\{var a=[A-Za-z0-9_$]+\(\),b=([A-Za-z0-9_$]+)\(\),c=lk\(\)\.settings\.isScreenVisible\("Provide Feedback"\),\{sharedNavItems:d,globalScreens:f,workspaces:g,showWorkspacesSection:h\}=([A-Za-z0-9_$]+)\(\);c=\[\.\.\.d\.filter\(w=>w!=="Account"\),\.\.\.f,\.\.\.\(c\?\["Provide Feedback"\]:\[\]\)\];var k=([A-Za-z0-9_$]+)\(!0\),l=Bl\(([A-Za-z0-9_$]+)\),m=Bl\(([A-Za-z0-9_$]+)\),\[n,p\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(void 0\),q=c\.includes\(l\)\|\|d\.includes\(l\);m===void 0&&n!==void 0\?p\(void 0\):m!==void 0&&m!==n&&q&&\(p\(m\),k\.path\[0\]!==l&&k\.replace\(\[l\]\)\);)l=k\.path\.length;q=l===0;var r=k\.path\[0\]\?\?k\.exiting\[0\],t=r\?\.startsWith\("workspace:"\),v=\s*\(\)=>\{m!==void 0&&b\(([A-Za-z0-9_$]+)\(void 0\)\);k\.pop\(\)\};/;
+  const xecWsRe = /h&&([A-Za-z0-9_$]+)\.createElement\(\1\.Fragment,null,\1\.createElement\(([A-Za-z0-9_$]+),\{text:"Workspaces"\}\)/;
+  const mXecHdr = xecWin ? xecHdrRe.exec(xecWin) : null;
+  const mXecWs = xecWin ? xecWsRe.exec(xecWin) : null;
+  const sgAnc = content.indexOf('a=>a.settingsScreen.selectedProjectId');
+  const sgWin = sgAnc !== -1 ? content.slice(Math.max(0, sgAnc - 400), sgAnc + 120) : '';
+  const sgM = /var ([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\.setActiveScreen,[^;]+,([A-Za-z0-9_$]+)=\2\.navigateToProjectScreen,([A-Za-z0-9_$]+)=\2\.setContextProjectId,[^;]+,([A-Za-z0-9_$]+)=a=>a\.settingsScreen\.selectedProjectId,([A-Za-z0-9_$]+)=a=>a\.settingsScreen\.contextProjectId/.exec(sgWin);
+  const poWin = ugcM ? content.slice(ugcM.index, ugcM.index + 600) : '';
+  const poM = /([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\(\),\{owningSidecar:[^;]+?([A-Za-z0-9_$]+)\(\1\.projectsStateProvider\)/.exec(poWin);
+  const uecAnc = content.indexOf('`settings-nav-item-${a}`');
+  const uecWin = uecAnc !== -1 ? content.slice(Math.max(0, uecAnc - 140), uecAnc + 40) : '';
+  const uecM = /function ([A-Za-z0-9_$]+)\(\{text:a,label:b,onClick:c\}\)\{return [A-Za-z0-9_$]+\.createElement\("button",\{type:"button","data-testid":`settings-nav-item-\$\{a\}`/.exec(uecWin);
+  if (mXecHdr && mXecWs && sgM && poM && uecM) {
+    const [, xecP1, , , , , , reactId, ogFn] = mXecHdr;
+    const vecFn = mXecWs[2];
+    const [, mgFn, , pgFn, gbbFn, sgSel, tgSel] = sgM;
+    const poFn = poM[2];
+    const elFn = poM[3];
+    const uecFn = uecM[1];
+
+    const projHook =
+      `var _agPid=Bl(${tgSel})||Bl(${sgSel});` +
+      `var _agProjRaw=${elFn}(${poFn}()?.projectsStateProvider)||[];` +
+      `var _agProjs=_agProjRaw.filter(function(x){return x&&x.project&&!x.project.archived&&!x.project.isWorkspaceOnly});` +
+      `var _agIsProjScreen=l==="Project General"||l==="Project Folders"||l==="Project Agent";` +
+      `(0,${reactId}.useEffect)(function(){if(_agPid&&_agIsProjScreen){var _pk="project:"+_agPid;if(k.path[0]!==_pk)k.replace([_pk])}},[_agPid,_agIsProjScreen]);`;
+    const vNew =
+      `l=k.path.length;q=l===0;var r=k.path[0]??k.exiting[0],t=r?.startsWith("workspace:"),` +
+      `v=()=>{m!==void 0&&b(${ogFn}(void 0));if(r&&r.startsWith("project:"))b(${mgFn}("General"));k.pop()};`;
+    const projSection =
+      `_agProjs.length>0&&${reactId}.createElement(${reactId}.Fragment,null,` +
+      `${reactId}.createElement(${vecFn},{text:"Projects"}),` +
+      `_agProjs.map(function(x){var pid=x.project.id,pname=x.project.name||pid;` +
+      `return ${reactId}.createElement(${uecFn},{key:pid,text:"project-"+pid,label:pname,` +
+      `onClick:function(){b(${gbbFn}(pid));b(${pgFn}({projectId:pid}));k.push("project:"+pid)}})})),`;
+    const newWin =
+      xecWin.slice(0, mXecHdr.index) +
+      xecP1 + projHook + vNew +
+      xecWin.slice(mXecHdr.index + mXecHdr[0].length, mXecWs.index) +
+      projSection + xecWin.slice(mXecWs.index);
+    content = content.slice(0, xecWs) + newWin + content.slice(xecWe);
+    mod = true;
   }
 
   return [content, mod];
@@ -409,7 +388,8 @@ function patchMain(filePath) {
     patchRemoteProjectsStartup,
     patchAgentStreamResync,
     patchComposerPlusButton,
-    patchConversationDragFolders,
+    patchDefaultProjectDir,
+    patchMobileProjectSettings,
   ]) {
     const [next, mod] = fn(content);
     content = next;
@@ -427,9 +407,11 @@ function patchMain(filePath) {
     content.includes('__agRemoteStartupPatch') &&
     content.includes('__agStreamResyncPatch') &&
     content.includes('__agComposerPlusPatch') &&
-    content.includes('__agDragFoldersPatch') &&
-    content.includes('_isT=B.pointerType') &&
-    content.includes('data-agy-drag-handle');
+    content.includes('__agDefaultProjectDirPatch') &&
+    content.includes('__agMobileProjectSettingsPatch') &&
+    content.includes('_agPid=') &&
+    !content.includes('__agDragFoldersPatch') &&
+    content.includes('moveConversationToProject:{feature:{enabled:!1}');
   if (!ok) {
     throw new Error('Verification failed: missing expected markers or unwanted entries in patched main.js');
   }

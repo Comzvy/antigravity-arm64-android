@@ -22,6 +22,12 @@ public final class CoreLauncher {
     /** Terminate any leftover orphan core processes from previous sessions to prevent EADDRINUSE on fixed ports. */
     public static void killOrphanCoreProcesses() {
         int myPid = android.os.Process.myPid();
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            if (com.agy.nativebridge.AgyNative.nativeKillOrphanCores(myPid)) {
+                ProcessUtils.sleep(200);
+            }
+            return;
+        }
         File procDir = new File("/proc");
         File[] entries = procDir.listFiles();
         if (entries == null) {

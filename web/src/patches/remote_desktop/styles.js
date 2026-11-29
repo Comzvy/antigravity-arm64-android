@@ -1,0 +1,83 @@
+/**
+ * patches/remote_desktop/styles.js - Theme-matched styles for Remote Desktop modal & QR scanner.
+ */
+
+var REMOTE_STYLE_ID = 'agy-remote-desktop-styles';
+
+function ensureRemoteStyles() {
+  if (document.getElementById(REMOTE_STYLE_ID)) return;
+  var style = document.createElement('style');
+  style.id = REMOTE_STYLE_ID;
+  style.textContent = [
+    '.agy-remote-inline-card {',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.25));',
+    '  background: var(--card, rgba(128,128,128,0.06));',
+    '  border-radius: 12px;',
+    '  padding: 14px 16px;',
+    '  margin-bottom: 16px;',
+    '}',
+    '.agy-remote-backdrop {',
+    '  position: fixed; inset: 0; z-index: 99998;',
+    '  background: rgba(0, 0, 0, 0.58);',
+    '  backdrop-filter: blur(4px);',
+    '  display: flex; align-items: center; justify-content: center;',
+    '  padding: 14px; box-sizing: border-box;',
+    '}',
+    '.agy-remote-modal {',
+    '  width: 100%; max-width: 560px; max-height: 90vh;',
+    '  display: flex; flex-direction: column; overflow: hidden;',
+    '  border-radius: 16px;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.28));',
+    '  background: var(--background, #0f172a);',
+    '  color: var(--foreground, #f8fafc);',
+    '  box-shadow: 0 20px 50px rgba(0,0,0,0.45);',
+    '}',
+    '.agy-remote-header {',
+    '  display: flex; align-items: center; justify-content: space-between;',
+    '  padding: 14px 16px; border-bottom: 1px solid var(--border, rgba(148,163,184,0.2));',
+    '}',
+    '.agy-remote-body {',
+    '  padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;',
+    '}',
+    '.agy-remote-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
+    '.agy-remote-btn {',
+    '  appearance: none; border-radius: 8px; padding: 8px 12px;',
+    '  font-size: 13px; font-weight: 500; cursor: pointer;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
+    '  background: var(--secondary, rgba(148,163,184,0.14));',
+    '  color: var(--foreground, inherit);',
+    '}',
+    '.agy-remote-btn-primary {',
+    '  background: #2563eb; border-color: #2563eb; color: #ffffff;',
+    '}',
+    '.agy-remote-btn-danger {',
+    '  background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: #ef4444;',
+    '}',
+    '.agy-remote-input {',
+    '  flex: 1; min-width: 180px; padding: 8px 10px; border-radius: 8px;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
+    '  background: var(--background, transparent); color: var(--foreground, inherit);',
+    '  font-size: 13px; outline: none;',
+    '}',
+    '.agy-remote-scanner-box {',
+    '  position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 280px;',
+    '  background: #020617; border-radius: 12px; overflow: hidden;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
+    '}',
+    '.agy-remote-scanner-video {',
+    '  width: 100%; height: 100%; object-fit: cover; display: block;',
+    '}',
+    '.agy-remote-reticle {',
+    '  position: absolute; inset: 16%; pointer-events: none;',
+    '  border: 2px solid rgba(56, 189, 248, 0.85); border-radius: 14px;',
+    '  box-shadow: 0 0 0 9999px rgba(0,0,0,0.35);',
+    '}',
+    '.agy-remote-card {',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
+    '  border-radius: 10px; padding: 10px 12px;',
+    '  display: flex; align-items: center; justify-content: space-between; gap: 10px;',
+    '}',
+    '.agy-remote-hint { font-size: 12px; opacity: 0.78; line-height: 1.4; }'
+  ].join('\n');
+  (document.head || document.documentElement).appendChild(style);
+}

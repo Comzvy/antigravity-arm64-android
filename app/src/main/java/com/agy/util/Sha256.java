@@ -11,6 +11,12 @@ public final class Sha256 {
     }
 
     public static String of(File file) throws Exception {
+        if (file != null && com.agy.nativebridge.AgyNative.isAvailable()) {
+            String nativeHex = com.agy.nativebridge.AgyNative.nativeSha256File(file.getAbsolutePath());
+            if (nativeHex != null && nativeHex.length() == 64) {
+                return nativeHex;
+            }
+        }
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         try (FileInputStream in = new FileInputStream(file)) {
             byte[] buffer = new byte[64 * 1024];

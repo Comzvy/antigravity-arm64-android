@@ -44,6 +44,15 @@ with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED) as z:
                 # Avoid recompressing already-compressed archives
                 comp = zipfile.ZIP_STORED if f.endswith(('.gz', '.tgz', '.zip', '.png', '.jpg')) else zipfile.ZIP_DEFLATED
                 z.write(full, rel, compress_type=comp)
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(dex_path))))
+    jnilibs_dir = os.path.join(project_root, "app", "src", "main", "jniLibs")
+    if os.path.isdir(jnilibs_dir):
+        for root, dirs, files in os.walk(jnilibs_dir):
+            for f in files:
+                if f.endswith(".so"):
+                    full = os.path.join(root, f)
+                    rel = os.path.join("lib", os.path.relpath(full, jnilibs_dir))
+                    z.write(full, rel, compress_type=zipfile.ZIP_STORED)
 PY
 
 echo "[OK] [06_package] Created $(stat -c%s "$UNALIGNED_APK") bytes unaligned.apk"

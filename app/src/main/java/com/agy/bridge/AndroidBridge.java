@@ -285,6 +285,72 @@ public final class AndroidBridge {
         return com.agy.core.CoreServerService.restartCore(appContext);
     }
 
+    /** Returns saved Desktop Remote Control configs & preferences JSON. */
+    @JavascriptInterface
+    public String getRemoteConfig(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.remote.RemoteDesktopManager.getConfigJson(appContext);
+    }
+
+    /** Saves or updates a Desktop Remote Control entry and returns updated config JSON. */
+    @JavascriptInterface
+    public String saveRemoteDesktop(String token, String json) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.remote.RemoteDesktopManager.saveDesktopJson(appContext, json);
+    }
+
+    /** Deletes a saved Desktop Remote Control entry by id and returns updated config JSON. */
+    @JavascriptInterface
+    public String deleteRemoteDesktop(String token, String id) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.remote.RemoteDesktopManager.deleteDesktop(appContext, id);
+    }
+
+    /** Updates Remote Desktop preferences (e.g. openInApp) and returns updated config JSON. */
+    @JavascriptInterface
+    public String setRemotePreferences(String token, String json) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.remote.RemoteDesktopManager.setPreferencesJson(appContext, json);
+    }
+
+    /** Connects to a Desktop Remote Control session (in-app isolated WebView or external browser). */
+    @JavascriptInterface
+    public boolean connectRemoteDesktop(String token, String url, String name) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        String normalized = com.agy.remote.RemoteDesktopManager.normalizeRemoteUrl(url);
+        if (normalized == null) {
+            return false;
+        }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act == null) {
+            return false;
+        }
+        act.openRemoteDesktopSession(normalized, name);
+        return true;
+    }
+
+    /** Disconnects any active in-app Remote Desktop session and returns to Local workspace. */
+    @JavascriptInterface
+    public void disconnectRemoteDesktop(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.closeRemoteDesktopSession();
+        }
+    }
+
     /** Installs a local plugin folder under ~/.gemini/config/plugins/<uid> for Gateway/API Key mode. */
     @JavascriptInterface
     public String installLocalPlugin(String token, String uid, String name, String description) {

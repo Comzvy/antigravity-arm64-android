@@ -6,12 +6,13 @@ Standalone Android APK compiler and packager that runs cleanly on Linux CI or on
 
 | Stage | Script | Inputs | Outputs | Role |
 | :--- | :--- | :--- | :--- | :--- |
+| **00** | `00_build_rust.sh` | `rust/` workspace | `env/overlay/bin/{agy-daemon,agy-fix-paths,agy-notify}`, `app/src/main/jniLibs/arm64-v8a/libagy_native.so` | Compiles ARMv8.0-A (`-lse`) Rust binaries & JNI library and refreshes `env/dist/env`. |
 | **01** | `01_gen_config.py` | `config/app.env`, `AndroidManifest.xml` | `build/gen/**/BuildConfig.java`, `build/res/values/gen.xml`, `build/AndroidManifest.xml` | Injects version constants, ports, and dev/release package ID (`com.agy` / `com.agy.dev`). |
 | **02** | `02_r_java.sh` | `AndroidManifest.xml`, `app/src/main/res`, `build/res` | `build/gen/**/R.java` | Generates resource IDs with `--auto-add-overlay`. |
 | **03** | `03_compile_java.sh` | `@build/java_sources.txt`, `tools/android.jar` | `build/obj/**/*.class` | Compiles Java 8 bytecode using an `@argfile` to avoid `ARG_MAX`. |
 | **04** | `04_dex.sh` | `@build/class_files.txt`, `tools/r8.jar`, `tools/android.jar` | `build/dex/classes.dex` | Compiles classes to Dalvik bytecode (`--min-api 24`). |
 | **05** | `05_stage_assets.py` | `modules/core`, `modules/patches`, `web/`, `env/dist/env/` | `build/staging/assets/{runtime,web,env}` | Stages patched `language_server` runtime, runs `web/build.sh` (excluding dev files such as `main.js`, `src/`, `tests/`, `patch_main.*`, `src.manifest`), and copies `env`. |
-| **06** | `06_package.sh` | Resources, `classes.dex`, `build/staging/assets/` | `build/unaligned.apk` | Packages base APK and stores compressed archives/media verbatim (`ZIP_STORED`). |
+| **06** | `06_package.sh` | Resources, `classes.dex`, `build/staging/assets/`, `app/src/main/jniLibs/` | `build/unaligned.apk` | Packages base APK, JNI `.so` libraries (`lib/arm64-v8a/`), and compressed archives/media verbatim (`ZIP_STORED`). |
 | **07** | `align.py` | `build/unaligned.apk` | `build/aligned.apk` | 4-byte ZIP alignment using `zipalign` or streaming Python fallback. |
 | **08** | `08_sign.sh` | `build/aligned.apk`, `tools/debug.keystore` | `dist/antigravity.apk` (or `antigravity-dev.apk`) | Signs APK with v1, v2, and v3 schemes via `apksigner`. |
 | **09** | `09_verify.sh` | `dist/*.apk` | Verification stdout | Confirms signature and archive integrity with `apksigner verify`. |

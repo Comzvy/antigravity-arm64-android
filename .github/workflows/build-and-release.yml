@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v2.35.0)'
+        description: 'Release Tag (e.g. v2.36.0)'
         required: false
-        default: 'v2.35.0'
+        default: 'v2.36.0'
       draft:
         description: 'Create Draft Release'
         type: boolean
@@ -51,6 +51,18 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
       - name: Install Android Build Tools & System Utilities
         run: |
           sudo apt-get update
@@ -74,11 +86,11 @@ jobs:
           fi
           bash env/build.sh assets
 
-          # 2. Hydrate pristine Antigravity v2.35.0 Linux ARM64 language_server if absent
+          # 2. Hydrate pristine Antigravity v2.36.0 Linux ARM64 language_server if absent
           if [ ! -f "modules/core/pristine/language_server.tar.gz" ]; then
-            echo "[CI] Downloading Antigravity v2.35.0 Linux ARM64 language_server..."
-            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.35.0-6394266482769920/unsigned/language_server-linux-arm64"
-            echo "eac9fe86ffcdd807af0843fd18bd2735e38884907bbdc3535641932fe9279f0b  /tmp/language_server" | sha256sum -c -
+            echo "[CI] Downloading Antigravity v2.36.0 Linux ARM64 language_server..."
+            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/unsigned/language_server-linux-arm64"
+            echo "55a576b25af47332e8523031d7feb44e0dbefc219289dae6c593534802e73e49  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
             tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
             rm -f /tmp/language_server
@@ -120,6 +132,8 @@ jobs:
           fi
 
       - name: Build Release APK (dist/antigravity.apk)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           bash build.sh
 
@@ -161,13 +175,14 @@ jobs:
             | **`antigravity.apk`** | `com.agy` | Production release (`port 45157`, Android 7.0+ ARM64) |
             | **`SHA256SUMS.txt`** | — | SHA-256 checksum for package verification |
 
-            ### What's New in v2.35.0
+            ### What's New in v2.36.0
 
-            - **Upstream v2.35.0 Core & Web Sync:** Updated native Linux ARM64 `language_server` (`go1.28-20261102-RC01`, `216,421,040` bytes) and web workbench assets (`main.js`, `compiled_tailwind.css`, `prism/`, `symbols-icons/`).
-            - **Drag Conversations to Folders:** Drag and drop conversations directly into any available folder — Workspace/Project folders (local & remote), Custom Groups, Pinned, or Standalone — using the row grip handle (`⋮⋮`), touch long-press, or mouse drag in Desktop Mode.
-            - **Composer `+` Button IME Fix (#1):** Fixed soft keyboard focus contention when tapping the chat composer `+` ("Add context") button repeatedly.
-            - **Streamlined Settings:** Kept **Desktop Mode** under **Settings ➔ Appearance**; **AI Models & API Keys** and **Skills & Plugins Catalogue** live in their dedicated Settings sections and `/customizations`.
-            - **Localization & Build Pipeline:** Standardized file download notifications and documentation to English, and automated Bionic bootstrap builds directly from upstream `termux/termux-packages`.
+            - **Upstream v2.36.0 Core & Web Sync:** Updated native Linux ARM64 `language_server` (`go1.28-20261102-RC01`, `222,450,352` bytes) and web workbench assets (`main.js`, `compiled_tailwind.css`, `prism/`, `symbols-icons/`).
+            - **Native Rust Runtime (`rust/`):** Replaced Python/Bash `agy-daemon`, `agy-fix-paths`, and `agy-notify` with compiled ARMv8.0-A (`-lse`) Rust binaries, plus `libagy_native.so` JNI acceleration for SHA-256 verification, orphan core cleanup, and env tree preparation.
+            - **Remote Desktop (QR Scanner) in Settings:** Added **Settings ➔ Remote** (and inline card in **Settings ➔ Application**) with live camera QR/barcode scanning to pair and run Desktop Antigravity projects directly from Android.
+            - **Mobile Project Settings Fix:** Fixed touch-hold **Project Settings** on project folders and added mobile Settings navigation for Projects.
+            - **Default Project Folder Path:** Defaulted the new project folder picker to `/storage/emulated/0/`.
+            - **Removed Conversation-to-Project Move:** Removed `__agDragFoldersPatch` and `enable-move-conversation-to-project` overrides.
 
             ### Core Capabilities
 

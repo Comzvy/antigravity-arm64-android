@@ -1,6 +1,6 @@
 # Antigravity Android Host (`app/`)
 
-Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for running Antigravity **v2.35.0** on device without PRoot or root access.
+Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for running Antigravity **v2.36.0** on device without PRoot or root access.
 
 ## Package Structure
 
@@ -11,6 +11,8 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 | `com.agy.ui.webview` | `WebViewHost`, `AgyWebViewClient`, `AgyWebChromeClient`, `LocalAssetServer`, `AppHtmlInjector`, `AppLoader`, `WebSettingsFactory`, `PopupWindowHandler` | Loopback origin loading (`https://127.0.0.1:<port>/?wsTransport=3`), local asset serving from `files/web/`, CSP & runtime config injection, Desktop Mode switching, permission/file chooser delegation. |
 | `com.agy.bridge` | `AndroidBridge`, `UiBridge`, `ThemeBridge`, `EngineBridge`, `EngineConfigJson` | Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` connecting the web workbench to native lifecycle, haptics, Downloads, AI settings, Catalogue, and Voice APIs. |
 | `com.agy.ai` | `AiModelManager` | On-device `SharedPreferences` BYOK vault (`agy_ai_models_prefs`), OpenAI ↔ Anthropic `/v1/messages` SSE translation, Gemini/Groq/OpenAI cloud audio transcription, and `~/.antigravity/settings.json` sync. |
+| `com.agy.remote` | `RemoteDesktopManager`, `RemoteSessionHost` | Saved Desktop Remote Control pairing store (`agy_remote_desktop`) and isolated in-app WebView overlay (no `AndroidBridge` exposed) for running Desktop projects via QR scan or URL. |
+| `com.agy.nativebridge` | `AgyNative` | JNI bridge to Rust `libagy_native.so` (`nativeSha256File`, `nativeKillOrphanCores`, `nativePrepareEnvTree`) with automatic Java fallbacks. |
 | `com.agy.plugins` | `CatalogueManager` | Safe archive extraction (`PathSafety`) and lifecycle management for bundled Skills & Plugins Catalogue items and the `rtk` ARM64 binary. |
 | `com.agy.gateway` | `SystemGatewayServer`, `GatewayDispatcher`, `handlers/*` | Loopback HTTP gateway (`127.0.0.1:45160`) serving `notify`, `open_url`, `wakelock`, `clipboard`, `system_info`, `vibrate`, `toast`, `exec` (including `rish`), and `/v1/chat/completions` + `/v1/messages`. |
 | `com.agy.voice` | `VoiceBridge` | Streaming `SpeechRecognizer`, `RecognizerIntent` dialog fallback, and `TextToSpeech` playback. |

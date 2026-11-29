@@ -1,6 +1,6 @@
 # Standalone Core Lifecycle Runner (`modules/runner`)
 
-Prepares, launches, health-probes, and stops the standalone Antigravity **v2.35.0** `language_server` process on Android ARM64.
+Prepares, launches, health-probes, and stops the standalone Antigravity **v2.36.0** `language_server` process on Android ARM64.
 
 ## Files
 
