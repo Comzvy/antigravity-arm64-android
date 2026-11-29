@@ -663,17 +663,34 @@ def patch_mobile_project_settings(content):
     uec_anc = content.find('`settings-nav-item-${a}`')
     uec_win = content[max(0, uec_anc - 140):uec_anc + 40] if uec_anc != -1 else ''
     uec_m = re.search(r'function ([A-Za-z0-9_$]+)\(\{text:a,label:b,onClick:c\}\)\{return [A-Za-z0-9_$]+\.createElement\("button",\{type:"button","data-testid":`settings-nav-item-\$\{a\}`', uec_win)
-    if m_xec_hdr and m_xec_ws and sg_m and po_m and uec_m:
+    lhc_anc = content.find('"data-testid":"settings-sidebar"')
+    lhc_win = content[max(0, lhc_anc - 1800):lhc_anc] if lhc_anc != -1 else ''
+    lhc_m = re.search(r'p=([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\),q=([A-Za-z0-9_$]+)\(h\.projectsStateProvider\),r=([A-Za-z0-9_$]+)\(\)', lhc_win)
+    ehc_anc = content.find('f.project.sidecar&&d.add(f.project.id)')
+    ehc_win = content[max(0, ehc_anc - 220):ehc_anc + 60] if ehc_anc != -1 else ''
+    ehc_m = re.search(r'function ([A-Za-z0-9_$]+)\(\)\{var a=[A-Za-z0-9_$]+\(\),b=[A-Za-z0-9_$]+\(a\.projectsStateProvider\)', ehc_win)
+    if m_xec_hdr and m_xec_ws and sg_m and po_m and uec_m and lhc_m and ehc_m:
         xec_p1, _b_fn, _pec_fn, _tfb_fn, _qg_sel, _vg_sel, react_id, og_fn = m_xec_hdr.groups()
         _r2, vec_fn = m_xec_ws.groups()
         mg_fn, _lg_obj, pg_fn, gbb_fn, sg_sel, tg_sel = sg_m.groups()
         _m_var, po_fn, el_fn = po_m.groups()
         uec_fn = uec_m.group(1)
+        bl_fn, ap_sel, _el2, ghc_fn = lhc_m.groups()
+        ehc_fn = ehc_m.group(1)
 
         proj_hook = (
-            f'var _agPid=Bl({tg_sel})||Bl({sg_sel});'
-            f'var _agProjRaw={el_fn}({po_fn}()?.projectsStateProvider)||[];'
-            f'var _agProjs=_agProjRaw.filter(function(x){{return x&&x.project&&!x.project.archived&&!x.project.isWorkspaceOnly}});'
+            f'var _agCtxPid={bl_fn}({tg_sel});'
+            f'var _agSelPid={bl_fn}({sg_sel});'
+            f'var _agPid=_agCtxPid||_agSelPid;'
+            f'var _agHideProjs=!!lk().get("settings")?.hideProjects;'
+            f'var _agApIds={bl_fn}({ap_sel});'
+            f'var _agProjRaw={el_fn}({po_fn}().projectsStateProvider);'
+            f'var _agArchived={ghc_fn}();'
+            f'var _agSidecars={ehc_fn}();'
+            f'var [_agShowAll,_agSetShowAll]=(0,{react_id}.useState)(!1);'
+            f'var _agProjMap=(0,{react_id}.useMemo)(function(){{var _m=new Map();for(var _i=0,_arr=_agProjRaw||[];_i<_arr.length;_i++){{var _it=_arr[_i];if(_it&&_it.project&&_it.project.id)_m.set(_it.project.id,_it.project)}}return _m}},[_agProjRaw]);'
+            f'var _agProjs=(0,{react_id}.useMemo)(function(){{var _ids=_agApIds||[],_out=[];for(var _i=0;_i<_ids.length;_i++){{var _id=_ids[_i];if(!_id||_id==="outside-of-project")continue;if(_agArchived&&_agArchived.has(_id))continue;if(_id!==_agPid&&_agSidecars&&_agSidecars.has(_id))continue;var _pr=_agProjMap.get(_id);if(_pr&&(_pr.isWorkspaceOnly||_pr.archived||(_id!==_agPid&&_pr.sidecar)))continue;_out.push({{id:_id,name:(_pr&&_pr.name)||_id}})}}return _out}},[_agApIds,_agArchived,_agSidecars,_agProjMap,_agPid]);'
+            f'var _agVisProjs=_agShowAll||_agProjs.length<=3?_agProjs:_agProjs.slice(0,3);'
             f'var _agIsProjScreen=l==="Project General"||l==="Project Folders"||l==="Project Agent";'
             f'(0,{react_id}.useEffect)(function(){{if(_agPid&&_agIsProjScreen){{var _pk="project:"+_agPid;if(k.path[0]!==_pk)k.replace([_pk])}}}},[_agPid,_agIsProjScreen]);'
         )
@@ -682,11 +699,14 @@ def patch_mobile_project_settings(content):
             f'v=()=>{{m!==void 0&&b({og_fn}(void 0));if(r&&r.startsWith("project:"))b({mg_fn}("General"));k.pop()}};'
         )
         proj_section = (
-            f'_agProjs.length>0&&{react_id}.createElement({react_id}.Fragment,null,'
+            f'!_agHideProjs&&_agProjs.length>0&&{react_id}.createElement({react_id}.Fragment,null,'
             f'{react_id}.createElement({vec_fn},{{text:"Projects"}}),'
-            f'_agProjs.map(function(x){{var pid=x.project.id,pname=x.project.name||pid;'
+            f'_agVisProjs.map(function(x){{var pid=x.id,pname=x.name;'
             f'return {react_id}.createElement({uec_fn},{{key:pid,text:"project-"+pid,label:pname,'
-            f'onClick:function(){{b({gbb_fn}(pid));b({pg_fn}({{projectId:pid}}));k.push("project:"+pid)}}}})}})),'
+            f'onClick:function(){{b({gbb_fn}(pid));b({pg_fn}({{projectId:pid}}));k.push("project:"+pid)}}}})}}),'
+            f'_agProjs.length>3&&{react_id}.createElement("button",{{type:"button",'
+            f'className:"mx-1 px-3 py-2 text-sm font-medium text-muted-foreground hover:text-foreground border-none bg-transparent text-left cursor-pointer outline-none select-none",'
+            f'onClick:function(){{_agSetShowAll(function(s){{return !s}})}}}},_agShowAll?"Show Less":"Show All ("+_agProjs.length+")")),'
         )
         new_win = (
             xec_win[:m_xec_hdr.start()]

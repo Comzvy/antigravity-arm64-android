@@ -341,29 +341,49 @@ function patchMobileProjectSettings(content) {
   const uecAnc = content.indexOf('`settings-nav-item-${a}`');
   const uecWin = uecAnc !== -1 ? content.slice(Math.max(0, uecAnc - 140), uecAnc + 40) : '';
   const uecM = /function ([A-Za-z0-9_$]+)\(\{text:a,label:b,onClick:c\}\)\{return [A-Za-z0-9_$]+\.createElement\("button",\{type:"button","data-testid":`settings-nav-item-\$\{a\}`/.exec(uecWin);
-  if (mXecHdr && mXecWs && sgM && poM && uecM) {
+  const lhcAnc = content.indexOf('"data-testid":"settings-sidebar"');
+  const lhcWin = lhcAnc !== -1 ? content.slice(Math.max(0, lhcAnc - 1800), lhcAnc) : '';
+  const lhcM = /p=([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\),q=([A-Za-z0-9_$]+)\(h\.projectsStateProvider\),r=([A-Za-z0-9_$]+)\(\)/.exec(lhcWin);
+  const ehcAnc = content.indexOf('f.project.sidecar&&d.add(f.project.id)');
+  const ehcWin = ehcAnc !== -1 ? content.slice(Math.max(0, ehcAnc - 220), ehcAnc + 60) : '';
+  const ehcM = /function ([A-Za-z0-9_$]+)\(\)\{var a=[A-Za-z0-9_$]+\(\),b=[A-Za-z0-9_$]+\(a\.projectsStateProvider\)/.exec(ehcWin);
+  if (mXecHdr && mXecWs && sgM && poM && uecM && lhcM && ehcM) {
     const [, xecP1, , , , , , reactId, ogFn] = mXecHdr;
     const vecFn = mXecWs[2];
     const [, mgFn, , pgFn, gbbFn, sgSel, tgSel] = sgM;
     const poFn = poM[2];
     const elFn = poM[3];
     const uecFn = uecM[1];
+    const [, blFn, apSel, , ghcFn] = lhcM;
+    const ehcFn = ehcM[1];
 
     const projHook =
-      `var _agPid=Bl(${tgSel})||Bl(${sgSel});` +
-      `var _agProjRaw=${elFn}(${poFn}()?.projectsStateProvider)||[];` +
-      `var _agProjs=_agProjRaw.filter(function(x){return x&&x.project&&!x.project.archived&&!x.project.isWorkspaceOnly});` +
+      `var _agCtxPid=${blFn}(${tgSel});` +
+      `var _agSelPid=${blFn}(${sgSel});` +
+      `var _agPid=_agCtxPid||_agSelPid;` +
+      `var _agHideProjs=!!lk().get("settings")?.hideProjects;` +
+      `var _agApIds=${blFn}(${apSel});` +
+      `var _agProjRaw=${elFn}(${poFn}().projectsStateProvider);` +
+      `var _agArchived=${ghcFn}();` +
+      `var _agSidecars=${ehcFn}();` +
+      `var [_agShowAll,_agSetShowAll]=(0,${reactId}.useState)(!1);` +
+      `var _agProjMap=(0,${reactId}.useMemo)(function(){var _m=new Map();for(var _i=0,_arr=_agProjRaw||[];_i<_arr.length;_i++){var _it=_arr[_i];if(_it&&_it.project&&_it.project.id)_m.set(_it.project.id,_it.project)}return _m},[_agProjRaw]);` +
+      `var _agProjs=(0,${reactId}.useMemo)(function(){var _ids=_agApIds||[],_out=[];for(var _i=0;_i<_ids.length;_i++){var _id=_ids[_i];if(!_id||_id==="outside-of-project")continue;if(_agArchived&&_agArchived.has(_id))continue;if(_id!==_agPid&&_agSidecars&&_agSidecars.has(_id))continue;var _pr=_agProjMap.get(_id);if(_pr&&(_pr.isWorkspaceOnly||_pr.archived||(_id!==_agPid&&_pr.sidecar)))continue;_out.push({id:_id,name:(_pr&&_pr.name)||_id})}return _out},[_agApIds,_agArchived,_agSidecars,_agProjMap,_agPid]);` +
+      `var _agVisProjs=_agShowAll||_agProjs.length<=3?_agProjs:_agProjs.slice(0,3);` +
       `var _agIsProjScreen=l==="Project General"||l==="Project Folders"||l==="Project Agent";` +
       `(0,${reactId}.useEffect)(function(){if(_agPid&&_agIsProjScreen){var _pk="project:"+_agPid;if(k.path[0]!==_pk)k.replace([_pk])}},[_agPid,_agIsProjScreen]);`;
     const vNew =
       `l=k.path.length;q=l===0;var r=k.path[0]??k.exiting[0],t=r?.startsWith("workspace:"),` +
       `v=()=>{m!==void 0&&b(${ogFn}(void 0));if(r&&r.startsWith("project:"))b(${mgFn}("General"));k.pop()};`;
     const projSection =
-      `_agProjs.length>0&&${reactId}.createElement(${reactId}.Fragment,null,` +
+      `!_agHideProjs&&_agProjs.length>0&&${reactId}.createElement(${reactId}.Fragment,null,` +
       `${reactId}.createElement(${vecFn},{text:"Projects"}),` +
-      `_agProjs.map(function(x){var pid=x.project.id,pname=x.project.name||pid;` +
+      `_agVisProjs.map(function(x){var pid=x.id,pname=x.name;` +
       `return ${reactId}.createElement(${uecFn},{key:pid,text:"project-"+pid,label:pname,` +
-      `onClick:function(){b(${gbbFn}(pid));b(${pgFn}({projectId:pid}));k.push("project:"+pid)}})})),`;
+      `onClick:function(){b(${gbbFn}(pid));b(${pgFn}({projectId:pid}));k.push("project:"+pid)}})}),` +
+      `_agProjs.length>3&&${reactId}.createElement("button",{type:"button",` +
+      `className:"mx-1 px-3 py-2 text-sm font-medium text-muted-foreground hover:text-foreground border-none bg-transparent text-left cursor-pointer outline-none select-none",` +
+      `onClick:function(){_agSetShowAll(function(s){return !s})}},_agShowAll?"Show Less":"Show All ("+_agProjs.length+")")),`;
     const newWin =
       xecWin.slice(0, mXecHdr.index) +
       xecP1 + projHook + vNew +
