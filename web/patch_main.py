@@ -724,6 +724,23 @@ def patch_mobile_project_settings(content):
     return content, modified
 
 
+def patch_remote_avatar_spacer(content):
+    """Remove empty right-side avatarSpacer gap on Remote Control top bars."""
+    if "__agRemoteAvatarSpacerPatch" in content:
+        print("[web-patch] Remote Control avatarSpacer patch already present in main.js")
+        return content, False
+
+    target = "extensibility:{feature:null},avatarSpacer:{feature:!0},browserSubagentGlicHost:"
+    repl = "extensibility:{feature:null},/*__agRemoteAvatarSpacerPatch*/avatarSpacer:{feature:!1},browserSubagentGlicHost:"
+    if target not in content:
+        print("[web-patch] WARNING: Remote Control avatarSpacer pattern did not match in main.js", file=sys.stderr)
+        return content, False
+
+    content = content.replace(target, repl, 1)
+    print("[web-patch] Successfully patched Remote Control avatarSpacer (__agRemoteAvatarSpacerPatch)")
+    return content, True
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -742,8 +759,9 @@ def patch_main(file_path):
     content, mod8 = patch_composer_plus_button(content)
     content, mod9 = patch_default_project_dir(content)
     content, mod10 = patch_mobile_project_settings(content)
+    content, mod11 = patch_remote_avatar_spacer(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -759,6 +777,7 @@ def patch_main(file_path):
         and "__agComposerPlusPatch" in content
         and "__agDefaultProjectDirPatch" in content
         and "__agMobileProjectSettingsPatch" in content
+        and "__agRemoteAvatarSpacerPatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

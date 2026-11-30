@@ -253,6 +253,7 @@ function rpcPathFrom(url) {
 
 function installFetchRewrite() {
   if (global.__AG_FETCH_REWRITE__ || typeof global.fetch !== 'function') return;
+  if (global.__APP_CONFIG__ && global.__APP_CONFIG__.isRemoteControl) return;
   var origFetch = global.fetch.bind(global);
 
   function fetchWithStartupRetry(u, opts, retries) {

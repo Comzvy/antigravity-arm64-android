@@ -81,9 +81,11 @@ src/patches/voice_input/polyfills.js
 src/patches/voice_input/public-api.js
 
 bundle iife patches/remote_desktop.js
+src/patches/remote_desktop/transport.js
 src/patches/remote_desktop/config.js
 src/patches/remote_desktop/qr_decoder.js
 src/patches/remote_desktop/styles.js
+src/patches/remote_desktop/switcher.js
 src/patches/remote_desktop/modal.js
 src/patches/remote_desktop/inject.js
 src/patches/remote_desktop/public-api.js

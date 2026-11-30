@@ -59,7 +59,12 @@ public final class LocalAssetServer {
                 String encoding = MimeTypes.isTextMime(mime) ? "UTF-8" : null;
                 Map<String, String> headers = new HashMap<>();
                 headers.put("Access-Control-Allow-Origin", "*");
-                headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                boolean isPatchOrHtml = path.startsWith("/generated/")
+                        || path.endsWith(".html")
+                        || path.endsWith(".js");
+                headers.put("Cache-Control", isPatchOrHtml
+                        ? "no-cache, no-store, must-revalidate"
+                        : "public, max-age=31536000, immutable");
                 headers.put("Content-Length", String.valueOf(target.length()));
                 InputStream bis = new BufferedInputStream(new FileInputStream(target), 64 * 1024);
                 return new WebResourceResponse(mime, encoding, 200, "OK", headers, bis);

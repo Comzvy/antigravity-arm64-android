@@ -1,21 +1,92 @@
 /**
- * patches/remote_desktop/config.js - Bridge wrappers & QR payload parsing for Desktop Remote Control.
+ * patches/remote_desktop/config.js - Unified native bridge wrappers & QR/UUID
+ * parsing for both Android (window.Android) and Desktop (window.AgyRemoteBridge)
+ * workspaces.
  */
 
 var REMOTE_LOCAL_KEY = 'ag_remote_desktop_config';
+var remoteInstancePending = {};
+var remoteInstanceReqSeq = 0;
 
-function getBridgeToken() {
-  return window.__AG_NATIVE_BRIDGE_TOKEN__ || '';
+function isRemoteWorkspace() {
+  return !!(window.__APP_CONFIG__ && window.__APP_CONFIG__.isRemoteControl);
+}
+
+function getActiveBridge() {
+  if (isRemoteWorkspace() && window.AgyRemoteBridge) {
+    return {
+      kind: 'remote',
+      api: window.AgyRemoteBridge,
+      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || ''
+    };
+  }
+  if (window.Android) {
+    return {
+      kind: 'local',
+      api: window.Android,
+      token: window.__AG_NATIVE_BRIDGE_TOKEN__ || ''
+    };
+  }
+  if (window.AgyRemoteBridge) {
+    return {
+      kind: 'remote',
+      api: window.AgyRemoteBridge,
+      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || ''
+    };
+  }
+  return { kind: 'none', api: null, token: '' };
+}
+
+function getWorkspaceState() {
+  var b = getActiveBridge();
+  try {
+    if (b.api) {
+      var raw = null;
+      if (b.kind === 'remote' && typeof b.api.getWorkspaceState === 'function') {
+        raw = b.api.getWorkspaceState(b.token);
+      } else if (typeof b.api.getRemoteWorkspaceState === 'function') {
+        raw = b.api.getRemoteWorkspaceState(b.token);
+      }
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.ok !== false) {
+          return {
+            activeWorkspace: parsed.activeWorkspace || (isRemoteWorkspace() ? 'desktop' : 'local'),
+            connected: !!parsed.connected,
+            uuid: parsed.uuid || '',
+            name: parsed.name || ''
+          };
+        }
+      }
+    }
+  } catch (_) {}
+  var target = window.__AG_REMOTE_TARGET__;
+  if (isRemoteWorkspace() && target) {
+    return {
+      activeWorkspace: 'desktop',
+      connected: true,
+      uuid: target.uuid || '',
+      name: target.name || 'Desktop'
+    };
+  }
+  return {
+    activeWorkspace: 'local',
+    connected: false,
+    uuid: '',
+    name: ''
+  };
 }
 
 function loadRemoteConfig() {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.getRemoteConfig === 'function') {
-      var raw = window.Android.getRemoteConfig(getBridgeToken());
+    if (b.api && typeof b.api.getRemoteConfig === 'function') {
+      var raw = b.api.getRemoteConfig(b.token);
       var parsed = JSON.parse(raw || '{}');
       if (parsed && Array.isArray(parsed.desktops)) {
         return {
-          openInApp: parsed.openInApp !== false,
+          openInApp: true,
+          lastUuid: parsed.lastUuid || '',
           desktops: parsed.desktops
         };
       }
@@ -24,19 +95,21 @@ function loadRemoteConfig() {
   try {
     var cached = JSON.parse(localStorage.getItem(REMOTE_LOCAL_KEY) || '{}');
     return {
-      openInApp: cached.openInApp !== false,
+      openInApp: true,
+      lastUuid: cached.lastUuid || '',
       desktops: Array.isArray(cached.desktops) ? cached.desktops : []
     };
   } catch (_) {
-    return { openInApp: true, desktops: [] };
+    return { openInApp: true, lastUuid: '', desktops: [] };
   }
 }
 
 function saveRemoteDesktop(entry) {
   var payload = JSON.stringify(entry || {});
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.saveRemoteDesktop === 'function') {
-      var res = JSON.parse(window.Android.saveRemoteDesktop(getBridgeToken(), payload) || '{}');
+    if (b.api && typeof b.api.saveRemoteDesktop === 'function') {
+      var res = JSON.parse(b.api.saveRemoteDesktop(b.token, payload) || '{}');
       if (res && res.ok) return res;
     }
   } catch (_) {}
@@ -47,9 +120,10 @@ function saveRemoteDesktop(entry) {
 }
 
 function deleteRemoteDesktop(id) {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.deleteRemoteDesktop === 'function') {
-      var res = JSON.parse(window.Android.deleteRemoteDesktop(getBridgeToken(), String(id || '')) || '{}');
+    if (b.api && typeof b.api.deleteRemoteDesktop === 'function') {
+      var res = JSON.parse(b.api.deleteRemoteDesktop(b.token, String(id || '')) || '{}');
       if (res && res.ok) return res;
     }
   } catch (_) {}
@@ -59,32 +133,83 @@ function deleteRemoteDesktop(id) {
   return cfg;
 }
 
-function setRemotePreferences(prefs) {
-  var payload = JSON.stringify(prefs || {});
+function connectRemoteDesktop(uuidOrUrl, name) {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.setRemotePreferences === 'function') {
-      var res = JSON.parse(window.Android.setRemotePreferences(getBridgeToken(), payload) || '{}');
-      if (res && res.ok) return res;
+    if (b.kind === 'remote' && b.api && typeof b.api.connectDesktop === 'function') {
+      return !!b.api.connectDesktop(b.token, String(uuidOrUrl || ''), String(name || 'Desktop'));
+    }
+    if (b.api && typeof b.api.connectRemoteDesktop === 'function') {
+      return !!b.api.connectRemoteDesktop(b.token, String(uuidOrUrl || ''), String(name || 'Desktop'));
     }
   } catch (_) {}
-  var cfg = loadRemoteConfig();
-  if (prefs && typeof prefs.openInApp === 'boolean') cfg.openInApp = prefs.openInApp;
-  try { localStorage.setItem(REMOTE_LOCAL_KEY, JSON.stringify(cfg)); } catch (_) {}
-  return cfg;
+  return false;
 }
 
-function connectRemoteDesktop(url, name) {
+function switchToLocalWorkspace() {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.connectRemoteDesktop === 'function') {
-      return !!window.Android.connectRemoteDesktop(getBridgeToken(), String(url || ''), String(name || 'Desktop'));
+    if (b.kind === 'remote' && b.api && typeof b.api.switchToLocal === 'function') {
+      b.api.switchToLocal(b.token);
+      return true;
+    }
+    if (b.api && typeof b.api.switchToLocalWorkspace === 'function') {
+      b.api.switchToLocalWorkspace(b.token);
+      return true;
     }
   } catch (_) {}
+  return false;
+}
+
+function disconnectRemoteDesktop() {
+  var b = getActiveBridge();
   try {
-    window.open(url, '_blank', 'noopener');
-    return true;
-  } catch (_) {
-    return false;
+    if (b.kind === 'remote' && b.api && typeof b.api.disconnectDesktop === 'function') {
+      b.api.disconnectDesktop(b.token);
+      return true;
+    }
+    if (b.api && typeof b.api.disconnectRemoteDesktop === 'function') {
+      b.api.disconnectRemoteDesktop(b.token);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+window.__onAgRemoteInstancesResult = function (requestId, data) {
+  var cb = remoteInstancePending[requestId];
+  if (cb) {
+    delete remoteInstancePending[requestId];
+    cb(data || { ok: false, instances: [] });
   }
+};
+
+function fetchOnlineDesktopInstances() {
+  return new Promise(function (resolve) {
+    var b = getActiveBridge();
+    if (!b.api || typeof b.api.fetchRemoteInstancesAsync !== 'function') {
+      resolve({ ok: false, error: 'Native remote discovery unavailable', instances: [] });
+      return;
+    }
+    var reqId = 'rc-inst-' + (++remoteInstanceReqSeq) + '-' + Date.now();
+    var timer = setTimeout(function () {
+      if (remoteInstancePending[reqId]) {
+        delete remoteInstancePending[reqId];
+        resolve({ ok: false, error: 'Discovery timed out', instances: [] });
+      }
+    }, 15000);
+    remoteInstancePending[reqId] = function (data) {
+      clearTimeout(timer);
+      resolve(data);
+    };
+    try {
+      b.api.fetchRemoteInstancesAsync(b.token, reqId);
+    } catch (e) {
+      clearTimeout(timer);
+      delete remoteInstancePending[reqId];
+      resolve({ ok: false, error: (e && e.message) || 'Failed to query instances', instances: [] });
+    }
+  });
 }
 
 function parseRemoteQrPayload(rawText) {
@@ -98,17 +223,46 @@ function parseRemoteQrPayload(rawText) {
       var obj = JSON.parse(text);
       if (obj && typeof obj.url === 'string') {
         text = obj.url.trim();
+      } else if (obj && typeof obj.uuid === 'string') {
+        text = obj.uuid.trim();
       }
     } catch (_) {}
   }
 
-  // Handle antigravity:// deep links wrapping ?url=
-  if (text.indexOf('antigravity://') === 0) {
-    try {
-      var deep = new URL(text);
-      var inner = deep.searchParams.get('url');
-      if (inner) text = inner.trim();
-    } catch (_) {}
+  // Recursively unwrap antigravity://?url=... and accounts.google.com/AccountChooser?Email=...&continue=...
+  for (var hop = 0; hop < 4; hop++) {
+    if (text.indexOf('antigravity://') === 0) {
+      try {
+        var deep = new URL(text);
+        var inner = deep.searchParams.get('url');
+        if (inner && inner.trim()) {
+          text = inner.trim();
+          continue;
+        }
+      } catch (_) {}
+      break;
+    }
+    if (/^https?:\/\//i.test(text)) {
+      try {
+        var wrapper = new URL(text);
+        var nextUrl = wrapper.searchParams.get('continue') || wrapper.searchParams.get('url');
+        if (nextUrl && /^https?:\/\//i.test(nextUrl.trim())) {
+          text = nextUrl.trim();
+          continue;
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+
+  // Accept bare instance UUID directly
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(text)) {
+    return {
+      url: 'https://antigravity.google/remote/r/' + encodeURIComponent(text),
+      instanceId: text,
+      uuid: text,
+      name: 'Desktop (' + text.slice(0, 8) + ')'
+    };
   }
 
   try {
@@ -121,13 +275,14 @@ function parseRemoteQrPayload(rawText) {
     if (m && m[1]) {
       instanceId = decodeURIComponent(m[1]);
     }
+    if (!instanceId) return null;
 
-    var shortId = instanceId ? instanceId.slice(0, 8) : '';
-    var label = shortId ? ('Desktop (' + shortId + ')') : u.host;
+    var shortId = instanceId.slice(0, 8);
     return {
       url: u.toString(),
       instanceId: instanceId,
-      name: label
+      uuid: instanceId,
+      name: 'Desktop (' + shortId + ')'
     };
   } catch (_) {
     return null;

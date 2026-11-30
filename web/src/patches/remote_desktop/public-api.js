@@ -1,9 +1,14 @@
 /**
- * patches/remote_desktop/public-api.js - Public API for Remote Desktop QR scanner.
+ * patches/remote_desktop/public-api.js - Public API for Native Remote Desktop Workspace.
  */
 
 window.__agRemoteDesktop = {
   openModal: function () { openRemoteModal(false); },
   openScanner: function () { openRemoteModal(true); },
-  closeModal: closeRemoteModal
+  closeModal: closeRemoteModal,
+  switchToLocal: switchToLocalWorkspace,
+  connectDesktop: connectRemoteDesktop,
+  disconnectDesktop: disconnectRemoteDesktop,
+  getWorkspaceState: getWorkspaceState,
+  fetchOnlineInstances: fetchOnlineDesktopInstances
 };

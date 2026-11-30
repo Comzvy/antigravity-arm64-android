@@ -1,219 +1,572 @@
 package com.agy.remote;
 
 import android.annotation.SuppressLint;
-import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import android.content.ComponentCallbacks2;
+import android.graphics.Bitmap;
 import android.net.Uri;
-import android.os.Build;
-import android.text.TextUtils;
-import android.util.TypedValue;
-import android.view.Gravity;
+import android.util.Log;
 import android.view.View;
-import android.view.ViewGroup;
-import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
-import android.webkit.WebSettings;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.ProgressBar;
-import android.widget.TextView;
+import android.widget.Toast;
 
+import com.agy.bridge.AndroidBridge;
+import com.agy.oauth.OAuthManager;
+import com.agy.theme.ThemeColors;
 import com.agy.theme.ThemeManager;
 import com.agy.ui.MainActivity;
 import com.agy.ui.download.FileDownloader;
+import com.agy.ui.lifecycle.BackNavigator;
 import com.agy.ui.webview.AgyWebChromeClient;
+import com.agy.ui.webview.PopupWindowHandler;
+import com.agy.ui.webview.WebSettingsFactory;
+import com.agy.util.ViewParams;
+
+import org.json.JSONObject;
+
+import java.security.SecureRandom;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Isolated in-app WebView overlay for connecting to a Desktop Antigravity
- * Remote Control session without exposing local AndroidBridge interfaces.
+ * Dual-WebView Native Remote Desktop Workspace Host.
+ *
+ * Hosts a full-screen isolated WebView running our own bundled assets/web/ UI
+ * on http://127.0.0.1:45162 with isRemoteControl=true, multiplexed through
+ * {@link RemoteRelayServer} to Google's Antigravity Remote Control Relay API.
+ *
+ * Zero browser toolbar and zero external browser redirects: Desktop projects
+ * and conversations appear natively inside the Antigravity app, strictly
+ * separated from the local Android WebView workspace.
  */
 public final class RemoteSessionHost {
 
-    private static final String CHROME_MOBILE_UA =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 "
-                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    private static final String TAG = "RemoteSessionHost";
 
     private final MainActivity activity;
     private final ThemeManager themeManager;
+    private final OAuthManager oauthManager;
     private final AgyWebChromeClient.FileChooserCallback fileChooserCallback;
 
-    private LinearLayout container;
-    private LinearLayout topBar;
-    private TextView backBtn;
-    private TextView titleView;
-    private TextView reloadBtn;
-    private TextView externalBtn;
-    private ProgressBar progressBar;
+    private final RemoteAuthClient authClient;
+    private final RemoteRelayClient relayClient;
+    private final RemoteRelayServer relayServer;
+    private final String remoteBridgeToken;
+    private final RemoteWorkspaceBridge workspaceBridge;
+    private final ExecutorService bgExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "AgyRemoteBg");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private FrameLayout rootLayout;
+    private FrameLayout remoteContainer;
     private WebView remoteWebView;
 
-    private String currentUrl = "";
-    private String currentName = "Desktop";
-    private boolean visible = false;
+    private volatile String activeWorkspace = "local"; // "local" | "desktop"
+    private volatile String connectedUuid = "";
+    private volatile String connectedName = "";
+    private volatile String activeSessionId = "";
 
-    public RemoteSessionHost(MainActivity activity, ThemeManager themeManager,
+    public RemoteSessionHost(MainActivity activity,
+                             ThemeManager themeManager,
+                             OAuthManager oauthManager,
+                             final AndroidBridge androidBridge,
                              AgyWebChromeClient.FileChooserCallback fileChooserCallback) {
         this.activity = activity;
         this.themeManager = themeManager;
+        this.oauthManager = oauthManager;
         this.fileChooserCallback = fileChooserCallback;
+
+        this.authClient = new RemoteAuthClient(activity, new RemoteAuthClient.CoreEndpointProvider() {
+            @Override
+            public int getCorePort() {
+                return androidBridge != null ? androidBridge.getEnginePort() : 0;
+            }
+
+            @Override
+            public String getCsrfToken() {
+                return androidBridge != null ? androidBridge.getCsrfToken() : "";
+            }
+        });
+        this.relayClient = new RemoteRelayClient(this.authClient);
+        this.relayServer = new RemoteRelayServer(activity, this.relayClient);
+        this.remoteBridgeToken = generateHexToken(24);
+        this.workspaceBridge = new RemoteWorkspaceBridge(activity, this, this.remoteBridgeToken);
+    }
+
+    public void attachTo(FrameLayout root) {
+        if (remoteContainer != null || root == null) {
+            return;
+        }
+        this.rootLayout = root;
+        remoteContainer = new FrameLayout(activity);
+        remoteContainer.setVisibility(View.GONE);
+        remoteContainer.setClickable(true);
+        remoteContainer.setFocusable(true);
+        if (themeManager != null) {
+            remoteContainer.setBackgroundColor(themeManager.getBackgroundColor());
+        }
+        root.addView(remoteContainer, ViewParams.full());
     }
 
     public boolean isShowing() {
-        return visible && container != null && container.getVisibility() == View.VISIBLE;
+        return "desktop".equals(activeWorkspace)
+                && remoteContainer != null
+                && remoteContainer.getVisibility() == View.VISIBLE;
     }
 
-    public void attachTo(FrameLayout rootLayout) {
-        if (container != null || rootLayout == null) {
-            return;
+    public boolean isDesktopConnected() {
+        return !connectedUuid.isEmpty();
+    }
+
+    public String getWorkspaceStateJson() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ok", true);
+            obj.put("activeWorkspace", activeWorkspace);
+            obj.put("connected", !connectedUuid.isEmpty());
+            obj.put("uuid", connectedUuid);
+            obj.put("name", connectedName);
+            obj.put("sessionId", activeSessionId);
+            return obj.toString();
+        } catch (Exception e) {
+            return "{\"ok\":true,\"activeWorkspace\":\"local\",\"connected\":false,\"uuid\":\"\",\"name\":\"\"}";
         }
-        container = new LinearLayout(activity);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setVisibility(View.GONE);
-        container.setClickable(true);
-        container.setFocusable(true);
+    }
 
-        topBar = new LinearLayout(activity);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        int padH = dp(10);
-        int barH = dp(46);
-        topBar.setPadding(padH, 0, padH, 0);
-
-        backBtn = makeBarButton("← Local", new View.OnClickListener() {
+    /**
+     * Fetches discovered Desktop instances asynchronously and delivers the JSON
+     * payload to {@code window.__onAgRemoteInstancesResult(requestId, data)} on
+     * the requesting WebView.
+     */
+    public void fetchInstancesAsync(final String requestId, final boolean fromRemoteWebView) {
+        bgExecutor.submit(new Runnable() {
             @Override
-            public void onClick(View v) {
-                disconnect();
+            public void run() {
+                final JSONObject res = relayClient.listInstances();
+                final String reqId = requestId != null ? requestId : "";
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        WebView target = fromRemoteWebView ? remoteWebView : activity.getWebView();
+                        if (target == null) return;
+                        try {
+                            String js = "window.__onAgRemoteInstancesResult&&window.__onAgRemoteInstancesResult("
+                                    + JSONObject.quote(reqId) + "," + res.toString() + ");";
+                            target.evaluateJavascript(js, null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
             }
         });
-        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        backLp.rightMargin = dp(8);
-        topBar.addView(backBtn, backLp);
+    }
 
-        titleView = new TextView(activity);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setSingleLine(true);
-        titleView.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        topBar.addView(titleView, titleLp);
+    /**
+     * Connects to (or instantaneously switches to) a Desktop Antigravity instance
+     * directly inside the native app workspace after verifying it is online.
+     */
+    public void connectDesktop(final String uuidOrUrl, final String name) {
+        final String uuid = RemoteDesktopManager.extractInstanceId(uuidOrUrl);
+        if (uuid.isEmpty()) {
+            broadcastConnectResult(false, "", "", true, false, "Invalid Desktop Remote Control ID.");
+            return;
+        }
+        final String fallbackName = (name != null && !name.trim().isEmpty())
+                ? name.trim()
+                : ("Desktop (" + (uuid.length() > 8 ? uuid.substring(0, 8) : uuid) + ")");
 
-        reloadBtn = makeBarButton("↻", new View.OnClickListener() {
+        // Instant 0ms switch when already connected to the exact same Desktop PC
+        if (uuid.equals(connectedUuid) && remoteWebView != null && relayServer.isRunning()) {
+            activity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    connectedName = fallbackName;
+                    showDesktopWebView();
+                    broadcastWorkspaceState();
+                    broadcastConnectResult(true, uuid, connectedName, false, false, "");
+                }
+            });
+            return;
+        }
+
+        // Pre-flight online check + start loopback relay server on background thread
+        bgExecutor.submit(new Runnable() {
             @Override
-            public void onClick(View v) {
+            public void run() {
+                try {
+                    RemoteRelayClient.ReachabilityResult probe = relayClient.checkInstanceReachable(uuid);
+                    if (!probe.reachable) {
+                        Log.w(TAG, "Refusing connect to unreachable/offline desktop " + uuid + ": " + probe.error);
+                        broadcastConnectResult(false, uuid,
+                                !probe.resolvedName.isEmpty() ? probe.resolvedName : fallbackName,
+                                probe.offline, probe.authRequired, probe.error);
+                        return;
+                    }
+
+                    final String displayName = !probe.resolvedName.isEmpty()
+                            ? probe.resolvedName : fallbackName;
+                    RemoteDesktopManager.saveOrTouchDesktop(activity, uuid, displayName,
+                            uuidOrUrl != null && uuidOrUrl.startsWith("http") ? uuidOrUrl : null);
+                    RemoteDesktopManager.setLastRemoteUuid(activity, uuid);
+
+                    final boolean switchingDifferentPc = !connectedUuid.isEmpty() && !connectedUuid.equals(uuid);
+                    relayServer.cancelAllActiveStreams();
+                    final int port = relayServer.start();
+                    final String origin = "http://127.0.0.1:" + port;
+                    final String sessionId = "agy-rc-" + UUID.randomUUID().toString();
+
+                    relayServer.setActiveTarget(uuid, displayName, sessionId, remoteBridgeToken, themeManager);
+
+                    activity.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (remoteContainer == null) {
+                                return;
+                            }
+                            if (switchingDifferentPc) {
+                                // Clear remote origin storage so Desktop A's drafts/state never bleed into Desktop B.
+                                try {
+                                    WebStorage.getInstance().deleteOrigin(origin);
+                                } catch (Throwable ignored) {
+                                }
+                                destroyRemoteWebViewOnly();
+                            }
+
+                            connectedUuid = uuid;
+                            connectedName = displayName;
+                            activeSessionId = sessionId;
+
+                            if (remoteWebView == null) {
+                                remoteWebView = createNativeRemoteWebView(port);
+                                remoteContainer.removeAllViews();
+                                remoteContainer.addView(remoteWebView, ViewParams.full());
+                            }
+                            if (themeManager != null) {
+                                themeManager.applyToWebView(remoteWebView);
+                            }
+
+                            showDesktopWebView();
+                            String hostTheme = resolveHostThemeParam();
+                            String url = origin + "/?hostTheme=" + hostTheme + "&target=" + Uri.encode(uuid);
+                            remoteWebView.loadUrl(url);
+                            broadcastWorkspaceState();
+                            broadcastConnectResult(true, uuid, displayName, false, false, "");
+                        }
+                    });
+                } catch (final Throwable t) {
+                    Log.e(TAG, "Failed to start native Remote Desktop session", t);
+                    broadcastConnectResult(false, uuid, fallbackName, true, false,
+                            "Failed to connect to Desktop: " + t.getMessage());
+                }
+            }
+        });
+    }
+
+    private void broadcastConnectResult(final boolean ok, final String uuid, final String name,
+                                        final boolean offline, final boolean authRequired,
+                                        final String error) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject ev = new JSONObject();
+                    ev.put("ok", ok);
+                    ev.put("uuid", uuid != null ? uuid : "");
+                    ev.put("name", name != null ? name : "");
+                    ev.put("offline", offline);
+                    ev.put("authRequired", authRequired);
+                    ev.put("error", error != null ? error : "");
+                    String js = "window.__onAgRemoteConnectResult&&window.__onAgRemoteConnectResult("
+                            + ev.toString() + ");";
+                    WebView localWv = activity.getWebView();
+                    if (localWv != null) {
+                        localWv.evaluateJavascript(js, null);
+                    }
+                    if (remoteWebView != null) {
+                        remoteWebView.evaluateJavascript(js, null);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (!ok && error != null && !error.isEmpty()) {
+                    Toast.makeText(activity, error, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    /** Switches instantly back to the local Android workspace while keeping the Desktop WebView warm. */
+    public void switchToLocal() {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                activeWorkspace = "local";
+                if (remoteContainer != null) {
+                    remoteContainer.setVisibility(View.GONE);
+                }
                 if (remoteWebView != null) {
+                    remoteWebView.onPause();
+                }
+                WebView localWv = activity.getWebView();
+                if (localWv != null) {
+                    localWv.setVisibility(View.VISIBLE);
+                    localWv.onResume();
+                }
+                broadcastWorkspaceState();
+            }
+        });
+    }
+
+    /** Disconnects the active Desktop session, cancels streams, frees WebView RAM, and returns to Android. */
+    public void disconnectDesktop() {
+        relayServer.cancelAllActiveStreams();
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                connectedUuid = "";
+                connectedName = "";
+                activeSessionId = "";
+                activeWorkspace = "local";
+                if (remoteContainer != null) {
+                    remoteContainer.setVisibility(View.GONE);
+                }
+                destroyRemoteWebViewOnly();
+                WebView localWv = activity.getWebView();
+                if (localWv != null) {
+                    localWv.setVisibility(View.VISIBLE);
+                    localWv.onResume();
+                }
+                broadcastWorkspaceState();
+            }
+        });
+    }
+
+    /** Backwards-compatible alias for older callers. */
+    public void connect(String rawUrl, String name) {
+        connectDesktop(rawUrl, name);
+    }
+
+    /** Backwards-compatible alias for older callers. */
+    public void disconnect() {
+        disconnectDesktop();
+    }
+
+    public boolean onBackPressed() {
+        if (!isShowing() || remoteWebView == null) {
+            return false;
+        }
+        return BackNavigator.handle(activity, remoteWebView, new Runnable() {
+            @Override
+            public void run() {
+                activity.moveTaskToBack(true);
+            }
+        });
+    }
+
+    public void onPause() {
+        if (remoteWebView != null && isShowing()) {
+            remoteWebView.onPause();
+        }
+    }
+
+    public void onResume() {
+        if (remoteWebView != null && isShowing()) {
+            remoteWebView.onResume();
+            try {
+                remoteWebView.evaluateJavascript(
+                        "window.dispatchEvent(new Event('agy:host-resume'));", null);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public void onTrimMemory(int level) {
+        // Free hidden Remote WebView under memory pressure while user is on Android workspace.
+        if (!isShowing() && remoteWebView != null
+                && level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            Log.i(TAG, "onTrimMemory(" + level + "): freeing hidden Remote WebView");
+            relayServer.cancelAllActiveStreams();
+            activity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isShowing()) {
+                        destroyRemoteWebViewOnly();
+                    }
+                }
+            });
+        }
+    }
+
+    public void setDesktopMode(final boolean enabled) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (remoteWebView != null) {
+                    WebSettingsFactory.applyDesktopMode(remoteWebView, enabled);
                     remoteWebView.reload();
                 }
             }
         });
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        btnLp.leftMargin = dp(6);
-        topBar.addView(reloadBtn, btnLp);
-
-        externalBtn = makeBarButton("↗", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openInExternalBrowser(currentUrl);
-            }
-        });
-        topBar.addView(externalBtn, btnLp);
-
-        container.addView(topBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, barH));
-
-        progressBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(100);
-        progressBar.setVisibility(View.GONE);
-        container.addView(progressBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
-
-        remoteWebView = createIsolatedWebView();
-        container.addView(remoteWebView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        applyTheme(themeManager);
-
-        rootLayout.addView(container, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    private TextView makeBarButton(String label, View.OnClickListener listener) {
-        TextView tv = new TextView(activity);
-        tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(10), dp(6), dp(10), dp(6));
-        tv.setOnClickListener(listener);
-        return tv;
+    public void applyTheme(ThemeManager theme) {
+        if (theme == null) return;
+        relayServer.updateTheme(theme);
+        if (remoteContainer != null) {
+            remoteContainer.setBackgroundColor(theme.getBackgroundColor());
+        }
+        if (remoteWebView != null) {
+            theme.applyToWebView(remoteWebView);
+            String resolved = theme.getTheme();
+            String system = theme.getSystemTheme();
+            try {
+                remoteWebView.evaluateJavascript(
+                        "window.__AG_RESOLVED_THEME__='" + resolved + "';"
+                                + "window.__AG_SYSTEM_THEME__='" + system + "';"
+                                + "window.__agOnSystemThemeChanged&&window.__agOnSystemThemeChanged();",
+                        null);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public void destroy() {
+        relayServer.stop();
+        bgExecutor.shutdownNow();
+        destroyRemoteWebViewOnly();
+        remoteContainer = null;
+        rootLayout = null;
+    }
+
+    private void showDesktopWebView() {
+        activeWorkspace = "desktop";
+        WebView localWv = activity.getWebView();
+        if (localWv != null) {
+            localWv.onPause();
+            localWv.setVisibility(View.INVISIBLE);
+        }
+        if (remoteContainer != null) {
+            remoteContainer.setVisibility(View.VISIBLE);
+            remoteContainer.bringToFront();
+        }
+        if (remoteWebView != null) {
+            remoteWebView.onResume();
+        }
+    }
+
+    private void broadcastWorkspaceState() {
+        final String stateJson = getWorkspaceStateJson();
+        final String js = "window.__onAgWorkspaceState&&window.__onAgWorkspaceState(" + stateJson + ");";
+        WebView localWv = activity.getWebView();
+        if (localWv != null) {
+            try {
+                localWv.evaluateJavascript(js, null);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (remoteWebView != null) {
+            try {
+                remoteWebView.evaluateJavascript(js, null);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void destroyRemoteWebViewOnly() {
+        if (remoteContainer != null) {
+            remoteContainer.removeAllViews();
+        }
+        if (remoteWebView != null) {
+            try {
+                remoteWebView.stopLoading();
+                remoteWebView.setWebChromeClient(null);
+                remoteWebView.setWebViewClient(null);
+                remoteWebView.setDownloadListener(null);
+                remoteWebView.removeJavascriptInterface("AgyRemoteBridge");
+                remoteWebView.destroy();
+            } catch (Throwable ignored) {
+            }
+            remoteWebView = null;
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private WebView createIsolatedWebView() {
-        WebView wv = new WebView(activity);
-        WebSettings ws = wv.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        ws.setDatabaseEnabled(true);
-        ws.setMediaPlaybackRequiresUserGesture(false);
-        ws.setSupportZoom(true);
-        ws.setBuiltInZoomControls(true);
-        ws.setDisplayZoomControls(false);
-        ws.setUseWideViewPort(true);
-        ws.setLoadWithOverviewMode(true);
-        ws.setUserAgentString(CHROME_MOBILE_UA);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+    private WebView createNativeRemoteWebView(final int relayPort) {
+        final WebView wv = new WebView(activity);
+        try {
+            wv.clearCache(true);
+        } catch (Throwable ignored) {
         }
-        CookieManager.getInstance().setAcceptCookie(true);
+        WebSettingsFactory.configure(wv);
+        if (themeManager != null) {
+            themeManager.applyToWebView(wv);
+        }
+        // Strictly scoped bridge ONLY — never exposes local AndroidBridge!
+        wv.addJavascriptInterface(workspaceBridge, "AgyRemoteBridge");
 
-        // Intentionally NO addJavascriptInterface() here: remote pages are untrusted.
         wv.setWebViewClient(new WebViewClient() {
+            private boolean isTrustedRelayOrigin(Uri uri) {
+                if (uri == null) return false;
+                String scheme = uri.getScheme();
+                String host = uri.getHost();
+                int p = uri.getPort();
+                return "http".equalsIgnoreCase(scheme)
+                        && "127.0.0.1".equals(host)
+                        && p == relayPort;
+            }
+
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
-                if (request == null || request.getUrl() == null) return false;
-                String scheme = request.getUrl().getScheme();
-                if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
-                    openInExternalBrowser(request.getUrl().toString());
-                    return true;
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (request == null || request.getUrl() == null) return true;
+                Uri uri = request.getUrl();
+                if (!request.isForMainFrame()) {
+                    String scheme = uri.getScheme();
+                    return !"https".equalsIgnoreCase(scheme)
+                            && !"http".equalsIgnoreCase(scheme)
+                            && !"about".equalsIgnoreCase(scheme);
                 }
-                return false;
+                if (isTrustedRelayOrigin(uri)) {
+                    return false;
+                }
+                String scheme = uri.getScheme();
+                if (("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                        && oauthManager != null) {
+                    oauthManager.openInBrowser(activity, uri.toString());
+                }
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (url == null || url.isEmpty() || "about:blank".equals(url)) return;
+                try {
+                    Uri uri = Uri.parse(url);
+                    if (!isTrustedRelayOrigin(uri)) {
+                        view.stopLoading();
+                    }
+                } catch (Throwable ignored) {
+                    view.stopLoading();
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                broadcastWorkspaceState();
             }
         });
 
-        wv.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                if (progressBar == null) return;
-                if (newProgress >= 100) {
-                    progressBar.setVisibility(View.GONE);
-                } else {
-                    progressBar.setVisibility(View.VISIBLE);
-                    progressBar.setProgress(newProgress);
-                }
-            }
-
-            @Override
-            public void onPermissionRequest(PermissionRequest request) {
-                activity.handleWebPermissionRequest(request);
-            }
-
-            @Override
-            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
-                                             FileChooserParams fileChooserParams) {
-                if (fileChooserCallback != null) {
-                    return fileChooserCallback.onShowFileChooser(webView, callback, fileChooserParams);
-                }
-                return false;
-            }
-        });
+        wv.setWebChromeClient(new AgyWebChromeClient(
+                new PopupWindowHandler(activity, oauthManager), fileChooserCallback));
 
         wv.setDownloadListener(new DownloadListener() {
             @Override
@@ -227,102 +580,21 @@ public final class RemoteSessionHost {
         return wv;
     }
 
-    public void connect(String rawUrl, String name) {
-        String normalized = RemoteDesktopManager.normalizeRemoteUrl(rawUrl);
-        if (normalized == null) {
-            return;
-        }
-        if (!RemoteDesktopManager.isOpenInApp(activity)) {
-            openInExternalBrowser(normalized);
-            return;
-        }
-        if (container == null) {
-            return;
-        }
-        currentUrl = normalized;
-        currentName = (name != null && !name.trim().isEmpty()) ? name.trim() : "Desktop";
-        if (titleView != null) {
-            titleView.setText("Remote · " + currentName);
-        }
-        container.setVisibility(View.VISIBLE);
-        container.bringToFront();
-        visible = true;
-        if (remoteWebView != null) {
-            remoteWebView.onResume();
-            remoteWebView.loadUrl(normalized);
-        }
+    private String resolveHostThemeParam() {
+        if (themeManager == null) return "system";
+        int mode = themeManager.mode();
+        if (mode == ThemeColors.MODE_DARK) return "dark";
+        if (mode == ThemeColors.MODE_LIGHT) return "light";
+        return "system";
     }
 
-    public void disconnect() {
-        visible = false;
-        if (container != null) {
-            container.setVisibility(View.GONE);
+    private static String generateHexToken(int byteCount) {
+        byte[] bytes = new byte[byteCount];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(byteCount * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xFF));
         }
-        if (remoteWebView != null) {
-            remoteWebView.stopLoading();
-            remoteWebView.onPause();
-        }
-    }
-
-    public boolean onBackPressed() {
-        if (!isShowing()) {
-            return false;
-        }
-        if (remoteWebView != null && remoteWebView.canGoBack()) {
-            remoteWebView.goBack();
-            return true;
-        }
-        disconnect();
-        return true;
-    }
-
-    public void applyTheme(ThemeManager theme) {
-        if (container == null || theme == null) return;
-        boolean dark = theme.isDark();
-        int bg = dark ? Color.parseColor("#0b0e17") : Color.parseColor("#ffffff");
-        int barBg = dark ? Color.parseColor("#131826") : Color.parseColor("#f1f5f9");
-        int fg = dark ? Color.parseColor("#f1f5f9") : Color.parseColor("#0f172a");
-        int btnBg = dark ? Color.parseColor("#1e293b") : Color.parseColor("#e2e8f0");
-        container.setBackgroundColor(bg);
-        if (topBar != null) topBar.setBackgroundColor(barBg);
-        if (titleView != null) titleView.setTextColor(fg);
-        if (backBtn != null) {
-            backBtn.setTextColor(fg);
-            backBtn.setBackgroundColor(btnBg);
-        }
-        if (reloadBtn != null) {
-            reloadBtn.setTextColor(fg);
-            reloadBtn.setBackgroundColor(btnBg);
-        }
-        if (externalBtn != null) {
-            externalBtn.setTextColor(fg);
-            externalBtn.setBackgroundColor(btnBg);
-        }
-    }
-
-    public void destroy() {
-        if (remoteWebView != null) {
-            try {
-                remoteWebView.stopLoading();
-                remoteWebView.destroy();
-            } catch (Throwable ignored) {
-            }
-            remoteWebView = null;
-        }
-    }
-
-    private void openInExternalBrowser(String url) {
-        if (url == null || url.isEmpty()) return;
-        try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            activity.startActivity(intent);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private int dp(int v) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, v, activity.getResources().getDisplayMetrics()));
+        return sb.toString();
     }
 }

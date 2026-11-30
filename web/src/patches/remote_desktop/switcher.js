@@ -1,0 +1,239 @@
+/**
+ * patches/remote_desktop/switcher.js - Workspace state tracking, subtle Remote
+ * nav status dot, and in-Desktop loading & offline-recovery overlay.
+ *
+ * Workspace switching itself lives inside Settings -> Remote (modal.js); no
+ * floating badge or sidebar switcher bar is injected.
+ */
+
+var REMOTE_OVERLAY_ID = 'agy-remote-status-overlay';
+var currentWorkspaceState = getWorkspaceState();
+var remoteBootResolved = false;
+var remoteBootTimer = null;
+
+function removeLegacyFloatingBadge() {
+  var old = document.getElementById('agy-ws-floating-badge');
+  if (old && old.parentNode) {
+    old.parentNode.removeChild(old);
+  }
+}
+
+function patchDesktopInstanceTrigger() {
+  removeLegacyFloatingBadge();
+  if (!isRemoteWorkspace()) return;
+
+  var trigger = document.querySelector('[data-testid="instance-selector-trigger"]');
+  if (!trigger) return;
+
+  var st = currentWorkspaceState || getWorkspaceState();
+  var target = window.__AG_REMOTE_TARGET__;
+  var label = (st && st.name) || (target && target.name) || 'Desktop';
+
+  if (trigger.getAttribute('data-agy-instance-trigger-patched') !== '1'
+      || trigger.getAttribute('data-agy-instance-name') !== label) {
+    ensureRemoteStyles();
+    trigger.setAttribute('data-agy-instance-trigger-patched', '1');
+    trigger.setAttribute('data-agy-instance-name', label);
+    trigger.setAttribute('title', 'Connected Desktop: ' + label);
+    trigger.innerHTML = '';
+
+    var dot = document.createElement('span');
+    dot.className = 'agy-remote-dot agy-remote-dot-online';
+    var txt = document.createElement('span');
+    txt.className = 'agy-remote-topbar-name';
+    txt.textContent = label;
+    var chev = document.createElement('span');
+    chev.className = 'agy-remote-topbar-chev';
+    chev.textContent = '▾';
+
+    trigger.appendChild(dot);
+    trigger.appendChild(txt);
+    trigger.appendChild(chev);
+  }
+
+  if (trigger.getAttribute('data-agy-instance-click-bound') !== '1') {
+    trigger.setAttribute('data-agy-instance-click-bound', '1');
+    trigger.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') {
+        ev.stopImmediatePropagation();
+      }
+      openRemoteModal(false);
+    }, true);
+  }
+}
+
+function updateRemoteNavIndicators() {
+  var st = currentWorkspaceState || getWorkspaceState();
+  var connected = !!st.connected && !!st.uuid;
+  var navItems = document.querySelectorAll('[data-testid="settings-nav-item-Remote"]');
+  for (var i = 0; i < navItems.length; i++) {
+    var btn = navItems[i];
+    var dot = btn.querySelector('[data-agy-remote-nav-dot]');
+    if (connected) {
+      if (!dot) {
+        ensureRemoteStyles();
+        dot = document.createElement('span');
+        dot.setAttribute('data-agy-remote-nav-dot', '1');
+        dot.className = 'agy-remote-dot agy-remote-dot-online';
+        dot.style.marginLeft = 'auto';
+        btn.appendChild(dot);
+      }
+    } else if (dot && dot.parentNode) {
+      dot.parentNode.removeChild(dot);
+    }
+  }
+}
+
+function hideRemoteStatusOverlay() {
+  remoteBootResolved = true;
+  if (remoteBootTimer) {
+    clearTimeout(remoteBootTimer);
+    remoteBootTimer = null;
+  }
+  var el = document.getElementById(REMOTE_OVERLAY_ID);
+  if (el && el.parentNode) {
+    el.parentNode.removeChild(el);
+  }
+}
+
+function renderRemoteStatusOverlay(mode, detailText) {
+  if (!isRemoteWorkspace() || !document.body) return;
+  ensureRemoteStyles();
+
+  var st = currentWorkspaceState || getWorkspaceState();
+  var targetName = (st && st.name) ? st.name : 'Desktop';
+
+  var overlay = document.getElementById(REMOTE_OVERLAY_ID);
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = REMOTE_OVERLAY_ID;
+    overlay.className = 'agy-remote-status-overlay';
+    document.body.appendChild(overlay);
+  }
+  overlay.innerHTML = '';
+
+  var card = document.createElement('div');
+  card.className = 'agy-remote-status-card';
+
+  if (mode === 'loading') {
+    var spinner = document.createElement('div');
+    spinner.className = 'agy-remote-spinner';
+    card.appendChild(spinner);
+
+    var title = document.createElement('div');
+    title.style.fontSize = '15px';
+    title.style.fontWeight = '600';
+    title.textContent = 'Connecting to ' + targetName + '...';
+    card.appendChild(title);
+
+    var hint = document.createElement('div');
+    hint.className = 'agy-remote-hint';
+    hint.textContent = 'Loading projects and conversations from Desktop, isolated from Android.';
+    card.appendChild(hint);
+
+    var actions = document.createElement('div');
+    actions.className = 'agy-remote-row';
+    actions.style.justifyContent = 'center';
+    actions.style.marginTop = '4px';
+    var backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'agy-remote-btn';
+    backBtn.textContent = 'Back to Android';
+    backBtn.addEventListener('click', function () {
+      switchToLocalWorkspace();
+    });
+    actions.appendChild(backBtn);
+    card.appendChild(actions);
+  } else {
+    var errTitle = document.createElement('div');
+    errTitle.style.fontSize = '15px';
+    errTitle.style.fontWeight = '600';
+    errTitle.textContent = 'Disconnected from ' + targetName;
+    card.appendChild(errTitle);
+
+    var errMsg = document.createElement('div');
+    errMsg.className = 'agy-remote-hint';
+    errMsg.textContent = detailText || 'Desktop is offline or Remote Control is disabled.';
+    card.appendChild(errMsg);
+
+    var errActions = document.createElement('div');
+    errActions.className = 'agy-remote-row';
+    errActions.style.justifyContent = 'center';
+    errActions.style.marginTop = '6px';
+
+    var retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'agy-remote-btn agy-remote-btn-primary';
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', function () {
+      remoteBootResolved = false;
+      renderRemoteStatusOverlay('loading', '');
+      window.location.reload();
+    });
+
+    var androidBtn = document.createElement('button');
+    androidBtn.type = 'button';
+    androidBtn.className = 'agy-remote-btn';
+    androidBtn.textContent = 'Back to Android';
+    androidBtn.addEventListener('click', function () {
+      switchToLocalWorkspace();
+    });
+
+    errActions.appendChild(retryBtn);
+    errActions.appendChild(androidBtn);
+    card.appendChild(errActions);
+  }
+
+  overlay.appendChild(card);
+}
+
+function initRemoteBootOverlay() {
+  if (!isRemoteWorkspace()) return;
+  if (remoteBootResolved) return;
+  if (document.querySelector('[data-testid="conversation-list-sidebar"]')) {
+    hideRemoteStatusOverlay();
+    return;
+  }
+  renderRemoteStatusOverlay('loading', '');
+  if (!remoteBootTimer) {
+    remoteBootTimer = setTimeout(function () {
+      if (!remoteBootResolved && !document.querySelector('[data-testid="conversation-list-sidebar"]')) {
+        renderRemoteStatusOverlay('error',
+          'Desktop did not respond (it may be offline or disconnected).');
+      }
+    }, 12000);
+  }
+}
+
+window.__agRemoteOnTransportReady = function () {
+  hideRemoteStatusOverlay();
+};
+
+window.__agRemoteOnTransportError = function (msg) {
+  if (!isRemoteWorkspace()) return;
+  if (remoteBootTimer) {
+    clearTimeout(remoteBootTimer);
+    remoteBootTimer = null;
+  }
+  renderRemoteStatusOverlay('error', msg);
+};
+
+window.__onAgWorkspaceState = function (state) {
+  if (state && typeof state === 'object') {
+    currentWorkspaceState = {
+      activeWorkspace: state.activeWorkspace || (isRemoteWorkspace() ? 'desktop' : 'local'),
+      connected: !!state.connected,
+      uuid: state.uuid || '',
+      name: state.name || ''
+    };
+  } else {
+    currentWorkspaceState = getWorkspaceState();
+  }
+  updateRemoteNavIndicators();
+  patchDesktopInstanceTrigger();
+  if (typeof window.__agOnRemoteModalWorkspaceRefresh === 'function') {
+    try { window.__agOnRemoteModalWorkspaceRefresh(); } catch (_) {}
+  }
+};

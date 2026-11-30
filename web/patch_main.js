@@ -396,6 +396,18 @@ function patchMobileProjectSettings(content) {
   return [content, mod];
 }
 
+function patchRemoteAvatarSpacer(content) {
+  if (content.includes('__agRemoteAvatarSpacerPatch')) return [content, false];
+  const target = 'extensibility:{feature:null},avatarSpacer:{feature:!0},browserSubagentGlicHost:';
+  const repl = 'extensibility:{feature:null},/*__agRemoteAvatarSpacerPatch*/avatarSpacer:{feature:!1},browserSubagentGlicHost:';
+  if (!content.includes(target)) {
+    console.error('[web-patch] WARNING: Remote Control avatarSpacer pattern did not match in main.js');
+    return [content, false];
+  }
+  console.log('[web-patch] Successfully patched Remote Control avatarSpacer (__agRemoteAvatarSpacerPatch)');
+  return [content.replace(target, repl), true];
+}
+
 function patchMain(filePath) {
   let content = fs.readFileSync(filePath, 'utf8');
   let changed = false;
@@ -410,6 +422,7 @@ function patchMain(filePath) {
     patchComposerPlusButton,
     patchDefaultProjectDir,
     patchMobileProjectSettings,
+    patchRemoteAvatarSpacer,
   ]) {
     const [next, mod] = fn(content);
     content = next;
@@ -429,6 +442,7 @@ function patchMain(filePath) {
     content.includes('__agComposerPlusPatch') &&
     content.includes('__agDefaultProjectDirPatch') &&
     content.includes('__agMobileProjectSettingsPatch') &&
+    content.includes('__agRemoteAvatarSpacerPatch') &&
     content.includes('_agPid=') &&
     !content.includes('__agDragFoldersPatch') &&
     content.includes('moveConversationToProject:{feature:{enabled:!1}');

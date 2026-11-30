@@ -1,3 +1,4 @@
+if (window.__APP_CONFIG__ && window.__APP_CONFIG__.isRemoteControl) return;
 if (window.__AG_VOICE_INPUT_INSTALLED__) return;
 window.__AG_VOICE_INPUT_INSTALLED__ = true;
 

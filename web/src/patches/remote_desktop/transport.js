@@ -1,0 +1,301 @@
+/**
+ * patches/remote_desktop/transport.js - Native MessagePort <-> Loopback WebSocket bridge.
+ *
+ * Activates ONLY in the isolated Desktop Remote WebView (where
+ * window.__APP_CONFIG__.isRemoteControl === true and window.__AG_REMOTE_TARGET__
+ * is injected by RemoteRelayServer).
+ *
+ * Hooks window.addEventListener BEFORE main.js runs so the exact instant main.js's
+ * XChannelTransport (c0d) registers its INITIAL_CONFIG listener, we hand it a
+ * MessageChannel port2 and multiplex all unary/stream/cancel RPCs over a single
+ * loopback RFC 6455 WebSocket to RemoteRelayServer.
+ */
+
+function installNativeRemoteTransport() {
+  if (typeof window === 'undefined') return;
+  if (!window.__APP_CONFIG__ || !window.__APP_CONFIG__.isRemoteControl) return;
+  var target = window.__AG_REMOTE_TARGET__;
+  if (!target || !target.wsUrl || !target.uuid) return;
+  if (window.__AG_REMOTE_TRANSPORT_INSTALLED__) return;
+  window.__AG_REMOTE_TRANSPORT_INSTALLED__ = true;
+
+  var sessionId = String(target.sessionId || ('agy-rc-' + Date.now()));
+  var channel = new MessageChannel();
+  var hostPort = channel.port1;
+  var clientPort = channel.port2;
+  var handshakeSent = false;
+
+  var ws = null;
+  var wsConnecting = false;
+  var reconnectDelayMs = 500;
+  var pendingQueue = [];
+  var inflightIds = {};
+  var hasReceivedData = false;
+  var consecutiveNetErrors = 0;
+  var consecutiveWsDrops = 0;
+
+  function uint8ToBase64(bytes) {
+    if (!bytes || !bytes.length) return '';
+    var u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var CHUNK = 0x8000;
+    var parts = [];
+    for (var i = 0; i < u8.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function base64ToUint8(b64) {
+    if (!b64) return new Uint8Array(0);
+    var bin = atob(b64);
+    var len = bin.length;
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function postToMainJs(payload, transferables) {
+    try {
+      if (transferables && transferables.length) {
+        hostPort.postMessage(payload, transferables);
+      } else {
+        hostPort.postMessage(payload);
+      }
+    } catch (e) {
+      try {
+        hostPort.postMessage(payload);
+      } catch (_) {}
+    }
+  }
+
+  function failAllInflight(reason) {
+    var ids = Object.keys(inflightIds);
+    inflightIds = {};
+    for (var i = 0; i < ids.length; i++) {
+      var callId = Number(ids[i]);
+      postToMainJs({
+        sessionId: sessionId,
+        id: callId,
+        kind: 'error',
+        status: 503,
+        canonicalCode: 14,
+        errorText: reason || 'Remote relay connection closed'
+      });
+    }
+  }
+
+  function flushPendingQueue() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    while (pendingQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
+      var item = pendingQueue.shift();
+      try {
+        ws.send(item);
+      } catch (_) {
+        pendingQueue.unshift(item);
+        break;
+      }
+    }
+  }
+
+  function ensureWebSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (wsConnecting) return;
+    wsConnecting = true;
+    try {
+      var socket = new WebSocket(target.wsUrl);
+      ws = socket;
+
+      socket.onopen = function () {
+        wsConnecting = false;
+        reconnectDelayMs = 500;
+        consecutiveWsDrops = 0;
+        flushPendingQueue();
+      };
+
+      socket.onmessage = function (ev) {
+        if (!ev || typeof ev.data !== 'string') return;
+        var msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch (_) {
+          return;
+        }
+        if (!msg || typeof msg.id !== 'number') return;
+        var id = msg.id;
+
+        if (msg.type === 'data') {
+          if (!hasReceivedData) {
+            hasReceivedData = true;
+            if (typeof window.__agRemoteOnTransportReady === 'function') {
+              try { window.__agRemoteOnTransportReady(); } catch (_) {}
+            }
+          }
+          consecutiveNetErrors = 0;
+          var chunk = base64ToUint8(msg.chunkB64 || '');
+          var resp = {
+            sessionId: sessionId,
+            id: id,
+            kind: 'data',
+            chunk: chunk
+          };
+          if (msg.headers && typeof msg.headers === 'object') {
+            resp.headers = msg.headers;
+          }
+          // Unary calls settle on first data frame; streams keep id until done/error
+          if (inflightIds[id] === 'unary') {
+            delete inflightIds[id];
+          }
+          if (chunk.buffer && chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength && chunk.byteLength > 0) {
+            postToMainJs(resp, [chunk.buffer]);
+          } else {
+            postToMainJs(resp);
+          }
+        } else if (msg.type === 'done') {
+          delete inflightIds[id];
+          postToMainJs({
+            sessionId: sessionId,
+            id: id,
+            kind: 'done'
+          });
+        } else if (msg.type === 'error') {
+          delete inflightIds[id];
+          var st = typeof msg.status === 'number' ? msg.status : 500;
+          var errMsg = {
+            sessionId: sessionId,
+            id: id,
+            kind: 'error',
+            status: st,
+            errorText: msg.errorText || 'Remote relay error'
+          };
+          if (typeof msg.canonicalCode === 'number' && msg.canonicalCode >= 1 && msg.canonicalCode <= 16) {
+            errMsg.canonicalCode = msg.canonicalCode;
+          }
+          if (st === 404 || st === 503 || st === 504 || errMsg.canonicalCode === 5 || errMsg.canonicalCode === 14) {
+            consecutiveNetErrors++;
+            if ((!hasReceivedData && consecutiveNetErrors >= 2) || consecutiveNetErrors >= 4) {
+              if (typeof window.__agRemoteOnTransportError === 'function') {
+                try { window.__agRemoteOnTransportError(errMsg.errorText); } catch (_) {}
+              }
+            }
+          }
+          postToMainJs(errMsg);
+        }
+      };
+
+      socket.onerror = function () {
+        wsConnecting = false;
+      };
+
+      socket.onclose = function () {
+        wsConnecting = false;
+        if (ws === socket) {
+          ws = null;
+        }
+        consecutiveWsDrops++;
+        if (consecutiveWsDrops >= 2 && typeof window.__agRemoteOnTransportError === 'function') {
+          try {
+            window.__agRemoteOnTransportError('Relay connection to Desktop lost or Desktop is offline.');
+          } catch (_) {}
+        }
+        failAllInflight('Remote Desktop relay connection interrupted; reconnecting...');
+        var delay = reconnectDelayMs;
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, 3000);
+        setTimeout(ensureWebSocket, delay);
+      };
+    } catch (_) {
+      wsConnecting = false;
+      setTimeout(ensureWebSocket, 1000);
+    }
+  }
+
+  function sendOverWs(payloadObj) {
+    var serialized = JSON.stringify(payloadObj);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(serialized);
+        return;
+      } catch (_) {}
+    }
+    pendingQueue.push(serialized);
+    ensureWebSocket();
+  }
+
+  hostPort.onmessage = function (ev) {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.sessionId && msg.sessionId !== sessionId) return;
+    var id = msg.id;
+    if (typeof id !== 'number') return;
+
+    if (msg.kind === 'cancel') {
+      delete inflightIds[id];
+      sendOverWs({ type: 'cancel', id: id });
+      return;
+    }
+
+    if (msg.kind === 'unary' || msg.kind === 'stream') {
+      inflightIds[id] = msg.kind;
+      sendOverWs({
+        type: msg.kind,
+        id: id,
+        targetUuid: target.uuid,
+        path: msg.path || '',
+        headers: msg.headers || {},
+        bodyB64: uint8ToBase64(msg.body)
+      });
+    }
+  };
+
+  function dispatchInitialConfig() {
+    if (handshakeSent) return;
+    handshakeSent = true;
+    ensureWebSocket();
+    try {
+      window.postMessage({
+        type: 'INITIAL_CONFIG',
+        parentOrigin: window.location.origin,
+        initialPath: '/',
+        isByoa: false,
+        remoteControlVersion: 'v2',
+        messagePortEnabled: true,
+        binaryUnaryEnabled: false,
+        voiceTransportEnabled: false,
+        portSessionId: sessionId
+      }, '*', [clientPort]);
+    } catch (e) {
+      console.error('[AgyRemoteTransport] Failed to dispatch INITIAL_CONFIG:', e);
+    }
+  }
+
+  // Intercept window.addEventListener before main.js executes so we hand over
+  // clientPort at the exact moment XChannelTransport (c0d) registers its listener.
+  var origAddEventListener = window.addEventListener.bind(window);
+  window.addEventListener = function (type, listener, options) {
+    var res = origAddEventListener(type, listener, options);
+    if (!handshakeSent && type === 'message' && typeof listener === 'function') {
+      try {
+        var src = Function.prototype.toString.call(listener);
+        if (src.indexOf('INITIAL_CONFIG') !== -1) {
+          Promise.resolve().then(dispatchInitialConfig);
+        }
+      } catch (_) {}
+    }
+    return res;
+  };
+
+  // Start loopback WebSocket immediately so it is warm by the time main.js sends its first RPC.
+  ensureWebSocket();
+
+  // Safety fallback in case c0d listener was wrapped/bound indirectly
+  setTimeout(function () {
+    if (!handshakeSent) {
+      dispatchInitialConfig();
+    }
+  }, 1500);
+}
+
+installNativeRemoteTransport();

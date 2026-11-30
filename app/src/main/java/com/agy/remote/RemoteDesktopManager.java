@@ -10,14 +10,14 @@ import org.json.JSONObject;
 import java.util.UUID;
 
 /**
- * Persists saved Desktop Remote Control connections and preferences
- * in SharedPreferences ("agy_remote_desktop").
+ * Persists saved Desktop Remote Control connections and last-used workspace
+ * preferences in SharedPreferences ("agy_remote_desktop").
  */
 public final class RemoteDesktopManager {
 
     private static final String PREFS_NAME = "agy_remote_desktop";
     private static final String KEY_DESKTOPS = "desktops_json";
-    private static final String KEY_OPEN_IN_APP = "open_in_app";
+    private static final String KEY_LAST_UUID = "last_remote_uuid";
     private static final int MAX_DESKTOPS = 20;
 
     private RemoteDesktopManager() {
@@ -29,17 +29,41 @@ public final class RemoteDesktopManager {
 
     public static String normalizeRemoteUrl(String raw) {
         if (raw == null) return null;
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) return null;
-        if (trimmed.startsWith("antigravity://")) {
-            Uri u = Uri.parse(trimmed);
-            String target = u.getQueryParameter("url");
-            if (target != null && !target.trim().isEmpty()) {
-                trimmed = target.trim();
+        String current = raw.trim();
+        if (current.isEmpty()) return null;
+
+        // Recursively unwrap antigravity://?url=... and Google AccountChooser?Email=...&continue=...
+        for (int depth = 0; depth < 4; depth++) {
+            try {
+                Uri u = Uri.parse(current);
+                String scheme = u.getScheme();
+                if ("antigravity".equalsIgnoreCase(scheme)) {
+                    String inner = u.getQueryParameter("url");
+                    if (inner != null && !inner.trim().isEmpty()) {
+                        current = inner.trim();
+                        continue;
+                    }
+                    break;
+                }
+                if ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme)) {
+                    String cont = u.getQueryParameter("continue");
+                    if (cont == null || cont.trim().isEmpty()) {
+                        cont = u.getQueryParameter("url");
+                    }
+                    if (cont != null && !cont.trim().isEmpty()
+                            && (cont.trim().startsWith("https://") || cont.trim().startsWith("http://"))) {
+                        current = cont.trim();
+                        continue;
+                    }
+                }
+                break;
+            } catch (Throwable ignored) {
+                break;
             }
         }
+
         try {
-            Uri uri = Uri.parse(trimmed);
+            Uri uri = Uri.parse(current);
             String scheme = uri.getScheme();
             if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
                 return null;
@@ -53,7 +77,16 @@ public final class RemoteDesktopManager {
         }
     }
 
-    public static String extractInstanceId(String url) {
+    public static String extractInstanceId(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        // Accept bare UUID / instance identifier directly
+        if (!trimmed.contains("://") && !trimmed.contains("/") && !trimmed.contains(" ")
+                && trimmed.length() >= 8) {
+            return trimmed;
+        }
+        String url = normalizeRemoteUrl(trimmed);
         if (url == null) return "";
         try {
             Uri uri = Uri.parse(url);
@@ -71,8 +104,12 @@ public final class RemoteDesktopManager {
         return "";
     }
 
-    public static boolean isOpenInApp(Context ctx) {
-        return prefs(ctx).getBoolean(KEY_OPEN_IN_APP, true);
+    public static String getLastRemoteUuid(Context ctx) {
+        return prefs(ctx).getString(KEY_LAST_UUID, "");
+    }
+
+    public static void setLastRemoteUuid(Context ctx, String uuid) {
+        prefs(ctx).edit().putString(KEY_LAST_UUID, uuid != null ? uuid.trim() : "").apply();
     }
 
     public static synchronized String getConfigJson(Context ctx) {
@@ -81,35 +118,57 @@ public final class RemoteDesktopManager {
             JSONArray list = new JSONArray(p.getString(KEY_DESKTOPS, "[]"));
             JSONObject out = new JSONObject();
             out.put("ok", true);
-            out.put("openInApp", p.getBoolean(KEY_OPEN_IN_APP, true));
+            out.put("openInApp", true);
+            out.put("lastUuid", p.getString(KEY_LAST_UUID, ""));
             out.put("desktops", list);
             return out.toString();
         } catch (Throwable e) {
-            return "{\"ok\":true,\"openInApp\":true,\"desktops\":[]}";
+            return "{\"ok\":true,\"openInApp\":true,\"lastUuid\":\"\",\"desktops\":[]}";
+        }
+    }
+
+    public static synchronized String saveOrTouchDesktop(Context ctx, String uuid, String name, String url) {
+        try {
+            JSONObject input = new JSONObject();
+            if (uuid != null && !uuid.trim().isEmpty()) {
+                input.put("instanceId", uuid.trim());
+            }
+            if (name != null && !name.trim().isEmpty()) {
+                input.put("name", name.trim());
+            }
+            if (url != null && !url.trim().isEmpty()) {
+                input.put("url", url.trim());
+            }
+            return saveDesktopJson(ctx, input.toString());
+        } catch (Throwable e) {
+            return getConfigJson(ctx);
         }
     }
 
     public static synchronized String saveDesktopJson(Context ctx, String jsonStr) {
         try {
             JSONObject input = new JSONObject(jsonStr != null ? jsonStr : "{}");
-            String url = normalizeRemoteUrl(input.optString("url", ""));
-            if (url == null) {
-                return "{\"ok\":false,\"error\":\"Invalid remote URL\"}";
-            }
-            String reqId = input.optString("id", "").trim();
-            String name = input.optString("name", "").trim();
+            String rawUrl = input.optString("url", "").trim();
+            String url = rawUrl.isEmpty() ? null : normalizeRemoteUrl(rawUrl);
             String instanceId = input.optString("instanceId", "").trim();
             if (instanceId.isEmpty()) {
+                instanceId = input.optString("uuid", "").trim();
+            }
+            if (instanceId.isEmpty() && url != null) {
                 instanceId = extractInstanceId(url);
             }
+            if (instanceId.isEmpty() && !rawUrl.isEmpty()) {
+                instanceId = extractInstanceId(rawUrl);
+            }
+            if (instanceId.isEmpty()) {
+                return "{\"ok\":false,\"error\":\"Invalid Remote Control URL or Desktop UUID\"}";
+            }
+
+            String reqId = input.optString("id", "").trim();
+            String name = input.optString("name", "").trim();
             if (name.isEmpty()) {
-                if (!instanceId.isEmpty()) {
-                    String shortId = instanceId.length() > 8 ? instanceId.substring(0, 8) : instanceId;
-                    name = "Desktop (" + shortId + ")";
-                } else {
-                    Uri u = Uri.parse(url);
-                    name = u.getHost() != null ? u.getHost() : "Desktop";
-                }
+                String shortId = instanceId.length() > 8 ? instanceId.substring(0, 8) : instanceId;
+                name = "Desktop (" + shortId + ")";
             }
 
             SharedPreferences p = prefs(ctx);
@@ -120,8 +179,9 @@ public final class RemoteDesktopManager {
             JSONObject entry = new JSONObject();
             entry.put("id", reqId.isEmpty() ? UUID.randomUUID().toString() : reqId);
             entry.put("name", name);
-            entry.put("url", url);
+            entry.put("url", url != null ? url : ("https://antigravity.google/remote/r/" + instanceId));
             entry.put("instanceId", instanceId);
+            entry.put("uuid", instanceId);
             entry.put("addedAt", now);
             entry.put("lastConnectedAt", input.optLong("lastConnectedAt", now));
             nextList.put(entry);
@@ -130,9 +190,13 @@ public final class RemoteDesktopManager {
                 JSONObject item = oldList.optJSONObject(i);
                 if (item == null) continue;
                 String itemId = item.optString("id", "");
-                String itemUrl = item.optString("url", "");
-                if ((!reqId.isEmpty() && reqId.equals(itemId)) || url.equals(itemUrl)) {
+                String itemInst = item.optString("instanceId", item.optString("uuid", ""));
+                if ((!reqId.isEmpty() && reqId.equals(itemId))
+                        || (!instanceId.isEmpty() && instanceId.equals(itemInst))) {
                     entry.put("addedAt", item.optLong("addedAt", now));
+                    if (reqId.isEmpty() && !itemId.isEmpty()) {
+                        entry.put("id", itemId);
+                    }
                     continue;
                 }
                 nextList.put(item);
@@ -153,7 +217,9 @@ public final class RemoteDesktopManager {
             for (int i = 0; i < oldList.length(); i++) {
                 JSONObject item = oldList.optJSONObject(i);
                 if (item == null) continue;
-                if (id != null && id.equals(item.optString("id", ""))) {
+                if (id != null && (id.equals(item.optString("id", ""))
+                        || id.equals(item.optString("instanceId", ""))
+                        || id.equals(item.optString("uuid", "")))) {
                     continue;
                 }
                 nextList.put(item);
@@ -166,16 +232,7 @@ public final class RemoteDesktopManager {
     }
 
     public static synchronized String setPreferencesJson(Context ctx, String jsonStr) {
-        try {
-            JSONObject input = new JSONObject(jsonStr != null ? jsonStr : "{}");
-            SharedPreferences.Editor ed = prefs(ctx).edit();
-            if (input.has("openInApp")) {
-                ed.putBoolean(KEY_OPEN_IN_APP, input.optBoolean("openInApp", true));
-            }
-            ed.apply();
-            return getConfigJson(ctx);
-        } catch (Throwable e) {
-            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
-        }
+        // Native in-app mode is always enabled; keep endpoint backwards-compatible.
+        return getConfigJson(ctx);
     }
 }

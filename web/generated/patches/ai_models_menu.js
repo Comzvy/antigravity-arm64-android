@@ -6,6 +6,9 @@
  */
 'use strict';
 
+if (window.__APP_CONFIG__ && window.__APP_CONFIG__.isRemoteControl) {
+  return;
+}
 if (window.__agAiModels && window.__agAiModels.__installed) {
   return;
 }

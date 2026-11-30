@@ -1,5 +1,6 @@
 /**
- * patches/remote_desktop/inject.js - Injects "Remote" into Settings nav (desktop & mobile) and Application card.
+ * patches/remote_desktop/inject.js - Injects Settings -> Remote nav item,
+ * Settings -> Application Remote Desktop card, and remote boot overlay check.
  */
 
 var REMOTE_NAV_MARKER = 'data-agy-remote-nav';
@@ -95,6 +96,7 @@ function injectRemoteAppCard() {
   var rcSection = document.getElementById('remote-control');
   if (rcSection && rcSection.parentElement && !rcSection.parentElement.querySelector('[' + REMOTE_CARD_MARKER + ']')) {
     ensureRemoteStyles();
+    var st = currentWorkspaceState || getWorkspaceState();
     var card = document.createElement('div');
     card.className = 'agy-remote-inline-card';
     card.setAttribute(REMOTE_CARD_MARKER, '1');
@@ -109,19 +111,21 @@ function injectRemoteAppCard() {
     var t = document.createElement('div');
     t.style.fontSize = '14px';
     t.style.fontWeight = '600';
-    t.textContent = 'Connect to Desktop (Scan QR)';
+    t.textContent = isRemoteWorkspace()
+      ? ('Workspace: Desktop (' + (st.name || 'Connected') + ')')
+      : 'Remote Desktop Workspace';
     var d = document.createElement('div');
     d.className = 'agy-remote-hint';
-    d.textContent = 'Scan the QR code shown in Desktop Antigravity to run desktop projects directly from this device.';
+    d.textContent = 'Switch between Android and Desktop workspaces or pair a Desktop PC inside this app.';
     info.appendChild(t);
     info.appendChild(d);
 
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'agy-remote-btn agy-remote-btn-primary';
-    btn.textContent = 'Scan QR';
+    btn.textContent = 'Open Remote Settings';
     btn.addEventListener('click', function () {
-      openRemoteModal(true);
+      openRemoteModal(false);
     });
 
     row.appendChild(info);
@@ -135,7 +139,20 @@ function scanAndInjectRemote() {
   try {
     injectRemoteSettingsNav();
     injectRemoteAppCard();
+    updateRemoteNavIndicators();
+    patchDesktopInstanceTrigger();
+    if (isRemoteWorkspace() && !remoteBootResolved && document.querySelector('[data-testid="conversation-list-sidebar"]')) {
+      hideRemoteStatusOverlay();
+    }
   } catch (_) {}
+}
+
+function installBackDismissHook() {
+  var prevBack = window.__agHandleAndroidBack;
+  window.__agHandleAndroidBack = function () {
+    if (closeRemoteModal()) return true;
+    return typeof prevBack === 'function' ? !!prevBack() : false;
+  };
 }
 
 function installRemoteDesktopInjector() {
@@ -151,6 +168,9 @@ function installRemoteDesktopInjector() {
 
   function start() {
     if (!document.body) return;
+    installBackDismissHook();
+    currentWorkspaceState = getWorkspaceState();
+    initRemoteBootOverlay();
     scanAndInjectRemote();
     observer.observe(document.body, { childList: true, subtree: true });
   }

@@ -1,22 +1,395 @@
 (function(){
 /**
- * patches/remote_desktop/config.js - Bridge wrappers & QR payload parsing for Desktop Remote Control.
+ * patches/remote_desktop/transport.js - Native MessagePort <-> Loopback WebSocket bridge.
+ *
+ * Activates ONLY in the isolated Desktop Remote WebView (where
+ * window.__APP_CONFIG__.isRemoteControl === true and window.__AG_REMOTE_TARGET__
+ * is injected by RemoteRelayServer).
+ *
+ * Hooks window.addEventListener BEFORE main.js runs so the exact instant main.js's
+ * XChannelTransport (c0d) registers its INITIAL_CONFIG listener, we hand it a
+ * MessageChannel port2 and multiplex all unary/stream/cancel RPCs over a single
+ * loopback RFC 6455 WebSocket to RemoteRelayServer.
+ */
+
+function installNativeRemoteTransport() {
+  if (typeof window === 'undefined') return;
+  if (!window.__APP_CONFIG__ || !window.__APP_CONFIG__.isRemoteControl) return;
+  var target = window.__AG_REMOTE_TARGET__;
+  if (!target || !target.wsUrl || !target.uuid) return;
+  if (window.__AG_REMOTE_TRANSPORT_INSTALLED__) return;
+  window.__AG_REMOTE_TRANSPORT_INSTALLED__ = true;
+
+  var sessionId = String(target.sessionId || ('agy-rc-' + Date.now()));
+  var channel = new MessageChannel();
+  var hostPort = channel.port1;
+  var clientPort = channel.port2;
+  var handshakeSent = false;
+
+  var ws = null;
+  var wsConnecting = false;
+  var reconnectDelayMs = 500;
+  var pendingQueue = [];
+  var inflightIds = {};
+  var hasReceivedData = false;
+  var consecutiveNetErrors = 0;
+  var consecutiveWsDrops = 0;
+
+  function uint8ToBase64(bytes) {
+    if (!bytes || !bytes.length) return '';
+    var u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var CHUNK = 0x8000;
+    var parts = [];
+    for (var i = 0; i < u8.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function base64ToUint8(b64) {
+    if (!b64) return new Uint8Array(0);
+    var bin = atob(b64);
+    var len = bin.length;
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function postToMainJs(payload, transferables) {
+    try {
+      if (transferables && transferables.length) {
+        hostPort.postMessage(payload, transferables);
+      } else {
+        hostPort.postMessage(payload);
+      }
+    } catch (e) {
+      try {
+        hostPort.postMessage(payload);
+      } catch (_) {}
+    }
+  }
+
+  function failAllInflight(reason) {
+    var ids = Object.keys(inflightIds);
+    inflightIds = {};
+    for (var i = 0; i < ids.length; i++) {
+      var callId = Number(ids[i]);
+      postToMainJs({
+        sessionId: sessionId,
+        id: callId,
+        kind: 'error',
+        status: 503,
+        canonicalCode: 14,
+        errorText: reason || 'Remote relay connection closed'
+      });
+    }
+  }
+
+  function flushPendingQueue() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    while (pendingQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
+      var item = pendingQueue.shift();
+      try {
+        ws.send(item);
+      } catch (_) {
+        pendingQueue.unshift(item);
+        break;
+      }
+    }
+  }
+
+  function ensureWebSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (wsConnecting) return;
+    wsConnecting = true;
+    try {
+      var socket = new WebSocket(target.wsUrl);
+      ws = socket;
+
+      socket.onopen = function () {
+        wsConnecting = false;
+        reconnectDelayMs = 500;
+        consecutiveWsDrops = 0;
+        flushPendingQueue();
+      };
+
+      socket.onmessage = function (ev) {
+        if (!ev || typeof ev.data !== 'string') return;
+        var msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch (_) {
+          return;
+        }
+        if (!msg || typeof msg.id !== 'number') return;
+        var id = msg.id;
+
+        if (msg.type === 'data') {
+          if (!hasReceivedData) {
+            hasReceivedData = true;
+            if (typeof window.__agRemoteOnTransportReady === 'function') {
+              try { window.__agRemoteOnTransportReady(); } catch (_) {}
+            }
+          }
+          consecutiveNetErrors = 0;
+          var chunk = base64ToUint8(msg.chunkB64 || '');
+          var resp = {
+            sessionId: sessionId,
+            id: id,
+            kind: 'data',
+            chunk: chunk
+          };
+          if (msg.headers && typeof msg.headers === 'object') {
+            resp.headers = msg.headers;
+          }
+          // Unary calls settle on first data frame; streams keep id until done/error
+          if (inflightIds[id] === 'unary') {
+            delete inflightIds[id];
+          }
+          if (chunk.buffer && chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength && chunk.byteLength > 0) {
+            postToMainJs(resp, [chunk.buffer]);
+          } else {
+            postToMainJs(resp);
+          }
+        } else if (msg.type === 'done') {
+          delete inflightIds[id];
+          postToMainJs({
+            sessionId: sessionId,
+            id: id,
+            kind: 'done'
+          });
+        } else if (msg.type === 'error') {
+          delete inflightIds[id];
+          var st = typeof msg.status === 'number' ? msg.status : 500;
+          var errMsg = {
+            sessionId: sessionId,
+            id: id,
+            kind: 'error',
+            status: st,
+            errorText: msg.errorText || 'Remote relay error'
+          };
+          if (typeof msg.canonicalCode === 'number' && msg.canonicalCode >= 1 && msg.canonicalCode <= 16) {
+            errMsg.canonicalCode = msg.canonicalCode;
+          }
+          if (st === 404 || st === 503 || st === 504 || errMsg.canonicalCode === 5 || errMsg.canonicalCode === 14) {
+            consecutiveNetErrors++;
+            if ((!hasReceivedData && consecutiveNetErrors >= 2) || consecutiveNetErrors >= 4) {
+              if (typeof window.__agRemoteOnTransportError === 'function') {
+                try { window.__agRemoteOnTransportError(errMsg.errorText); } catch (_) {}
+              }
+            }
+          }
+          postToMainJs(errMsg);
+        }
+      };
+
+      socket.onerror = function () {
+        wsConnecting = false;
+      };
+
+      socket.onclose = function () {
+        wsConnecting = false;
+        if (ws === socket) {
+          ws = null;
+        }
+        consecutiveWsDrops++;
+        if (consecutiveWsDrops >= 2 && typeof window.__agRemoteOnTransportError === 'function') {
+          try {
+            window.__agRemoteOnTransportError('Relay connection to Desktop lost or Desktop is offline.');
+          } catch (_) {}
+        }
+        failAllInflight('Remote Desktop relay connection interrupted; reconnecting...');
+        var delay = reconnectDelayMs;
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, 3000);
+        setTimeout(ensureWebSocket, delay);
+      };
+    } catch (_) {
+      wsConnecting = false;
+      setTimeout(ensureWebSocket, 1000);
+    }
+  }
+
+  function sendOverWs(payloadObj) {
+    var serialized = JSON.stringify(payloadObj);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(serialized);
+        return;
+      } catch (_) {}
+    }
+    pendingQueue.push(serialized);
+    ensureWebSocket();
+  }
+
+  hostPort.onmessage = function (ev) {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.sessionId && msg.sessionId !== sessionId) return;
+    var id = msg.id;
+    if (typeof id !== 'number') return;
+
+    if (msg.kind === 'cancel') {
+      delete inflightIds[id];
+      sendOverWs({ type: 'cancel', id: id });
+      return;
+    }
+
+    if (msg.kind === 'unary' || msg.kind === 'stream') {
+      inflightIds[id] = msg.kind;
+      sendOverWs({
+        type: msg.kind,
+        id: id,
+        targetUuid: target.uuid,
+        path: msg.path || '',
+        headers: msg.headers || {},
+        bodyB64: uint8ToBase64(msg.body)
+      });
+    }
+  };
+
+  function dispatchInitialConfig() {
+    if (handshakeSent) return;
+    handshakeSent = true;
+    ensureWebSocket();
+    try {
+      window.postMessage({
+        type: 'INITIAL_CONFIG',
+        parentOrigin: window.location.origin,
+        initialPath: '/',
+        isByoa: false,
+        remoteControlVersion: 'v2',
+        messagePortEnabled: true,
+        binaryUnaryEnabled: false,
+        voiceTransportEnabled: false,
+        portSessionId: sessionId
+      }, '*', [clientPort]);
+    } catch (e) {
+      console.error('[AgyRemoteTransport] Failed to dispatch INITIAL_CONFIG:', e);
+    }
+  }
+
+  // Intercept window.addEventListener before main.js executes so we hand over
+  // clientPort at the exact moment XChannelTransport (c0d) registers its listener.
+  var origAddEventListener = window.addEventListener.bind(window);
+  window.addEventListener = function (type, listener, options) {
+    var res = origAddEventListener(type, listener, options);
+    if (!handshakeSent && type === 'message' && typeof listener === 'function') {
+      try {
+        var src = Function.prototype.toString.call(listener);
+        if (src.indexOf('INITIAL_CONFIG') !== -1) {
+          Promise.resolve().then(dispatchInitialConfig);
+        }
+      } catch (_) {}
+    }
+    return res;
+  };
+
+  // Start loopback WebSocket immediately so it is warm by the time main.js sends its first RPC.
+  ensureWebSocket();
+
+  // Safety fallback in case c0d listener was wrapped/bound indirectly
+  setTimeout(function () {
+    if (!handshakeSent) {
+      dispatchInitialConfig();
+    }
+  }, 1500);
+}
+
+installNativeRemoteTransport();
+
+/**
+ * patches/remote_desktop/config.js - Unified native bridge wrappers & QR/UUID
+ * parsing for both Android (window.Android) and Desktop (window.AgyRemoteBridge)
+ * workspaces.
  */
 
 var REMOTE_LOCAL_KEY = 'ag_remote_desktop_config';
+var remoteInstancePending = {};
+var remoteInstanceReqSeq = 0;
 
-function getBridgeToken() {
-  return window.__AG_NATIVE_BRIDGE_TOKEN__ || '';
+function isRemoteWorkspace() {
+  return !!(window.__APP_CONFIG__ && window.__APP_CONFIG__.isRemoteControl);
+}
+
+function getActiveBridge() {
+  if (isRemoteWorkspace() && window.AgyRemoteBridge) {
+    return {
+      kind: 'remote',
+      api: window.AgyRemoteBridge,
+      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || ''
+    };
+  }
+  if (window.Android) {
+    return {
+      kind: 'local',
+      api: window.Android,
+      token: window.__AG_NATIVE_BRIDGE_TOKEN__ || ''
+    };
+  }
+  if (window.AgyRemoteBridge) {
+    return {
+      kind: 'remote',
+      api: window.AgyRemoteBridge,
+      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || ''
+    };
+  }
+  return { kind: 'none', api: null, token: '' };
+}
+
+function getWorkspaceState() {
+  var b = getActiveBridge();
+  try {
+    if (b.api) {
+      var raw = null;
+      if (b.kind === 'remote' && typeof b.api.getWorkspaceState === 'function') {
+        raw = b.api.getWorkspaceState(b.token);
+      } else if (typeof b.api.getRemoteWorkspaceState === 'function') {
+        raw = b.api.getRemoteWorkspaceState(b.token);
+      }
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.ok !== false) {
+          return {
+            activeWorkspace: parsed.activeWorkspace || (isRemoteWorkspace() ? 'desktop' : 'local'),
+            connected: !!parsed.connected,
+            uuid: parsed.uuid || '',
+            name: parsed.name || ''
+          };
+        }
+      }
+    }
+  } catch (_) {}
+  var target = window.__AG_REMOTE_TARGET__;
+  if (isRemoteWorkspace() && target) {
+    return {
+      activeWorkspace: 'desktop',
+      connected: true,
+      uuid: target.uuid || '',
+      name: target.name || 'Desktop'
+    };
+  }
+  return {
+    activeWorkspace: 'local',
+    connected: false,
+    uuid: '',
+    name: ''
+  };
 }
 
 function loadRemoteConfig() {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.getRemoteConfig === 'function') {
-      var raw = window.Android.getRemoteConfig(getBridgeToken());
+    if (b.api && typeof b.api.getRemoteConfig === 'function') {
+      var raw = b.api.getRemoteConfig(b.token);
       var parsed = JSON.parse(raw || '{}');
       if (parsed && Array.isArray(parsed.desktops)) {
         return {
-          openInApp: parsed.openInApp !== false,
+          openInApp: true,
+          lastUuid: parsed.lastUuid || '',
           desktops: parsed.desktops
         };
       }
@@ -25,19 +398,21 @@ function loadRemoteConfig() {
   try {
     var cached = JSON.parse(localStorage.getItem(REMOTE_LOCAL_KEY) || '{}');
     return {
-      openInApp: cached.openInApp !== false,
+      openInApp: true,
+      lastUuid: cached.lastUuid || '',
       desktops: Array.isArray(cached.desktops) ? cached.desktops : []
     };
   } catch (_) {
-    return { openInApp: true, desktops: [] };
+    return { openInApp: true, lastUuid: '', desktops: [] };
   }
 }
 
 function saveRemoteDesktop(entry) {
   var payload = JSON.stringify(entry || {});
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.saveRemoteDesktop === 'function') {
-      var res = JSON.parse(window.Android.saveRemoteDesktop(getBridgeToken(), payload) || '{}');
+    if (b.api && typeof b.api.saveRemoteDesktop === 'function') {
+      var res = JSON.parse(b.api.saveRemoteDesktop(b.token, payload) || '{}');
       if (res && res.ok) return res;
     }
   } catch (_) {}
@@ -48,9 +423,10 @@ function saveRemoteDesktop(entry) {
 }
 
 function deleteRemoteDesktop(id) {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.deleteRemoteDesktop === 'function') {
-      var res = JSON.parse(window.Android.deleteRemoteDesktop(getBridgeToken(), String(id || '')) || '{}');
+    if (b.api && typeof b.api.deleteRemoteDesktop === 'function') {
+      var res = JSON.parse(b.api.deleteRemoteDesktop(b.token, String(id || '')) || '{}');
       if (res && res.ok) return res;
     }
   } catch (_) {}
@@ -60,32 +436,83 @@ function deleteRemoteDesktop(id) {
   return cfg;
 }
 
-function setRemotePreferences(prefs) {
-  var payload = JSON.stringify(prefs || {});
+function connectRemoteDesktop(uuidOrUrl, name) {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.setRemotePreferences === 'function') {
-      var res = JSON.parse(window.Android.setRemotePreferences(getBridgeToken(), payload) || '{}');
-      if (res && res.ok) return res;
+    if (b.kind === 'remote' && b.api && typeof b.api.connectDesktop === 'function') {
+      return !!b.api.connectDesktop(b.token, String(uuidOrUrl || ''), String(name || 'Desktop'));
+    }
+    if (b.api && typeof b.api.connectRemoteDesktop === 'function') {
+      return !!b.api.connectRemoteDesktop(b.token, String(uuidOrUrl || ''), String(name || 'Desktop'));
     }
   } catch (_) {}
-  var cfg = loadRemoteConfig();
-  if (prefs && typeof prefs.openInApp === 'boolean') cfg.openInApp = prefs.openInApp;
-  try { localStorage.setItem(REMOTE_LOCAL_KEY, JSON.stringify(cfg)); } catch (_) {}
-  return cfg;
+  return false;
 }
 
-function connectRemoteDesktop(url, name) {
+function switchToLocalWorkspace() {
+  var b = getActiveBridge();
   try {
-    if (window.Android && typeof window.Android.connectRemoteDesktop === 'function') {
-      return !!window.Android.connectRemoteDesktop(getBridgeToken(), String(url || ''), String(name || 'Desktop'));
+    if (b.kind === 'remote' && b.api && typeof b.api.switchToLocal === 'function') {
+      b.api.switchToLocal(b.token);
+      return true;
+    }
+    if (b.api && typeof b.api.switchToLocalWorkspace === 'function') {
+      b.api.switchToLocalWorkspace(b.token);
+      return true;
     }
   } catch (_) {}
+  return false;
+}
+
+function disconnectRemoteDesktop() {
+  var b = getActiveBridge();
   try {
-    window.open(url, '_blank', 'noopener');
-    return true;
-  } catch (_) {
-    return false;
+    if (b.kind === 'remote' && b.api && typeof b.api.disconnectDesktop === 'function') {
+      b.api.disconnectDesktop(b.token);
+      return true;
+    }
+    if (b.api && typeof b.api.disconnectRemoteDesktop === 'function') {
+      b.api.disconnectRemoteDesktop(b.token);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+window.__onAgRemoteInstancesResult = function (requestId, data) {
+  var cb = remoteInstancePending[requestId];
+  if (cb) {
+    delete remoteInstancePending[requestId];
+    cb(data || { ok: false, instances: [] });
   }
+};
+
+function fetchOnlineDesktopInstances() {
+  return new Promise(function (resolve) {
+    var b = getActiveBridge();
+    if (!b.api || typeof b.api.fetchRemoteInstancesAsync !== 'function') {
+      resolve({ ok: false, error: 'Native remote discovery unavailable', instances: [] });
+      return;
+    }
+    var reqId = 'rc-inst-' + (++remoteInstanceReqSeq) + '-' + Date.now();
+    var timer = setTimeout(function () {
+      if (remoteInstancePending[reqId]) {
+        delete remoteInstancePending[reqId];
+        resolve({ ok: false, error: 'Discovery timed out', instances: [] });
+      }
+    }, 15000);
+    remoteInstancePending[reqId] = function (data) {
+      clearTimeout(timer);
+      resolve(data);
+    };
+    try {
+      b.api.fetchRemoteInstancesAsync(b.token, reqId);
+    } catch (e) {
+      clearTimeout(timer);
+      delete remoteInstancePending[reqId];
+      resolve({ ok: false, error: (e && e.message) || 'Failed to query instances', instances: [] });
+    }
+  });
 }
 
 function parseRemoteQrPayload(rawText) {
@@ -99,17 +526,46 @@ function parseRemoteQrPayload(rawText) {
       var obj = JSON.parse(text);
       if (obj && typeof obj.url === 'string') {
         text = obj.url.trim();
+      } else if (obj && typeof obj.uuid === 'string') {
+        text = obj.uuid.trim();
       }
     } catch (_) {}
   }
 
-  // Handle antigravity:// deep links wrapping ?url=
-  if (text.indexOf('antigravity://') === 0) {
-    try {
-      var deep = new URL(text);
-      var inner = deep.searchParams.get('url');
-      if (inner) text = inner.trim();
-    } catch (_) {}
+  // Recursively unwrap antigravity://?url=... and accounts.google.com/AccountChooser?Email=...&continue=...
+  for (var hop = 0; hop < 4; hop++) {
+    if (text.indexOf('antigravity://') === 0) {
+      try {
+        var deep = new URL(text);
+        var inner = deep.searchParams.get('url');
+        if (inner && inner.trim()) {
+          text = inner.trim();
+          continue;
+        }
+      } catch (_) {}
+      break;
+    }
+    if (/^https?:\/\//i.test(text)) {
+      try {
+        var wrapper = new URL(text);
+        var nextUrl = wrapper.searchParams.get('continue') || wrapper.searchParams.get('url');
+        if (nextUrl && /^https?:\/\//i.test(nextUrl.trim())) {
+          text = nextUrl.trim();
+          continue;
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+
+  // Accept bare instance UUID directly
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(text)) {
+    return {
+      url: 'https://antigravity.google/remote/r/' + encodeURIComponent(text),
+      instanceId: text,
+      uuid: text,
+      name: 'Desktop (' + text.slice(0, 8) + ')'
+    };
   }
 
   try {
@@ -122,13 +578,14 @@ function parseRemoteQrPayload(rawText) {
     if (m && m[1]) {
       instanceId = decodeURIComponent(m[1]);
     }
+    if (!instanceId) return null;
 
-    var shortId = instanceId ? instanceId.slice(0, 8) : '';
-    var label = shortId ? ('Desktop (' + shortId + ')') : u.host;
+    var shortId = instanceId.slice(0, 8);
     return {
       url: u.toString(),
       instanceId: instanceId,
-      name: label
+      uuid: instanceId,
+      name: 'Desktop (' + shortId + ')'
     };
   } catch (_) {
     return null;
@@ -201,7 +658,8 @@ function scanQrFromImageFile(file) {
 }
 
 /**
- * patches/remote_desktop/styles.js - Theme-matched styles for Remote Desktop modal & QR scanner.
+ * patches/remote_desktop/styles.js - Theme-matched styles for the Remote Settings
+ * modal, Workspace Switcher, status indicators, and Desktop loading/recovery overlay.
  */
 
 var REMOTE_STYLE_ID = 'agy-remote-desktop-styles';
@@ -211,6 +669,53 @@ function ensureRemoteStyles() {
   var style = document.createElement('style');
   style.id = REMOTE_STYLE_ID;
   style.textContent = [
+    '.agy-remote-dot {',
+    '  width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0;',
+    '  display: inline-block; background: #64748b;',
+    '}',
+    '.agy-remote-dot-online { background: #22c55e; box-shadow: 0 0 6px rgba(34,197,94,0.65); }',
+    '.agy-remote-dot-idle { background: #f59e0b; }',
+    '.agy-remote-dot-offline { background: #64748b; }',
+    '.agy-remote-pill {',
+    '  display: inline-flex; align-items: center; gap: 4px;',
+    '  font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;',
+    '}',
+    '.agy-remote-pill-online { background: rgba(34,197,94,0.14); color: #22c55e; }',
+    '.agy-remote-pill-idle { background: rgba(245,158,11,0.14); color: #f59e0b; }',
+    '.agy-remote-pill-offline { background: rgba(148,163,184,0.16); color: #94a3b8; }',
+    /* Workspace Switcher inside Remote Settings modal */
+    '.agy-remote-ws-switch {',
+    '  display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 12px;',
+    '  background: var(--secondary, rgba(148,163,184,0.12));',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
+    '}',
+    '.agy-remote-ws-tab {',
+    '  appearance: none; border: 1px solid transparent; background: transparent;',
+    '  flex: 1; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px;',
+    '  padding: 9px 10px; border-radius: 9px;',
+    '  font-size: 13px; font-weight: 600; cursor: pointer;',
+    '  color: var(--muted-foreground, rgba(148,163,184,0.9));',
+    '  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;',
+    '  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;',
+    '}',
+    '.agy-remote-ws-tab:disabled { opacity: 0.45; cursor: not-allowed; }',
+    '.agy-remote-ws-tab-active {',
+    '  background: var(--background, #0f172a);',
+    '  color: var(--foreground, #f8fafc);',
+    '  border-color: var(--border, rgba(148,163,184,0.25));',
+    '  box-shadow: 0 1px 4px rgba(0,0,0,0.18);',
+    '}',
+    '.agy-remote-ws-tab-desktop-active {',
+    '  background: rgba(37, 99, 235, 0.18);',
+    '  color: #60a5fa;',
+    '  border-color: rgba(59, 130, 246, 0.38);',
+    '}',
+    'html.light .agy-remote-ws-tab-desktop-active {',
+    '  background: rgba(37, 99, 235, 0.12);',
+    '  color: #1d4ed8;',
+    '  border-color: rgba(37, 99, 235, 0.3);',
+    '}',
+    /* Inline settings card & modal */
     '.agy-remote-inline-card {',
     '  border: 1px solid var(--border, rgba(148,163,184,0.25));',
     '  background: var(--card, rgba(128,128,128,0.06));',
@@ -241,13 +746,20 @@ function ensureRemoteStyles() {
     '.agy-remote-body {',
     '  padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;',
     '}',
+    '.agy-remote-section-hdr {',
+    '  display: flex; align-items: center; justify-content: space-between; gap: 8px;',
+    '  font-size: 13px; font-weight: 600;',
+    '}',
     '.agy-remote-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
     '.agy-remote-btn {',
-    '  appearance: none; border-radius: 8px; padding: 8px 12px;',
-    '  font-size: 13px; font-weight: 500; cursor: pointer;',
+    '  appearance: none; border-radius: 8px; padding: 7px 12px;',
+    '  font-size: 12px; font-weight: 600; cursor: pointer;',
     '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
     '  background: var(--secondary, rgba(148,163,184,0.14));',
     '  color: var(--foreground, inherit);',
+    '}',
+    '.agy-remote-btn:disabled {',
+    '  opacity: 0.48; cursor: not-allowed;',
     '}',
     '.agy-remote-btn-primary {',
     '  background: #2563eb; border-color: #2563eb; color: #ffffff;',
@@ -262,7 +774,7 @@ function ensureRemoteStyles() {
     '  font-size: 13px; outline: none;',
     '}',
     '.agy-remote-scanner-box {',
-    '  position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 280px;',
+    '  position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 260px;',
     '  background: #020617; border-radius: 12px; overflow: hidden;',
     '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
     '}',
@@ -279,13 +791,319 @@ function ensureRemoteStyles() {
     '  border-radius: 10px; padding: 10px 12px;',
     '  display: flex; align-items: center; justify-content: space-between; gap: 10px;',
     '}',
-    '.agy-remote-hint { font-size: 12px; opacity: 0.78; line-height: 1.4; }'
+    '.agy-remote-card-active {',
+    '  border-color: rgba(59, 130, 246, 0.55);',
+    '  background: rgba(37, 99, 235, 0.09);',
+    '}',
+    '.agy-remote-card-offline {',
+    '  opacity: 0.65;',
+    '}',
+    '.agy-remote-error-box {',
+    '  border: 1px solid rgba(239, 68, 68, 0.45);',
+    '  background: rgba(239, 68, 68, 0.1);',
+    '  color: #fca5a5;',
+    '  border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.45;',
+    '}',
+    'html.light .agy-remote-error-box { color: #b91c1c; }',
+    '.agy-remote-auth-notice {',
+    '  border: 1px solid rgba(245, 158, 11, 0.45);',
+    '  background: rgba(245, 158, 11, 0.1);',
+    '  border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.45;',
+    '}',
+    '.agy-remote-hint { font-size: 12px; opacity: 0.78; line-height: 1.4; }',
+    /* In-Desktop loading & offline recovery overlay */
+    '.agy-remote-status-overlay {',
+    '  position: fixed; inset: 0; z-index: 99990;',
+    '  background: var(--background, #0b0e17);',
+    '  color: var(--foreground, #f8fafc);',
+    '  display: flex; align-items: center; justify-content: center;',
+    '  padding: 20px; box-sizing: border-box;',
+    '}',
+    '.agy-remote-status-card {',
+    '  width: 100%; max-width: 380px;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
+    '  background: var(--card, rgba(18,23,38,0.8));',
+    '  border-radius: 16px; padding: 22px 20px;',
+    '  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px;',
+    '}',
+    '.agy-remote-spinner {',
+    '  width: 28px; height: 28px; border-radius: 999px;',
+    '  border: 3px solid rgba(148,163,184,0.25);',
+    '  border-top-color: #38bdf8;',
+    '  animation: agySpin 0.85s linear infinite;',
+    '}',
+    '@keyframes agySpin { to { transform: rotate(360deg); } }',
+    /* Clean patched Desktop top-bar instance selector */
+    '[data-testid="instance-selector-trigger"][data-agy-instance-trigger-patched="1"] {',
+    '  display: inline-flex !important;',
+    '  align-items: center !important;',
+    '  gap: 6px !important;',
+    '  height: 30px !important;',
+    '  max-width: 175px !important;',
+    '  padding: 0 10px !important;',
+    '  border-radius: 8px !important;',
+    '  font-size: 12.5px !important;',
+    '  font-weight: 500 !important;',
+    '  line-height: 1 !important;',
+    '}',
+    '.agy-remote-topbar-name {',
+    '  overflow: hidden;',
+    '  text-overflow: ellipsis;',
+    '  white-space: nowrap;',
+    '  min-width: 0;',
+    '}',
+    '.agy-remote-topbar-chev {',
+    '  font-size: 10px;',
+    '  opacity: 0.65;',
+    '  flex-shrink: 0;',
+    '}'
   ].join('\n');
   (document.head || document.documentElement).appendChild(style);
 }
 
 /**
- * patches/remote_desktop/modal.js - Remote Desktop pairing modal + live QR barcode scanner.
+ * patches/remote_desktop/switcher.js - Workspace state tracking, subtle Remote
+ * nav status dot, and in-Desktop loading & offline-recovery overlay.
+ *
+ * Workspace switching itself lives inside Settings -> Remote (modal.js); no
+ * floating badge or sidebar switcher bar is injected.
+ */
+
+var REMOTE_OVERLAY_ID = 'agy-remote-status-overlay';
+var currentWorkspaceState = getWorkspaceState();
+var remoteBootResolved = false;
+var remoteBootTimer = null;
+
+function removeLegacyFloatingBadge() {
+  var old = document.getElementById('agy-ws-floating-badge');
+  if (old && old.parentNode) {
+    old.parentNode.removeChild(old);
+  }
+}
+
+function patchDesktopInstanceTrigger() {
+  removeLegacyFloatingBadge();
+  if (!isRemoteWorkspace()) return;
+
+  var trigger = document.querySelector('[data-testid="instance-selector-trigger"]');
+  if (!trigger) return;
+
+  var st = currentWorkspaceState || getWorkspaceState();
+  var target = window.__AG_REMOTE_TARGET__;
+  var label = (st && st.name) || (target && target.name) || 'Desktop';
+
+  if (trigger.getAttribute('data-agy-instance-trigger-patched') !== '1'
+      || trigger.getAttribute('data-agy-instance-name') !== label) {
+    ensureRemoteStyles();
+    trigger.setAttribute('data-agy-instance-trigger-patched', '1');
+    trigger.setAttribute('data-agy-instance-name', label);
+    trigger.setAttribute('title', 'Connected Desktop: ' + label);
+    trigger.innerHTML = '';
+
+    var dot = document.createElement('span');
+    dot.className = 'agy-remote-dot agy-remote-dot-online';
+    var txt = document.createElement('span');
+    txt.className = 'agy-remote-topbar-name';
+    txt.textContent = label;
+    var chev = document.createElement('span');
+    chev.className = 'agy-remote-topbar-chev';
+    chev.textContent = '▾';
+
+    trigger.appendChild(dot);
+    trigger.appendChild(txt);
+    trigger.appendChild(chev);
+  }
+
+  if (trigger.getAttribute('data-agy-instance-click-bound') !== '1') {
+    trigger.setAttribute('data-agy-instance-click-bound', '1');
+    trigger.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') {
+        ev.stopImmediatePropagation();
+      }
+      openRemoteModal(false);
+    }, true);
+  }
+}
+
+function updateRemoteNavIndicators() {
+  var st = currentWorkspaceState || getWorkspaceState();
+  var connected = !!st.connected && !!st.uuid;
+  var navItems = document.querySelectorAll('[data-testid="settings-nav-item-Remote"]');
+  for (var i = 0; i < navItems.length; i++) {
+    var btn = navItems[i];
+    var dot = btn.querySelector('[data-agy-remote-nav-dot]');
+    if (connected) {
+      if (!dot) {
+        ensureRemoteStyles();
+        dot = document.createElement('span');
+        dot.setAttribute('data-agy-remote-nav-dot', '1');
+        dot.className = 'agy-remote-dot agy-remote-dot-online';
+        dot.style.marginLeft = 'auto';
+        btn.appendChild(dot);
+      }
+    } else if (dot && dot.parentNode) {
+      dot.parentNode.removeChild(dot);
+    }
+  }
+}
+
+function hideRemoteStatusOverlay() {
+  remoteBootResolved = true;
+  if (remoteBootTimer) {
+    clearTimeout(remoteBootTimer);
+    remoteBootTimer = null;
+  }
+  var el = document.getElementById(REMOTE_OVERLAY_ID);
+  if (el && el.parentNode) {
+    el.parentNode.removeChild(el);
+  }
+}
+
+function renderRemoteStatusOverlay(mode, detailText) {
+  if (!isRemoteWorkspace() || !document.body) return;
+  ensureRemoteStyles();
+
+  var st = currentWorkspaceState || getWorkspaceState();
+  var targetName = (st && st.name) ? st.name : 'Desktop';
+
+  var overlay = document.getElementById(REMOTE_OVERLAY_ID);
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = REMOTE_OVERLAY_ID;
+    overlay.className = 'agy-remote-status-overlay';
+    document.body.appendChild(overlay);
+  }
+  overlay.innerHTML = '';
+
+  var card = document.createElement('div');
+  card.className = 'agy-remote-status-card';
+
+  if (mode === 'loading') {
+    var spinner = document.createElement('div');
+    spinner.className = 'agy-remote-spinner';
+    card.appendChild(spinner);
+
+    var title = document.createElement('div');
+    title.style.fontSize = '15px';
+    title.style.fontWeight = '600';
+    title.textContent = 'Connecting to ' + targetName + '...';
+    card.appendChild(title);
+
+    var hint = document.createElement('div');
+    hint.className = 'agy-remote-hint';
+    hint.textContent = 'Loading projects and conversations from Desktop, isolated from Android.';
+    card.appendChild(hint);
+
+    var actions = document.createElement('div');
+    actions.className = 'agy-remote-row';
+    actions.style.justifyContent = 'center';
+    actions.style.marginTop = '4px';
+    var backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'agy-remote-btn';
+    backBtn.textContent = 'Back to Android';
+    backBtn.addEventListener('click', function () {
+      switchToLocalWorkspace();
+    });
+    actions.appendChild(backBtn);
+    card.appendChild(actions);
+  } else {
+    var errTitle = document.createElement('div');
+    errTitle.style.fontSize = '15px';
+    errTitle.style.fontWeight = '600';
+    errTitle.textContent = 'Disconnected from ' + targetName;
+    card.appendChild(errTitle);
+
+    var errMsg = document.createElement('div');
+    errMsg.className = 'agy-remote-hint';
+    errMsg.textContent = detailText || 'Desktop is offline or Remote Control is disabled.';
+    card.appendChild(errMsg);
+
+    var errActions = document.createElement('div');
+    errActions.className = 'agy-remote-row';
+    errActions.style.justifyContent = 'center';
+    errActions.style.marginTop = '6px';
+
+    var retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'agy-remote-btn agy-remote-btn-primary';
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', function () {
+      remoteBootResolved = false;
+      renderRemoteStatusOverlay('loading', '');
+      window.location.reload();
+    });
+
+    var androidBtn = document.createElement('button');
+    androidBtn.type = 'button';
+    androidBtn.className = 'agy-remote-btn';
+    androidBtn.textContent = 'Back to Android';
+    androidBtn.addEventListener('click', function () {
+      switchToLocalWorkspace();
+    });
+
+    errActions.appendChild(retryBtn);
+    errActions.appendChild(androidBtn);
+    card.appendChild(errActions);
+  }
+
+  overlay.appendChild(card);
+}
+
+function initRemoteBootOverlay() {
+  if (!isRemoteWorkspace()) return;
+  if (remoteBootResolved) return;
+  if (document.querySelector('[data-testid="conversation-list-sidebar"]')) {
+    hideRemoteStatusOverlay();
+    return;
+  }
+  renderRemoteStatusOverlay('loading', '');
+  if (!remoteBootTimer) {
+    remoteBootTimer = setTimeout(function () {
+      if (!remoteBootResolved && !document.querySelector('[data-testid="conversation-list-sidebar"]')) {
+        renderRemoteStatusOverlay('error',
+          'Desktop did not respond (it may be offline or disconnected).');
+      }
+    }, 12000);
+  }
+}
+
+window.__agRemoteOnTransportReady = function () {
+  hideRemoteStatusOverlay();
+};
+
+window.__agRemoteOnTransportError = function (msg) {
+  if (!isRemoteWorkspace()) return;
+  if (remoteBootTimer) {
+    clearTimeout(remoteBootTimer);
+    remoteBootTimer = null;
+  }
+  renderRemoteStatusOverlay('error', msg);
+};
+
+window.__onAgWorkspaceState = function (state) {
+  if (state && typeof state === 'object') {
+    currentWorkspaceState = {
+      activeWorkspace: state.activeWorkspace || (isRemoteWorkspace() ? 'desktop' : 'local'),
+      connected: !!state.connected,
+      uuid: state.uuid || '',
+      name: state.name || ''
+    };
+  } else {
+    currentWorkspaceState = getWorkspaceState();
+  }
+  updateRemoteNavIndicators();
+  patchDesktopInstanceTrigger();
+  if (typeof window.__agOnRemoteModalWorkspaceRefresh === 'function') {
+    try { window.__agOnRemoteModalWorkspaceRefresh(); } catch (_) {}
+  }
+};
+
+/**
+ * patches/remote_desktop/modal.js - Settings -> Remote Workspace Switcher,
+ * Online Desktops discovery (with strict offline guards), Saved Desktops, and QR pairing.
  */
 
 var activeStream = null;
@@ -309,10 +1127,24 @@ function stopQrScanner() {
 
 function closeRemoteModal() {
   stopQrScanner();
+  window.__onAgRemoteConnectResult = null;
+  window.__agOnRemoteModalWorkspaceRefresh = null;
   var el = document.querySelector('.agy-remote-backdrop');
   if (el && el.parentNode) {
     el.parentNode.removeChild(el);
+    return true;
   }
+  return false;
+}
+
+function sortInstancesByStatus(list) {
+  var rank = { online: 0, idle: 1, offline: 2, unknown: 3 };
+  return (list || []).slice().sort(function (a, b) {
+    var ra = rank[a && a.status] !== undefined ? rank[a.status] : 3;
+    var rb = rank[b && b.status] !== undefined ? rank[b.status] : 3;
+    if (ra !== rb) return ra - rb;
+    return String((a && a.name) || '').localeCompare(String((b && b.name) || ''));
+  });
 }
 
 function openRemoteModal(autoStartScanner) {
@@ -320,7 +1152,16 @@ function openRemoteModal(autoStartScanner) {
   closeRemoteModal();
 
   var cfg = loadRemoteConfig();
+  var wsState = getWorkspaceState();
   var scannerOpen = !!autoStartScanner;
+  var connectingUuid = '';
+  var connectError = '';
+  var discoveryState = {
+    loading: true,
+    authRequired: false,
+    error: '',
+    instances: []
+  };
 
   var backdrop = document.createElement('div');
   backdrop.className = 'agy-remote-backdrop';
@@ -331,13 +1172,12 @@ function openRemoteModal(autoStartScanner) {
   var modal = document.createElement('div');
   modal.className = 'agy-remote-modal';
 
-  // Header
   var header = document.createElement('div');
   header.className = 'agy-remote-header';
   var title = document.createElement('div');
   title.style.fontSize = '15px';
   title.style.fontWeight = '600';
-  title.textContent = 'Remote Desktop (Scan QR)';
+  title.textContent = 'Remote Desktop';
   var closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'agy-remote-btn';
@@ -353,14 +1193,253 @@ function openRemoteModal(autoStartScanner) {
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
 
+  function buildStatusPill(status) {
+    var pill = document.createElement('span');
+    var cls = status === 'online'
+      ? 'agy-remote-pill-online'
+      : (status === 'idle' ? 'agy-remote-pill-idle' : 'agy-remote-pill-offline');
+    pill.className = 'agy-remote-pill ' + cls;
+    var dot = document.createElement('span');
+    dot.className = 'agy-remote-dot ' + (status === 'online'
+      ? 'agy-remote-dot-online'
+      : (status === 'idle' ? 'agy-remote-dot-idle' : 'agy-remote-dot-offline'));
+    var txt = document.createElement('span');
+    txt.textContent = status === 'online' ? 'Online' : (status === 'idle' ? 'Idle' : 'Offline');
+    pill.appendChild(dot);
+    pill.appendChild(txt);
+    return pill;
+  }
+
+  function refreshOnlineInstances() {
+    discoveryState.loading = true;
+    discoveryState.error = '';
+    discoveryState.authRequired = false;
+    render();
+    fetchOnlineDesktopInstances().then(function (res) {
+      if (!document.body.contains(backdrop)) return;
+      discoveryState.loading = false;
+      discoveryState.authRequired = !!(res && res.authRequired);
+      discoveryState.error = (res && !res.ok && !res.authRequired) ? (res.error || 'Failed to load Desktops') : '';
+      discoveryState.instances = sortInstancesByStatus((res && Array.isArray(res.instances)) ? res.instances : []);
+      render();
+    });
+  }
+
+  function startConnect(uuidOrUrl, name, parsedUuid) {
+    var targetId = parsedUuid || uuidOrUrl || '';
+    connectingUuid = targetId;
+    connectError = '';
+    render();
+    if (!connectRemoteDesktop(uuidOrUrl, name)) {
+      connectingUuid = '';
+      connectError = 'Invalid Desktop Remote Control ID or URL.';
+      render();
+    }
+  }
+
+  window.__onAgRemoteConnectResult = function (res) {
+    if (!document.body.contains(backdrop)) return;
+    connectingUuid = '';
+    if (res && res.ok) {
+      closeRemoteModal();
+      return;
+    }
+    connectError = (res && res.error) ? res.error : 'Desktop is offline or unreachable.';
+    refreshOnlineInstances();
+  };
+
+  window.__agOnRemoteModalWorkspaceRefresh = function () {
+    if (document.body.contains(backdrop)) render();
+  };
+
   function render() {
     stopQrScanner();
+    wsState = getWorkspaceState();
+    var inDesktop = isRemoteWorkspace();
+    var hasConnectedDesktop = !!(wsState.connected && wsState.uuid);
+    var desktopTabLabel = hasConnectedDesktop && wsState.name ? wsState.name : 'Desktop (Disconnected)';
+
+    // Map discovered instances by UUID so Saved Desktops know live online/offline status
+    var liveByUuid = {};
+    for (var idx = 0; idx < discoveryState.instances.length; idx++) {
+      var instItem = discoveryState.instances[idx];
+      if (instItem && instItem.uuid) {
+        liveByUuid[instItem.uuid] = instItem;
+      }
+    }
+
     body.innerHTML = '';
 
-    var intro = document.createElement('div');
-    intro.className = 'agy-remote-hint';
-    intro.textContent = 'On Desktop Antigravity, open Settings -> Application -> Enable Remote Control, then scan the QR code to open and run your desktop projects directly from Android.';
-    body.appendChild(intro);
+    // 1. Workspace Switcher inside Remote Settings
+    var swHdr = document.createElement('div');
+    swHdr.className = 'agy-remote-section-hdr';
+    var swTitle = document.createElement('span');
+    swTitle.textContent = 'Workspace';
+    swHdr.appendChild(swTitle);
+    if (hasConnectedDesktop) {
+      var discBtn = document.createElement('button');
+      discBtn.type = 'button';
+      discBtn.className = 'agy-remote-btn agy-remote-btn-danger';
+      discBtn.textContent = 'Disconnect';
+      discBtn.addEventListener('click', function () {
+        closeRemoteModal();
+        disconnectRemoteDesktop();
+      });
+      swHdr.appendChild(discBtn);
+    }
+    body.appendChild(swHdr);
+
+    var swBar = document.createElement('div');
+    swBar.className = 'agy-remote-ws-switch';
+
+    var androidTab = document.createElement('button');
+    androidTab.type = 'button';
+    androidTab.className = 'agy-remote-ws-tab' + (!inDesktop ? ' agy-remote-ws-tab-active' : '');
+    androidTab.textContent = 'Android (Local)';
+    androidTab.addEventListener('click', function () {
+      if (inDesktop) {
+        closeRemoteModal();
+        switchToLocalWorkspace();
+      }
+    });
+
+    var connectedLive = hasConnectedDesktop ? liveByUuid[wsState.uuid] : null;
+    var connectedIsOffline = !!(connectedLive && connectedLive.status === 'offline');
+    var desktopTab = document.createElement('button');
+    desktopTab.type = 'button';
+    desktopTab.className = 'agy-remote-ws-tab' + (inDesktop ? ' agy-remote-ws-tab-desktop-active' : '');
+    desktopTab.disabled = !hasConnectedDesktop || connectedIsOffline || (connectingUuid === wsState.uuid && hasConnectedDesktop);
+    var dDot = document.createElement('span');
+    dDot.className = 'agy-remote-dot ' + ((hasConnectedDesktop && !connectedIsOffline) ? 'agy-remote-dot-online' : 'agy-remote-dot-offline');
+    var dTxt = document.createElement('span');
+    dTxt.style.overflow = 'hidden';
+    dTxt.style.textOverflow = 'ellipsis';
+    dTxt.textContent = (connectingUuid && connectingUuid === wsState.uuid)
+      ? 'Connecting...'
+      : (connectedIsOffline ? ((wsState.name || 'Desktop') + ' (Offline)') : desktopTabLabel);
+    desktopTab.appendChild(dDot);
+    desktopTab.appendChild(dTxt);
+    desktopTab.addEventListener('click', function () {
+      if (!inDesktop && hasConnectedDesktop && !connectedIsOffline) {
+        startConnect(wsState.uuid, wsState.name || 'Desktop', wsState.uuid);
+      }
+    });
+
+    swBar.appendChild(androidTab);
+    swBar.appendChild(desktopTab);
+    body.appendChild(swBar);
+
+    if (connectError) {
+      var errBanner = document.createElement('div');
+      errBanner.className = 'agy-remote-error-box';
+      errBanner.textContent = connectError;
+      body.appendChild(errBanner);
+    }
+
+    // 2. Online Desktops (Auto-Discovered)
+    var onlineHdr = document.createElement('div');
+    onlineHdr.className = 'agy-remote-section-hdr';
+    var onlineCount = 0;
+    for (var c = 0; c < discoveryState.instances.length; c++) {
+      if (discoveryState.instances[c].status !== 'offline') onlineCount++;
+    }
+    var onlineTitle = document.createElement('span');
+    onlineTitle.textContent = 'Desktops (' + onlineCount + ' online)';
+    var refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'agy-remote-btn';
+    refreshBtn.textContent = discoveryState.loading ? 'Refreshing...' : 'Refresh';
+    refreshBtn.disabled = discoveryState.loading;
+    refreshBtn.addEventListener('click', refreshOnlineInstances);
+    onlineHdr.appendChild(onlineTitle);
+    onlineHdr.appendChild(refreshBtn);
+    body.appendChild(onlineHdr);
+
+    if (discoveryState.loading) {
+      var loadHint = document.createElement('div');
+      loadHint.className = 'agy-remote-hint';
+      loadHint.textContent = 'Checking Desktop Antigravity instances on your Google account...';
+      body.appendChild(loadHint);
+    } else if (discoveryState.authRequired) {
+      var authBox = document.createElement('div');
+      authBox.className = 'agy-remote-auth-notice';
+      authBox.textContent = 'Sign in with your Google account in Antigravity Android first to auto-discover and connect to your Desktop Antigravity instances.';
+      body.appendChild(authBox);
+    } else if (discoveryState.error) {
+      var errEl = document.createElement('div');
+      errEl.className = 'agy-remote-error-box';
+      errEl.textContent = discoveryState.error;
+      body.appendChild(errEl);
+    } else if (discoveryState.instances.length === 0) {
+      var emptyOnline = document.createElement('div');
+      emptyOnline.className = 'agy-remote-hint';
+      emptyOnline.textContent = 'No Desktop instances online. Enable Settings -> Application -> Enable Remote Control on Desktop Antigravity, then tap Refresh.';
+      body.appendChild(emptyOnline);
+    } else {
+      discoveryState.instances.forEach(function (inst) {
+        var isOffline = inst.status === 'offline';
+        var isActive = hasConnectedDesktop && wsState.uuid === inst.uuid;
+        var isConnecting = connectingUuid === inst.uuid;
+
+        var card = document.createElement('div');
+        card.className = 'agy-remote-card'
+          + (isActive ? ' agy-remote-card-active' : '')
+          + (isOffline ? ' agy-remote-card-offline' : '');
+
+        var meta = document.createElement('div');
+        meta.style.minWidth = '0';
+        meta.style.flex = '1';
+
+        var topLine = document.createElement('div');
+        topLine.className = 'agy-remote-row';
+        topLine.style.gap = '6px';
+        var nm = document.createElement('span');
+        nm.style.fontSize = '13px';
+        nm.style.fontWeight = '600';
+        nm.style.overflow = 'hidden';
+        nm.style.textOverflow = 'ellipsis';
+        nm.textContent = inst.name || 'Desktop';
+        topLine.appendChild(nm);
+        topLine.appendChild(buildStatusPill(inst.status));
+
+        var sub = document.createElement('div');
+        sub.className = 'agy-remote-hint';
+        sub.textContent = inst.version ? ('Antigravity v' + inst.version) : inst.uuid.slice(0, 12);
+        meta.appendChild(topLine);
+        meta.appendChild(sub);
+
+        var goBtn = document.createElement('button');
+        goBtn.type = 'button';
+        goBtn.className = 'agy-remote-btn' + (isOffline || isActive ? '' : ' agy-remote-btn-primary');
+        if (isConnecting) {
+          goBtn.textContent = 'Connecting...';
+          goBtn.disabled = true;
+        } else if (isOffline) {
+          goBtn.textContent = 'Offline';
+          goBtn.disabled = true;
+        } else if (isActive) {
+          goBtn.textContent = inDesktop ? 'Active' : 'Switch';
+          goBtn.disabled = inDesktop;
+        } else {
+          goBtn.textContent = 'Connect';
+          goBtn.disabled = !!connectingUuid;
+        }
+        goBtn.addEventListener('click', function () {
+          if (isOffline || goBtn.disabled) return;
+          startConnect(inst.uuid, inst.name || 'Desktop', inst.uuid);
+        });
+
+        card.appendChild(meta);
+        card.appendChild(goBtn);
+        body.appendChild(card);
+      });
+    }
+
+    // 3. Pair via QR / Link
+    var pairHdr = document.createElement('div');
+    pairHdr.className = 'agy-remote-section-hdr';
+    pairHdr.textContent = 'Pair via QR Code or Link';
+    body.appendChild(pairHdr);
 
     var statusEl = document.createElement('div');
     statusEl.className = 'agy-remote-hint';
@@ -375,18 +1454,16 @@ function openRemoteModal(autoStartScanner) {
 
     function handleScannedText(raw) {
       var parsed = parseRemoteQrPayload(raw);
-      if (!parsed) {
-        showStatus('QR code does not contain a valid Remote Control URL: ' + String(raw).slice(0, 80), true);
+      if (!parsed || !parsed.instanceId) {
+        showStatus('QR / input does not contain a valid Desktop Remote Control link or ID: ' + String(raw).slice(0, 80), true);
         return false;
       }
       scannerOpen = false;
       cfg = saveRemoteDesktop(parsed);
-      closeRemoteModal();
-      connectRemoteDesktop(parsed.url, parsed.name);
+      startConnect(parsed.instanceId, parsed.name, parsed.instanceId);
       return true;
     }
 
-    // Actions row
     var actRow = document.createElement('div');
     actRow.className = 'agy-remote-row';
 
@@ -430,7 +1507,6 @@ function openRemoteModal(autoStartScanner) {
     actRow.appendChild(fileInput);
     body.appendChild(actRow);
 
-    // Live camera scanner
     if (scannerOpen) {
       var box = document.createElement('div');
       box.className = 'agy-remote-scanner-box';
@@ -445,7 +1521,7 @@ function openRemoteModal(autoStartScanner) {
       body.appendChild(box);
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        showStatus('Camera API unavailable. Paste the Remote Control link below or use Scan QR Image.', true);
+        showStatus('Camera API unavailable. Paste the Remote Control link or ID below.', true);
       } else {
         showStatus('Point camera at the Desktop Antigravity QR code...', false);
         navigator.mediaDevices.getUserMedia({
@@ -485,13 +1561,12 @@ function openRemoteModal(autoStartScanner) {
 
     body.appendChild(statusEl);
 
-    // Manual URL input
     var manualRow = document.createElement('div');
     manualRow.className = 'agy-remote-row';
     var urlInput = document.createElement('input');
-    urlInput.type = 'url';
+    urlInput.type = 'text';
     urlInput.className = 'agy-remote-input';
-    urlInput.placeholder = 'Or paste Remote Control URL (https://.../r/...)';
+    urlInput.placeholder = 'Paste Remote Control URL (https://.../r/...) or Desktop ID';
     var connectManualBtn = document.createElement('button');
     connectManualBtn.type = 'button';
     connectManualBtn.className = 'agy-remote-btn agy-remote-btn-primary';
@@ -503,72 +1578,87 @@ function openRemoteModal(autoStartScanner) {
     manualRow.appendChild(connectManualBtn);
     body.appendChild(manualRow);
 
-    // Open in-app preference
-    var prefRow = document.createElement('label');
-    prefRow.className = 'agy-remote-row';
-    prefRow.style.fontSize = '13px';
-    prefRow.style.cursor = 'pointer';
-    var prefChk = document.createElement('input');
-    prefChk.type = 'checkbox';
-    prefChk.checked = cfg.openInApp !== false;
-    prefChk.addEventListener('change', function () {
-      cfg = setRemotePreferences({ openInApp: prefChk.checked });
-    });
-    prefRow.appendChild(prefChk);
-    prefRow.appendChild(document.createTextNode('Open remote desktop inside Antigravity app'));
-    body.appendChild(prefRow);
-
-    // Saved Desktops
+    // 4. Saved Desktops (cross-referenced with live status to block offline connections)
     var listTitle = document.createElement('div');
-    listTitle.style.fontSize = '13px';
-    listTitle.style.fontWeight = '600';
+    listTitle.className = 'agy-remote-section-hdr';
     listTitle.textContent = 'Saved Desktops (' + cfg.desktops.length + ')';
     body.appendChild(listTitle);
 
     if (cfg.desktops.length === 0) {
       var empty = document.createElement('div');
       empty.className = 'agy-remote-hint';
-      empty.textContent = 'No saved desktop connections yet. Tap "Scan Desktop QR Code" above to pair.';
+      empty.textContent = 'No saved desktop connections yet.';
       body.appendChild(empty);
     } else {
       cfg.desktops.forEach(function (item) {
+        var itemUuid = item.instanceId || item.uuid || '';
+        var live = itemUuid ? liveByUuid[itemUuid] : null;
+        var discoveryDone = !discoveryState.loading && !discoveryState.authRequired && !discoveryState.error;
+        var resolvedStatus = live ? live.status : (discoveryDone ? 'offline' : 'unknown');
+        var isOffline = resolvedStatus === 'offline';
+        var isActive = hasConnectedDesktop && itemUuid && wsState.uuid === itemUuid;
+        var isConnecting = connectingUuid && connectingUuid === itemUuid;
+
         var card = document.createElement('div');
-        card.className = 'agy-remote-card';
+        card.className = 'agy-remote-card'
+          + (isActive ? ' agy-remote-card-active' : '')
+          + (isOffline ? ' agy-remote-card-offline' : '');
 
         var meta = document.createElement('div');
         meta.style.minWidth = '0';
         meta.style.flex = '1';
-        var nm = document.createElement('div');
+
+        var topLine = document.createElement('div');
+        topLine.className = 'agy-remote-row';
+        topLine.style.gap = '6px';
+        var nm = document.createElement('span');
         nm.style.fontSize = '13px';
         nm.style.fontWeight = '600';
         nm.style.overflow = 'hidden';
         nm.style.textOverflow = 'ellipsis';
-        nm.textContent = item.name || 'Desktop';
+        nm.textContent = (live && live.name) ? live.name : (item.name || 'Desktop');
+        topLine.appendChild(nm);
+        if (resolvedStatus !== 'unknown') {
+          topLine.appendChild(buildStatusPill(resolvedStatus));
+        }
+
         var uTxt = document.createElement('div');
         uTxt.className = 'agy-remote-hint';
         uTxt.style.overflow = 'hidden';
         uTxt.style.textOverflow = 'ellipsis';
         uTxt.style.whiteSpace = 'nowrap';
-        uTxt.textContent = item.url || '';
-        meta.appendChild(nm);
+        uTxt.textContent = itemUuid || item.url || '';
+        meta.appendChild(topLine);
         meta.appendChild(uTxt);
 
         var btns = document.createElement('div');
         btns.className = 'agy-remote-row';
         var goBtn = document.createElement('button');
         goBtn.type = 'button';
-        goBtn.className = 'agy-remote-btn agy-remote-btn-primary';
-        goBtn.textContent = 'Run';
+        goBtn.className = 'agy-remote-btn' + (isOffline || isActive ? '' : ' agy-remote-btn-primary');
+        if (isConnecting) {
+          goBtn.textContent = 'Connecting...';
+          goBtn.disabled = true;
+        } else if (isOffline) {
+          goBtn.textContent = 'Offline';
+          goBtn.disabled = true;
+        } else if (isActive) {
+          goBtn.textContent = inDesktop ? 'Active' : 'Switch';
+          goBtn.disabled = inDesktop;
+        } else {
+          goBtn.textContent = 'Connect';
+          goBtn.disabled = !!connectingUuid;
+        }
         goBtn.addEventListener('click', function () {
-          closeRemoteModal();
-          connectRemoteDesktop(item.url, item.name);
+          if (isOffline || goBtn.disabled) return;
+          startConnect(itemUuid || item.url, (live && live.name) || item.name, itemUuid);
         });
         var delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'agy-remote-btn agy-remote-btn-danger';
         delBtn.textContent = 'Delete';
         delBtn.addEventListener('click', function () {
-          cfg = deleteRemoteDesktop(item.id);
+          cfg = deleteRemoteDesktop(item.id || itemUuid);
           render();
         });
         btns.appendChild(goBtn);
@@ -581,11 +1671,12 @@ function openRemoteModal(autoStartScanner) {
     }
   }
 
-  render();
+  refreshOnlineInstances();
 }
 
 /**
- * patches/remote_desktop/inject.js - Injects "Remote" into Settings nav (desktop & mobile) and Application card.
+ * patches/remote_desktop/inject.js - Injects Settings -> Remote nav item,
+ * Settings -> Application Remote Desktop card, and remote boot overlay check.
  */
 
 var REMOTE_NAV_MARKER = 'data-agy-remote-nav';
@@ -681,6 +1772,7 @@ function injectRemoteAppCard() {
   var rcSection = document.getElementById('remote-control');
   if (rcSection && rcSection.parentElement && !rcSection.parentElement.querySelector('[' + REMOTE_CARD_MARKER + ']')) {
     ensureRemoteStyles();
+    var st = currentWorkspaceState || getWorkspaceState();
     var card = document.createElement('div');
     card.className = 'agy-remote-inline-card';
     card.setAttribute(REMOTE_CARD_MARKER, '1');
@@ -695,19 +1787,21 @@ function injectRemoteAppCard() {
     var t = document.createElement('div');
     t.style.fontSize = '14px';
     t.style.fontWeight = '600';
-    t.textContent = 'Connect to Desktop (Scan QR)';
+    t.textContent = isRemoteWorkspace()
+      ? ('Workspace: Desktop (' + (st.name || 'Connected') + ')')
+      : 'Remote Desktop Workspace';
     var d = document.createElement('div');
     d.className = 'agy-remote-hint';
-    d.textContent = 'Scan the QR code shown in Desktop Antigravity to run desktop projects directly from this device.';
+    d.textContent = 'Switch between Android and Desktop workspaces or pair a Desktop PC inside this app.';
     info.appendChild(t);
     info.appendChild(d);
 
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'agy-remote-btn agy-remote-btn-primary';
-    btn.textContent = 'Scan QR';
+    btn.textContent = 'Open Remote Settings';
     btn.addEventListener('click', function () {
-      openRemoteModal(true);
+      openRemoteModal(false);
     });
 
     row.appendChild(info);
@@ -721,7 +1815,20 @@ function scanAndInjectRemote() {
   try {
     injectRemoteSettingsNav();
     injectRemoteAppCard();
+    updateRemoteNavIndicators();
+    patchDesktopInstanceTrigger();
+    if (isRemoteWorkspace() && !remoteBootResolved && document.querySelector('[data-testid="conversation-list-sidebar"]')) {
+      hideRemoteStatusOverlay();
+    }
   } catch (_) {}
+}
+
+function installBackDismissHook() {
+  var prevBack = window.__agHandleAndroidBack;
+  window.__agHandleAndroidBack = function () {
+    if (closeRemoteModal()) return true;
+    return typeof prevBack === 'function' ? !!prevBack() : false;
+  };
 }
 
 function installRemoteDesktopInjector() {
@@ -737,6 +1844,9 @@ function installRemoteDesktopInjector() {
 
   function start() {
     if (!document.body) return;
+    installBackDismissHook();
+    currentWorkspaceState = getWorkspaceState();
+    initRemoteBootOverlay();
     scanAndInjectRemote();
     observer.observe(document.body, { childList: true, subtree: true });
   }
@@ -751,13 +1861,18 @@ function installRemoteDesktopInjector() {
 installRemoteDesktopInjector();
 
 /**
- * patches/remote_desktop/public-api.js - Public API for Remote Desktop QR scanner.
+ * patches/remote_desktop/public-api.js - Public API for Native Remote Desktop Workspace.
  */
 
 window.__agRemoteDesktop = {
   openModal: function () { openRemoteModal(false); },
   openScanner: function () { openRemoteModal(true); },
-  closeModal: closeRemoteModal
+  closeModal: closeRemoteModal,
+  switchToLocal: switchToLocalWorkspace,
+  connectDesktop: connectRemoteDesktop,
+  disconnectDesktop: disconnectRemoteDesktop,
+  getWorkspaceState: getWorkspaceState,
+  fetchOnlineInstances: fetchOnlineDesktopInstances
 };
 
 

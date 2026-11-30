@@ -1,0 +1,279 @@
+package com.agy.remote;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Pure-JVM unit & integration test suite for the Native Remote Desktop protocol layer.
+ * Run with: javac + java com.agy.remote.RemoteProtocolTest
+ */
+public final class RemoteProtocolTest {
+
+    private static int passed = 0;
+
+    private static void assertEq(String label, Object expected, Object actual) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(label + ": expected <" + expected + "> but got <" + actual + ">");
+        }
+        passed++;
+    }
+
+    private static void assertTrue(String label, boolean cond) {
+        if (!cond) {
+            throw new AssertionError(label + ": expected true");
+        }
+        passed++;
+    }
+
+    private static void assertBytesEq(String label, byte[] expected, byte[] actual) {
+        if (!Arrays.equals(expected, actual)) {
+            throw new AssertionError(label + ": byte arrays differ (expected len="
+                    + (expected == null ? -1 : expected.length) + ", actual len="
+                    + (actual == null ? -1 : actual.length) + ")");
+        }
+        passed++;
+    }
+
+    private static void testBase64Roundtrip() {
+        byte[] empty = new byte[0];
+        assertEq("b64 empty", "", RelayCodec.base64Encode(empty));
+        assertBytesEq("b64 decode empty", empty, RelayCodec.base64Decode(""));
+
+        byte[] sample = "Hello Antigravity Remote Desktop!\u0000\u00ff\u00fe".getBytes(StandardCharsets.ISO_8859_1);
+        String enc = RelayCodec.base64Encode(sample);
+        assertBytesEq("b64 roundtrip", sample, RelayCodec.base64Decode(enc));
+
+        // Standard RFC 4648 vectors
+        assertEq("b64 f", "Zg==", RelayCodec.base64Encode("f".getBytes(StandardCharsets.UTF_8)));
+        assertEq("b64 fo", "Zm8=", RelayCodec.base64Encode("fo".getBytes(StandardCharsets.UTF_8)));
+        assertEq("b64 foo", "Zm9v", RelayCodec.base64Encode("foo".getBytes(StandardCharsets.UTF_8)));
+        assertEq("b64 foobar", "Zm9vYmFy", RelayCodec.base64Encode("foobar".getBytes(StandardCharsets.UTF_8)));
+        // Whitespace / URL-safe tolerance
+        assertBytesEq("b64 whitespace", "foobar".getBytes(StandardCharsets.UTF_8),
+                RelayCodec.base64Decode("Zm9v\nYmFy\r\n"));
+    }
+
+    private static void testWebSocketAcceptKey() {
+        // RFC 6455 Section 1.3 canonical test vector
+        String accept = RelayWebSocket.computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");
+        assertEq("RFC 6455 accept key", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept);
+    }
+
+    private static byte[] buildClientMaskedFrame(boolean fin, int opcode, byte[] payload, byte[] mask) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write((fin ? 0x80 : 0x00) | (opcode & 0x0F));
+        int len = payload.length;
+        if (len <= 125) {
+            out.write(0x80 | len);
+        } else if (len <= 65535) {
+            out.write(0x80 | 126);
+            out.write((len >> 8) & 0xFF);
+            out.write(len & 0xFF);
+        } else {
+            out.write(0x80 | 127);
+            for (int shift = 56; shift >= 0; shift -= 8) {
+                out.write((int) (((long) len >>> shift) & 0xFF));
+            }
+        }
+        out.write(mask, 0, 4);
+        for (int i = 0; i < len; i++) {
+            out.write((payload[i] ^ mask[i & 3]) & 0xFF);
+        }
+        return out.toByteArray();
+    }
+
+    private static void testWebSocketFramesSmallMediumLargeAndFragmented() throws IOException {
+        byte[] mask = new byte[]{0x37, (byte) 0xfa, 0x21, 0x3d};
+
+        // 1. Small masked text frame
+        byte[] smallRaw = buildClientMaskedFrame(true, RelayWebSocket.OP_TEXT,
+                "{\"type\":\"unary\",\"id\":1}".getBytes(StandardCharsets.UTF_8), mask);
+        RelayWebSocket.Frame f1 = RelayWebSocket.readFrame(new ByteArrayInputStream(smallRaw));
+        assertEq("small opcode", RelayWebSocket.OP_TEXT, f1.opcode);
+        assertEq("small text", "{\"type\":\"unary\",\"id\":1}", f1.text());
+
+        // 2. Medium (>125 bytes, 16-bit length)
+        StringBuilder medSb = new StringBuilder();
+        for (int i = 0; i < 500; i++) medSb.append("abcd");
+        byte[] medBytes = medSb.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] medRaw = buildClientMaskedFrame(true, RelayWebSocket.OP_TEXT, medBytes, mask);
+        RelayWebSocket.Frame f2 = RelayWebSocket.readFrame(new ByteArrayInputStream(medRaw));
+        assertEq("medium len", medBytes.length, f2.payload.length);
+        assertEq("medium text", medSb.toString(), f2.text());
+
+        // 3. Large (>65535 bytes, 64-bit length — Review Focus #1)
+        byte[] largeBytes = new byte[70000];
+        for (int i = 0; i < largeBytes.length; i++) largeBytes[i] = (byte) ('A' + (i % 26));
+        byte[] largeRaw = buildClientMaskedFrame(true, RelayWebSocket.OP_TEXT, largeBytes, mask);
+        RelayWebSocket.Frame f3 = RelayWebSocket.readFrame(new ByteArrayInputStream(largeRaw));
+        assertBytesEq("large >65KB frame", largeBytes, f3.payload);
+
+        // 4. Fragmented 2-part frame (Review Focus #1)
+        ByteArrayOutputStream fragStream = new ByteArrayOutputStream();
+        fragStream.write(buildClientMaskedFrame(false, RelayWebSocket.OP_TEXT,
+                "hello ".getBytes(StandardCharsets.UTF_8), mask));
+        fragStream.write(buildClientMaskedFrame(true, RelayWebSocket.OP_CONT,
+                "world!".getBytes(StandardCharsets.UTF_8), mask));
+        RelayWebSocket.Frame f4 = RelayWebSocket.readFrame(new ByteArrayInputStream(fragStream.toByteArray()));
+        assertEq("fragmented opcode", RelayWebSocket.OP_TEXT, f4.opcode);
+        assertEq("fragmented text", "hello world!", f4.text());
+
+        // 5. Server writeTextFrame >65KB roundtrip
+        ByteArrayOutputStream serverOut = new ByteArrayOutputStream();
+        String largeStr = new String(largeBytes, StandardCharsets.UTF_8);
+        RelayWebSocket.writeTextFrame(serverOut, largeStr);
+        RelayWebSocket.Frame f5 = RelayWebSocket.readFrame(new ByteArrayInputStream(serverOut.toByteArray()));
+        assertEq("server writeTextFrame >65KB", largeStr, f5.text());
+    }
+
+    private static void testSseAndJsonArrayStreamParsing() throws IOException {
+        // SSE stream with multi-line data, keepalive comment, and blank lines
+        String sse = ": keepalive\n\n"
+                + "data: {\"payload\":\"YQ==\",\"headers\":{\"x-a\":\"1\"}}\n\n"
+                + "data: {\"payload\":\n"
+                + "data: \"Yg==\"}\n\n";
+        final List<String> sseChunks = new ArrayList<>();
+        RelayCodec.parseSseStream(new ByteArrayInputStream(sse.getBytes(StandardCharsets.UTF_8)),
+                new RelayCodec.ChunkHandler() {
+                    @Override
+                    public void onJsonObject(String json) {
+                        sseChunks.add(json);
+                    }
+                });
+        assertEq("sse chunk count", 2, sseChunks.size());
+        assertTrue("sse chunk 0", sseChunks.get(0).contains("\"payload\":\"YQ==\""));
+        assertTrue("sse chunk 1", sseChunks.get(1).contains("\"Yg==\""));
+
+        // JSON array stream with nested braces, strings containing braces, and escaped quotes
+        String jsonArr = "[\n"
+                + "{\"payload\":\"YQ==\",\"headers\":{\"note\":\"a } \\\" { b\"}},\n"
+                + "{\"payload\":\"Yg==\",\"nested\":{\"k\":{\"v\":1}}}\n"
+                + "]";
+        final List<String> arrChunks = new ArrayList<>();
+        RelayCodec.parseJsonArrayStream(new ByteArrayInputStream(jsonArr.getBytes(StandardCharsets.UTF_8)),
+                new RelayCodec.ChunkHandler() {
+                    @Override
+                    public void onJsonObject(String json) {
+                        arrChunks.add(json);
+                    }
+                });
+        assertEq("json-array chunk count", 2, arrChunks.size());
+        assertTrue("json-array chunk 0", arrChunks.get(0).contains("\\\" { b"));
+        assertTrue("json-array chunk 1", arrChunks.get(1).contains("\"v\":1"));
+    }
+
+    private static void testErrorCodeMapping() {
+        assertEq("NOT_FOUND", 5, RelayCodec.mapGoogleStatusToCanonical("NOT_FOUND", 404));
+        assertEq("UNAVAILABLE", 14, RelayCodec.mapGoogleStatusToCanonical("UNAVAILABLE", 503));
+        assertEq("UNAUTHENTICATED", 16, RelayCodec.mapGoogleStatusToCanonical("UNAUTHENTICATED", 401));
+        assertEq("DEADLINE_EXCEEDED", 4, RelayCodec.mapGoogleStatusToCanonical("DEADLINE_EXCEEDED", 504));
+        assertEq("http fallback 404", 5, RelayCodec.mapGoogleStatusToCanonical("", 404));
+        assertEq("connect unimplemented", 12, RelayCodec.mapConnectCodeToCanonical("unimplemented"));
+        assertEq("connect permission_denied", 7, RelayCodec.mapConnectCodeToCanonical("permission_denied"));
+
+        Map<String, String> hdrs = new HashMap<>();
+        hdrs.put("Content-Type", "application/json");
+        hdrs.put("X-Http-Status", "404");
+        assertEq("extract upstream status", "404", RelayCodec.extractUpstreamErrorStatus(hdrs));
+
+        Map<String, String> okHdrs = new HashMap<>();
+        okHdrs.put("x-http-status", "200");
+        assertEq("extract upstream ok status", null, RelayCodec.extractUpstreamErrorStatus(okHdrs));
+    }
+
+    private static void testLoopbackWebSocketHandshakeAndEcho() throws Exception {
+        final java.net.ServerSocket ss = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        final int port = ss.getLocalPort();
+        final Throwable[] serverErr = new Throwable[1];
+        Thread server = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try (java.net.Socket s = ss.accept()) {
+                    java.io.InputStream in = s.getInputStream();
+                    java.io.OutputStream out = s.getOutputStream();
+                    java.io.BufferedReader br = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(in, StandardCharsets.US_ASCII));
+                    Map<String, String> hdrs = new HashMap<>();
+                    String line = br.readLine(); // request line
+                    while ((line = br.readLine()) != null && !line.isEmpty()) {
+                        int c = line.indexOf(':');
+                        if (c > 0) hdrs.put(line.substring(0, c).trim().toLowerCase(), line.substring(c + 1).trim());
+                    }
+                    assertTrue("handshake ok", RelayWebSocket.performServerHandshake(out, hdrs));
+                    // Read from raw socket stream after handshake
+                    RelayWebSocket.Frame f1 = RelayWebSocket.readFrame(s.getInputStream());
+                    if (f1 != null && f1.opcode == RelayWebSocket.OP_PING) {
+                        RelayWebSocket.writePongFrame(out, f1.payload);
+                    }
+                    RelayWebSocket.Frame f2 = RelayWebSocket.readFrame(s.getInputStream());
+                    if (f2 != null && f2.opcode == RelayWebSocket.OP_TEXT) {
+                        RelayWebSocket.writeTextFrame(out, "echo:" + f2.text());
+                    }
+                } catch (Throwable t) {
+                    serverErr[0] = t;
+                } finally {
+                    try { ss.close(); } catch (Throwable ignored) {}
+                }
+            }
+        });
+        server.start();
+
+        try (java.net.Socket client = new java.net.Socket("127.0.0.1", port)) {
+            client.setSoTimeout(3000);
+            java.io.OutputStream cout = client.getOutputStream();
+            java.io.InputStream cin = client.getInputStream();
+            String req = "GET /_agy_relay/ws?token=abc HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + port + "\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n\r\n";
+            cout.write(req.getBytes(StandardCharsets.US_ASCII));
+            cout.flush();
+
+            // Read HTTP 101 response header bytes cleanly without over-buffering
+            ByteArrayOutputStream respHdr = new ByteArrayOutputStream();
+            int prev3 = 0, prev2 = 0, prev1 = 0, cur;
+            while ((cur = cin.read()) != -1) {
+                respHdr.write(cur);
+                if (prev3 == '\r' && prev2 == '\n' && prev1 == '\r' && cur == '\n') break;
+                prev3 = prev2; prev2 = prev1; prev1 = cur;
+            }
+            String respStr = new String(respHdr.toByteArray(), StandardCharsets.US_ASCII);
+            assertTrue("101 Switching Protocols", respStr.contains("101 Switching Protocols"));
+            assertTrue("accept header matches", respStr.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+            byte[] mask = new byte[]{0x11, 0x22, 0x33, 0x44};
+            cout.write(buildClientMaskedFrame(true, RelayWebSocket.OP_PING, "hi".getBytes(StandardCharsets.UTF_8), mask));
+            cout.flush();
+            RelayWebSocket.Frame pong = RelayWebSocket.readFrame(cin);
+            assertEq("pong opcode", RelayWebSocket.OP_PONG, pong.opcode);
+            assertEq("pong body", "hi", pong.text());
+
+            cout.write(buildClientMaskedFrame(true, RelayWebSocket.OP_TEXT, "{\"id\":7}".getBytes(StandardCharsets.UTF_8), mask));
+            cout.flush();
+            RelayWebSocket.Frame echo = RelayWebSocket.readFrame(cin);
+            assertEq("echo opcode", RelayWebSocket.OP_TEXT, echo.opcode);
+            assertEq("echo body", "echo:{\"id\":7}", echo.text());
+        }
+        server.join(3000);
+        if (serverErr[0] != null) throw new AssertionError("Server error", serverErr[0]);
+    }
+
+    public static void main(String[] args) throws Exception {
+        testBase64Roundtrip();
+        testWebSocketAcceptKey();
+        testWebSocketFramesSmallMediumLargeAndFragmented();
+        testSseAndJsonArrayStreamParsing();
+        testErrorCodeMapping();
+        testLoopbackWebSocketHandshakeAndEcho();
+        System.out.println("PASS: RemoteProtocolTest (" + passed + " assertions)");
+    }
+}

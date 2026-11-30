@@ -321,22 +321,57 @@ public final class AndroidBridge {
         return com.agy.remote.RemoteDesktopManager.setPreferencesJson(appContext, json);
     }
 
-    /** Connects to a Desktop Remote Control session (in-app isolated WebView or external browser). */
+    /** Connects to a Desktop Remote Control session natively inside the Antigravity app. */
     @JavascriptInterface
-    public boolean connectRemoteDesktop(String token, String url, String name) {
+    public boolean connectRemoteDesktop(String token, String urlOrUuid, String name) {
         if (!matchesNativeBridgeToken(token)) {
             return false;
         }
-        String normalized = com.agy.remote.RemoteDesktopManager.normalizeRemoteUrl(url);
-        if (normalized == null) {
+        String uuid = com.agy.remote.RemoteDesktopManager.extractInstanceId(urlOrUuid);
+        if (uuid.isEmpty()) {
             return false;
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act == null) {
             return false;
         }
-        act.openRemoteDesktopSession(normalized, name);
+        act.openRemoteDesktopSession(urlOrUuid, name);
         return true;
+    }
+
+    /** Returns the active workspace state JSON ({ activeWorkspace, connected, uuid, name }). */
+    @JavascriptInterface
+    public String getRemoteWorkspaceState(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        return act != null ? act.getRemoteWorkspaceStateJson()
+                : "{\"ok\":true,\"activeWorkspace\":\"local\",\"connected\":false,\"uuid\":\"\",\"name\":\"\"}";
+    }
+
+    /** Fetches online Desktop instances asynchronously and posts to window.__onAgRemoteInstancesResult(requestId, data). */
+    @JavascriptInterface
+    public void fetchRemoteInstancesAsync(String token, String requestId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.fetchRemoteInstancesAsync(requestId);
+        }
+    }
+
+    /** Switches immediately back to the local Android workspace while keeping any active Desktop warm. */
+    @JavascriptInterface
+    public void switchToLocalWorkspace(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.switchToLocalWorkspace();
+        }
     }
 
     /** Disconnects any active in-app Remote Desktop session and returns to Local workspace. */

@@ -184,7 +184,8 @@ public class MainActivity extends Activity
 
         rootLayout.addView(webViewHost.getWebView(), ViewParams.full());
 
-        remoteSessionHost = new com.agy.remote.RemoteSessionHost(this, themeManager, this);
+        remoteSessionHost = new com.agy.remote.RemoteSessionHost(
+                this, themeManager, oauthManager, androidBridge, this);
         remoteSessionHost.attachTo(rootLayout);
 
         splash = new SplashController(this, themeManager, rootLayout);
@@ -252,26 +253,34 @@ public class MainActivity extends Activity
         return webViewHost != null ? webViewHost.getWebView() : null;
     }
 
-    public void openRemoteDesktopSession(final String url, final String name) {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (remoteSessionHost != null) {
-                    remoteSessionHost.connect(url, name);
-                }
-            }
-        });
+    public void openRemoteDesktopSession(final String urlOrUuid, final String name) {
+        if (remoteSessionHost != null) {
+            remoteSessionHost.connectDesktop(urlOrUuid, name);
+        }
+    }
+
+    public void switchToLocalWorkspace() {
+        if (remoteSessionHost != null) {
+            remoteSessionHost.switchToLocal();
+        }
     }
 
     public void closeRemoteDesktopSession() {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (remoteSessionHost != null) {
-                    remoteSessionHost.disconnect();
-                }
-            }
-        });
+        if (remoteSessionHost != null) {
+            remoteSessionHost.disconnectDesktop();
+        }
+    }
+
+    public String getRemoteWorkspaceStateJson() {
+        return remoteSessionHost != null
+                ? remoteSessionHost.getWorkspaceStateJson()
+                : "{\"ok\":true,\"activeWorkspace\":\"local\",\"connected\":false,\"uuid\":\"\",\"name\":\"\"}";
+    }
+
+    public void fetchRemoteInstancesAsync(final String requestId) {
+        if (remoteSessionHost != null) {
+            remoteSessionHost.fetchInstancesAsync(requestId, false);
+        }
     }
 
     public boolean isDesktopMode() {
@@ -283,6 +292,9 @@ public class MainActivity extends Activity
             webViewHost.setDesktopMode(enabled);
         } else {
             DesktopModePrefs.setDesktopMode(this, enabled);
+        }
+        if (remoteSessionHost != null) {
+            remoteSessionHost.setDesktopMode(enabled);
         }
     }
 
@@ -326,6 +338,9 @@ public class MainActivity extends Activity
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         AppLifecycle.trimMemory(level, handler, webViewHost);
+        if (remoteSessionHost != null) {
+            remoteSessionHost.onTrimMemory(level);
+        }
     }
 
     @Override
@@ -347,6 +362,9 @@ public class MainActivity extends Activity
         if (webViewHost != null) {
             AppLifecycle.pause(webViewHost.getWebView());
         }
+        if (remoteSessionHost != null) {
+            remoteSessionHost.onPause();
+        }
         super.onPause();
     }
 
@@ -361,8 +379,11 @@ public class MainActivity extends Activity
         super.onResume();
         activityResumed = true;
         activeActivity = this;
-        if (webViewHost != null) {
+        if (webViewHost != null && (remoteSessionHost == null || !remoteSessionHost.isShowing())) {
             AppLifecycle.resume(webViewHost.getWebView());
+        }
+        if (remoteSessionHost != null) {
+            remoteSessionHost.onResume();
         }
         refreshTheme();
         handler.removeCallbacks(pollServer);
