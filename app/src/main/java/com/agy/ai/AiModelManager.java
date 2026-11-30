@@ -4,8 +4,10 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
 import android.util.Log;
+import android.widget.Toast;
 
 import com.agy.BuildConfig;
+import com.agy.ui.MainActivity;
 import com.agy.util.AtomicFileWriter;
 
 import org.json.JSONArray;
@@ -18,19 +20,23 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 /**
- * Manages AI Provider configurations, API Keys, and custom model catalogs.
- * Synchronizes user settings to $HOME/.antigravity/settings.json and injects
- * AGY_LLM_GATEWAY_* / GEMINI_API_KEY environment variables into language_server.
+ * Manages AI Provider configurations, multi-profile API Keys, automatic failover,
+ * and custom model catalogs. Synchronizes user settings to $HOME/.antigravity/settings.json
+ * and injects AGY_LLM_GATEWAY_* / GEMINI_API_KEY environment variables into language_server.
  */
 public final class AiModelManager {
 
     private static final String TAG = "AiModelManager";
     private static final String PREFS_NAME = "agy_ai_models_prefs";
     private static final String KEY_CONFIG_JSON = "config_json_v1";
+    private static volatile long lastSwitchToastMs = 0L;
 
     private AiModelManager() {
     }
@@ -41,14 +47,14 @@ public final class AiModelManager {
         String raw = prefs.getString(KEY_CONFIG_JSON, null);
         JSONObject defaults = buildDefaultConfig();
         if (TextUtils.isEmpty(raw)) {
-            return defaults;
+            return AiProfileStore.migrateAndNormalizeConfig(defaults, new JSONObject());
         }
         try {
             JSONObject saved = new JSONObject(raw);
-            return mergeWithDefaults(defaults, saved);
+            return AiProfileStore.migrateAndNormalizeConfig(defaults, saved);
         } catch (Exception e) {
             Log.w(TAG, "Failed to parse saved AI config, using defaults: " + e.getMessage());
-            return defaults;
+            return AiProfileStore.migrateAndNormalizeConfig(defaults, new JSONObject());
         }
     }
 
@@ -62,8 +68,35 @@ public final class AiModelManager {
         }
         try {
             Context appContext = context.getApplicationContext();
+            JSONObject oldCfg = getConfig(appContext);
+            Map<String, AiProfileStore.ProfileSpec> oldById = new HashMap<>();
+            for (AiProfileStore.ProfileSpec s : AiProfileStore.extractSpecs(oldCfg)) {
+                oldById.put(s.id, s);
+            }
+
             JSONObject incoming = new JSONObject(jsonStr);
-            JSONObject merged = mergeWithDefaults(buildDefaultConfig(), incoming);
+            JSONObject merged = AiProfileStore.migrateAndNormalizeConfig(buildDefaultConfig(), incoming);
+
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            List<AiProfileStore.ProfileSpec> newSpecs = AiProfileStore.extractSpecs(merged);
+            Map<String, AiProfileStore.ProfileSpec> newById = new HashMap<>();
+            for (AiProfileStore.ProfileSpec n : newSpecs) {
+                newById.put(n.id, n);
+                AiProfileStore.ProfileSpec prev = oldById.get(n.id);
+                if (prev == null
+                        || !prev.apiKey.equals(n.apiKey)
+                        || !prev.baseUrl.equals(n.baseUrl)
+                        || !prev.wireProtocol.equals(n.wireProtocol)
+                        || prev.enabled != n.enabled) {
+                    health.clearProfile(n.id);
+                }
+            }
+            for (String oldId : oldById.keySet()) {
+                if (!newById.containsKey(oldId)) {
+                    health.clearProfile(oldId);
+                }
+            }
+
             SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             prefs.edit().putString(KEY_CONFIG_JSON, merged.toString()).commit();
             syncSettingsFile(appContext, merged);
@@ -71,6 +104,22 @@ public final class AiModelManager {
         } catch (Exception e) {
             Log.e(TAG, "Failed to save AI config: " + e.getMessage());
             return false;
+        }
+    }
+
+    public static String getProfileHealthJson(Context context) {
+        JSONObject cfg = getConfig(context);
+        String activeId = cfg.optString("activeProfileId", "");
+        return AiProfileHealth.getInstance()
+                .toStatusJson(System.currentTimeMillis(), activeId)
+                .toString();
+    }
+
+    public static void resetProfileHealth(Context context, String profileId) {
+        if (profileId == null || profileId.trim().isEmpty()) {
+            AiProfileHealth.getInstance().clearAll();
+        } else {
+            AiProfileHealth.getInstance().clearProfile(profileId.trim());
         }
     }
 
@@ -95,93 +144,78 @@ public final class AiModelManager {
                 return;
             }
 
-            String activeProvider = cfg.optString("activeProvider", "gemini");
-            JSONObject providers = cfg.optJSONObject("providers");
-            if (providers == null) {
-                return;
-            }
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                    usable, allSpecs, cfg.optString("activeProfileId", ""));
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                    || "multi".equals(cfg.optString("activeProvider", ""));
 
-            if ("multi".equals(activeProvider)) {
-                int gwPort = resolveGatewayPort(appContext);
-                String localUrl = "http://127.0.0.1:" + gwPort + "/v1";
-                env.put("AGY_LLM_GATEWAY_URL", localUrl);
-                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
-                env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-multi-router");
-                env.remove("GEMINI_API_KEY");
-                Log.i(TAG, "Configured Multi-Provider AI Gateway at " + localUrl);
-                return;
-            }
+            int gwPort = resolveGatewayPort(appContext);
 
-            JSONObject prov = providers.optJSONObject(activeProvider);
-            if (prov == null) {
-                return;
-            }
-
-            String apiKey = prov.optString("apiKey", "").trim();
-            String baseUrl = prov.optString("baseUrl", "").trim();
-            String wireProtocol = normalizeWireProtocol(
-                    prov.optString("wireProtocol", "openai"), activeProvider);
-
-            while (baseUrl.endsWith("/")) {
-                baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
-            }
-
-            if (!baseUrl.isEmpty()) {
-                if ("genai".equals(wireProtocol)) {
-                    String genaiBase = baseUrl.endsWith("/v1beta")
-                            ? baseUrl.substring(0, baseUrl.length() - "/v1beta".length())
-                            : baseUrl;
-                    env.put("AGY_LLM_GATEWAY_URL", genaiBase);
-                    env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
+            if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
+                String localGenAiUrl = "http://127.0.0.1:" + gwPort;
+                env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
+                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
+                env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
+                if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
+                    env.put("GEMINI_API_KEY", activeSpec.apiKey);
                 } else {
-                    int gwPort = resolveGatewayPort(appContext);
-                    String localUrl = "http://127.0.0.1:" + gwPort + "/v1";
-                    env.put("AGY_LLM_GATEWAY_URL", localUrl);
-                    env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
-                }
-            }
-            if ("gemini".equals(activeProvider) || "genai".equals(wireProtocol)) {
-                if (!apiKey.isEmpty()) {
-                    env.put("AGY_LLM_GATEWAY_API_KEY", apiKey);
-                    env.put("GEMINI_API_KEY", apiKey);
-                } else {
-                    env.remove("AGY_LLM_GATEWAY_API_KEY");
                     env.remove("GEMINI_API_KEY");
                 }
-            } else {
-                // Local SystemGatewayServer handles auth headers (or keyless local LLMs)
-                env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-router");
-                env.remove("GEMINI_API_KEY");
+                Log.i(TAG, "Configured Native GenAI Gateway at " + localGenAiUrl
+                        + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")");
+                return;
             }
-            Log.i(TAG, "Configured AI Provider: " + activeProvider
-                    + " (" + wireProtocol + ") -> " + baseUrl);
+
+            String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
+            env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
+            env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
+            env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
+            env.remove("GEMINI_API_KEY");
+            Log.i(TAG, "Configured Local AI Failover Gateway at " + localOpenAiUrl
+                    + " (profiles=" + usable.size() + ", multi=" + multiMode + ")");
         } catch (Exception e) {
             Log.w(TAG, "Failed to apply AI environment: " + e.getMessage());
         }
     }
 
+    private static List<AiProfileStore.ProfileSpec> filterUsableSpecs(List<AiProfileStore.ProfileSpec> allSpecs) {
+        List<AiProfileStore.ProfileSpec> out = new ArrayList<>();
+        if (allSpecs != null) {
+            for (AiProfileStore.ProfileSpec s : allSpecs) {
+                if (AiProfileStore.isUsableProfile(s)) {
+                    out.add(s);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static AiProfileStore.ProfileSpec resolveActiveSpec(List<AiProfileStore.ProfileSpec> usable,
+                                                                List<AiProfileStore.ProfileSpec> allSpecs,
+                                                                String activeProfileId) {
+        if (activeProfileId != null && !activeProfileId.isEmpty()) {
+            for (AiProfileStore.ProfileSpec s : usable) {
+                if (activeProfileId.equals(s.id)) return s;
+            }
+            for (AiProfileStore.ProfileSpec s : allSpecs) {
+                if (activeProfileId.equals(s.id) && s.enabled) return s;
+            }
+        }
+        if (!usable.isEmpty()) {
+            return usable.get(0);
+        }
+        return (allSpecs != null && !allSpecs.isEmpty()) ? allSpecs.get(0) : null;
+    }
+
     private static String normalizeWireProtocol(String rawProtocol, String providerId) {
-        String p = rawProtocol != null ? rawProtocol.trim().toLowerCase() : "";
-        if ("genai".equals(p) || "gemini".equals(p)) {
-            return "genai";
-        }
-        if ("anthropic".equals(p) || "messages".equals(p)) {
-            return "anthropic";
-        }
-        if ("openai".equals(p)) {
-            return "openai";
-        }
-        if ("gemini".equalsIgnoreCase(providerId)) {
-            return "genai";
-        }
-        if ("anthropic".equalsIgnoreCase(providerId) || "custom_anthropic".equalsIgnoreCase(providerId)) {
-            return "anthropic";
-        }
-        return "openai";
+        return AiProfileStore.normalizeWireProtocol(rawProtocol, providerId);
     }
 
     private static boolean isKeylessAllowedProvider(String pid) {
-        return "custom".equals(pid) || "custom_anthropic".equals(pid);
+        return AiProfileStore.isKeylessAllowed(pid);
     }
 
     /**
@@ -201,7 +235,6 @@ public final class AiModelManager {
             boolean enabled = cfg.optBoolean("enabled", false);
             if (!enabled) {
                 if (settingsFile.isFile()) {
-                    // Write disabled gateway state so language_server reverts to default OAuth
                     JSONObject disabledRoot = new JSONObject();
                     JSONObject gw = new JSONObject();
                     gw.put("enabled", false);
@@ -211,19 +244,30 @@ public final class AiModelManager {
                 return;
             }
 
-            String activeProvider = cfg.optString("activeProvider", "gemini");
-            JSONObject providers = cfg.optJSONObject("providers");
-            if (providers == null) {
-                return;
-            }
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                    usable, allSpecs, cfg.optString("activeProfileId", ""));
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                    || "multi".equals(cfg.optString("activeProvider", ""));
 
             JSONObject settingsRoot = new JSONObject();
             JSONObject gatewayObj = new JSONObject();
             JSONObject headersObj = new JSONObject();
             JSONArray modelList = new JSONArray();
 
-            if ("multi".equals(activeProvider)) {
-                int gwPort = resolveGatewayPort(context);
+            int gwPort = resolveGatewayPort(context);
+
+            if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
+                gatewayObj.put("enabled", true);
+                gatewayObj.put("url", "http://127.0.0.1:" + gwPort);
+                gatewayObj.put("wireProtocol", "genai");
+                gatewayObj.put("routeWebFetch", false);
+                headersObj.put("x-goog-api-key", "agy-local-genai-router");
+                gatewayObj.put("customHeaders", headersObj);
+                appendProfileModels(modelList, activeSpec, false);
+            } else if (multiMode) {
                 gatewayObj.put("enabled", true);
                 gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
                 gatewayObj.put("wireProtocol", "openai");
@@ -231,103 +275,19 @@ public final class AiModelManager {
                 headersObj.put("Authorization", "Bearer agy-local-multi-router");
                 gatewayObj.put("customHeaders", headersObj);
 
-                String[] order = new String[]{
-                        "gemini", "openai", "anthropic", "custom_anthropic", "openrouter",
-                        "deepseek", "groq", "xai", "mistral", "custom"
-                };
-                for (String pid : order) {
-                    JSONObject p = providers.optJSONObject(pid);
-                    if (p == null) continue;
-                    String key = p.optString("apiKey", "").trim();
-                    JSONObject cHeaders = p.optJSONObject("customHeaders");
-                    boolean hasCustomHeaders = cHeaders != null && cHeaders.length() > 0;
-                    if (key.isEmpty() && !hasCustomHeaders && !isKeylessAllowedProvider(pid)) continue;
-                    if (isKeylessAllowedProvider(pid) && key.isEmpty()
-                            && p.optString("baseUrl", "").trim().isEmpty()) {
-                        continue;
-                    }
-                    String pLabel = p.optString("name", pid);
-                    JSONArray mArr = p.optJSONArray("models");
-                    if (mArr == null) continue;
-                    for (int i = 0; i < mArr.length(); i++) {
-                        JSONObject m = mArr.optJSONObject(i);
-                        if (m == null || !m.optBoolean("enabled", true)) continue;
-                        String rawId = m.optString("modelId", "").trim();
-                        if (rawId.isEmpty()) continue;
-                        String disp = m.optString("displayName", rawId).trim();
-                        JSONObject entry = buildGatewayModelEntry(
-                                pid + "::" + rawId,
-                                disp + " [" + pLabel + "]",
-                                m.optBoolean("supportsThinking", false),
-                                m.optLong("maxTokens", 128000L),
-                                m.optLong("maxOutputTokens", 16384L)
-                        );
-                        modelList.put(entry);
-                    }
+                for (AiProfileStore.ProfileSpec spec : usable) {
+                    appendProfileModels(modelList, spec, true);
                 }
             } else {
-                JSONObject prov = providers.optJSONObject(activeProvider);
-                if (prov == null) {
-                    return;
-                }
-                String apiKey = prov.optString("apiKey", "").trim();
-                String baseUrl = prov.optString("baseUrl", "").trim();
-                while (baseUrl.endsWith("/")) {
-                    baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
-                }
-                String wireProtocol = normalizeWireProtocol(
-                        prov.optString("wireProtocol", "openai"), activeProvider);
-
                 gatewayObj.put("enabled", true);
-                if ("genai".equals(wireProtocol)) {
-                    String genaiBase = baseUrl.endsWith("/v1beta")
-                            ? baseUrl.substring(0, baseUrl.length() - "/v1beta".length())
-                            : baseUrl;
-                    gatewayObj.put("url", genaiBase);
-                    gatewayObj.put("wireProtocol", "genai");
-                    if (!apiKey.isEmpty()) {
-                        headersObj.put("x-goog-api-key", apiKey);
-                    }
-                    JSONObject extraHeaders = prov.optJSONObject("customHeaders");
-                    if (extraHeaders != null) {
-                        Iterator<String> keys = extraHeaders.keys();
-                        while (keys.hasNext()) {
-                            String k = keys.next();
-                            String v = extraHeaders.optString(k, "");
-                            if (!k.isEmpty() && !v.isEmpty()) {
-                                headersObj.put(k, v);
-                            }
-                        }
-                    }
-                } else {
-                    // Route OpenAI- and Anthropic-compatible traffic through local SystemGatewayServer so
-                    // tool_call/tool_output pairing, request payloads, and Anthropic /v1/messages translation
-                    // are handled transparently.
-                    int gwPort = resolveGatewayPort(context);
-                    gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
-                    gatewayObj.put("wireProtocol", "openai");
-                    headersObj.put("Authorization", "Bearer agy-local-router");
-                }
+                gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
+                gatewayObj.put("wireProtocol", "openai");
                 gatewayObj.put("routeWebFetch", false);
+                headersObj.put("Authorization", "Bearer agy-local-router");
                 gatewayObj.put("customHeaders", headersObj);
 
-                JSONArray mArr = prov.optJSONArray("models");
-                if (mArr != null) {
-                    for (int i = 0; i < mArr.length(); i++) {
-                        JSONObject m = mArr.optJSONObject(i);
-                        if (m == null || !m.optBoolean("enabled", true)) continue;
-                        String modelId = m.optString("modelId", "").trim();
-                        if (modelId.isEmpty()) continue;
-                        String displayName = m.optString("displayName", modelId).trim();
-                        JSONObject entry = buildGatewayModelEntry(
-                                modelId,
-                                displayName,
-                                m.optBoolean("supportsThinking", false),
-                                m.optLong("maxTokens", 128000L),
-                                m.optLong("maxOutputTokens", 16384L)
-                        );
-                        modelList.put(entry);
-                    }
+                if (activeSpec != null) {
+                    appendProfileModels(modelList, activeSpec, false);
                 }
             }
 
@@ -347,6 +307,30 @@ public final class AiModelManager {
             Log.i(TAG, "Synced ~/.antigravity/settings.json with " + modelList.length() + " model(s)");
         } catch (Exception e) {
             Log.w(TAG, "Failed to sync settings.json: " + e.getMessage());
+        }
+    }
+
+    private static void appendProfileModels(JSONArray modelList,
+                                            AiProfileStore.ProfileSpec spec,
+                                            boolean prefixWithProfileId) throws Exception {
+        if (spec == null || spec.rawJson == null) return;
+        JSONArray mArr = spec.rawJson.optJSONArray("models");
+        if (mArr == null) return;
+        for (int i = 0; i < mArr.length(); i++) {
+            JSONObject m = mArr.optJSONObject(i);
+            if (m == null || !m.optBoolean("enabled", true)) continue;
+            String rawId = m.optString("modelId", "").trim();
+            if (rawId.isEmpty()) continue;
+            String disp = m.optString("displayName", rawId).trim();
+            String finalId = prefixWithProfileId ? (spec.id + "::" + rawId) : rawId;
+            String finalDisp = prefixWithProfileId ? (disp + " [" + spec.name + "]") : disp;
+            modelList.put(buildGatewayModelEntry(
+                    finalId,
+                    finalDisp,
+                    m.optBoolean("supportsThinking", false),
+                    m.optLong("maxTokens", 128000L),
+                    m.optLong("maxOutputTokens", 16384L)
+            ));
         }
     }
 
@@ -795,84 +779,161 @@ public final class AiModelManager {
         return clean.length() > 240 ? clean.substring(0, 240) + "..." : clean;
     }
 
+    private enum AttemptOutcome {
+        SUCCEEDED,
+        FAILOVER_RETRYABLE,
+        TERMINAL_ERROR
+    }
+
+    private static final class AttemptResult {
+        final AttemptOutcome outcome;
+        final AiProfileHealth.FailureDecision decision;
+        final int httpStatus;
+        final String contentType;
+        final String errorBody;
+
+        AttemptResult(AttemptOutcome outcome, AiProfileHealth.FailureDecision decision,
+                      int httpStatus, String contentType, String errorBody) {
+            this.outcome = outcome;
+            this.decision = decision;
+            this.httpStatus = httpStatus;
+            this.contentType = contentType;
+            this.errorBody = errorBody;
+        }
+
+        static AttemptResult success() {
+            return new AttemptResult(AttemptOutcome.SUCCEEDED, null, 200, "", "");
+        }
+
+        static AttemptResult retryable(AiProfileHealth.FailureDecision d, int status, String body) {
+            return new AttemptResult(AttemptOutcome.FAILOVER_RETRYABLE, d, status, "application/json", body);
+        }
+
+        static AttemptResult terminal(int status, String contentType, String body) {
+            return new AttemptResult(AttemptOutcome.TERMINAL_ERROR, null, status, contentType, body);
+        }
+    }
+
     /**
-     * Multi-Provider & Multi-Protocol local router for /v1/chat/completions in SystemGatewayServer.
-     * Routes requests based on the "provider::modelId" prefix, activeProvider, or matching provider catalog,
-     * and transparently translates OpenAI chat/completions <-> Anthropic /v1/messages when wireProtocol="anthropic".
+     * Multi-Provider & Multi-Profile local router for /v1/chat/completions in SystemGatewayServer.
+     * Supports automatic failover across enabled profiles when credit/quota is exhausted or
+     * transient/auth errors occur, and transparently translates OpenAI <-> Anthropic /v1/messages.
      */
     public static void proxyChatCompletions(Context context, String requestBody, OutputStream clientOut) {
-        HttpURLConnection conn = null;
         try {
-            JSONObject reqJson = new JSONObject(requestBody);
-            String requestedModel = reqJson.optString("model", "");
+            JSONObject baseReq = new JSONObject(requestBody);
+            String requestedModel = baseReq.optString("model", "");
             JSONObject cfg = getConfig(context);
-            JSONObject providers = cfg.optJSONObject("providers");
-            if (providers == null) {
-                writeHttpJsonError(clientOut, 500, "No AI providers configured");
+
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            if (allSpecs.isEmpty()) {
+                writeHttpJsonError(clientOut, 500, "No AI profiles configured");
                 return;
             }
 
-            String activeProvider = cfg.optString("activeProvider", "gemini");
-            String targetProviderId = null;
-            String actualModelId = requestedModel;
+            String preferredProfileId = null;
+            String preferredProviderId = null;
+            String baseModelId = requestedModel;
 
             if (requestedModel.contains("::")) {
                 int idx = requestedModel.indexOf("::");
-                targetProviderId = requestedModel.substring(0, idx);
-                actualModelId = requestedModel.substring(idx + 2);
-                reqJson.put("model", actualModelId);
-            } else if (!"multi".equals(activeProvider) && providers.optJSONObject(activeProvider) != null) {
-                // Single-provider mode: always route through the user's selected activeProvider first
-                targetProviderId = activeProvider;
-            } else {
-                // Multi-provider fallback: find which configured provider owns this modelId
-                String[] priorityOrder = new String[]{
-                        "gemini", "openai", "anthropic", "custom_anthropic",
-                        "openrouter", "deepseek", "groq", "xai", "mistral", "custom"
-                };
-                for (String pid : priorityOrder) {
-                    JSONObject p = providers.optJSONObject(pid);
-                    if (p == null) continue;
-                    if (p.optString("apiKey", "").trim().isEmpty() && !isKeylessAllowedProvider(pid)) continue;
-                    JSONArray mArr = p.optJSONArray("models");
-                    if (mArr == null) continue;
-                    for (int i = 0; i < mArr.length(); i++) {
-                        JSONObject m = mArr.optJSONObject(i);
-                        if (m != null && actualModelId.equals(m.optString("modelId"))) {
-                            targetProviderId = pid;
-                            break;
-                        }
-                    }
-                    if (targetProviderId != null) break;
+                String prefix = requestedModel.substring(0, idx);
+                baseModelId = requestedModel.substring(idx + 2);
+                if (findSpecById(allSpecs, prefix) != null) {
+                    preferredProfileId = prefix;
+                } else {
+                    preferredProviderId = prefix;
                 }
             }
 
-            if (targetProviderId == null) {
-                targetProviderId = !"multi".equals(activeProvider) ? activeProvider : "openai";
-            }
+            String activeProfileId = cfg.optString("activeProfileId", "");
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
+                    AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
 
-            JSONObject prov = providers.optJSONObject(targetProviderId);
-            if (prov == null) {
-                writeHttpJsonError(clientOut, 400, "Unknown AI provider: " + targetProviderId);
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            long nowMs = System.currentTimeMillis();
+            List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
+                    allSpecs, activeProfileId, preferredProfileId, preferredProviderId,
+                    autoFailover, health, nowMs);
+
+            if (chain.isEmpty()) {
+                writeHttpJsonError(clientOut, 400, "No enabled BYOK profile with valid credentials found");
                 return;
             }
 
-            String wireProtocol = normalizeWireProtocol(
-                    prov.optString("wireProtocol", "openai"), targetProviderId);
+            sanitizeOpenAiMessages(baseReq);
+            AiProfileStore.ProfileSpec primary = chain.get(0);
+            String originProviderId = preferredProviderId != null ? preferredProviderId : primary.providerId;
+            boolean requestedIsReasoning = AiProfileStore.isReasoningModelId(baseModelId);
 
-            // If provider uses native Anthropic Messages API (/v1/messages), translate request & response
-            if ("anthropic".equals(wireProtocol)) {
-                proxyAnthropicMessages(prov, targetProviderId, actualModelId, reqJson, clientOut);
-                return;
+            StringBuilder failureSummary = new StringBuilder();
+            String lastReason = "";
+            int lastStatus = 502;
+
+            for (int i = 0; i < chain.size(); i++) {
+                AiProfileStore.ProfileSpec cand = chain.get(i);
+                JSONObject attemptReq = new JSONObject(baseReq.toString());
+                String actualModelId = AiProfileStore.resolveModelForProfile(
+                        cand, baseModelId, originProviderId, requestedIsReasoning);
+                attemptReq.put("model", actualModelId);
+
+                AttemptResult res;
+                if ("anthropic".equals(cand.wireProtocol)) {
+                    res = attemptAnthropicChatViaOpenAi(cand, actualModelId, attemptReq, cooldownMs, clientOut);
+                } else {
+                    res = attemptOpenAiChat(cand, attemptReq, cooldownMs, clientOut);
+                }
+
+                if (res.outcome == AttemptOutcome.SUCCEEDED) {
+                    health.recordSuccess(cand.id, System.currentTimeMillis());
+                    if (i > 0) {
+                        promoteActiveProfileOnFailover(context, primary, cand, lastReason, actualModelId);
+                    }
+                    return;
+                }
+                if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
+                    writeRawHttpResponse(clientOut, res.httpStatus, res.contentType, res.errorBody);
+                    return;
+                }
+
+                // FAILOVER_RETRYABLE
+                if (res.decision != null) {
+                    health.recordFailure(cand.id, res.decision, System.currentTimeMillis());
+                    lastReason = res.decision.shortReason;
+                } else {
+                    lastReason = "HTTP " + res.httpStatus;
+                }
+                if (res.httpStatus > 0) {
+                    lastStatus = res.httpStatus;
+                }
+                if (failureSummary.length() > 0) {
+                    failureSummary.append("; ");
+                }
+                failureSummary.append(cand.name).append(": ").append(lastReason);
+                Log.w(TAG, "BYOK profile '" + cand.name + "' failed (" + lastReason + "), trying next...");
             }
 
-            String apiKey = prov.optString("apiKey", "").trim();
-            String baseUrl = prov.optString("baseUrl", "").trim();
-            String targetEndpoint = resolveOpenAiChatUrl(baseUrl, targetProviderId, wireProtocol);
+            writeHttpJsonError(clientOut, lastStatus,
+                    "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+        } catch (Exception e) {
+            Log.w(TAG, "proxyChatCompletions error: " + e.getMessage());
+            try {
+                writeHttpJsonError(clientOut, 502, "Gateway proxy error: " + e.getMessage());
+            } catch (Exception ignored) {
+            }
+        }
+    }
 
-            sanitizeOpenAiMessages(reqJson);
-
+    private static AttemptResult attemptOpenAiChat(AiProfileStore.ProfileSpec cand,
+                                                   JSONObject reqJson,
+                                                   long cooldownMs,
+                                                   OutputStream clientOut) {
+        HttpURLConnection conn = null;
+        try {
+            String targetEndpoint = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, cand.wireProtocol);
             byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
+
             conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
@@ -883,21 +944,23 @@ public final class AiModelManager {
             conn.setRequestProperty("Accept", reqJson.optBoolean("stream", false)
                     ? "text/event-stream" : "application/json");
 
-            if (!apiKey.isEmpty()) {
-                if ("anthropic".equals(targetProviderId) || "custom_anthropic".equals(targetProviderId)) {
-                    conn.setRequestProperty("x-api-key", apiKey);
+            if (!cand.apiKey.isEmpty()) {
+                if ("anthropic".equals(cand.providerId) || "custom_anthropic".equals(cand.providerId)) {
+                    conn.setRequestProperty("x-api-key", cand.apiKey);
                     conn.setRequestProperty("anthropic-version", "2023-06-01");
-                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
-                } else if ("openrouter".equals(targetProviderId)) {
-                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                } else if ("openrouter".equals(cand.providerId)) {
+                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
                     conn.setRequestProperty("HTTP-Referer", "https://antigravity.google");
                     conn.setRequestProperty("X-Title", "Antigravity Android");
                 } else {
-                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
                 }
             }
 
-            applyCustomHeaders(conn, prov.optJSONObject("customHeaders"));
+            if (cand.rawJson != null) {
+                applyCustomHeaders(conn, cand.rawJson.optJSONObject("customHeaders"));
+            }
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(outBytes);
@@ -910,29 +973,38 @@ public final class AiModelManager {
                 contentType = "application/json; charset=utf-8";
             }
 
-            String statusLine = "HTTP/1.1 " + status + " " + (status >= 200 && status < 300 ? "OK" : "Error") + "\r\n"
+            if (status < 200 || status >= 300) {
+                String errBody = readStreamToString(conn.getErrorStream());
+                String retryAfter = conn.getHeaderField("Retry-After");
+                AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                        status, errBody, retryAfter, cooldownMs);
+                if (decision.shouldFailover) {
+                    return AttemptResult.retryable(decision, status, errBody);
+                }
+                return AttemptResult.terminal(status, contentType, errBody);
+            }
+
+            String statusLine = "HTTP/1.1 " + status + " OK\r\n"
                     + "Content-Type: " + contentType + "\r\n"
                     + "Cache-Control: no-cache\r\n"
                     + "Connection: close\r\n\r\n";
             clientOut.write(statusLine.getBytes(StandardCharsets.UTF_8));
             clientOut.flush();
 
-            InputStream in = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream();
-            if (in != null) {
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    clientOut.write(buf, 0, n);
-                    clientOut.flush();
+            try (InputStream in = conn.getInputStream()) {
+                if (in != null) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        clientOut.write(buf, 0, n);
+                        clientOut.flush();
+                    }
                 }
-                in.close();
             }
+            return AttemptResult.success();
         } catch (Exception e) {
-            Log.w(TAG, "proxyChatCompletions error: " + e.getMessage());
-            try {
-                writeHttpJsonError(clientOut, 502, "Gateway proxy error: " + e.getMessage());
-            } catch (Exception ignored) {
-            }
+            AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
+            return AttemptResult.retryable(decision, 502, "");
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -941,32 +1013,92 @@ public final class AiModelManager {
     }
 
     /**
-     * Direct passthrough proxy for native POST /v1/messages requests arriving at SystemGatewayServer.
+     * Direct passthrough proxy for native POST /v1/messages requests arriving at SystemGatewayServer,
+     * with automatic failover across enabled Anthropic-protocol profiles.
      */
     public static void proxyNativeAnthropicMessages(Context context, String requestBody, OutputStream clientOut) {
+        try {
+            JSONObject baseReq = new JSONObject(requestBody);
+            JSONObject cfg = getConfig(context);
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            List<AiProfileStore.ProfileSpec> anthSpecs = new ArrayList<>();
+            for (AiProfileStore.ProfileSpec s : allSpecs) {
+                if ("anthropic".equals(s.wireProtocol)) {
+                    anthSpecs.add(s);
+                }
+            }
+            String activeProfileId = cfg.optString("activeProfileId", "");
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
+                    AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
+
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
+                    anthSpecs, activeProfileId, null, "anthropic",
+                    autoFailover, health, System.currentTimeMillis());
+
+            if (chain.isEmpty()) {
+                writeHttpJsonError(clientOut, 400, "No Anthropic profile configured");
+                return;
+            }
+
+            AiProfileStore.ProfileSpec primary = chain.get(0);
+            String requestedModel = baseReq.optString("model", "");
+            boolean isReasoning = AiProfileStore.isReasoningModelId(requestedModel);
+            StringBuilder failureSummary = new StringBuilder();
+            String lastReason = "";
+            int lastStatus = 502;
+
+            for (int i = 0; i < chain.size(); i++) {
+                AiProfileStore.ProfileSpec cand = chain.get(i);
+                JSONObject attemptReq = new JSONObject(baseReq.toString());
+                String targetModel = AiProfileStore.resolveModelForProfile(
+                        cand, requestedModel, primary.providerId, isReasoning);
+                if (!targetModel.isEmpty()) {
+                    attemptReq.put("model", targetModel);
+                }
+
+                AttemptResult res = attemptNativeAnthropic(cand, attemptReq, cooldownMs, clientOut);
+                if (res.outcome == AttemptOutcome.SUCCEEDED) {
+                    health.recordSuccess(cand.id, System.currentTimeMillis());
+                    if (i > 0) {
+                        promoteActiveProfileOnFailover(context, primary, cand, lastReason, targetModel);
+                    }
+                    return;
+                }
+                if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
+                    writeRawHttpResponse(clientOut, res.httpStatus, res.contentType, res.errorBody);
+                    return;
+                }
+                if (res.decision != null) {
+                    health.recordFailure(cand.id, res.decision, System.currentTimeMillis());
+                    lastReason = res.decision.shortReason;
+                } else {
+                    lastReason = "HTTP " + res.httpStatus;
+                }
+                if (res.httpStatus > 0) lastStatus = res.httpStatus;
+                if (failureSummary.length() > 0) failureSummary.append("; ");
+                failureSummary.append(cand.name).append(": ").append(lastReason);
+            }
+
+            writeHttpJsonError(clientOut, lastStatus,
+                    "All Anthropic profile(s) failed: " + failureSummary);
+        } catch (Exception e) {
+            try {
+                writeHttpJsonError(clientOut, 502, "Anthropic proxy error: " + e.getMessage());
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static AttemptResult attemptNativeAnthropic(AiProfileStore.ProfileSpec cand,
+                                                        JSONObject reqJson,
+                                                        long cooldownMs,
+                                                        OutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
-            JSONObject reqJson = new JSONObject(requestBody);
-            JSONObject cfg = getConfig(context);
-            JSONObject providers = cfg.optJSONObject("providers");
-            if (providers == null) {
-                writeHttpJsonError(clientOut, 500, "No AI providers configured");
-                return;
-            }
-            String activeProvider = cfg.optString("activeProvider", "anthropic");
-            JSONObject prov = providers.optJSONObject(activeProvider);
-            if (prov == null) {
-                prov = providers.optJSONObject("custom_anthropic");
-            }
-            if (prov == null) {
-                prov = providers.optJSONObject("anthropic");
-            }
-            if (prov == null) {
-                writeHttpJsonError(clientOut, 400, "No Anthropic provider configured");
-                return;
-            }
-            String apiKey = prov.optString("apiKey", "").trim();
-            String targetEndpoint = resolveAnthropicMessagesUrl(prov.optString("baseUrl", "https://api.anthropic.com/v1"));
+            String baseUrl = cand.baseUrl.isEmpty() ? "https://api.anthropic.com/v1" : cand.baseUrl;
+            String targetEndpoint = resolveAnthropicMessagesUrl(baseUrl);
             byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
 
             conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
@@ -979,11 +1111,13 @@ public final class AiModelManager {
             conn.setRequestProperty("anthropic-version", "2023-06-01");
             conn.setRequestProperty("Accept", reqJson.optBoolean("stream", false)
                     ? "text/event-stream" : "application/json");
-            if (!apiKey.isEmpty()) {
-                conn.setRequestProperty("x-api-key", apiKey);
-                conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            if (!cand.apiKey.isEmpty()) {
+                conn.setRequestProperty("x-api-key", cand.apiKey);
+                conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
             }
-            applyCustomHeaders(conn, prov.optJSONObject("customHeaders"));
+            if (cand.rawJson != null) {
+                applyCustomHeaders(conn, cand.rawJson.optJSONObject("customHeaders"));
+            }
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(outBytes);
@@ -994,28 +1128,202 @@ public final class AiModelManager {
             if (contentType == null || contentType.isEmpty()) {
                 contentType = "application/json; charset=utf-8";
             }
-            String statusLine = "HTTP/1.1 " + status + " " + (status >= 200 && status < 300 ? "OK" : "Error") + "\r\n"
+
+            if (status < 200 || status >= 300) {
+                String errBody = readStreamToString(conn.getErrorStream());
+                String retryAfter = conn.getHeaderField("Retry-After");
+                AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                        status, errBody, retryAfter, cooldownMs);
+                if (decision.shouldFailover) {
+                    return AttemptResult.retryable(decision, status, errBody);
+                }
+                return AttemptResult.terminal(status, contentType, errBody);
+            }
+
+            String statusLine = "HTTP/1.1 " + status + " OK\r\n"
                     + "Content-Type: " + contentType + "\r\n"
                     + "Cache-Control: no-cache\r\n"
                     + "Connection: close\r\n\r\n";
             clientOut.write(statusLine.getBytes(StandardCharsets.UTF_8));
             clientOut.flush();
 
-            InputStream in = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream();
-            if (in != null) {
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    clientOut.write(buf, 0, n);
-                    clientOut.flush();
+            try (InputStream in = conn.getInputStream()) {
+                if (in != null) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        clientOut.write(buf, 0, n);
+                        clientOut.flush();
+                    }
                 }
-                in.close();
             }
+            return AttemptResult.success();
+        } catch (Exception e) {
+            AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
+            return AttemptResult.retryable(decision, 502, "");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Native Gemini /v1beta/* proxy with automatic failover across enabled GenAI profiles.
+     */
+    public static void proxyNativeGenAi(Context context, String requestPath,
+                                        String requestBody, OutputStream clientOut) {
+        try {
+            JSONObject cfg = getConfig(context);
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            List<AiProfileStore.ProfileSpec> genAiSpecs = new ArrayList<>();
+            for (AiProfileStore.ProfileSpec s : allSpecs) {
+                if ("genai".equals(s.wireProtocol)) {
+                    genAiSpecs.add(s);
+                }
+            }
+
+            String activeProfileId = cfg.optString("activeProfileId", "");
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
+                    AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
+
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
+                    genAiSpecs, activeProfileId, null, "gemini",
+                    autoFailover, health, System.currentTimeMillis());
+
+            if (chain.isEmpty()) {
+                writeHttpJsonError(clientOut, 400, "No Gemini (GenAI) profile configured");
+                return;
+            }
+
+            String cleanPath = AiProfileStore.stripGenAiKeyQueryParam(requestPath);
+            String requestedModel = AiProfileStore.extractGenAiModelFromPath(cleanPath);
+            boolean isReasoning = AiProfileStore.isReasoningModelId(requestedModel);
+            AiProfileStore.ProfileSpec primary = chain.get(0);
+
+            StringBuilder failureSummary = new StringBuilder();
+            String lastReason = "";
+            int lastStatus = 502;
+
+            for (int i = 0; i < chain.size(); i++) {
+                AiProfileStore.ProfileSpec cand = chain.get(i);
+                String targetModel = requestedModel;
+                String candPath = cleanPath;
+                if (!requestedModel.isEmpty()) {
+                    targetModel = AiProfileStore.resolveModelForProfile(
+                            cand, requestedModel, primary.providerId, isReasoning);
+                    if (!targetModel.isEmpty() && !targetModel.equals(requestedModel)) {
+                        candPath = AiProfileStore.rewriteGenAiModelInPath(cleanPath, targetModel);
+                    }
+                }
+
+                AttemptResult res = attemptNativeGenAi(cand, candPath, requestBody, cooldownMs, clientOut);
+                if (res.outcome == AttemptOutcome.SUCCEEDED) {
+                    health.recordSuccess(cand.id, System.currentTimeMillis());
+                    if (i > 0) {
+                        promoteActiveProfileOnFailover(context, primary, cand, lastReason, targetModel);
+                    }
+                    return;
+                }
+                if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
+                    writeRawHttpResponse(clientOut, res.httpStatus, res.contentType, res.errorBody);
+                    return;
+                }
+                if (res.decision != null) {
+                    health.recordFailure(cand.id, res.decision, System.currentTimeMillis());
+                    lastReason = res.decision.shortReason;
+                } else {
+                    lastReason = "HTTP " + res.httpStatus;
+                }
+                if (res.httpStatus > 0) lastStatus = res.httpStatus;
+                if (failureSummary.length() > 0) failureSummary.append("; ");
+                failureSummary.append(cand.name).append(": ").append(lastReason);
+                Log.w(TAG, "GenAI profile '" + cand.name + "' failed (" + lastReason + "), trying next...");
+            }
+
+            writeHttpJsonError(clientOut, lastStatus,
+                    "All Gemini profile(s) failed: " + failureSummary);
         } catch (Exception e) {
             try {
-                writeHttpJsonError(clientOut, 502, "Anthropic proxy error: " + e.getMessage());
+                writeHttpJsonError(clientOut, 502, "GenAI proxy error: " + e.getMessage());
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    private static AttemptResult attemptNativeGenAi(AiProfileStore.ProfileSpec cand,
+                                                    String cleanPath,
+                                                    String requestBody,
+                                                    long cooldownMs,
+                                                    OutputStream clientOut) {
+        HttpURLConnection conn = null;
+        try {
+            String baseUrl = cand.baseUrl.isEmpty()
+                    ? "https://generativelanguage.googleapis.com"
+                    : cand.baseUrl;
+            if (baseUrl.endsWith("/v1beta") && cleanPath.startsWith("/v1beta")) {
+                baseUrl = baseUrl.substring(0, baseUrl.length() - "/v1beta".length());
+            }
+            String targetUrl = baseUrl + (cleanPath.startsWith("/") ? cleanPath : "/" + cleanPath);
+            byte[] outBytes = (requestBody != null ? requestBody : "").getBytes(StandardCharsets.UTF_8);
+
+            conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(180000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+            if (!cand.apiKey.isEmpty()) {
+                conn.setRequestProperty("x-goog-api-key", cand.apiKey);
+            }
+            if (cand.rawJson != null) {
+                applyCustomHeaders(conn, cand.rawJson.optJSONObject("customHeaders"));
+            }
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(outBytes);
+                os.flush();
+            }
+
+            int status = conn.getResponseCode();
+            String contentType = conn.getContentType();
+            if (contentType == null || contentType.isEmpty()) {
+                contentType = "application/json; charset=utf-8";
+            }
+
+            if (status < 200 || status >= 300) {
+                String errBody = readStreamToString(conn.getErrorStream());
+                String retryAfter = conn.getHeaderField("Retry-After");
+                AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                        status, errBody, retryAfter, cooldownMs);
+                if (decision.shouldFailover) {
+                    return AttemptResult.retryable(decision, status, errBody);
+                }
+                return AttemptResult.terminal(status, contentType, errBody);
+            }
+
+            String statusLine = "HTTP/1.1 " + status + " OK\r\n"
+                    + "Content-Type: " + contentType + "\r\n"
+                    + "Cache-Control: no-cache\r\n"
+                    + "Connection: close\r\n\r\n";
+            clientOut.write(statusLine.getBytes(StandardCharsets.UTF_8));
+            clientOut.flush();
+
+            try (InputStream in = conn.getInputStream()) {
+                if (in != null) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        clientOut.write(buf, 0, n);
+                        clientOut.flush();
+                    }
+                }
+            }
+            return AttemptResult.success();
+        } catch (Exception e) {
+            AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
+            return AttemptResult.retryable(decision, 502, "");
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -1026,17 +1334,17 @@ public final class AiModelManager {
      * request, sends it to the configured Anthropic endpoint (official or custom), and translates
      * both SSE streaming and non-streaming responses back into OpenAI format.
      */
-    private static void proxyAnthropicMessages(JSONObject prov, String providerId,
-                                               String actualModelId, JSONObject openAiReq,
-                                               OutputStream clientOut) {
+    private static AttemptResult attemptAnthropicChatViaOpenAi(AiProfileStore.ProfileSpec cand,
+                                                               String actualModelId,
+                                                               JSONObject openAiReq,
+                                                               long cooldownMs,
+                                                               OutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
-            sanitizeOpenAiMessages(openAiReq);
             boolean isStream = openAiReq.optBoolean("stream", false);
-            JSONObject anthropicReq = convertOpenAiToAnthropicRequest(openAiReq, actualModelId, prov);
+            JSONObject anthropicReq = convertOpenAiToAnthropicRequest(openAiReq, actualModelId, cand.rawJson);
 
-            String apiKey = prov.optString("apiKey", "").trim();
-            String baseUrl = prov.optString("baseUrl", "https://api.anthropic.com/v1").trim();
+            String baseUrl = cand.baseUrl.isEmpty() ? "https://api.anthropic.com/v1" : cand.baseUrl;
             String targetEndpoint = resolveAnthropicMessagesUrl(baseUrl);
 
             byte[] outBytes = anthropicReq.toString().getBytes(StandardCharsets.UTF_8);
@@ -1050,16 +1358,16 @@ public final class AiModelManager {
             conn.setRequestProperty("anthropic-version", "2023-06-01");
             conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
 
-            if (!apiKey.isEmpty()) {
-                conn.setRequestProperty("x-api-key", apiKey);
+            if (!cand.apiKey.isEmpty()) {
+                conn.setRequestProperty("x-api-key", cand.apiKey);
                 if (!targetEndpoint.contains("api.anthropic.com")) {
-                    // Third-party Anthropic-compatible gateways (LiteLLM, Zhipu, MiniMax, etc.)
-                    // may authenticate via either x-api-key or Authorization: Bearer
-                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
                 }
             }
 
-            applyCustomHeaders(conn, prov.optJSONObject("customHeaders"));
+            if (cand.rawJson != null) {
+                applyCustomHeaders(conn, cand.rawJson.optJSONObject("customHeaders"));
+            }
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(outBytes);
@@ -1069,9 +1377,18 @@ public final class AiModelManager {
             int status = conn.getResponseCode();
             if (status < 200 || status >= 300) {
                 String errBody = readStreamToString(conn.getErrorStream());
-                writeHttpJsonError(clientOut, status,
-                        "Anthropic endpoint error (" + status + "): " + formatHttpErrorPreview(errBody));
-                return;
+                String retryAfter = conn.getHeaderField("Retry-After");
+                AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                        status, errBody, retryAfter, cooldownMs);
+                if (decision.shouldFailover) {
+                    return AttemptResult.retryable(decision, status, errBody);
+                }
+                JSONObject errJson = new JSONObject();
+                JSONObject inner = new JSONObject();
+                inner.put("message", "Anthropic endpoint error (" + status + "): " + formatHttpErrorPreview(errBody));
+                inner.put("type", "gateway_error");
+                errJson.put("error", inner);
+                return AttemptResult.terminal(status, "application/json; charset=utf-8", errJson.toString());
             }
 
             String contentType = conn.getContentType();
@@ -1080,7 +1397,6 @@ public final class AiModelManager {
             if (isStream && upstreamIsSse) {
                 streamAnthropicSseToOpenAi(conn.getInputStream(), actualModelId, clientOut);
             } else if (isStream) {
-                // Custom endpoint returned non-SSE JSON even though stream=true was requested
                 String jsonBody = readStreamToString(conn.getInputStream());
                 writeAnthropicJsonAsOpenAiSse(jsonBody, actualModelId, clientOut);
             } else {
@@ -1096,17 +1412,110 @@ public final class AiModelManager {
                 clientOut.write(respBytes);
                 clientOut.flush();
             }
+            return AttemptResult.success();
         } catch (Exception e) {
-            Log.w(TAG, "proxyAnthropicMessages error (" + providerId + "): " + e.getMessage());
-            try {
-                writeHttpJsonError(clientOut, 502, "Anthropic gateway error: " + e.getMessage());
-            } catch (Exception ignored) {
-            }
+            Log.w(TAG, "attemptAnthropicChatViaOpenAi error (" + cand.providerId + "): " + e.getMessage());
+            AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
+            return AttemptResult.retryable(decision, 502, "");
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
         }
+    }
+
+    private static synchronized void promoteActiveProfileOnFailover(Context context,
+                                                                      AiProfileStore.ProfileSpec from,
+                                                                      AiProfileStore.ProfileSpec to,
+                                                                      String reason,
+                                                                      String modelUsed) {
+        if (to == null) return;
+        try {
+            Context appContext = context.getApplicationContext();
+            JSONObject cfg = getConfig(appContext);
+            cfg.put("activeProfileId", to.id);
+            if (!cfg.optBoolean("multiProviderMode", false)) {
+                cfg.put("activeProvider", to.providerId);
+            }
+            AiProfileStore.syncLegacyProvidersFromProfiles(cfg);
+
+            SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putString(KEY_CONFIG_JSON, cfg.toString()).commit();
+            syncSettingsFile(appContext, cfg);
+
+            long nowMs = System.currentTimeMillis();
+            AiProfileHealth.getInstance().recordSwitchEvent(new AiProfileHealth.SwitchEvent(
+                    nowMs,
+                    from != null ? from.id : "",
+                    from != null ? from.name : "",
+                    to.id,
+                    to.name,
+                    reason,
+                    modelUsed
+            ));
+
+            final JSONObject ev = new JSONObject();
+            ev.put("timestampMs", nowMs);
+            ev.put("fromId", from != null ? from.id : "");
+            ev.put("fromName", from != null ? from.name : "");
+            ev.put("toId", to.id);
+            ev.put("toName", to.name);
+            ev.put("reason", reason != null ? reason : "");
+            ev.put("modelUsed", modelUsed != null ? modelUsed : "");
+
+            final MainActivity act = MainActivity.activeActivity;
+            if (act != null) {
+                final boolean showToast = (nowMs - lastSwitchToastMs) > 5000L;
+                if (showToast) {
+                    lastSwitchToastMs = nowMs;
+                }
+                final String toastText = "Switched API profile: " + to.name;
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (showToast) {
+                                Toast.makeText(act, toastText, Toast.LENGTH_SHORT).show();
+                            }
+                            android.webkit.WebView wv = act.getWebView();
+                            if (wv != null) {
+                                wv.evaluateJavascript(
+                                        "window.__onAgAiProfileSwitched && window.__onAgAiProfileSwitched("
+                                                + ev.toString() + ");",
+                                        null);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            Log.i(TAG, "Auto-failover switched active profile: "
+                    + (from != null ? from.name : "?") + " -> " + to.name + " (" + reason + ")");
+        } catch (Exception e) {
+            Log.w(TAG, "promoteActiveProfileOnFailover error: " + e.getMessage());
+        }
+    }
+
+    private static AiProfileStore.ProfileSpec findSpecById(List<AiProfileStore.ProfileSpec> list, String id) {
+        if (list == null || id == null || id.isEmpty()) return null;
+        for (AiProfileStore.ProfileSpec s : list) {
+            if (id.equals(s.id)) return s;
+        }
+        return null;
+    }
+
+    private static void writeRawHttpResponse(OutputStream out, int status, String contentType,
+                                             String body) throws Exception {
+        String ct = (contentType == null || contentType.isEmpty())
+                ? "application/json; charset=utf-8" : contentType;
+        byte[] bytes = (body != null ? body : "").getBytes(StandardCharsets.UTF_8);
+        String header = "HTTP/1.1 " + status + " " + (status >= 200 && status < 300 ? "OK" : "Error") + "\r\n"
+                + "Content-Type: " + ct + "\r\n"
+                + "Content-Length: " + bytes.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(header.getBytes(StandardCharsets.UTF_8));
+        out.write(bytes);
+        out.flush();
     }
 
     private static void applyCustomHeaders(HttpURLConnection conn, JSONObject extraHeaders) {
@@ -1893,54 +2302,38 @@ public final class AiModelManager {
         }
     }
 
-    /** Builds an OpenAI-compatible /v1/models list from configured local models. */
+    /** Builds an OpenAI-compatible /v1/models list from configured local profiles. */
     public static String buildLocalModelsListJson(Context context) {
         JSONObject root = new JSONObject();
         JSONArray data = new JSONArray();
         try {
             root.put("object", "list");
             JSONObject cfg = getConfig(context);
-            String activeProvider = cfg.optString("activeProvider", "gemini");
-            JSONObject providers = cfg.optJSONObject("providers");
-            if (providers != null) {
-                if ("multi".equals(activeProvider)) {
-                    Iterator<String> keys = providers.keys();
-                    while (keys.hasNext()) {
-                        String pid = keys.next();
-                        JSONObject p = providers.optJSONObject(pid);
-                        if (p == null) continue;
-                        if (p.optString("apiKey", "").trim().isEmpty() && !isKeylessAllowedProvider(pid)) continue;
-                        JSONArray mArr = p.optJSONArray("models");
-                        if (mArr == null) continue;
-                        for (int i = 0; i < mArr.length(); i++) {
-                            JSONObject m = mArr.optJSONObject(i);
-                            if (m == null || !m.optBoolean("enabled", true)) continue;
-                            String rawId = m.optString("modelId", "").trim();
-                            if (rawId.isEmpty()) continue;
-                            JSONObject item = new JSONObject();
-                            item.put("id", pid + "::" + rawId);
-                            item.put("object", "model");
-                            item.put("owned_by", pid);
-                            data.put(item);
-                        }
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                    || "multi".equals(cfg.optString("activeProvider", ""));
+
+            if (multiMode) {
+                for (AiProfileStore.ProfileSpec spec : usable) {
+                    for (String rawId : spec.enabledModelIds) {
+                        JSONObject item = new JSONObject();
+                        item.put("id", spec.id + "::" + rawId);
+                        item.put("object", "model");
+                        item.put("owned_by", spec.providerId);
+                        data.put(item);
                     }
-                } else {
-                    JSONObject p = providers.optJSONObject(activeProvider);
-                    if (p != null) {
-                        JSONArray mArr = p.optJSONArray("models");
-                        if (mArr != null) {
-                            for (int i = 0; i < mArr.length(); i++) {
-                                JSONObject m = mArr.optJSONObject(i);
-                                if (m == null || !m.optBoolean("enabled", true)) continue;
-                                String rawId = m.optString("modelId", "").trim();
-                                if (rawId.isEmpty()) continue;
-                                JSONObject item = new JSONObject();
-                                item.put("id", rawId);
-                                item.put("object", "model");
-                                item.put("owned_by", activeProvider);
-                                data.put(item);
-                            }
-                        }
+                }
+            } else {
+                AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                        usable, allSpecs, cfg.optString("activeProfileId", ""));
+                if (activeSpec != null) {
+                    for (String rawId : activeSpec.enabledModelIds) {
+                        JSONObject item = new JSONObject();
+                        item.put("id", rawId);
+                        item.put("object", "model");
+                        item.put("owned_by", activeSpec.providerId);
+                        data.put(item);
                     }
                 }
             }
@@ -1950,9 +2343,46 @@ public final class AiModelManager {
         return root.toString();
     }
 
+    /** Builds a Gemini-compatible /v1beta/models list from the active profile. */
+    public static String buildLocalGenAiModelsListJson(Context context) {
+        JSONObject root = new JSONObject();
+        JSONArray models = new JSONArray();
+        try {
+            JSONObject cfg = getConfig(context);
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                    usable, allSpecs, cfg.optString("activeProfileId", ""));
+            if (activeSpec != null && activeSpec.rawJson != null) {
+                JSONArray mArr = activeSpec.rawJson.optJSONArray("models");
+                if (mArr != null) {
+                    for (int i = 0; i < mArr.length(); i++) {
+                        JSONObject m = mArr.optJSONObject(i);
+                        if (m == null || !m.optBoolean("enabled", true)) continue;
+                        String rawId = m.optString("modelId", "").trim();
+                        if (rawId.isEmpty()) continue;
+                        JSONObject item = new JSONObject();
+                        item.put("name", rawId.startsWith("models/") ? rawId : "models/" + rawId);
+                        item.put("displayName", m.optString("displayName", rawId));
+                        item.put("inputTokenLimit", m.optLong("maxTokens", 1048576L));
+                        item.put("outputTokenLimit", m.optLong("maxOutputTokens", 65536L));
+                        JSONArray methods = new JSONArray();
+                        methods.put("generateContent");
+                        methods.put("streamGenerateContent");
+                        item.put("supportedGenerationMethods", methods);
+                        models.put(item);
+                    }
+                }
+            }
+            root.put("models", models);
+        } catch (Exception ignored) {
+        }
+        return root.toString();
+    }
+
     /**
      * Transcribes base64-encoded audio using configured AI provider API keys
-     * (Groq Whisper, OpenAI Whisper, or Google Gemini multimodal generateContent).
+     * across enabled profiles (Gemini, Groq Whisper, or OpenAI Whisper).
      */
     public static String transcribeAudio(Context context, String base64Audio, String mimeType) {
         JSONObject res = new JSONObject();
@@ -1963,21 +2393,19 @@ public final class AiModelManager {
                 return res.toString();
             }
             JSONObject cfg = getConfig(context);
-            JSONObject providers = cfg.optJSONObject("providers");
-            if (providers == null) {
-                res.put("ok", false);
-                res.put("error", "AI provider configuration not found");
-                return res.toString();
-            }
+            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            long nowMs = System.currentTimeMillis();
+            String resolvedMime = TextUtils.isEmpty(mimeType) ? "audio/wav" : mimeType;
 
-            // 1. Check Gemini API Key first (supports audio/wav, audio/webm, audio/ogg natively)
-            JSONObject gemini = providers.optJSONObject("gemini");
-            String geminiKey = gemini != null ? gemini.optString("apiKey", "").trim() : "";
-            if (!geminiKey.isEmpty()) {
-                String base = gemini.optString("baseUrl", "https://generativelanguage.googleapis.com").trim();
-                if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-                String text = transcribeViaGemini(base, geminiKey, base64Audio,
-                        TextUtils.isEmpty(mimeType) ? "audio/wav" : mimeType);
+            // 1. Try enabled healthy Gemini profiles first (then cooled-down if needed)
+            List<AiProfileStore.ProfileSpec> geminiChain = AiProfileStore.buildCandidateChain(
+                    filterByProvider(allSpecs, "gemini"),
+                    cfg.optString("activeProfileId", ""), null, "gemini", true, health, nowMs);
+            for (AiProfileStore.ProfileSpec p : geminiChain) {
+                if (p.apiKey.isEmpty()) continue;
+                String base = p.baseUrl.isEmpty() ? "https://generativelanguage.googleapis.com" : p.baseUrl;
+                String text = transcribeViaGemini(base, p.apiKey, base64Audio, resolvedMime);
                 if (text != null) {
                     res.put("ok", true);
                     res.put("text", text);
@@ -1985,14 +2413,15 @@ public final class AiModelManager {
                 }
             }
 
-            // 2. Check Groq API Key (whisper-large-v3-turbo)
-            JSONObject groq = providers.optJSONObject("groq");
-            String groqKey = groq != null ? groq.optString("apiKey", "").trim() : "";
-            if (!groqKey.isEmpty()) {
-                String base = groq.optString("baseUrl", "https://api.groq.com/openai/v1").trim();
-                if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+            // 2. Try enabled Groq profiles
+            List<AiProfileStore.ProfileSpec> groqChain = AiProfileStore.buildCandidateChain(
+                    filterByProvider(allSpecs, "groq"),
+                    cfg.optString("activeProfileId", ""), null, "groq", true, health, nowMs);
+            for (AiProfileStore.ProfileSpec p : groqChain) {
+                if (p.apiKey.isEmpty()) continue;
+                String base = p.baseUrl.isEmpty() ? "https://api.groq.com/openai/v1" : p.baseUrl;
                 String text = transcribeViaWhisper(base + "/audio/transcriptions",
-                        groqKey, "whisper-large-v3-turbo", base64Audio, mimeType);
+                        p.apiKey, "whisper-large-v3-turbo", base64Audio, mimeType);
                 if (text != null) {
                     res.put("ok", true);
                     res.put("text", text);
@@ -2000,14 +2429,15 @@ public final class AiModelManager {
                 }
             }
 
-            // 3. Check OpenAI API Key (whisper-1)
-            JSONObject openai = providers.optJSONObject("openai");
-            String openaiKey = openai != null ? openai.optString("apiKey", "").trim() : "";
-            if (!openaiKey.isEmpty()) {
-                String base = openai.optString("baseUrl", "https://api.openai.com/v1").trim();
-                if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+            // 3. Try enabled OpenAI profiles
+            List<AiProfileStore.ProfileSpec> openaiChain = AiProfileStore.buildCandidateChain(
+                    filterByProvider(allSpecs, "openai"),
+                    cfg.optString("activeProfileId", ""), null, "openai", true, health, nowMs);
+            for (AiProfileStore.ProfileSpec p : openaiChain) {
+                if (p.apiKey.isEmpty()) continue;
+                String base = p.baseUrl.isEmpty() ? "https://api.openai.com/v1" : p.baseUrl;
                 String text = transcribeViaWhisper(base + "/audio/transcriptions",
-                        openaiKey, "whisper-1", base64Audio, mimeType);
+                        p.apiKey, "whisper-1", base64Audio, mimeType);
                 if (text != null) {
                     res.put("ok", true);
                     res.put("text", text);
@@ -2025,6 +2455,18 @@ public final class AiModelManager {
             }
         }
         return res.toString();
+    }
+
+    private static List<AiProfileStore.ProfileSpec> filterByProvider(List<AiProfileStore.ProfileSpec> allSpecs,
+                                                                     String providerId) {
+        List<AiProfileStore.ProfileSpec> out = new ArrayList<>();
+        if (allSpecs == null) return out;
+        for (AiProfileStore.ProfileSpec s : allSpecs) {
+            if (providerId.equalsIgnoreCase(s.providerId)) {
+                out.add(s);
+            }
+        }
+        return out;
     }
 
     private static String transcribeViaGemini(String baseUrl, String apiKey,

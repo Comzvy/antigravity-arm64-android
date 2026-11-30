@@ -126,10 +126,14 @@ public final class SystemGatewayServer {
             String path = parts[1];
 
             int contentLength = 0;
+            boolean isChunked = false;
             String line;
             while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
-                if (line.toLowerCase().startsWith("content-length:")) {
+                String lowerLine = line.toLowerCase();
+                if (lowerLine.startsWith("content-length:")) {
                     contentLength = Integer.parseInt(line.substring(15).trim());
+                } else if (lowerLine.startsWith("transfer-encoding:") && lowerLine.contains("chunked")) {
+                    isChunked = true;
                 }
             }
 
@@ -153,24 +157,27 @@ public final class SystemGatewayServer {
                 return;
             }
 
+            if ("GET".equals(method) && path.startsWith("/v1beta/models")) {
+                byte[] bodyBytes = com.agy.ai.AiModelManager.buildLocalGenAiModelsListJson(context)
+                        .getBytes(StandardCharsets.UTF_8);
+                String headers = "HTTP/1.1 200 OK\r\n"
+                        + "Content-Type: application/json; charset=utf-8\r\n"
+                        + "Content-Length: " + bodyBytes.length + "\r\n"
+                        + "Connection: close\r\n\r\n";
+                out.write(headers.getBytes(StandardCharsets.UTF_8));
+                out.write(bodyBytes);
+                out.flush();
+                return;
+            }
+
             if ("POST".equals(method) && (path.startsWith("/v1/chat/completions") || path.startsWith("/chat/completions")
-                    || path.startsWith("/v1/messages") || path.startsWith("/messages"))) {
+                    || path.startsWith("/v1/messages") || path.startsWith("/messages")
+                    || path.startsWith("/v1beta/"))) {
                 sock.setSoTimeout(180000);
-                String bodyStr = "";
-                if (contentLength > 0) {
-                    byte[] payloadBytes = new byte[contentLength];
-                    int read = 0;
-                    while (read < contentLength) {
-                        int r = in.read(payloadBytes, read, contentLength - read);
-                        if (r == -1) break;
-                        read += r;
-                    }
-                    if (read < contentLength) {
-                        throw new IOException("Unexpected EOF while reading LLM body: expected " + contentLength + ", got " + read);
-                    }
-                    bodyStr = new String(payloadBytes, StandardCharsets.UTF_8);
-                }
-                if (path.startsWith("/v1/messages") || path.startsWith("/messages")) {
+                String bodyStr = readRequestBody(in, contentLength, isChunked);
+                if (path.startsWith("/v1beta/")) {
+                    com.agy.ai.AiModelManager.proxyNativeGenAi(context, path, bodyStr, out);
+                } else if (path.startsWith("/v1/messages") || path.startsWith("/messages")) {
                     com.agy.ai.AiModelManager.proxyNativeAnthropicMessages(context, bodyStr, out);
                 } else {
                     com.agy.ai.AiModelManager.proxyChatCompletions(context, bodyStr, out);
@@ -232,6 +239,66 @@ public final class SystemGatewayServer {
     }
 
     private static final int MAX_HEADER_LINE_BYTES = 8192;
+    private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+    private static String readRequestBody(InputStream in, int contentLength, boolean isChunked) throws IOException {
+        if (isChunked) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            while (true) {
+                String sizeLine = readHeaderLine(in);
+                if (sizeLine == null) {
+                    break;
+                }
+                int semi = sizeLine.indexOf(';');
+                if (semi >= 0) {
+                    sizeLine = sizeLine.substring(0, semi);
+                }
+                sizeLine = sizeLine.trim();
+                if (sizeLine.isEmpty()) {
+                    continue;
+                }
+                int chunkSize = Integer.parseInt(sizeLine, 16);
+                if (chunkSize == 0) {
+                    // Drain optional trailing headers until empty line
+                    String trailer;
+                    while ((trailer = readHeaderLine(in)) != null && !trailer.isEmpty()) {
+                        // discard
+                    }
+                    break;
+                }
+                if (baos.size() + chunkSize > MAX_BODY_BYTES) {
+                    throw new IOException("Chunked payload too large");
+                }
+                byte[] buf = new byte[chunkSize];
+                int read = 0;
+                while (read < chunkSize) {
+                    int r = in.read(buf, read, chunkSize - read);
+                    if (r == -1) {
+                        throw new IOException("Unexpected EOF in chunked body");
+                    }
+                    read += r;
+                }
+                baos.write(buf, 0, chunkSize);
+                // Read trailing CRLF after chunk data
+                readHeaderLine(in);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
+        if (contentLength <= 0) {
+            return "";
+        }
+        byte[] payloadBytes = new byte[contentLength];
+        int read = 0;
+        while (read < contentLength) {
+            int r = in.read(payloadBytes, read, contentLength - read);
+            if (r == -1) break;
+            read += r;
+        }
+        if (read < contentLength) {
+            throw new IOException("Unexpected EOF while reading LLM body: expected " + contentLength + ", got " + read);
+        }
+        return new String(payloadBytes, StandardCharsets.UTF_8);
+    }
 
     private static String readHeaderLine(java.io.InputStream in) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();

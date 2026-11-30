@@ -11,7 +11,7 @@ React/TypeScript SPA web workbench packaged into Android `assets/web/`, served f
 | `index.html` | App entry HTML loading boot guards, modular `generated/patches/*.js`, `generated/bridge.core.js`, deferred `prism_bundle.js`, and patched `generated/main.js`. |
 | `src/boot/` | `custom-elements-guard.js` and `theme-bootstrap.js` (`matchMedia` dark/light hook). |
 | `src/core/` | `window.process` polyfill, ConnectRPC `fetch` rewrite (`fetch-rewrite.js`), CSRF injection, and endpoint discovery. |
-| `src/patches/` | Modular UI/UX enhancements: `web_optimizations/` (`taps.js` incl. composer `+` touch/IME stabilization, `viewport.js`, `gpu.js`, `mobile-ux.js`), `touch_model_menu/`, `theme_sync/`, `ai_models_menu/`, `catalogue/`, `remote_desktop/` (Settings ➔ Remote `Android` ⇄ `Desktop` Workspace Switcher, `MessagePortTransport` loopback WebSocket bridge, offline guards & recovery overlay, auto-discovery & live QR scanner), `voice_input/`, and `startup_ready/`. |
+| `src/patches/` | Modular UI/UX enhancements: `web_optimizations/` (`taps.js` incl. composer `+` touch/IME stabilization, `viewport.js`, `gpu.js`, `mobile-ux.js`), `touch_model_menu/`, `theme_sync/`, `ai_models_menu/` (multi-profile BYOK manager with priority ordering, live health/cooldown status, and auto-failover settings), `catalogue/`, `remote_desktop/` (Settings ➔ Remote `Android` ⇄ `Desktop` Workspace Switcher, `MessagePortTransport` loopback WebSocket bridge, offline guards & recovery overlay, auto-discovery & live QR scanner), `voice_input/`, and `startup_ready/`. |
 | `tests/selftest.sh` | Verifies upstream `web/main.js` stays unmodified, `generated/**` builds cleanly, and no double-IIFE wrappers exist. |
 
 ## Build & Test

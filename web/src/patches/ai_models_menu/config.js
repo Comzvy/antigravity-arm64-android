@@ -24,7 +24,6 @@ var PROVIDER_ORDER = [
   'groq',
   'xai',
   'mistral',
-  'multi',
   'custom'
 ];
 
@@ -153,8 +152,14 @@ function resolveEndpointPreviewUrl(providerId, rawBaseUrl, wireProtocol) {
 
 function getDefaultConfig() {
   return {
+    schemaVersion: 2,
     enabled: false,
     activeProvider: 'gemini',
+    activeProfileId: '',
+    autoFailover: true,
+    failoverCooldownSeconds: 300,
+    multiProviderMode: false,
+    profiles: [],
     providers: {
       gemini: {
         name: 'Google Gemini API',
@@ -301,6 +306,88 @@ function getBridgeToken() {
   return window.__AG_NATIVE_BRIDGE_TOKEN__ || '';
 }
 
+function isKeylessProviderId(pid) {
+  return pid === 'custom' || pid === 'custom_anthropic';
+}
+
+function generateProfileId() {
+  return 'prof_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+}
+
+function createProfileFromProvider(providerId, existingProfiles, defaultsObj) {
+  var defs = defaultsObj || getDefaultConfig();
+  var pid = (providerId && defs.providers[providerId]) ? providerId : 'gemini';
+  var tmpl = defs.providers[pid];
+  var list = Array.isArray(existingProfiles) ? existingProfiles : [];
+  var sameCount = 0;
+  list.forEach(function (p) {
+    if (p && p.providerId === pid) sameCount++;
+  });
+  var meta = PROVIDER_META[pid] || { shortName: pid };
+  var label = meta.shortName + ' #' + (sameCount + 1);
+  return {
+    id: generateProfileId(),
+    name: label,
+    providerId: pid,
+    apiKey: '',
+    baseUrl: tmpl.baseUrl || '',
+    wireProtocol: tmpl.wireProtocol || 'openai',
+    customHeaders: {},
+    models: JSON.parse(JSON.stringify(tmpl.models || [])),
+    enabled: true,
+    priority: list.length
+  };
+}
+
+function cloneProfile(srcProfile, existingProfiles) {
+  var list = Array.isArray(existingProfiles) ? existingProfiles : [];
+  var copy = JSON.parse(JSON.stringify(srcProfile));
+  copy.id = generateProfileId();
+  copy.name = (srcProfile.name || 'Profile') + ' (Copy)';
+  copy.priority = list.length;
+  return copy;
+}
+
+function maskApiKey(key) {
+  var k = String(key || '').trim();
+  if (!k) return 'No API Key';
+  if (k.length <= 8) return '••••' + k.slice(-2);
+  return k.slice(0, 6) + '••••' + k.slice(-4);
+}
+
+function syncLegacyProvidersFromProfiles(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+  var activeProf = null;
+  for (var i = 0; i < profiles.length; i++) {
+    if (profiles[i] && profiles[i].id === cfg.activeProfileId) {
+      activeProf = profiles[i];
+      break;
+    }
+  }
+  if (!activeProf && profiles.length > 0) activeProf = profiles[0];
+  if (cfg.multiProviderMode) {
+    cfg.activeProvider = 'multi';
+  } else if (activeProf && activeProf.providerId) {
+    cfg.activeProvider = activeProf.providerId;
+  }
+  profiles.forEach(function (p) {
+    if (!p || !p.providerId) return;
+    var dst = cfg.providers[p.providerId];
+    if (!dst) return;
+    var isActive = (p === activeProf);
+    if (isActive || !dst.apiKey) {
+      dst.apiKey = p.apiKey || '';
+      if (p.baseUrl) dst.baseUrl = p.baseUrl;
+      if (p.wireProtocol) dst.wireProtocol = p.wireProtocol;
+      dst.customHeaders = p.customHeaders || {};
+      if (Array.isArray(p.models) && p.models.length > 0) {
+        dst.models = JSON.parse(JSON.stringify(p.models));
+      }
+    }
+  });
+}
+
 function mergeConfigs(defaults, loaded) {
   if (!loaded || typeof loaded !== 'object') return defaults;
   var out = JSON.parse(JSON.stringify(defaults));
@@ -308,6 +395,15 @@ function mergeConfigs(defaults, loaded) {
   if (typeof loaded.activeProvider === 'string' && loaded.activeProvider) {
     out.activeProvider = loaded.activeProvider;
   }
+  out.multiProviderMode = typeof loaded.multiProviderMode === 'boolean'
+    ? loaded.multiProviderMode
+    : (out.activeProvider === 'multi');
+  out.autoFailover = typeof loaded.autoFailover === 'boolean' ? loaded.autoFailover : true;
+  var cd = Number(loaded.failoverCooldownSeconds || 300);
+  if (!cd || isNaN(cd) || cd < 30) cd = 300;
+  if (cd > 86400) cd = 86400;
+  out.failoverCooldownSeconds = Math.round(cd);
+
   if (loaded.providers && typeof loaded.providers === 'object') {
     Object.keys(loaded.providers).forEach(function (pid) {
       var src = loaded.providers[pid];
@@ -334,6 +430,66 @@ function mergeConfigs(defaults, loaded) {
       }
     });
   }
+
+  if (Array.isArray(loaded.profiles) && loaded.profiles.length > 0) {
+    out.profiles = loaded.profiles.map(function (sp, idx) {
+      var pid = (sp && sp.providerId && out.providers[sp.providerId]) ? sp.providerId : 'custom';
+      var tmpl = out.providers[pid] || out.providers.custom;
+      return {
+        id: (sp && sp.id) ? String(sp.id) : ('prof_' + idx + '_' + pid),
+        name: (sp && sp.name && String(sp.name).trim()) ? String(sp.name).trim() : (tmpl.name || pid),
+        providerId: pid,
+        apiKey: (sp && typeof sp.apiKey === 'string') ? sp.apiKey : '',
+        baseUrl: (sp && sp.baseUrl && String(sp.baseUrl).trim()) ? String(sp.baseUrl).trim() : (tmpl.baseUrl || ''),
+        wireProtocol: (sp && sp.wireProtocol && String(sp.wireProtocol).trim()) ? String(sp.wireProtocol).trim() : (tmpl.wireProtocol || 'openai'),
+        customHeaders: (sp && sp.customHeaders && typeof sp.customHeaders === 'object' && !Array.isArray(sp.customHeaders)) ? sp.customHeaders : {},
+        models: (sp && Array.isArray(sp.models) && sp.models.length > 0) ? sp.models : JSON.parse(JSON.stringify(tmpl.models || [])),
+        enabled: (sp && typeof sp.enabled === 'boolean') ? sp.enabled : true,
+        priority: idx
+      };
+    });
+  } else {
+    // Auto-migrate v1 providers into v2 profiles
+    var migrated = [];
+    var order = [];
+    if (out.activeProvider && out.activeProvider !== 'multi' && out.providers[out.activeProvider]) {
+      order.push(out.activeProvider);
+    }
+    PROVIDER_ORDER.forEach(function (pid) {
+      if (order.indexOf(pid) === -1) order.push(pid);
+    });
+    order.forEach(function (pid) {
+      var prov = out.providers[pid];
+      if (!prov) return;
+      var key = (prov.apiKey || '').trim();
+      var hasCh = prov.customHeaders && Object.keys(prov.customHeaders).length > 0;
+      var activeCustom = out.enabled && pid === out.activeProvider && isKeylessProviderId(pid) && (prov.baseUrl || '').trim();
+      if (!key && !hasCh && !activeCustom) return;
+      migrated.push({
+        id: 'migrated_' + pid,
+        name: prov.name || pid,
+        providerId: pid,
+        apiKey: key,
+        baseUrl: prov.baseUrl || '',
+        wireProtocol: prov.wireProtocol || 'openai',
+        customHeaders: prov.customHeaders ? JSON.parse(JSON.stringify(prov.customHeaders)) : {},
+        models: JSON.parse(JSON.stringify(prov.models || [])),
+        enabled: true,
+        priority: migrated.length
+      });
+    });
+    out.profiles = migrated;
+  }
+
+  var activeId = typeof loaded.activeProfileId === 'string' ? loaded.activeProfileId : '';
+  var foundActive = out.profiles.some(function (p) { return p && p.id === activeId; });
+  if (!foundActive && out.profiles.length > 0) {
+    var firstEnabled = out.profiles.find(function (p) { return p && p.enabled !== false; });
+    activeId = firstEnabled ? firstEnabled.id : out.profiles[0].id;
+  }
+  out.activeProfileId = activeId;
+  out.schemaVersion = 2;
+  syncLegacyProvidersFromProfiles(out);
   return out;
 }
 
@@ -400,6 +556,50 @@ function fetchProviderModelsFromBridge(providerId, baseUrl, apiKey, wireProtocol
     }, 30);
   });
 }
+
+function getAiProfileHealthFromBridge() {
+  try {
+    if (window.Android && typeof window.Android.getAiProfileHealth === 'function') {
+      var raw = window.Android.getAiProfileHealth(getBridgeToken());
+      if (raw) return JSON.parse(raw);
+    }
+  } catch (e) {
+    console.warn('[AGY AI Models] getAiProfileHealth error:', e);
+  }
+  return { ok: true, profiles: {}, recentSwitches: [], activeProfileId: '' };
+}
+
+function resetAiProfileHealthViaBridge(profileId) {
+  try {
+    if (window.Android && typeof window.Android.resetAiProfileHealth === 'function') {
+      return Boolean(window.Android.resetAiProfileHealth(getBridgeToken(), String(profileId || '')));
+    }
+  } catch (e) {
+    console.warn('[AGY AI Models] resetAiProfileHealth error:', e);
+  }
+  return false;
+}
+
+var activeModalSwitchListener = null;
+
+window.__onAgAiProfileSwitched = function (ev) {
+  try {
+    var cfg = loadAiConfig();
+    if (ev && ev.toId) {
+      cfg.activeProfileId = ev.toId;
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch (_) {}
+    }
+    var summaryEls = document.querySelectorAll('[data-agy-ai-summary="1"]');
+    for (var i = 0; i < summaryEls.length; i++) {
+      if (typeof getActiveSummaryText === 'function') {
+        summaryEls[i].textContent = getActiveSummaryText();
+      }
+    }
+    if (typeof activeModalSwitchListener === 'function') {
+      activeModalSwitchListener(ev);
+    }
+  } catch (_) {}
+};
 
 function waitForCoreRestart(maxWaitMs) {
   var start = Date.now();

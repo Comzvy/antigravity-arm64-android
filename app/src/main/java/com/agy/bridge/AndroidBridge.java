@@ -138,6 +138,25 @@ public final class AndroidBridge {
                 providerId, baseUrl, apiKey, wireProtocol);
     }
 
+    /** Returns live BYOK profile health, cooldowns, and recent auto-failover switch history. */
+    @JavascriptInterface
+    public String getAiProfileHealth(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.ai.AiModelManager.getProfileHealthJson(appContext);
+    }
+
+    /** Clears cooldown/error state for a single BYOK profile or all profiles if profileId is empty. */
+    @JavascriptInterface
+    public boolean resetAiProfileHealth(String token, String profileId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        com.agy.ai.AiModelManager.resetProfileHealth(appContext, profileId);
+        return true;
+    }
+
     /** Checks whether the core engine is ready after a configuration restart. */
     @JavascriptInterface
     public boolean checkEngineReady(String token) {

@@ -8,18 +8,24 @@ var LOGIN_BTN_MARKER = 'data-agy-ai-login-btn';
 function getActiveSummaryText() {
   var cfg = loadAiConfig();
   if (!cfg.enabled) {
-    return 'Mode: Default Google Account (OAuth) — Click to use your own API Key (Gemini, OpenAI, Claude, OpenRouter, DeepSeek, Groq, etc.)';
+    return 'Mode: Default Google Account (OAuth) — Click to use your own API Keys with multi-profile auto-failover';
   }
-  var pid = cfg.activeProvider || 'gemini';
-  var meta = PROVIDER_META[pid] || PROVIDER_META.gemini;
-  if (pid === 'multi') {
-    return 'Active Mode: Multi-Provider (Combined API Keys)';
+  var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+  var enabledCount = profiles.filter(function (p) { return p && p.enabled !== false; }).length;
+  var activeProf = null;
+  for (var i = 0; i < profiles.length; i++) {
+    if (profiles[i] && profiles[i].id === cfg.activeProfileId) {
+      activeProf = profiles[i];
+      break;
+    }
   }
-  var prov = cfg.providers && cfg.providers[pid];
-  var count = prov && Array.isArray(prov.models)
-    ? prov.models.filter(function (m) { return m && m.enabled !== false; }).length
-    : 0;
-  return 'Active Mode: ' + meta.shortName + ' (' + count + ' AI model(s) enabled)';
+  if (!activeProf && profiles.length > 0) activeProf = profiles[0];
+  var activeName = activeProf ? activeProf.name : (cfg.activeProvider || 'BYOK');
+  var failoverLabel = cfg.autoFailover !== false ? 'Auto-Failover ON' : 'Auto-Failover OFF';
+  if (cfg.multiProviderMode) {
+    return 'Active: ' + activeName + ' • Multi-Profile (' + enabledCount + ' active) • ' + failoverLabel;
+  }
+  return 'Active: ' + activeName + ' (' + enabledCount + ' profile(s)) • ' + failoverLabel;
 }
 
 function createInlineSettingsCard() {
@@ -44,6 +50,7 @@ function createInlineSettingsCard() {
   var desc = document.createElement('div');
   desc.className = 'agy-ai-hint';
   desc.style.marginTop = '3px';
+  desc.setAttribute('data-agy-ai-summary', '1');
   desc.textContent = getActiveSummaryText();
 
   info.appendChild(title);

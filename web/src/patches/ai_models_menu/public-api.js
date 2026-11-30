@@ -7,7 +7,9 @@ window.__agAiModels = {
   openModal: openAiModelsModal,
   closeModal: closeAiModelsModal,
   getConfig: loadAiConfig,
-  saveConfig: saveAiConfigToBridge
+  saveConfig: saveAiConfigToBridge,
+  getHealth: getAiProfileHealthFromBridge,
+  resetHealth: resetAiProfileHealthViaBridge
 };
 
 window.__agOpenAiModelsModal = openAiModelsModal;

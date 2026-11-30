@@ -1,10 +1,11 @@
 /**
- * patches/ai_models_menu/modal.js - Interactive AI Models & API Key Manager Modal (English UI).
+ * patches/ai_models_menu/modal.js - Multi-Profile AI Models & API Key Manager Modal.
  */
 
 var activeModalEl = null;
 
 function closeAiModelsModal() {
+  activeModalSwitchListener = null;
   if (activeModalEl && activeModalEl.parentNode) {
     activeModalEl.parentNode.removeChild(activeModalEl);
   }
@@ -16,13 +17,38 @@ function openAiModelsModal(initialProvider) {
   closeAiModelsModal();
 
   var cfg = loadAiConfig();
+  var health = getAiProfileHealthFromBridge();
+  var defaults = getDefaultConfig();
+
+  if (!Array.isArray(cfg.profiles)) {
+    cfg.profiles = [];
+  }
+
+  function ensureAtLeastOneProfile() {
+    if (cfg.profiles.length === 0) {
+      var seedPid = (initialProvider && PROVIDER_META[initialProvider]) ? initialProvider : 'gemini';
+      var draft = createProfileFromProvider(seedPid, cfg.profiles, defaults);
+      cfg.profiles.push(draft);
+      cfg.activeProfileId = draft.id;
+    }
+  }
+
+  if (cfg.enabled) {
+    ensureAtLeastOneProfile();
+  }
+
+  var editingProfileId = cfg.activeProfileId || (cfg.profiles[0] ? cfg.profiles[0].id : '');
   if (initialProvider && PROVIDER_META[initialProvider]) {
-    cfg.activeProvider = initialProvider;
+    var matchInitial = cfg.profiles.find(function (p) { return p && p.providerId === initialProvider; });
+    if (matchInitial) {
+      editingProfileId = matchInitial.id;
+    } else if (cfg.enabled) {
+      var addedInit = createProfileFromProvider(initialProvider, cfg.profiles, defaults);
+      cfg.profiles.push(addedInit);
+      editingProfileId = addedInit.id;
+    }
   }
-  var selectedProv = cfg.activeProvider || 'gemini';
-  if (!PROVIDER_META[selectedProv]) {
-    selectedProv = 'gemini';
-  }
+
   var showKey = false;
   var showCustomHeaders = false;
   var modelFilterQuery = '';
@@ -30,6 +56,7 @@ function openAiModelsModal(initialProvider) {
   var statusType = '';
   var isSaving = false;
   var isFetching = false;
+  var isTestingAll = false;
 
   var backdrop = document.createElement('div');
   backdrop.className = 'agy-ai-backdrop';
@@ -46,14 +73,26 @@ function openAiModelsModal(initialProvider) {
   backdrop.appendChild(modal);
   activeModalEl = backdrop;
 
+  activeModalSwitchListener = function (ev) {
+    if (ev && ev.toId) {
+      cfg.activeProfileId = ev.toId;
+    }
+    health = getAiProfileHealthFromBridge();
+    render();
+  };
+
   function setStatus(type, msg) {
     statusType = type;
     statusMsg = msg;
     render();
   }
 
-  function isKeylessAllowed(pid) {
-    return pid === 'custom' || pid === 'custom_anthropic';
+  function isProfileUsable(p) {
+    if (!p) return false;
+    var hasKey = Boolean(p.apiKey && p.apiKey.trim());
+    var hasCh = hasCustomHeadersConfigured(p);
+    if (hasKey || hasCh) return true;
+    return isKeylessProviderId(p.providerId) && Boolean(p.baseUrl && p.baseUrl.trim());
   }
 
   function hasCustomHeadersConfigured(p) {
@@ -104,23 +143,68 @@ function openAiModelsModal(initialProvider) {
     return n + ' ctx';
   }
 
-  function countProvidersWithKeys() {
-    var count = 0;
-    Object.keys(cfg.providers || {}).forEach(function (pid) {
-      var p = cfg.providers[pid];
-      if (!p) return;
-      if ((p.apiKey && p.apiKey.trim()) || hasCustomHeadersConfigured(p)) {
-        count++;
+  function formatCooldownRemaining(ms) {
+    var totalSec = Math.max(1, Math.ceil(Number(ms || 0) / 1000));
+    var min = Math.floor(totalSec / 60);
+    var sec = totalSec % 60;
+    if (min > 0) return min + 'm ' + sec + 's';
+    return sec + 's';
+  }
+
+  function getEditedProfile() {
+    for (var i = 0; i < cfg.profiles.length; i++) {
+      if (cfg.profiles[i] && cfg.profiles[i].id === editingProfileId) {
+        return cfg.profiles[i];
       }
-    });
-    return count;
+    }
+    if (cfg.profiles.length > 0) {
+      editingProfileId = cfg.profiles[0].id;
+      return cfg.profiles[0];
+    }
+    return null;
+  }
+
+  function getProfilePillInfo(p) {
+    if (!p || p.enabled === false) {
+      return { cls: 'off', label: 'DISABLED', err: '' };
+    }
+    var st = (health && health.profiles && health.profiles[p.id]) ? health.profiles[p.id] : null;
+    if (st && st.inCooldown) {
+      var cdText = formatCooldownRemaining(st.cooldownRemainingMs);
+      if (st.status === 'exhausted') {
+        return { cls: 'err', label: 'EXHAUSTED (' + cdText + ')', err: st.lastError || '' };
+      }
+      if (st.status === 'auth_error') {
+        return { cls: 'err', label: 'AUTH ERR (' + cdText + ')', err: st.lastError || '' };
+      }
+      return { cls: 'warn', label: 'COOLDOWN ' + cdText, err: st.lastError || '' };
+    }
+    if (p.id === cfg.activeProfileId) {
+      return { cls: 'active', label: 'ACTIVE', err: '' };
+    }
+    if (!isProfileUsable(p)) {
+      return { cls: 'off', label: 'NO KEY', err: '' };
+    }
+    return { cls: 'ok', label: 'READY', err: '' };
+  }
+
+  function hasAnyCooldownOrError() {
+    if (!health || !health.profiles) return false;
+    var keys = Object.keys(health.profiles);
+    for (var i = 0; i < keys.length; i++) {
+      var st = health.profiles[keys[i]];
+      if (st && (st.inCooldown || st.consecutiveFailures > 0)) return true;
+    }
+    return Boolean(health.recentSwitches && health.recentSwitches.length > 0);
   }
 
   function render() {
     var prevBodyEl = modal.querySelector('.agy-ai-body');
     var prevListEl = modal.querySelector('.agy-ai-models-list');
+    var prevProfListEl = modal.querySelector('.agy-ai-profiles-list');
     var prevBodyScroll = prevBodyEl ? prevBodyEl.scrollTop : 0;
     var prevListScroll = prevListEl ? prevListEl.scrollTop : 0;
+    var prevProfScroll = prevProfListEl ? prevProfListEl.scrollTop : 0;
 
     modal.innerHTML = '';
 
@@ -134,10 +218,10 @@ function openAiModelsModal(initialProvider) {
     var titleWrap = document.createElement('div');
     var h2 = document.createElement('h2');
     h2.className = 'agy-ai-title';
-    h2.textContent = 'AI Models & API Keys (Multi-Provider)';
+    h2.textContent = 'AI Models & API Profiles (Auto-Failover)';
     var sub = document.createElement('div');
     sub.className = 'agy-ai-subtitle';
-    sub.textContent = 'Use Gemini, OpenAI, Claude, Custom Anthropic (/v1/messages), OpenRouter, DeepSeek, Groq, or Local LLMs';
+    sub.textContent = 'Save multiple API key profiles with priority order & automatic credit/error failover';
     titleWrap.appendChild(h2);
     titleWrap.appendChild(sub);
 
@@ -175,6 +259,10 @@ function openAiModelsModal(initialProvider) {
     btnCustom.textContent = 'Use Custom API Key (BYOK)';
     btnCustom.addEventListener('click', function () {
       cfg.enabled = true;
+      ensureAtLeastOneProfile();
+      if (!editingProfileId && cfg.profiles[0]) {
+        editingProfileId = cfg.profiles[0].id;
+      }
       statusMsg = '';
       render();
     });
@@ -189,140 +277,449 @@ function openAiModelsModal(initialProvider) {
       var infoText = document.createElement('div');
       infoText.className = 'agy-ai-hint';
       infoText.style.fontSize = '12.5px';
+      var savedCount = cfg.profiles.filter(isProfileUsable).length;
       infoText.innerHTML = '<b>Default Google Account (OAuth)</b> mode is currently active.<br><br>'
-        + 'Switch to the <b>"Use Custom API Key (BYOK)"</b> tab above to use your own API keys with Gemini, OpenAI, Anthropic Claude, Custom Anthropic (/v1/messages), OpenRouter, DeepSeek, Groq, Grok, Mistral, or a local/custom endpoint ('
-        + countProvidersWithKeys() + ' saved API key(s)).';
+        + 'Switch to <b>"Use Custom API Key (BYOK)"</b> above to configure multiple API profiles (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, etc.) with automatic credit/error failover ('
+        + savedCount + ' saved profile(s) ready).';
       infoSec.appendChild(infoText);
       body.appendChild(infoSec);
     } else {
-      // Provider Grid
-      var provSec = document.createElement('div');
-      var provLabel = document.createElement('label');
-      provLabel.className = 'agy-ai-label';
-      provLabel.textContent = '1. Select AI Provider';
-      provSec.appendChild(provLabel);
+      ensureAtLeastOneProfile();
+      var curProf = getEditedProfile();
 
-      var provGrid = document.createElement('div');
-      provGrid.className = 'agy-ai-providers-grid';
+      // SECTION 1: Saved API Profiles & Auto-Failover
+      var profSec = document.createElement('div');
+      profSec.className = 'agy-ai-section';
 
-      PROVIDER_ORDER.forEach(function (pid) {
-        var meta = PROVIDER_META[pid];
-        var pData = cfg.providers[pid];
-        var hasKey = pid === 'multi'
-          ? countProvidersWithKeys() > 0
-          : Boolean(pData && ((pData.apiKey && pData.apiKey.trim()) || hasCustomHeadersConfigured(pData)));
+      var profHeader = document.createElement('div');
+      profHeader.className = 'agy-ai-row';
+      profHeader.style.justifyContent = 'space-between';
 
-        var pBtn = document.createElement('button');
-        pBtn.type = 'button';
-        pBtn.className = 'agy-ai-prov-btn' + (selectedProv === pid ? ' active' : '');
-        pBtn.addEventListener('click', function () {
-          selectedProv = pid;
-          cfg.activeProvider = pid;
+      var profLabel = document.createElement('label');
+      profLabel.className = 'agy-ai-label';
+      profLabel.style.margin = '0';
+      var enabledProfCount = cfg.profiles.filter(function (p) { return p && p.enabled !== false; }).length;
+      profLabel.textContent = '1. Saved API Profiles (' + enabledProfCount + '/' + cfg.profiles.length + ' enabled)';
+
+      var profHdrBtns = document.createElement('div');
+      profHdrBtns.className = 'agy-ai-row';
+      profHdrBtns.style.width = 'auto';
+
+      var addProfBtn = document.createElement('button');
+      addProfBtn.type = 'button';
+      addProfBtn.className = 'agy-ai-btn agy-ai-btn-sm agy-ai-btn-primary';
+      addProfBtn.textContent = '+ Add Profile';
+      addProfBtn.addEventListener('click', function () {
+        var nextPid = curProf ? curProf.providerId : 'gemini';
+        var np = createProfileFromProvider(nextPid, cfg.profiles, defaults);
+        cfg.profiles.push(np);
+        editingProfileId = np.id;
+        showKey = false;
+        showCustomHeaders = false;
+        modelFilterQuery = '';
+        setStatus('ok', 'Added new profile "' + np.name + '". Enter its API key below.');
+      });
+      profHdrBtns.appendChild(addProfBtn);
+
+      if (cfg.profiles.length > 0) {
+        var testAllBtn = document.createElement('button');
+        testAllBtn.type = 'button';
+        testAllBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        testAllBtn.disabled = isTestingAll || isFetching;
+        testAllBtn.textContent = isTestingAll ? 'Testing...' : 'Test All';
+        testAllBtn.addEventListener('click', function () {
+          if (isTestingAll) return;
+          var targets = cfg.profiles.filter(function (p) { return p && p.enabled !== false && isProfileUsable(p); });
+          if (targets.length === 0) {
+            setStatus('err', 'No enabled profiles with an API key or Base URL to test.');
+            return;
+          }
+          isTestingAll = true;
+          setStatus('ok', 'Testing ' + targets.length + ' enabled profile(s)...');
+          var okCount = 0;
+          var failMsgs = [];
+          var idx = 0;
+          function runNext() {
+            if (idx >= targets.length) {
+              isTestingAll = false;
+              health = getAiProfileHealthFromBridge();
+              if (failMsgs.length === 0) {
+                setStatus('ok', 'All ' + okCount + ' profile(s) verified successfully!');
+              } else {
+                setStatus('err', okCount + ' passed, ' + failMsgs.length + ' failed: ' + failMsgs.join(' | '));
+              }
+              return;
+            }
+            var tp = targets[idx++];
+            fetchProviderModelsFromBridge(tp.providerId, tp.baseUrl, tp.apiKey, tp.wireProtocol).then(function (res) {
+              if (res && res.ok) {
+                okCount++;
+                resetAiProfileHealthViaBridge(tp.id);
+              } else {
+                failMsgs.push(tp.name + ': ' + (res && res.error ? res.error : 'Failed'));
+              }
+              runNext();
+            });
+          }
+          runNext();
+        });
+        profHdrBtns.appendChild(testAllBtn);
+      }
+
+      if (hasAnyCooldownOrError()) {
+        var resetHealthBtn = document.createElement('button');
+        resetHealthBtn.type = 'button';
+        resetHealthBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        resetHealthBtn.textContent = 'Reset Status';
+        resetHealthBtn.title = 'Clear cooldowns and failover history';
+        resetHealthBtn.addEventListener('click', function () {
+          resetAiProfileHealthViaBridge('');
+          health = getAiProfileHealthFromBridge();
+          setStatus('ok', 'Cleared all profile cooldowns and error states.');
+        });
+        profHdrBtns.appendChild(resetHealthBtn);
+      }
+
+      profHeader.appendChild(profLabel);
+      profHeader.appendChild(profHdrBtns);
+      profSec.appendChild(profHeader);
+
+      // Failover controls bar
+      var failoverBar = document.createElement('div');
+      failoverBar.className = 'agy-ai-failover-bar';
+
+      var foCheckLabel = document.createElement('label');
+      foCheckLabel.className = 'agy-ai-check-label';
+      var foCheck = document.createElement('input');
+      foCheck.type = 'checkbox';
+      foCheck.checked = cfg.autoFailover !== false;
+      foCheck.addEventListener('change', function (e) {
+        cfg.autoFailover = e.target.checked;
+        render();
+      });
+      var foSpan = document.createElement('span');
+      foSpan.textContent = 'Auto-Failover';
+      foCheckLabel.appendChild(foCheck);
+      foCheckLabel.appendChild(foSpan);
+      failoverBar.appendChild(foCheckLabel);
+
+      var cdSelect = document.createElement('select');
+      cdSelect.className = 'agy-ai-select';
+      cdSelect.style.height = '30px';
+      cdSelect.style.fontSize = '11.5px';
+      cdSelect.style.minWidth = '115px';
+      cdSelect.title = 'Cooldown duration after a profile fails';
+      [
+        { sec: 60, label: 'Cooldown: 1m' },
+        { sec: 300, label: 'Cooldown: 5m' },
+        { sec: 900, label: 'Cooldown: 15m' },
+        { sec: 1800, label: 'Cooldown: 30m' },
+        { sec: 3600, label: 'Cooldown: 1h' }
+      ].forEach(function (opt) {
+        var o = document.createElement('option');
+        o.value = String(opt.sec);
+        o.textContent = opt.label;
+        cdSelect.appendChild(o);
+      });
+      cdSelect.value = String(cfg.failoverCooldownSeconds || 300);
+      cdSelect.addEventListener('change', function (e) {
+        cfg.failoverCooldownSeconds = Number(e.target.value) || 300;
+      });
+      failoverBar.appendChild(cdSelect);
+
+      var scopeSelect = document.createElement('select');
+      scopeSelect.className = 'agy-ai-select';
+      scopeSelect.style.height = '30px';
+      scopeSelect.style.fontSize = '11.5px';
+      scopeSelect.style.minWidth = '145px';
+      var scSingle = document.createElement('option');
+      scSingle.value = 'single';
+      scSingle.textContent = 'Models: Active Profile';
+      var scMulti = document.createElement('option');
+      scMulti.value = 'multi';
+      scMulti.textContent = 'Models: Combine All';
+      scopeSelect.appendChild(scSingle);
+      scopeSelect.appendChild(scMulti);
+      scopeSelect.value = cfg.multiProviderMode ? 'multi' : 'single';
+      scopeSelect.addEventListener('change', function (e) {
+        cfg.multiProviderMode = (e.target.value === 'multi');
+      });
+      failoverBar.appendChild(scopeSelect);
+
+      profSec.appendChild(failoverBar);
+
+      // Profile Cards List
+      var profList = document.createElement('div');
+      profList.className = 'agy-ai-profiles-list';
+
+      cfg.profiles.forEach(function (p, idx) {
+        if (!p) return;
+        var pill = getProfilePillInfo(p);
+        var isEditing = curProf && curProf.id === p.id;
+        var isActive = cfg.activeProfileId === p.id;
+
+        var card = document.createElement('div');
+        card.className = 'agy-ai-profile-card'
+          + (isEditing ? ' editing' : '')
+          + (isActive ? ' active-prof' : '')
+          + (p.enabled === false ? ' disabled-prof' : '');
+        card.addEventListener('click', function () {
+          editingProfileId = p.id;
+          showKey = false;
+          showCustomHeaders = false;
           modelFilterQuery = '';
-          statusMsg = '';
           render();
         });
 
         var topRow = document.createElement('div');
-        topRow.className = 'agy-ai-prov-name';
-        var nameSpan = document.createElement('span');
-        nameSpan.textContent = meta.shortName;
-        topRow.appendChild(nameSpan);
-        if (hasKey) {
-          var dot = document.createElement('span');
-          dot.className = 'agy-ai-dot';
-          dot.title = 'API key configured';
-          topRow.appendChild(dot);
-        }
+        topRow.className = 'agy-ai-prof-top';
 
-        var badgeSpan = document.createElement('div');
-        badgeSpan.className = 'agy-ai-prov-badge';
-        badgeSpan.textContent = meta.badge;
+        var left = document.createElement('div');
+        left.className = 'agy-ai-prof-left';
 
-        pBtn.appendChild(topRow);
-        pBtn.appendChild(badgeSpan);
-        provGrid.appendChild(pBtn);
-      });
-
-      provSec.appendChild(provGrid);
-      body.appendChild(provSec);
-
-      var curMeta = PROVIDER_META[selectedProv] || PROVIDER_META.gemini;
-      var curProv = cfg.providers[selectedProv];
-
-      if (selectedProv === 'multi') {
-        // Multi-provider overview
-        var multiSec = document.createElement('div');
-        multiSec.className = 'agy-ai-section';
-        var multiTitle = document.createElement('div');
-        multiTitle.className = 'agy-ai-label';
-        multiTitle.textContent = 'Multi-Provider Mode (Combine All Configured API Keys)';
-        var multiHint = document.createElement('div');
-        multiHint.className = 'agy-ai-hint';
-        multiHint.textContent = curMeta.helpText;
-        multiSec.appendChild(multiTitle);
-        multiSec.appendChild(multiHint);
-
-        var multiList = document.createElement('div');
-        multiList.className = 'agy-ai-models-list';
-        var totalModels = 0;
-        PROVIDER_ORDER.forEach(function (pid) {
-          if (pid === 'multi') return;
-          var p = cfg.providers[pid];
-          if (!p) return;
-          var hasKey = Boolean((p.apiKey && p.apiKey.trim()) || hasCustomHeadersConfigured(p));
-          if (!hasKey && !isKeylessAllowed(pid)) return;
-          var enabledModels = (p.models || []).filter(function (m) { return m && m.enabled !== false; });
-          totalModels += enabledModels.length;
-
-          var protoBadge = p.wireProtocol === 'anthropic'
-            ? 'Anthropic /v1/messages'
-            : (p.wireProtocol === 'genai' ? 'Gemini /v1beta' : 'OpenAI /v1/chat');
-
-          var row = document.createElement('div');
-          row.className = 'agy-ai-model-item';
-          row.innerHTML = '<div class="agy-ai-model-left"><span class="agy-ai-dot"></span><div class="agy-ai-model-info">'
-            + '<div class="agy-ai-model-name">' + escapeHtml(p.name || pid) + '</div>'
-            + '<div class="agy-ai-model-id">' + enabledModels.length + ' active model(s) • ' + escapeHtml(protoBadge) + '</div>'
-            + '</div></div>';
-          var editBtn = document.createElement('button');
-          editBtn.type = 'button';
-          editBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-          editBtn.textContent = 'Configure';
-          editBtn.addEventListener('click', function () {
-            selectedProv = pid;
-            render();
-          });
-          row.appendChild(editBtn);
-          multiList.appendChild(row);
+        var enCb = document.createElement('input');
+        enCb.type = 'checkbox';
+        enCb.checked = p.enabled !== false;
+        enCb.title = 'Include in auto-failover pool';
+        enCb.addEventListener('click', function (ev) { ev.stopPropagation(); });
+        enCb.addEventListener('change', function (ev) {
+          p.enabled = ev.target.checked;
+          if (!p.enabled && cfg.activeProfileId === p.id) {
+            var nextEn = cfg.profiles.find(function (x) { return x && x.enabled !== false; });
+            if (nextEn) cfg.activeProfileId = nextEn.id;
+          }
+          render();
         });
 
-        if (totalModels === 0) {
-          var emptyHint = document.createElement('div');
-          emptyHint.className = 'agy-ai-hint';
-          emptyHint.style.color = '#f87171';
-          emptyHint.textContent = 'No providers have an API key configured yet. Select a provider above (e.g. Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq) and enter an API key first.';
-          multiSec.appendChild(emptyHint);
-        } else {
-          multiSec.appendChild(multiList);
+        var prio = document.createElement('span');
+        prio.className = 'agy-ai-prio';
+        prio.textContent = '#' + (idx + 1);
+
+        var metaBox = document.createElement('div');
+        metaBox.className = 'agy-ai-prof-meta';
+
+        var nameEl = document.createElement('div');
+        nameEl.className = 'agy-ai-prof-name';
+        nameEl.setAttribute('data-agy-prof-name', p.id);
+        nameEl.textContent = p.name || p.providerId;
+
+        var provMeta = PROVIDER_META[p.providerId] || { shortName: p.providerId };
+        var subEl = document.createElement('div');
+        subEl.className = 'agy-ai-prof-sub';
+        subEl.textContent = provMeta.shortName + ' • ' + maskApiKey(p.apiKey);
+
+        metaBox.appendChild(nameEl);
+        metaBox.appendChild(subEl);
+
+        left.appendChild(enCb);
+        left.appendChild(prio);
+        left.appendChild(metaBox);
+
+        var right = document.createElement('div');
+        right.className = 'agy-ai-prof-actions';
+
+        var pillSpan = document.createElement('span');
+        pillSpan.className = 'agy-ai-pill ' + pill.cls;
+        pillSpan.textContent = pill.label;
+        right.appendChild(pillSpan);
+
+        if (!isActive && p.enabled !== false) {
+          var setActBtn = document.createElement('button');
+          setActBtn.type = 'button';
+          setActBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+          setActBtn.textContent = 'Set Active';
+          setActBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            cfg.activeProfileId = p.id;
+            editingProfileId = p.id;
+            resetAiProfileHealthViaBridge(p.id);
+            health = getAiProfileHealthFromBridge();
+            render();
+          });
+          right.appendChild(setActBtn);
         }
-        body.appendChild(multiSec);
-      } else if (curProv) {
-        // 2. API Key & Endpoint Section
+
+        if (idx > 0) {
+          var upBtn = document.createElement('button');
+          upBtn.type = 'button';
+          upBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+          upBtn.textContent = '↑';
+          upBtn.title = 'Move priority up';
+          upBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            var tmp = cfg.profiles[idx - 1];
+            cfg.profiles[idx - 1] = cfg.profiles[idx];
+            cfg.profiles[idx] = tmp;
+            render();
+          });
+          right.appendChild(upBtn);
+        }
+
+        if (idx < cfg.profiles.length - 1) {
+          var dnBtn = document.createElement('button');
+          dnBtn.type = 'button';
+          dnBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+          dnBtn.textContent = '↓';
+          dnBtn.title = 'Move priority down';
+          dnBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            var tmp = cfg.profiles[idx + 1];
+            cfg.profiles[idx + 1] = cfg.profiles[idx];
+            cfg.profiles[idx] = tmp;
+            render();
+          });
+          right.appendChild(dnBtn);
+        }
+
+        var copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        copyBtn.textContent = 'Copy';
+        copyBtn.title = 'Duplicate profile (e.g. for another API key)';
+        copyBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var cloned = cloneProfile(p, cfg.profiles);
+          cfg.profiles.push(cloned);
+          editingProfileId = cloned.id;
+          render();
+        });
+        right.appendChild(copyBtn);
+
+        if (cfg.profiles.length > 1) {
+          var delProfBtn = document.createElement('button');
+          delProfBtn.type = 'button';
+          delProfBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+          delProfBtn.textContent = '✕';
+          delProfBtn.title = 'Delete profile';
+          delProfBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            cfg.profiles.splice(idx, 1);
+            if (cfg.activeProfileId === p.id) {
+              var nextEn = cfg.profiles.find(function (x) { return x && x.enabled !== false; }) || cfg.profiles[0];
+              cfg.activeProfileId = nextEn ? nextEn.id : '';
+            }
+            if (editingProfileId === p.id) {
+              editingProfileId = cfg.profiles[0] ? cfg.profiles[0].id : '';
+            }
+            render();
+          });
+          right.appendChild(delProfBtn);
+        }
+
+        topRow.appendChild(left);
+        topRow.appendChild(right);
+        card.appendChild(topRow);
+
+        if (pill.err) {
+          var errLine = document.createElement('div');
+          errLine.className = 'agy-ai-prof-err';
+          errLine.textContent = pill.err;
+          card.appendChild(errLine);
+        }
+
+        profList.appendChild(card);
+      });
+
+      profSec.appendChild(profList);
+
+      // Recent Failover Switch Log (if any)
+      if (health && Array.isArray(health.recentSwitches) && health.recentSwitches.length > 0) {
+        var latestSw = health.recentSwitches[0];
+        var swLog = document.createElement('div');
+        swLog.className = 'agy-ai-switch-log';
+        swLog.textContent = 'Last Auto-Failover: '
+          + (latestSw.fromName || '?') + ' → ' + (latestSw.toName || '?')
+          + (latestSw.reason ? ' (' + latestSw.reason + ')' : '');
+        profSec.appendChild(swLog);
+      }
+
+      body.appendChild(profSec);
+
+      // SECTION 2: Edit Selected Profile
+      if (curProf) {
+        var selectedProv = curProf.providerId || 'gemini';
+        if (!PROVIDER_META[selectedProv]) selectedProv = 'custom';
+        var curMeta = PROVIDER_META[selectedProv] || PROVIDER_META.gemini;
+
         var keySec = document.createElement('div');
         keySec.className = 'agy-ai-section';
 
         var keyLabel = document.createElement('label');
         keyLabel.className = 'agy-ai-label';
-        keyLabel.textContent = '2. API Key & Endpoint — ' + (curProv.name || curMeta.shortName);
+        keyLabel.textContent = '2. Profile Settings — ' + (curProf.name || curMeta.shortName);
         keySec.appendChild(keyLabel);
+
+        // Profile Name input
+        var nameRow = document.createElement('div');
+        nameRow.className = 'agy-ai-row';
+        var nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.className = 'agy-ai-input';
+        nameInput.placeholder = 'Profile Name (e.g. Gemini Key 1, OpenRouter Backup)';
+        nameInput.value = curProf.name || '';
+        nameInput.addEventListener('input', function (e) {
+          curProf.name = e.target.value;
+          var cardTitle = modal.querySelector('[data-agy-prof-name="' + curProf.id + '"]');
+          if (cardTitle) {
+            cardTitle.textContent = curProf.name || curProf.providerId;
+          }
+          keyLabel.textContent = '2. Profile Settings — ' + (curProf.name || curMeta.shortName);
+        });
+        nameRow.appendChild(nameInput);
+        keySec.appendChild(nameRow);
+
+        // Provider Selector Grid for this profile
+        var provGrid = document.createElement('div');
+        provGrid.className = 'agy-ai-providers-grid';
+
+        PROVIDER_ORDER.forEach(function (pid) {
+          var meta = PROVIDER_META[pid];
+          var pBtn = document.createElement('button');
+          pBtn.type = 'button';
+          pBtn.className = 'agy-ai-prov-btn' + (selectedProv === pid ? ' active' : '');
+          pBtn.addEventListener('click', function () {
+            var oldMeta = PROVIDER_META[curProf.providerId] || { shortName: curProf.providerId };
+            var tmpl = defaults.providers[pid];
+            curProf.providerId = pid;
+            if (tmpl) {
+              curProf.baseUrl = tmpl.baseUrl;
+              curProf.wireProtocol = tmpl.wireProtocol;
+              curProf.models = JSON.parse(JSON.stringify(tmpl.models || []));
+            }
+            if (!curProf.name || curProf.name.indexOf(oldMeta.shortName) === 0) {
+              var sameCount = 0;
+              cfg.profiles.forEach(function (x) {
+                if (x && x !== curProf && x.providerId === pid) sameCount++;
+              });
+              curProf.name = meta.shortName + ' #' + (sameCount + 1);
+            }
+            modelFilterQuery = '';
+            statusMsg = '';
+            render();
+          });
+
+          var topRow = document.createElement('div');
+          topRow.className = 'agy-ai-prov-name';
+          var nameSpan = document.createElement('span');
+          nameSpan.textContent = meta.shortName;
+          topRow.appendChild(nameSpan);
+
+          var badgeSpan = document.createElement('div');
+          badgeSpan.className = 'agy-ai-prov-badge';
+          badgeSpan.textContent = meta.badge;
+
+          pBtn.appendChild(topRow);
+          pBtn.appendChild(badgeSpan);
+          provGrid.appendChild(pBtn);
+        });
+        keySec.appendChild(provGrid);
 
         var keyHint = document.createElement('div');
         keyHint.className = 'agy-ai-hint';
         keyHint.textContent = curMeta.helpText;
         keySec.appendChild(keyHint);
 
-        // Quick Endpoint Presets (for anthropic, custom_anthropic, custom)
+        // Quick Endpoint Presets
         var presets = ENDPOINT_PRESETS[selectedProv];
         if (Array.isArray(presets) && presets.length > 0) {
           var presetsRow = document.createElement('div');
@@ -336,13 +733,13 @@ function openAiModelsModal(initialProvider) {
           presets.forEach(function (pr) {
             var chip = document.createElement('button');
             chip.type = 'button';
-            var isCur = (curProv.baseUrl || '').replace(/\/+$/, '') === pr.baseUrl.replace(/\/+$/, '')
-              && (curProv.wireProtocol || 'openai') === pr.wireProtocol;
+            var isCur = (curProf.baseUrl || '').replace(/\/+$/, '') === pr.baseUrl.replace(/\/+$/, '')
+              && (curProf.wireProtocol || 'openai') === pr.wireProtocol;
             chip.className = 'agy-ai-preset-chip' + (isCur ? ' active' : '');
             chip.textContent = pr.label;
             chip.addEventListener('click', function () {
-              curProv.baseUrl = pr.baseUrl;
-              curProv.wireProtocol = pr.wireProtocol;
+              curProf.baseUrl = pr.baseUrl;
+              curProf.wireProtocol = pr.wireProtocol;
               render();
             });
             presetsRow.appendChild(chip);
@@ -350,6 +747,7 @@ function openAiModelsModal(initialProvider) {
           keySec.appendChild(presetsRow);
         }
 
+        // API Key row
         var keyRow = document.createElement('div');
         keyRow.className = 'agy-ai-row';
 
@@ -357,11 +755,11 @@ function openAiModelsModal(initialProvider) {
         keyInput.type = showKey ? 'text' : 'password';
         keyInput.className = 'agy-ai-input';
         keyInput.placeholder = curMeta.placeholderKey || 'Enter API Key...';
-        keyInput.value = curProv.apiKey || '';
+        keyInput.value = curProf.apiKey || '';
         keyInput.autocomplete = 'off';
         keyInput.spellcheck = false;
         keyInput.addEventListener('input', function (e) {
-          curProv.apiKey = e.target.value;
+          curProf.apiKey = e.target.value;
         });
 
         var toggleShowBtn = document.createElement('button');
@@ -377,15 +775,14 @@ function openAiModelsModal(initialProvider) {
         clearKeyBtn.type = 'button';
         clearKeyBtn.className = 'agy-ai-btn';
         clearKeyBtn.textContent = 'Clear';
-        clearKeyBtn.title = 'Clear saved API key for this provider';
         clearKeyBtn.addEventListener('click', function () {
-          curProv.apiKey = '';
+          curProf.apiKey = '';
           render();
         });
 
         keyRow.appendChild(keyInput);
         keyRow.appendChild(toggleShowBtn);
-        if (curProv.apiKey) {
+        if (curProf.apiKey) {
           keyRow.appendChild(clearKeyBtn);
         }
         keySec.appendChild(keyRow);
@@ -398,7 +795,7 @@ function openAiModelsModal(initialProvider) {
         urlInput.type = 'text';
         urlInput.className = 'agy-ai-input';
         urlInput.placeholder = 'Base URL (https://...)';
-        urlInput.value = curProv.baseUrl || '';
+        urlInput.value = curProf.baseUrl || '';
 
         var protoSelect = document.createElement('select');
         protoSelect.className = 'agy-ai-select';
@@ -415,38 +812,37 @@ function openAiModelsModal(initialProvider) {
         protoSelect.appendChild(optOpenAi);
         protoSelect.appendChild(optAnthropic);
         protoSelect.appendChild(optGenAi);
-        var activeProto = curProv.wireProtocol || 'openai';
+        var activeProto = curProf.wireProtocol || 'openai';
         if (activeProto !== 'genai' && activeProto !== 'anthropic') {
           activeProto = 'openai';
         }
         protoSelect.value = activeProto;
 
-        // Live Endpoint Preview banner
         var endpointPreview = document.createElement('div');
         endpointPreview.className = 'agy-ai-endpoint-preview';
         function updateEndpointPreview() {
           endpointPreview.textContent = 'Target Endpoint: ' + resolveEndpointPreviewUrl(
             selectedProv,
-            curProv.baseUrl,
-            curProv.wireProtocol
+            curProf.baseUrl,
+            curProf.wireProtocol
           );
         }
         updateEndpointPreview();
 
         urlInput.addEventListener('input', function (e) {
-          curProv.baseUrl = e.target.value;
+          curProf.baseUrl = e.target.value;
           updateEndpointPreview();
         });
 
         protoSelect.addEventListener('change', function (e) {
-          curProv.wireProtocol = e.target.value;
+          curProf.wireProtocol = e.target.value;
           updateEndpointPreview();
         });
 
         var testBtn = document.createElement('button');
         testBtn.type = 'button';
         testBtn.className = 'agy-ai-btn';
-        testBtn.disabled = isFetching;
+        testBtn.disabled = isFetching || isTestingAll;
         testBtn.textContent = isFetching ? 'Testing...' : 'Test Key & Fetch Models';
         testBtn.addEventListener('click', function () {
           if (isFetching) return;
@@ -454,14 +850,16 @@ function openAiModelsModal(initialProvider) {
           setStatus('', '');
           fetchProviderModelsFromBridge(
             selectedProv,
-            curProv.baseUrl,
-            curProv.apiKey,
-            curProv.wireProtocol
+            curProf.baseUrl,
+            curProf.apiKey,
+            curProf.wireProtocol
           ).then(function (res) {
             isFetching = false;
             if (res && res.ok) {
+              resetAiProfileHealthViaBridge(curProf.id);
+              health = getAiProfileHealthFromBridge();
               var existingMap = {};
-              (curProv.models || []).forEach(function (m) {
+              (curProf.models || []).forEach(function (m) {
                 if (m && m.modelId) existingMap[m.modelId] = m;
               });
               var added = 0;
@@ -469,13 +867,13 @@ function openAiModelsModal(initialProvider) {
               fetchedList.forEach(function (m) {
                 if (!m || !m.modelId) return;
                 if (!existingMap[m.modelId]) {
-                  curProv.models.push(m);
+                  curProf.models.push(m);
                   existingMap[m.modelId] = m;
                   added++;
                 }
               });
               if (res.verifiedViaProbe) {
-                setStatus('ok', 'Custom Endpoint & API Key verified via live message probe! (' + (curProv.models || []).length + ' model(s) ready).');
+                setStatus('ok', 'Endpoint & API Key verified via live probe! (' + (curProf.models || []).length + ' model(s) ready).');
               } else {
                 setStatus('ok', 'API Key verified! Found ' + fetchedList.length + ' model(s) (' + added + ' new added).');
               }
@@ -491,12 +889,12 @@ function openAiModelsModal(initialProvider) {
         keySec.appendChild(urlRow);
         keySec.appendChild(endpointPreview);
 
-        // Expandable Custom HTTP Headers section (for proxies / custom Anthropic headers)
+        // Custom HTTP Headers
         var headersToggleRow = document.createElement('div');
         headersToggleRow.className = 'agy-ai-row';
         headersToggleRow.style.justifyContent = 'space-between';
 
-        var hdrCount = curProv.customHeaders ? Object.keys(curProv.customHeaders).length : 0;
+        var hdrCount = curProf.customHeaders ? Object.keys(curProf.customHeaders).length : 0;
         var headersBtn = document.createElement('button');
         headersBtn.type = 'button';
         headersBtn.className = 'agy-ai-btn agy-ai-btn-sm';
@@ -513,17 +911,17 @@ function openAiModelsModal(initialProvider) {
           var headersArea = document.createElement('textarea');
           headersArea.className = 'agy-ai-textarea';
           headersArea.placeholder = 'Optional custom HTTP headers (one per line "Header-Name: value" or JSON):\nanthropic-beta: output-128k-2025-02-19\nX-Custom-Proxy-Token: secret';
-          headersArea.value = formatCustomHeadersText(curProv.customHeaders);
+          headersArea.value = formatCustomHeadersText(curProf.customHeaders);
           headersArea.spellcheck = false;
           headersArea.addEventListener('input', function (e) {
-            curProv.customHeaders = parseCustomHeadersText(e.target.value);
+            curProf.customHeaders = parseCustomHeadersText(e.target.value);
           });
           keySec.appendChild(headersArea);
         }
 
         body.appendChild(keySec);
 
-        // 3. Models Catalog Section
+        // SECTION 3: AI Models Catalog for this profile
         var modSec = document.createElement('div');
         modSec.className = 'agy-ai-section';
 
@@ -534,7 +932,7 @@ function openAiModelsModal(initialProvider) {
         var modLabel = document.createElement('label');
         modLabel.className = 'agy-ai-label';
         modLabel.style.margin = '0';
-        var allModels = curProv.models || [];
+        var allModels = curProf.models || [];
         var activeCount = allModels.filter(function (m) { return m && m.enabled !== false; }).length;
         modLabel.textContent = '3. AI Models (' + activeCount + ' / ' + allModels.length + ' enabled)';
 
@@ -550,7 +948,7 @@ function openAiModelsModal(initialProvider) {
           toggleAllBtn.textContent = allEnabled ? 'Disable All' : 'Enable All';
           toggleAllBtn.addEventListener('click', function () {
             var nextState = !allEnabled;
-            (curProv.models || []).forEach(function (m) {
+            (curProf.models || []).forEach(function (m) {
               if (m) m.enabled = nextState;
             });
             render();
@@ -563,12 +961,11 @@ function openAiModelsModal(initialProvider) {
         resetDefaultBtn.className = 'agy-ai-btn agy-ai-btn-sm';
         resetDefaultBtn.textContent = 'Reset Defaults';
         resetDefaultBtn.addEventListener('click', function () {
-          var defs = getDefaultConfig();
-          if (defs.providers[selectedProv]) {
-            curProv.models = defs.providers[selectedProv].models;
-            curProv.baseUrl = defs.providers[selectedProv].baseUrl;
-            curProv.wireProtocol = defs.providers[selectedProv].wireProtocol;
-            curProv.customHeaders = {};
+          if (defaults.providers[selectedProv]) {
+            curProf.models = JSON.parse(JSON.stringify(defaults.providers[selectedProv].models));
+            curProf.baseUrl = defaults.providers[selectedProv].baseUrl;
+            curProf.wireProtocol = defaults.providers[selectedProv].wireProtocol;
+            curProf.customHeaders = {};
             render();
           }
         });
@@ -660,7 +1057,7 @@ function openAiModelsModal(initialProvider) {
           delBtn.className = 'agy-ai-btn agy-ai-btn-sm';
           delBtn.textContent = 'Remove';
           delBtn.addEventListener('click', function () {
-            curProv.models.splice(idx, 1);
+            curProf.models.splice(idx, 1);
             render();
           });
 
@@ -682,7 +1079,7 @@ function openAiModelsModal(initialProvider) {
         var newIdInput = document.createElement('input');
         newIdInput.type = 'text';
         newIdInput.className = 'agy-ai-input';
-        newIdInput.placeholder = (curProv.wireProtocol === 'anthropic' || selectedProv === 'anthropic' || selectedProv === 'custom_anthropic')
+        newIdInput.placeholder = (curProf.wireProtocol === 'anthropic' || selectedProv === 'anthropic' || selectedProv === 'custom_anthropic')
           ? 'New Model ID (e.g. claude-sonnet-4-5-20250929 / glm-4.5)'
           : 'New Model ID (e.g. gpt-4.1-nano / gemini-2.5-pro)';
 
@@ -708,9 +1105,9 @@ function openAiModelsModal(initialProvider) {
             || idVal.indexOf('thinking') !== -1 || idVal.indexOf('claude-3-7') !== -1
             || idVal.indexOf('claude-sonnet-4') !== -1 || idVal.indexOf('claude-opus-4') !== -1
             || idVal.indexOf('claude-4') !== -1;
-          var isClaude = idVal.indexOf('claude') !== -1 || curProv.wireProtocol === 'anthropic';
-          curProv.models = curProv.models || [];
-          curProv.models.unshift({
+          var isClaude = idVal.indexOf('claude') !== -1 || curProf.wireProtocol === 'anthropic';
+          curProf.models = curProf.models || [];
+          curProf.models.unshift({
             modelId: idVal,
             displayName: nameVal,
             supportsThinking: isThink,
@@ -744,12 +1141,14 @@ function openAiModelsModal(initialProvider) {
     var footer = document.createElement('div');
     footer.className = 'agy-ai-footer';
 
+    var activeProfFooter = cfg.profiles.find(function (p) { return p && p.id === cfg.activeProfileId; }) || cfg.profiles[0];
     var footerHint = document.createElement('div');
     footerHint.className = 'agy-ai-hint';
     footerHint.textContent = isSaving
       ? 'Saving & restarting Core Engine...'
       : (cfg.enabled
-          ? 'Active: ' + (PROVIDER_META[selectedProv] ? PROVIDER_META[selectedProv].shortName : selectedProv)
+          ? 'Active: ' + (activeProfFooter ? activeProfFooter.name : 'BYOK')
+            + (cfg.autoFailover !== false ? ' (Auto-Failover ON)' : '')
           : 'Mode: Default Google Account');
 
     var footerBtns = document.createElement('div');
@@ -770,28 +1169,39 @@ function openAiModelsModal(initialProvider) {
     saveBtn.textContent = isSaving ? 'Applying...' : 'Save & Apply';
     saveBtn.addEventListener('click', function () {
       if (isSaving) return;
-      cfg.activeProvider = selectedProv;
-      if (cfg.enabled && selectedProv !== 'multi' && !isKeylessAllowed(selectedProv)) {
-        var p = cfg.providers[selectedProv];
-        if (!p || ((!p.apiKey || !p.apiKey.trim()) && !hasCustomHeadersConfigured(p))) {
-          setStatus('err', 'Please enter an API Key for ' + (p ? p.name : selectedProv) + ' first.');
-          return;
-        }
+
+      // Remove empty draft profiles if other valid profiles exist
+      var validProfiles = cfg.profiles.filter(isProfileUsable);
+      if (cfg.enabled && validProfiles.length === 0) {
+        setStatus('err', 'Configure at least 1 profile with an API Key (or Base URL for Custom endpoints) first.');
+        return;
       }
-      if (cfg.enabled && isKeylessAllowed(selectedProv)) {
-        var cp = cfg.providers[selectedProv];
-        if (!cp || !cp.baseUrl || !cp.baseUrl.trim()) {
-          setStatus('err', 'Please enter a valid Base URL for ' + (cp ? cp.name : selectedProv) + '.');
-          return;
-        }
+      if (validProfiles.length > 0 && validProfiles.length < cfg.profiles.length) {
+        cfg.profiles = cfg.profiles.filter(function (p) {
+          return isProfileUsable(p);
+        });
       }
-      if (cfg.enabled && selectedProv === 'multi' && countProvidersWithKeys() === 0) {
-        setStatus('err', 'Configure at least 1 provider API Key before enabling Multi-Provider mode.');
+      cfg.profiles.forEach(function (p, i) {
+        if (p) p.priority = i;
+      });
+
+      var enabledValid = cfg.profiles.filter(function (p) {
+        return p && p.enabled !== false && isProfileUsable(p);
+      });
+      if (cfg.enabled && enabledValid.length === 0) {
+        setStatus('err', 'Enable at least 1 configured API profile before saving.');
         return;
       }
 
+      var activeOk = enabledValid.some(function (p) { return p.id === cfg.activeProfileId; });
+      if (!activeOk && enabledValid.length > 0) {
+        cfg.activeProfileId = enabledValid[0].id;
+      }
+
+      syncLegacyProvidersFromProfiles(cfg);
+
       isSaving = true;
-      setStatus('ok', 'Saving API Key configuration & reloading AI models...');
+      setStatus('ok', 'Saving API Profiles & reloading AI models...');
       var ok = saveAiConfigToBridge(cfg);
       if (!ok) {
         isSaving = false;
@@ -811,6 +1221,10 @@ function openAiModelsModal(initialProvider) {
 
     if (prevBodyScroll > 0) {
       body.scrollTop = prevBodyScroll;
+    }
+    var newProfListEl = modal.querySelector('.agy-ai-profiles-list');
+    if (newProfListEl && prevProfScroll > 0) {
+      newProfListEl.scrollTop = prevProfScroll;
     }
     var newListEl = modal.querySelector('.agy-ai-models-list');
     if (newListEl && prevListScroll > 0) {
