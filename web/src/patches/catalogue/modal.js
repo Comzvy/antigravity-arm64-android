@@ -196,10 +196,11 @@ function openCatalogueModal(initialTab) {
     // Custom GitHub URL install row
     var customRow = document.createElement('div');
     customRow.className = 'agy-cat-row';
+    customRow.style.flexWrap = 'nowrap';
     var urlInput = document.createElement('input');
     urlInput.type = 'text';
     urlInput.className = 'agy-cat-input';
-    urlInput.placeholder = 'Install custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from GitHub URL (https://github.com/owner/repo)';
+    urlInput.placeholder = 'GitHub URL (https://github.com/owner/repo)';
     urlInput.value = customRepoUrl;
     urlInput.addEventListener('input', function (e) {
       customRepoUrl = e.target.value || '';
@@ -279,7 +280,7 @@ function openCatalogueModal(initialTab) {
         top.className = 'agy-cat-card-top';
 
         var info = document.createElement('div');
-        info.style.flex = '1';
+        info.style.flex = '1 1 180px';
         info.style.minWidth = '0';
 
         var nameRow = document.createElement('div');

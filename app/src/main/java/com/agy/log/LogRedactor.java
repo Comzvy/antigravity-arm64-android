@@ -18,6 +18,12 @@ public final class LogRedactor {
         if (line == null || line.isEmpty()) {
             return line;
         }
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            String out = com.agy.nativebridge.AgyNative.nativeLogRedact(line);
+            if (out != null) {
+                return out;
+            }
+        }
         String s = BEARER_PATTERN.matcher(line).replaceAll("Bearer [REDACTED]");
         s = CSRF_PATTERN.matcher(s).replaceAll("csrf_token=[REDACTED]");
         s = KEY_PATTERN.matcher(s).replaceAll("$1=[REDACTED]");

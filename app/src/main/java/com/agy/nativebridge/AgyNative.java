@@ -30,4 +30,22 @@ public final class AgyNative {
     public static native boolean nativeKillOrphanCores(int myPid);
 
     public static native int nativePrepareEnvTree(String rootDir, String targetPrefix);
+
+    public static native String nativeSafeUrl(String url);
+
+    public static native String nativeRedactLine(String line);
+
+    public static native String nativeLogRedact(String line);
+
+    public static native String nativeNormalizeRemoteUrl(String raw);
+
+    public static native String nativeExtractInstanceId(String raw);
+
+    /**
+     * Permanent extensible Rust feature dispatcher. New pure-logic/crypto/protocol/fs
+     * features live in rust/libagy_native/src/features/<name>.rs without adding new JNI glue.
+     */
+    public static native String nativeDispatch(String feature, String action, String payloadJson);
+
+    public static native String nativeVersion();
 }

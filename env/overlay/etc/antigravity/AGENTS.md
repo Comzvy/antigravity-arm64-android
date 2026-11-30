@@ -173,6 +173,15 @@ agy-notify cancel -t "Build Finished"
 
 ## 7. Project Architecture & Sync Rules (Documentation-First)
 
-- **Documentation Sync:** Every module (`modules/*`, `app/`, `web/`, `env/`) must maintain an accurate, concise `README.md`. Any change to code, interfaces, or flags MUST be accompanied by immediate documentation updates.
+- **Documentation Sync:** Every module (`modules/*`, `app/`, `web/`, `env/`, `rust/`) must maintain an accurate, concise `README.md`. Any change to code, interfaces, or flags MUST be accompanied by immediate documentation updates.
 - **No Hardcoded Crutches:** Avoid hardcoding paths or assumptions where dynamic calculation (`$PREFIX`, `$HOME`, `$PROJECT_ROOT`) is possible.
 - **Clean State:** Keep working trees clean, avoid creating dead or duplicated state, and do not commit temporary build artifacts.
+
+### Rust-First Engineering Standard
+- **Write new native/CLI/backend features directly in Rust** whenever possible—never write new Python/Bash CLI tools or heavy Java parsers when Rust fits cleanly:
+  - **CLI utilities** (`rust/<tool>` -> compiled to `env/overlay/bin/` via `modules/builder/00_build_rust.sh`): e.g. `agy-daemon`, `agy-fix-paths`, `agy-notify`, `agy-upgrade`.
+  - **JNI native modules** (`rust/libagy_native/src/features/<feature>.rs`, routed through `AgyNative.nativeDispatch(feature, action, payloadJson)`): pure-logic, crypto/hashing, parsers, codecs, log/credential redaction, process/filesystem utilities—zero new JNI boilerplate required.
+- **Keep in Java / JS / C only what cannot or should not be Rust:**
+  - Thin Android `Activity`/`Service`/`WebView`/Permission/Intent glue (`app/src/main/java/com/agy/ui/...`).
+  - Thin WebView DOM/CSS UI patches (`web/src/patches/...`, following native Antigravity CSS variables `--primary`, `--card`, `--text-sm`, etc.).
+  - Upstream pristine `web/main.js` (never edit directly) and low-level ARMv8.0 C/asm signal trap (`env/liblse_compat/liblse_compat.c`).

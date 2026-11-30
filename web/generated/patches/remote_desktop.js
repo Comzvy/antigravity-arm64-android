@@ -658,8 +658,8 @@ function scanQrFromImageFile(file) {
 }
 
 /**
- * patches/remote_desktop/styles.js - Theme-matched styles for the Remote Settings
- * modal, Workspace Switcher, status indicators, and Desktop loading/recovery overlay.
+ * patches/remote_desktop/styles.js - Native Antigravity token-matched styles
+ * for Remote Settings modal, Workspace Switcher, status indicators, and overlay.
  */
 
 var REMOTE_STYLE_ID = 'agy-remote-desktop-styles';
@@ -670,166 +670,205 @@ function ensureRemoteStyles() {
   style.id = REMOTE_STYLE_ID;
   style.textContent = [
     '.agy-remote-dot {',
-    '  width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0;',
-    '  display: inline-block; background: #64748b;',
+    '  width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0;',
+    '  display: inline-block; background: var(--muted-foreground, #6e6e6e);',
     '}',
-    '.agy-remote-dot-online { background: #22c55e; box-shadow: 0 0 6px rgba(34,197,94,0.65); }',
-    '.agy-remote-dot-idle { background: #f59e0b; }',
-    '.agy-remote-dot-offline { background: #64748b; }',
+    '.agy-remote-dot-online { background: var(--success, #22c55e); }',
+    '.agy-remote-dot-idle { background: var(--warning, #f59e0b); }',
+    '.agy-remote-dot-offline { background: var(--muted-foreground, #6e6e6e); }',
     '.agy-remote-pill {',
-    '  display: inline-flex; align-items: center; gap: 4px;',
-    '  font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;',
+    '  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;',
+    '  font-size: var(--text-xs, 11px); font-weight: 600; line-height: 1.2;',
+    '  padding: 2px 7px; border-radius: 999px; white-space: nowrap;',
     '}',
-    '.agy-remote-pill-online { background: rgba(34,197,94,0.14); color: #22c55e; }',
-    '.agy-remote-pill-idle { background: rgba(245,158,11,0.14); color: #f59e0b; }',
-    '.agy-remote-pill-offline { background: rgba(148,163,184,0.16); color: #94a3b8; }',
+    '.agy-remote-pill-online { background: color-mix(in srgb, var(--success, #22c55e) 14%, transparent); color: var(--success, #22c55e); }',
+    '.agy-remote-pill-idle { background: color-mix(in srgb, var(--warning, #f59e0b) 14%, transparent); color: var(--warning, #f59e0b); }',
+    '.agy-remote-pill-offline { background: var(--secondary, rgba(128,128,128,0.14)); color: var(--muted-foreground, #8e8e93); }',
     /* Workspace Switcher inside Remote Settings modal */
     '.agy-remote-ws-switch {',
-    '  display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 12px;',
-    '  background: var(--secondary, rgba(148,163,184,0.12));',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
+    '  display: flex; align-items: center; gap: 4px; padding: 3px;',
+    '  border-radius: var(--radius-lg, 10px);',
+    '  background: var(--secondary, rgba(128,128,128,0.12));',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.2)));',
     '}',
     '.agy-remote-ws-tab {',
     '  appearance: none; border: 1px solid transparent; background: transparent;',
-    '  flex: 1; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px;',
-    '  padding: 9px 10px; border-radius: 9px;',
-    '  font-size: 13px; font-weight: 600; cursor: pointer;',
-    '  color: var(--muted-foreground, rgba(148,163,184,0.9));',
+    '  flex: 1; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px;',
+    '  height: 30px; padding: 0 8px; border-radius: var(--radius-md, 7px);',
+    '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.25; cursor: pointer;',
+    '  color: var(--muted-foreground, #8e8e93); font-family: inherit;',
     '  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;',
-    '  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;',
+    '  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-sizing: border-box;',
     '}',
-    '.agy-remote-ws-tab:disabled { opacity: 0.45; cursor: not-allowed; }',
+    '.agy-remote-ws-tab:disabled { opacity: 0.48; cursor: not-allowed; }',
     '.agy-remote-ws-tab-active {',
-    '  background: var(--background, #0f172a);',
-    '  color: var(--foreground, #f8fafc);',
-    '  border-color: var(--border, rgba(148,163,184,0.25));',
-    '  box-shadow: 0 1px 4px rgba(0,0,0,0.18);',
+    '  background: var(--background, #101010);',
+    '  color: var(--foreground, #cccccc);',
+    '  border-color: var(--card-border, var(--border, rgba(128,128,128,0.22)));',
     '}',
     '.agy-remote-ws-tab-desktop-active {',
-    '  background: rgba(37, 99, 235, 0.18);',
-    '  color: #60a5fa;',
-    '  border-color: rgba(59, 130, 246, 0.38);',
-    '}',
-    'html.light .agy-remote-ws-tab-desktop-active {',
-    '  background: rgba(37, 99, 235, 0.12);',
-    '  color: #1d4ed8;',
-    '  border-color: rgba(37, 99, 235, 0.3);',
+    '  background: color-mix(in srgb, var(--primary, #007acc) 15%, transparent);',
+    '  color: var(--primary, #007acc);',
+    '  border-color: color-mix(in srgb, var(--primary, #007acc) 38%, transparent);',
     '}',
     /* Inline settings card & modal */
     '.agy-remote-inline-card {',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.25));',
+    '  width: 100%; box-sizing: border-box;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.22)));',
     '  background: var(--card, rgba(128,128,128,0.06));',
-    '  border-radius: 12px;',
-    '  padding: 14px 16px;',
-    '  margin-bottom: 16px;',
+    '  border-radius: var(--radius-lg, 10px);',
+    '  padding: 12px 14px; margin-bottom: 12px;',
     '}',
     '.agy-remote-backdrop {',
     '  position: fixed; inset: 0; z-index: 99998;',
-    '  background: rgba(0, 0, 0, 0.58);',
-    '  backdrop-filter: blur(4px);',
+    '  background: rgba(0, 0, 0, 0.56);',
+    '  backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);',
     '  display: flex; align-items: center; justify-content: center;',
-    '  padding: 14px; box-sizing: border-box;',
+    '  padding: 12px; box-sizing: border-box;',
     '}',
     '.agy-remote-modal {',
-    '  width: 100%; max-width: 560px; max-height: 90vh;',
+    '  width: 100%; max-width: 540px; max-height: min(calc(var(--agy-vvh, 100vh) - 20px), 740px);',
     '  display: flex; flex-direction: column; overflow: hidden;',
-    '  border-radius: 16px;',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.28));',
-    '  background: var(--background, #0f172a);',
-    '  color: var(--foreground, #f8fafc);',
-    '  box-shadow: 0 20px 50px rgba(0,0,0,0.45);',
+    '  border-radius: var(--radius-xl, 12px);',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.25)));',
+    '  background: var(--background, #101010);',
+    '  color: var(--foreground, #cccccc);',
+    '  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);',
+    '  font-family: inherit;',
+    '}',
+    '.agy-remote-drag-pill {',
+    '  width: 36px; height: 4px; border-radius: 999px;',
+    '  background: var(--border, rgba(128,128,128,0.35)); margin: 7px auto 0 auto; display: none; flex-shrink: 0;',
+    '}',
+    '@media (max-width: 640px) {',
+    '  .agy-remote-backdrop { align-items: flex-end; padding: 0; }',
+    '  .agy-remote-modal {',
+    '    max-width: 100%; max-height: calc(var(--agy-vvh, 100vh) - 10px);',
+    '    border-radius: var(--radius-2xl, 16px) var(--radius-2xl, 16px) 0 0;',
+    '    border-bottom: none;',
+    '    padding-bottom: env(safe-area-inset-bottom, 0px);',
+    '  }',
+    '  .agy-remote-drag-pill { display: block; }',
     '}',
     '.agy-remote-header {',
-    '  display: flex; align-items: center; justify-content: space-between;',
-    '  padding: 14px 16px; border-bottom: 1px solid var(--border, rgba(148,163,184,0.2));',
+    '  display: flex; align-items: center; justify-content: space-between; gap: 10px;',
+    '  padding: 10px 14px; border-bottom: 1px solid var(--border, rgba(128,128,128,0.18));',
     '}',
+    '.agy-remote-title { font-size: var(--text-base, 14px); font-weight: 600; line-height: 1.3; margin: 0; }',
     '.agy-remote-body {',
-    '  padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;',
+    '  padding: 12px 14px; overflow-y: auto; -webkit-overflow-scrolling: touch;',
+    '  display: flex; flex-direction: column; gap: 10px; flex: 1;',
     '}',
     '.agy-remote-section-hdr {',
     '  display: flex; align-items: center; justify-content: space-between; gap: 8px;',
-    '  font-size: 13px; font-weight: 600;',
-    '}',
-    '.agy-remote-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
-    '.agy-remote-btn {',
-    '  appearance: none; border-radius: 8px; padding: 7px 12px;',
-    '  font-size: 12px; font-weight: 600; cursor: pointer;',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
-    '  background: var(--secondary, rgba(148,163,184,0.14));',
+    '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.3;',
     '  color: var(--foreground, inherit);',
     '}',
-    '.agy-remote-btn:disabled {',
-    '  opacity: 0.48; cursor: not-allowed;',
+    '.agy-remote-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }',
+    '.agy-remote-pair-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; width: 100%; }',
+    '.agy-remote-manual-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }',
+    '.agy-remote-btn {',
+    '  appearance: none; border-radius: var(--radius-md, 7px);',
+    '  height: 30px; padding: 0 10px;',
+    '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.25;',
+    '  font-family: inherit; cursor: pointer; white-space: nowrap; flex-shrink: 0;',
+    '  display: inline-flex; align-items: center; justify-content: center; gap: 5px;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.28)));',
+    '  background: var(--secondary, rgba(128,128,128,0.14));',
+    '  color: var(--foreground, inherit); box-sizing: border-box;',
     '}',
+    '.agy-remote-btn:disabled { opacity: 0.48; cursor: not-allowed; }',
     '.agy-remote-btn-primary {',
-    '  background: #2563eb; border-color: #2563eb; color: #ffffff;',
+    '  background: var(--primary, #007acc);',
+    '  border-color: var(--primary, #007acc);',
+    '  color: var(--primary-foreground, #ffffff);',
     '}',
     '.agy-remote-btn-danger {',
-    '  background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: #ef4444;',
+    '  background: color-mix(in srgb, var(--error, #ef4444) 12%, transparent);',
+    '  border-color: color-mix(in srgb, var(--error, #ef4444) 35%, transparent);',
+    '  color: var(--error, #ef4444);',
     '}',
     '.agy-remote-input {',
-    '  flex: 1; min-width: 180px; padding: 8px 10px; border-radius: 8px;',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
-    '  background: var(--background, transparent); color: var(--foreground, inherit);',
-    '  font-size: 13px; outline: none;',
+    '  flex: 1; min-width: 0; width: 100%; height: 32px; padding: 0 10px;',
+    '  border-radius: var(--radius-md, 7px); box-sizing: border-box;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.28)));',
+    '  background: var(--card, transparent); color: var(--foreground, inherit);',
+    '  font-size: var(--text-sm, 12px); font-family: inherit; outline: none;',
     '}',
+    '.agy-remote-input:focus { border-color: var(--primary, #007acc); }',
     '.agy-remote-scanner-box {',
-    '  position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 260px;',
-    '  background: #020617; border-radius: 12px; overflow: hidden;',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.3));',
+    '  position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 240px;',
+    '  background: #020617; border-radius: var(--radius-lg, 10px); overflow: hidden;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.28)));',
     '}',
-    '.agy-remote-scanner-video {',
-    '  width: 100%; height: 100%; object-fit: cover; display: block;',
-    '}',
+    '.agy-remote-scanner-video { width: 100%; height: 100%; object-fit: cover; display: block; }',
     '.agy-remote-reticle {',
     '  position: absolute; inset: 16%; pointer-events: none;',
-    '  border: 2px solid rgba(56, 189, 248, 0.85); border-radius: 14px;',
+    '  border: 2px solid var(--primary, #007acc); border-radius: 12px;',
     '  box-shadow: 0 0 0 9999px rgba(0,0,0,0.35);',
     '}',
     '.agy-remote-card {',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
-    '  border-radius: 10px; padding: 10px 12px;',
-    '  display: flex; align-items: center; justify-content: space-between; gap: 10px;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.22)));',
+    '  background: var(--card, rgba(128,128,128,0.04));',
+    '  border-radius: var(--radius-lg, 9px); padding: 10px 11px;',
+    '  display: flex; flex-direction: column; gap: 8px; box-sizing: border-box;',
+    '}',
+    '.agy-remote-card-top {',
+    '  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0;',
+    '}',
+    '.agy-remote-card-name {',
+    '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.35;',
+    '  word-break: break-word; min-width: 0; flex: 1;',
+    '}',
+    '.agy-remote-card-bottom {',
+    '  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0;',
+    '}',
+    '.agy-remote-card-id {',
+    '  font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93);',
+    '  font-family: var(--font-mono, monospace); overflow: hidden; text-overflow: ellipsis;',
+    '  white-space: nowrap; min-width: 0; flex: 1;',
     '}',
     '.agy-remote-card-active {',
-    '  border-color: rgba(59, 130, 246, 0.55);',
-    '  background: rgba(37, 99, 235, 0.09);',
+    '  border-color: color-mix(in srgb, var(--primary, #007acc) 55%, transparent);',
+    '  background: color-mix(in srgb, var(--primary, #007acc) 10%, transparent);',
     '}',
-    '.agy-remote-card-offline {',
-    '  opacity: 0.65;',
-    '}',
+    '.agy-remote-card-offline { opacity: 0.65; }',
     '.agy-remote-error-box {',
-    '  border: 1px solid rgba(239, 68, 68, 0.45);',
-    '  background: rgba(239, 68, 68, 0.1);',
-    '  color: #fca5a5;',
-    '  border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.45;',
+    '  border: 1px solid color-mix(in srgb, var(--error, #ef4444) 40%, transparent);',
+    '  background: color-mix(in srgb, var(--error, #ef4444) 12%, transparent);',
+    '  color: var(--error, #ef4444);',
+    '  border-radius: var(--radius-md, 8px); padding: 8px 10px;',
+    '  font-size: var(--text-xs, 11px); line-height: 1.45;',
     '}',
-    'html.light .agy-remote-error-box { color: #b91c1c; }',
     '.agy-remote-auth-notice {',
-    '  border: 1px solid rgba(245, 158, 11, 0.45);',
-    '  background: rgba(245, 158, 11, 0.1);',
-    '  border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.45;',
+    '  border: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 40%, transparent);',
+    '  background: color-mix(in srgb, var(--warning, #f59e0b) 10%, transparent);',
+    '  color: var(--foreground, inherit);',
+    '  border-radius: var(--radius-md, 8px); padding: 8px 10px;',
+    '  font-size: var(--text-xs, 11px); line-height: 1.45;',
     '}',
-    '.agy-remote-hint { font-size: 12px; opacity: 0.78; line-height: 1.4; }',
+    '.agy-remote-hint {',
+    '  font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93); line-height: 1.4;',
+    '}',
     /* In-Desktop loading & offline recovery overlay */
     '.agy-remote-status-overlay {',
     '  position: fixed; inset: 0; z-index: 99990;',
-    '  background: var(--background, #0b0e17);',
-    '  color: var(--foreground, #f8fafc);',
+    '  background: var(--background, #101010);',
+    '  color: var(--foreground, #cccccc);',
     '  display: flex; align-items: center; justify-content: center;',
-    '  padding: 20px; box-sizing: border-box;',
+    '  padding: 18px; box-sizing: border-box; font-family: inherit;',
     '}',
     '.agy-remote-status-card {',
-    '  width: 100%; max-width: 380px;',
-    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
-    '  background: var(--card, rgba(18,23,38,0.8));',
-    '  border-radius: 16px; padding: 22px 20px;',
-    '  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px;',
+    '  width: 100%; max-width: 360px;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.22)));',
+    '  background: var(--card, #191919);',
+    '  border-radius: var(--radius-xl, 12px); padding: 18px 16px;',
+    '  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;',
     '}',
     '.agy-remote-spinner {',
-    '  width: 28px; height: 28px; border-radius: 999px;',
-    '  border: 3px solid rgba(148,163,184,0.25);',
-    '  border-top-color: #38bdf8;',
+    '  width: 24px; height: 24px; border-radius: 999px;',
+    '  border: 2.5px solid var(--border, rgba(128,128,128,0.25));',
+    '  border-top-color: var(--primary, #007acc);',
     '  animation: agySpin 0.85s linear infinite;',
     '}',
     '@keyframes agySpin { to { transform: rotate(360deg); } }',
@@ -837,26 +876,19 @@ function ensureRemoteStyles() {
     '[data-testid="instance-selector-trigger"][data-agy-instance-trigger-patched="1"] {',
     '  display: inline-flex !important;',
     '  align-items: center !important;',
-    '  gap: 6px !important;',
-    '  height: 30px !important;',
-    '  max-width: 175px !important;',
-    '  padding: 0 10px !important;',
-    '  border-radius: 8px !important;',
-    '  font-size: 12.5px !important;',
+    '  gap: 5px !important;',
+    '  height: 28px !important;',
+    '  max-width: 165px !important;',
+    '  padding: 0 9px !important;',
+    '  border-radius: var(--radius-md, 7px) !important;',
+    '  font-size: var(--text-xs, 11.5px) !important;',
     '  font-weight: 500 !important;',
     '  line-height: 1 !important;',
     '}',
     '.agy-remote-topbar-name {',
-    '  overflow: hidden;',
-    '  text-overflow: ellipsis;',
-    '  white-space: nowrap;',
-    '  min-width: 0;',
+    '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;',
     '}',
-    '.agy-remote-topbar-chev {',
-    '  font-size: 10px;',
-    '  opacity: 0.65;',
-    '  flex-shrink: 0;',
-    '}'
+    '.agy-remote-topbar-chev { font-size: 10px; opacity: 0.65; flex-shrink: 0; }'
   ].join('\n');
   (document.head || document.documentElement).appendChild(style);
 }
@@ -986,7 +1018,7 @@ function renderRemoteStatusOverlay(mode, detailText) {
     card.appendChild(spinner);
 
     var title = document.createElement('div');
-    title.style.fontSize = '15px';
+    title.style.fontSize = 'var(--text-base, 14px)';
     title.style.fontWeight = '600';
     title.textContent = 'Connecting to ' + targetName + '...';
     card.appendChild(title);
@@ -1011,7 +1043,7 @@ function renderRemoteStatusOverlay(mode, detailText) {
     card.appendChild(actions);
   } else {
     var errTitle = document.createElement('div');
-    errTitle.style.fontSize = '15px';
+    errTitle.style.fontSize = 'var(--text-base, 14px)';
     errTitle.style.fontWeight = '600';
     errTitle.textContent = 'Disconnected from ' + targetName;
     card.appendChild(errTitle);
@@ -1172,11 +1204,14 @@ function openRemoteModal(autoStartScanner) {
   var modal = document.createElement('div');
   modal.className = 'agy-remote-modal';
 
+  var dragPill = document.createElement('div');
+  dragPill.className = 'agy-remote-drag-pill';
+  modal.appendChild(dragPill);
+
   var header = document.createElement('div');
   header.className = 'agy-remote-header';
-  var title = document.createElement('div');
-  title.style.fontSize = '15px';
-  title.style.fontWeight = '600';
+  var title = document.createElement('h2');
+  title.className = 'agy-remote-title';
   title.textContent = 'Remote Desktop';
   var closeBtn = document.createElement('button');
   closeBtn.type = 'button';
@@ -1257,7 +1292,7 @@ function openRemoteModal(autoStartScanner) {
     wsState = getWorkspaceState();
     var inDesktop = isRemoteWorkspace();
     var hasConnectedDesktop = !!(wsState.connected && wsState.uuid);
-    var desktopTabLabel = hasConnectedDesktop && wsState.name ? wsState.name : 'Desktop (Disconnected)';
+    var desktopTabLabel = hasConnectedDesktop && wsState.name ? wsState.name : 'Desktop';
 
     // Map discovered instances by UUID so Saved Desktops know live online/offline status
     var liveByUuid = {};
@@ -1295,7 +1330,7 @@ function openRemoteModal(autoStartScanner) {
     var androidTab = document.createElement('button');
     androidTab.type = 'button';
     androidTab.className = 'agy-remote-ws-tab' + (!inDesktop ? ' agy-remote-ws-tab-active' : '');
-    androidTab.textContent = 'Android (Local)';
+    androidTab.textContent = 'Android';
     androidTab.addEventListener('click', function () {
       if (inDesktop) {
         closeRemoteModal();
@@ -1386,27 +1421,19 @@ function openRemoteModal(autoStartScanner) {
           + (isActive ? ' agy-remote-card-active' : '')
           + (isOffline ? ' agy-remote-card-offline' : '');
 
-        var meta = document.createElement('div');
-        meta.style.minWidth = '0';
-        meta.style.flex = '1';
-
         var topLine = document.createElement('div');
-        topLine.className = 'agy-remote-row';
-        topLine.style.gap = '6px';
+        topLine.className = 'agy-remote-card-top';
         var nm = document.createElement('span');
-        nm.style.fontSize = '13px';
-        nm.style.fontWeight = '600';
-        nm.style.overflow = 'hidden';
-        nm.style.textOverflow = 'ellipsis';
+        nm.className = 'agy-remote-card-name';
         nm.textContent = inst.name || 'Desktop';
         topLine.appendChild(nm);
         topLine.appendChild(buildStatusPill(inst.status));
 
-        var sub = document.createElement('div');
-        sub.className = 'agy-remote-hint';
+        var bottomLine = document.createElement('div');
+        bottomLine.className = 'agy-remote-card-bottom';
+        var sub = document.createElement('span');
+        sub.className = 'agy-remote-card-id';
         sub.textContent = inst.version ? ('Antigravity v' + inst.version) : inst.uuid.slice(0, 12);
-        meta.appendChild(topLine);
-        meta.appendChild(sub);
 
         var goBtn = document.createElement('button');
         goBtn.type = 'button';
@@ -1429,8 +1456,10 @@ function openRemoteModal(autoStartScanner) {
           startConnect(inst.uuid, inst.name || 'Desktop', inst.uuid);
         });
 
-        card.appendChild(meta);
-        card.appendChild(goBtn);
+        bottomLine.appendChild(sub);
+        bottomLine.appendChild(goBtn);
+        card.appendChild(topLine);
+        card.appendChild(bottomLine);
         body.appendChild(card);
       });
     }
@@ -1443,12 +1472,12 @@ function openRemoteModal(autoStartScanner) {
 
     var statusEl = document.createElement('div');
     statusEl.className = 'agy-remote-hint';
-    statusEl.style.color = '#38bdf8';
+    statusEl.style.color = 'var(--primary, #007acc)';
     statusEl.style.display = 'none';
 
     function showStatus(msg, isErr) {
       statusEl.textContent = msg;
-      statusEl.style.color = isErr ? '#f87171' : '#38bdf8';
+      statusEl.style.color = isErr ? 'var(--error, #ef4444)' : 'var(--primary, #007acc)';
       statusEl.style.display = msg ? 'block' : 'none';
     }
 
@@ -1465,12 +1494,12 @@ function openRemoteModal(autoStartScanner) {
     }
 
     var actRow = document.createElement('div');
-    actRow.className = 'agy-remote-row';
+    actRow.className = 'agy-remote-pair-grid';
 
     var scanBtn = document.createElement('button');
     scanBtn.type = 'button';
     scanBtn.className = 'agy-remote-btn agy-remote-btn-primary';
-    scanBtn.textContent = scannerOpen ? 'Stop Camera' : 'Scan Desktop QR Code';
+    scanBtn.textContent = scannerOpen ? 'Stop Camera' : 'Scan QR';
     scanBtn.addEventListener('click', function () {
       scannerOpen = !scannerOpen;
       render();
@@ -1499,13 +1528,13 @@ function openRemoteModal(autoStartScanner) {
     var imgBtn = document.createElement('button');
     imgBtn.type = 'button';
     imgBtn.className = 'agy-remote-btn';
-    imgBtn.textContent = 'Scan QR Image';
+    imgBtn.textContent = 'QR Image';
     imgBtn.addEventListener('click', function () {
       fileInput.click();
     });
     actRow.appendChild(imgBtn);
-    actRow.appendChild(fileInput);
     body.appendChild(actRow);
+    body.appendChild(fileInput);
 
     if (scannerOpen) {
       var box = document.createElement('div');
@@ -1562,11 +1591,11 @@ function openRemoteModal(autoStartScanner) {
     body.appendChild(statusEl);
 
     var manualRow = document.createElement('div');
-    manualRow.className = 'agy-remote-row';
+    manualRow.className = 'agy-remote-manual-row';
     var urlInput = document.createElement('input');
     urlInput.type = 'text';
     urlInput.className = 'agy-remote-input';
-    urlInput.placeholder = 'Paste Remote Control URL (https://.../r/...) or Desktop ID';
+    urlInput.placeholder = 'Remote URL or Desktop ID';
     var connectManualBtn = document.createElement('button');
     connectManualBtn.type = 'button';
     connectManualBtn.className = 'agy-remote-btn agy-remote-btn-primary';
@@ -1604,35 +1633,26 @@ function openRemoteModal(autoStartScanner) {
           + (isActive ? ' agy-remote-card-active' : '')
           + (isOffline ? ' agy-remote-card-offline' : '');
 
-        var meta = document.createElement('div');
-        meta.style.minWidth = '0';
-        meta.style.flex = '1';
-
         var topLine = document.createElement('div');
-        topLine.className = 'agy-remote-row';
-        topLine.style.gap = '6px';
+        topLine.className = 'agy-remote-card-top';
         var nm = document.createElement('span');
-        nm.style.fontSize = '13px';
-        nm.style.fontWeight = '600';
-        nm.style.overflow = 'hidden';
-        nm.style.textOverflow = 'ellipsis';
+        nm.className = 'agy-remote-card-name';
         nm.textContent = (live && live.name) ? live.name : (item.name || 'Desktop');
         topLine.appendChild(nm);
         if (resolvedStatus !== 'unknown') {
           topLine.appendChild(buildStatusPill(resolvedStatus));
         }
 
-        var uTxt = document.createElement('div');
-        uTxt.className = 'agy-remote-hint';
-        uTxt.style.overflow = 'hidden';
-        uTxt.style.textOverflow = 'ellipsis';
-        uTxt.style.whiteSpace = 'nowrap';
+        var bottomLine = document.createElement('div');
+        bottomLine.className = 'agy-remote-card-bottom';
+        var uTxt = document.createElement('span');
+        uTxt.className = 'agy-remote-card-id';
         uTxt.textContent = itemUuid || item.url || '';
-        meta.appendChild(topLine);
-        meta.appendChild(uTxt);
 
         var btns = document.createElement('div');
         btns.className = 'agy-remote-row';
+        btns.style.flexWrap = 'nowrap';
+        btns.style.flexShrink = '0';
         var goBtn = document.createElement('button');
         goBtn.type = 'button';
         goBtn.className = 'agy-remote-btn' + (isOffline || isActive ? '' : ' agy-remote-btn-primary');
@@ -1664,8 +1684,10 @@ function openRemoteModal(autoStartScanner) {
         btns.appendChild(goBtn);
         btns.appendChild(delBtn);
 
-        card.appendChild(meta);
-        card.appendChild(btns);
+        bottomLine.appendChild(uTxt);
+        bottomLine.appendChild(btns);
+        card.appendChild(topLine);
+        card.appendChild(bottomLine);
         body.appendChild(card);
       });
     }
@@ -1783,23 +1805,24 @@ function injectRemoteAppCard() {
 
     var info = document.createElement('div');
     info.style.flex = '1';
-    info.style.minWidth = '180px';
+    info.style.minWidth = '0';
     var t = document.createElement('div');
-    t.style.fontSize = '14px';
+    t.style.fontSize = 'var(--text-sm, 12px)';
     t.style.fontWeight = '600';
     t.textContent = isRemoteWorkspace()
       ? ('Workspace: Desktop (' + (st.name || 'Connected') + ')')
       : 'Remote Desktop Workspace';
     var d = document.createElement('div');
     d.className = 'agy-remote-hint';
-    d.textContent = 'Switch between Android and Desktop workspaces or pair a Desktop PC inside this app.';
+    d.style.marginTop = '2px';
+    d.textContent = 'Switch between Android and Desktop workspaces or pair a Desktop PC.';
     info.appendChild(t);
     info.appendChild(d);
 
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'agy-remote-btn agy-remote-btn-primary';
-    btn.textContent = 'Open Remote Settings';
+    btn.textContent = 'Open Remote';
     btn.addEventListener('click', function () {
       openRemoteModal(false);
     });

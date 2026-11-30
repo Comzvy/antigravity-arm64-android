@@ -4,6 +4,7 @@ members = [
     "agy-daemon",
     "agy-fix-paths",
     "agy-notify",
+    "agy-upgrade",
     "libagy_native",
 ]
 

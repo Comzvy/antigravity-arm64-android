@@ -218,10 +218,10 @@ function openAiModelsModal(initialProvider) {
     var titleWrap = document.createElement('div');
     var h2 = document.createElement('h2');
     h2.className = 'agy-ai-title';
-    h2.textContent = 'AI Models & API Profiles (Auto-Failover)';
+    h2.textContent = 'AI Models & API Keys';
     var sub = document.createElement('div');
     sub.className = 'agy-ai-subtitle';
-    sub.textContent = 'Save multiple API key profiles with priority order & automatic credit/error failover';
+    sub.textContent = 'Multi-profile BYOK with automatic failover';
     titleWrap.appendChild(h2);
     titleWrap.appendChild(sub);
 
@@ -246,7 +246,7 @@ function openAiModelsModal(initialProvider) {
     var btnDefault = document.createElement('button');
     btnDefault.type = 'button';
     btnDefault.className = 'agy-ai-mode-btn' + (!cfg.enabled ? ' active' : '');
-    btnDefault.textContent = 'Default Google Account (OAuth)';
+    btnDefault.textContent = 'Google Account';
     btnDefault.addEventListener('click', function () {
       cfg.enabled = false;
       statusMsg = '';
@@ -256,7 +256,7 @@ function openAiModelsModal(initialProvider) {
     var btnCustom = document.createElement('button');
     btnCustom.type = 'button';
     btnCustom.className = 'agy-ai-mode-btn' + (cfg.enabled ? ' active' : '');
-    btnCustom.textContent = 'Use Custom API Key (BYOK)';
+    btnCustom.textContent = 'Custom API Key';
     btnCustom.addEventListener('click', function () {
       cfg.enabled = true;
       ensureAtLeastOneProfile();
@@ -276,7 +276,7 @@ function openAiModelsModal(initialProvider) {
       infoSec.className = 'agy-ai-section';
       var infoText = document.createElement('div');
       infoText.className = 'agy-ai-hint';
-      infoText.style.fontSize = '12.5px';
+      infoText.style.fontSize = 'var(--text-sm, 12px)';
       var savedCount = cfg.profiles.filter(isProfileUsable).length;
       infoText.innerHTML = '<b>Default Google Account (OAuth)</b> mode is currently active.<br><br>'
         + 'Switch to <b>"Use Custom API Key (BYOK)"</b> above to configure multiple API profiles (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, etc.) with automatic credit/error failover ('
@@ -405,9 +405,9 @@ function openAiModelsModal(initialProvider) {
 
       var cdSelect = document.createElement('select');
       cdSelect.className = 'agy-ai-select';
-      cdSelect.style.height = '30px';
-      cdSelect.style.fontSize = '11.5px';
-      cdSelect.style.minWidth = '115px';
+      cdSelect.style.height = '28px';
+      cdSelect.style.fontSize = 'var(--text-xs, 11px)';
+      cdSelect.style.minWidth = '105px';
       cdSelect.title = 'Cooldown duration after a profile fails';
       [
         { sec: 60, label: 'Cooldown: 1m' },
@@ -429,9 +429,9 @@ function openAiModelsModal(initialProvider) {
 
       var scopeSelect = document.createElement('select');
       scopeSelect.className = 'agy-ai-select';
-      scopeSelect.style.height = '30px';
-      scopeSelect.style.fontSize = '11.5px';
-      scopeSelect.style.minWidth = '145px';
+      scopeSelect.style.height = '28px';
+      scopeSelect.style.fontSize = 'var(--text-xs, 11px)';
+      scopeSelect.style.minWidth = '125px';
       var scSingle = document.createElement('option');
       scSingle.value = 'single';
       scSingle.textContent = 'Models: Active Profile';
@@ -515,13 +515,16 @@ function openAiModelsModal(initialProvider) {
         left.appendChild(prio);
         left.appendChild(metaBox);
 
-        var right = document.createElement('div');
-        right.className = 'agy-ai-prof-actions';
-
         var pillSpan = document.createElement('span');
         pillSpan.className = 'agy-ai-pill ' + pill.cls;
         pillSpan.textContent = pill.label;
-        right.appendChild(pillSpan);
+
+        topRow.appendChild(left);
+        topRow.appendChild(pillSpan);
+        card.appendChild(topRow);
+
+        var right = document.createElement('div');
+        right.className = 'agy-ai-prof-actions';
 
         if (!isActive && p.enabled !== false) {
           var setActBtn = document.createElement('button');
@@ -606,9 +609,7 @@ function openAiModelsModal(initialProvider) {
           right.appendChild(delProfBtn);
         }
 
-        topRow.appendChild(left);
-        topRow.appendChild(right);
-        card.appendChild(topRow);
+        card.appendChild(right);
 
         if (pill.err) {
           var errLine = document.createElement('div');
@@ -979,8 +980,8 @@ function openAiModelsModal(initialProvider) {
           var filterInput = document.createElement('input');
           filterInput.type = 'text';
           filterInput.className = 'agy-ai-input';
-          filterInput.style.height = '32px';
-          filterInput.style.fontSize = '12px';
+          filterInput.style.height = '28px';
+          filterInput.style.fontSize = 'var(--text-xs, 11.5px)';
           filterInput.placeholder = 'Filter models by name or ID...';
           filterInput.value = modelFilterQuery;
           filterInput.addEventListener('input', function (e) {

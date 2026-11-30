@@ -1,0 +1,8 @@
+[package]
+name = "agy-upgrade"
+version = "2.36.0"
+edition = "2021"
+
+[[bin]]
+name = "agy-upgrade"
+path = "src/main.rs"

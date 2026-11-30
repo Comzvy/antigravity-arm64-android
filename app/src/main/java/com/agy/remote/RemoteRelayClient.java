@@ -58,6 +58,9 @@ public final class RemoteRelayClient {
                 throws RemoteAuthClient.AuthRequiredException, IOException;
         String getSelfInstanceId();
         void invalidate();
+        default boolean hasLocalAuthSession() {
+            return true;
+        }
     }
 
     public static final class CancelHandle {
@@ -145,6 +148,11 @@ public final class RemoteRelayClient {
             public void invalidate() {
                 authClient.invalidate();
             }
+
+            @Override
+            public boolean hasLocalAuthSession() {
+                return authClient.hasLocalAuthSession();
+            }
         }, DEFAULT_BASE_URLS, "antigravity/" + RuntimeConfig.CORE_VERSION);
     }
 
@@ -161,9 +169,13 @@ public final class RemoteRelayClient {
             RawHttpResponse res = postWithFallbackAndAuthRetry(
                     PATH_LIST_INSTANCES, "{}", token, UNARY_READ_TIMEOUT_MS);
             if (res.status == 401) {
+                boolean hasSession = tokenSource.hasLocalAuthSession();
                 out.put("ok", false);
-                out.put("authRequired", true);
-                out.put("error", "Sign in with Google in Antigravity Android first to use Remote Desktop.");
+                out.put("status", 401);
+                out.put("authRequired", !hasSession);
+                out.put("error", hasSession
+                        ? "Google session token was rejected by the Remote Control relay (HTTP 401). Tap Refresh or re-sign in if this persists."
+                        : "Sign in with Google in Antigravity Android first to use Remote Desktop.");
                 out.put("instances", new JSONArray());
                 return out;
             }
@@ -452,7 +464,7 @@ public final class RemoteRelayClient {
                         attempt--; // retry same host with refreshed token
                         continue;
                     }
-                    if (status == 404 && attempt + 1 < baseUrls.length) {
+                    if ((status == 401 || status == 404) && attempt + 1 < baseUrls.length) {
                         conn.disconnect();
                         continue;
                     }
@@ -563,7 +575,7 @@ public final class RemoteRelayClient {
                     attempt--;
                     continue;
                 }
-                if (status == 404 && attempt + 1 < baseUrls.length) {
+                if ((status == 401 || status == 404) && attempt + 1 < baseUrls.length) {
                     continue;
                 }
                 if (status >= 200 && status < 300) {

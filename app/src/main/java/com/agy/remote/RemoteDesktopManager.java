@@ -31,6 +31,9 @@ public final class RemoteDesktopManager {
         if (raw == null) return null;
         String current = raw.trim();
         if (current.isEmpty()) return null;
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            return com.agy.nativebridge.AgyNative.nativeNormalizeRemoteUrl(current);
+        }
 
         // Recursively unwrap antigravity://?url=... and Google AccountChooser?Email=...&continue=...
         for (int depth = 0; depth < 4; depth++) {
@@ -81,6 +84,12 @@ public final class RemoteDesktopManager {
         if (raw == null) return "";
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) return "";
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            String out = com.agy.nativebridge.AgyNative.nativeExtractInstanceId(trimmed);
+            if (out != null) {
+                return out;
+            }
+        }
         // Accept bare UUID / instance identifier directly
         if (!trimmed.contains("://") && !trimmed.contains("/") && !trimmed.contains(" ")
                 && trimmed.length() >= 8) {

@@ -267,6 +267,103 @@ public final class RemoteProtocolTest {
         if (serverErr[0] != null) throw new AssertionError("Server error", serverErr[0]);
     }
 
+    private static void testRelayFallbackOn401AndExpiryParsing() throws Exception {
+        // 1. parseExpiryMillis test vectors
+        long nanoUtc = RemoteAuthClient.parseExpiryMillis("2026-11-30T06:14:14.852254865Z", 0L);
+        assertTrue("parseExpiryMillis nanosecond UTC", nanoUtc > 1_700_000_000_000L);
+
+        long offsetTz = RemoteAuthClient.parseExpiryMillis("2026-11-30T13:14:14.500+07:00", 0L);
+        assertEq("parseExpiryMillis +07:00 matches UTC", nanoUtc, offsetTz);
+
+        long epochSec = RemoteAuthClient.parseExpiryMillis(1_796_019_254L, 0L);
+        assertEq("parseExpiryMillis epoch seconds", 1_796_019_254_000L, epochSec);
+
+        org.json.JSONObject protoTs = new org.json.JSONObject();
+        protoTs.put("seconds", 1_796_019_254L);
+        assertEq("parseExpiryMillis proto seconds", 1_796_019_254_000L,
+                RemoteAuthClient.parseExpiryMillis(protoTs, 0L));
+
+        // 2. RemoteRelayClient falls back to secondary baseUrl when primary returns 401 after refresh
+        final java.net.ServerSocket primarySs = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        final java.net.ServerSocket fallbackSs = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        final int[] primaryHits = new int[1];
+        final int[] fallbackHits = new int[1];
+
+        Thread tPrimary = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    for (int i = 0; i < 2; i++) {
+                        try (java.net.Socket s = primarySs.accept()) {
+                            primaryHits[0]++;
+                            java.io.InputStream in = s.getInputStream();
+                            byte[] buf = new byte[2048];
+                            in.read(buf);
+                            java.io.OutputStream out = s.getOutputStream();
+                            String body = "{\"error\":{\"code\":401,\"message\":\"unauth\",\"status\":\"UNAUTHENTICATED\"}}";
+                            String resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + body.length() + "\r\nConnection: close\r\n\r\n" + body;
+                            out.write(resp.getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        Thread tFallback = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try (java.net.Socket s = fallbackSs.accept()) {
+                    fallbackHits[0]++;
+                    java.io.InputStream in = s.getInputStream();
+                    byte[] buf = new byte[2048];
+                    in.read(buf);
+                    java.io.OutputStream out = s.getOutputStream();
+                    String body = "{\"instances\":[{\"uuid\":\"pc-1\",\"status\":\"INSTANCE_STATUS_CONNECTED\",\"metadata\":{\"name\":\"MyPC\"}}]}";
+                    String resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                            + body.length() + "\r\nConnection: close\r\n\r\n" + body;
+                    out.write(resp.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        tPrimary.start();
+        tFallback.start();
+
+        try {
+            RemoteRelayClient client = new RemoteRelayClient(
+                    new RemoteRelayClient.TokenSource() {
+                        private int gen = 0;
+                        @Override
+                        public String getAccessToken(boolean forceRefresh) {
+                            if (forceRefresh) gen++;
+                            return "tok-" + gen;
+                        }
+                        @Override
+                        public String getSelfInstanceId() { return ""; }
+                        @Override
+                        public void invalidate() {}
+                    },
+                    new String[]{
+                            "http://127.0.0.1:" + primarySs.getLocalPort(),
+                            "http://127.0.0.1:" + fallbackSs.getLocalPort()
+                    },
+                    "antigravity-test/1.0");
+            org.json.JSONObject res = client.listInstances();
+            assertTrue("fallback listInstances ok", res.optBoolean("ok", false));
+            assertEq("fallback instance count", 1, res.getJSONArray("instances").length());
+            assertEq("primary hit twice (initial + refresh)", 2, primaryHits[0]);
+            assertEq("fallback hit once", 1, fallbackHits[0]);
+        } finally {
+            try { primarySs.close(); } catch (Throwable ignored) {}
+            try { fallbackSs.close(); } catch (Throwable ignored) {}
+            tPrimary.join(2000);
+            tFallback.join(2000);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testBase64Roundtrip();
         testWebSocketAcceptKey();
@@ -274,6 +371,7 @@ public final class RemoteProtocolTest {
         testSseAndJsonArrayStreamParsing();
         testErrorCodeMapping();
         testLoopbackWebSocketHandshakeAndEcho();
+        testRelayFallbackOn401AndExpiryParsing();
         System.out.println("PASS: RemoteProtocolTest (" + passed + " assertions)");
     }
 }

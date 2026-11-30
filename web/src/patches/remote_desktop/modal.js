@@ -69,11 +69,14 @@ function openRemoteModal(autoStartScanner) {
   var modal = document.createElement('div');
   modal.className = 'agy-remote-modal';
 
+  var dragPill = document.createElement('div');
+  dragPill.className = 'agy-remote-drag-pill';
+  modal.appendChild(dragPill);
+
   var header = document.createElement('div');
   header.className = 'agy-remote-header';
-  var title = document.createElement('div');
-  title.style.fontSize = '15px';
-  title.style.fontWeight = '600';
+  var title = document.createElement('h2');
+  title.className = 'agy-remote-title';
   title.textContent = 'Remote Desktop';
   var closeBtn = document.createElement('button');
   closeBtn.type = 'button';
@@ -154,7 +157,7 @@ function openRemoteModal(autoStartScanner) {
     wsState = getWorkspaceState();
     var inDesktop = isRemoteWorkspace();
     var hasConnectedDesktop = !!(wsState.connected && wsState.uuid);
-    var desktopTabLabel = hasConnectedDesktop && wsState.name ? wsState.name : 'Desktop (Disconnected)';
+    var desktopTabLabel = hasConnectedDesktop && wsState.name ? wsState.name : 'Desktop';
 
     // Map discovered instances by UUID so Saved Desktops know live online/offline status
     var liveByUuid = {};
@@ -192,7 +195,7 @@ function openRemoteModal(autoStartScanner) {
     var androidTab = document.createElement('button');
     androidTab.type = 'button';
     androidTab.className = 'agy-remote-ws-tab' + (!inDesktop ? ' agy-remote-ws-tab-active' : '');
-    androidTab.textContent = 'Android (Local)';
+    androidTab.textContent = 'Android';
     androidTab.addEventListener('click', function () {
       if (inDesktop) {
         closeRemoteModal();
@@ -283,27 +286,19 @@ function openRemoteModal(autoStartScanner) {
           + (isActive ? ' agy-remote-card-active' : '')
           + (isOffline ? ' agy-remote-card-offline' : '');
 
-        var meta = document.createElement('div');
-        meta.style.minWidth = '0';
-        meta.style.flex = '1';
-
         var topLine = document.createElement('div');
-        topLine.className = 'agy-remote-row';
-        topLine.style.gap = '6px';
+        topLine.className = 'agy-remote-card-top';
         var nm = document.createElement('span');
-        nm.style.fontSize = '13px';
-        nm.style.fontWeight = '600';
-        nm.style.overflow = 'hidden';
-        nm.style.textOverflow = 'ellipsis';
+        nm.className = 'agy-remote-card-name';
         nm.textContent = inst.name || 'Desktop';
         topLine.appendChild(nm);
         topLine.appendChild(buildStatusPill(inst.status));
 
-        var sub = document.createElement('div');
-        sub.className = 'agy-remote-hint';
+        var bottomLine = document.createElement('div');
+        bottomLine.className = 'agy-remote-card-bottom';
+        var sub = document.createElement('span');
+        sub.className = 'agy-remote-card-id';
         sub.textContent = inst.version ? ('Antigravity v' + inst.version) : inst.uuid.slice(0, 12);
-        meta.appendChild(topLine);
-        meta.appendChild(sub);
 
         var goBtn = document.createElement('button');
         goBtn.type = 'button';
@@ -326,8 +321,10 @@ function openRemoteModal(autoStartScanner) {
           startConnect(inst.uuid, inst.name || 'Desktop', inst.uuid);
         });
 
-        card.appendChild(meta);
-        card.appendChild(goBtn);
+        bottomLine.appendChild(sub);
+        bottomLine.appendChild(goBtn);
+        card.appendChild(topLine);
+        card.appendChild(bottomLine);
         body.appendChild(card);
       });
     }
@@ -340,12 +337,12 @@ function openRemoteModal(autoStartScanner) {
 
     var statusEl = document.createElement('div');
     statusEl.className = 'agy-remote-hint';
-    statusEl.style.color = '#38bdf8';
+    statusEl.style.color = 'var(--primary, #007acc)';
     statusEl.style.display = 'none';
 
     function showStatus(msg, isErr) {
       statusEl.textContent = msg;
-      statusEl.style.color = isErr ? '#f87171' : '#38bdf8';
+      statusEl.style.color = isErr ? 'var(--error, #ef4444)' : 'var(--primary, #007acc)';
       statusEl.style.display = msg ? 'block' : 'none';
     }
 
@@ -362,12 +359,12 @@ function openRemoteModal(autoStartScanner) {
     }
 
     var actRow = document.createElement('div');
-    actRow.className = 'agy-remote-row';
+    actRow.className = 'agy-remote-pair-grid';
 
     var scanBtn = document.createElement('button');
     scanBtn.type = 'button';
     scanBtn.className = 'agy-remote-btn agy-remote-btn-primary';
-    scanBtn.textContent = scannerOpen ? 'Stop Camera' : 'Scan Desktop QR Code';
+    scanBtn.textContent = scannerOpen ? 'Stop Camera' : 'Scan QR';
     scanBtn.addEventListener('click', function () {
       scannerOpen = !scannerOpen;
       render();
@@ -396,13 +393,13 @@ function openRemoteModal(autoStartScanner) {
     var imgBtn = document.createElement('button');
     imgBtn.type = 'button';
     imgBtn.className = 'agy-remote-btn';
-    imgBtn.textContent = 'Scan QR Image';
+    imgBtn.textContent = 'QR Image';
     imgBtn.addEventListener('click', function () {
       fileInput.click();
     });
     actRow.appendChild(imgBtn);
-    actRow.appendChild(fileInput);
     body.appendChild(actRow);
+    body.appendChild(fileInput);
 
     if (scannerOpen) {
       var box = document.createElement('div');
@@ -459,11 +456,11 @@ function openRemoteModal(autoStartScanner) {
     body.appendChild(statusEl);
 
     var manualRow = document.createElement('div');
-    manualRow.className = 'agy-remote-row';
+    manualRow.className = 'agy-remote-manual-row';
     var urlInput = document.createElement('input');
     urlInput.type = 'text';
     urlInput.className = 'agy-remote-input';
-    urlInput.placeholder = 'Paste Remote Control URL (https://.../r/...) or Desktop ID';
+    urlInput.placeholder = 'Remote URL or Desktop ID';
     var connectManualBtn = document.createElement('button');
     connectManualBtn.type = 'button';
     connectManualBtn.className = 'agy-remote-btn agy-remote-btn-primary';
@@ -501,35 +498,26 @@ function openRemoteModal(autoStartScanner) {
           + (isActive ? ' agy-remote-card-active' : '')
           + (isOffline ? ' agy-remote-card-offline' : '');
 
-        var meta = document.createElement('div');
-        meta.style.minWidth = '0';
-        meta.style.flex = '1';
-
         var topLine = document.createElement('div');
-        topLine.className = 'agy-remote-row';
-        topLine.style.gap = '6px';
+        topLine.className = 'agy-remote-card-top';
         var nm = document.createElement('span');
-        nm.style.fontSize = '13px';
-        nm.style.fontWeight = '600';
-        nm.style.overflow = 'hidden';
-        nm.style.textOverflow = 'ellipsis';
+        nm.className = 'agy-remote-card-name';
         nm.textContent = (live && live.name) ? live.name : (item.name || 'Desktop');
         topLine.appendChild(nm);
         if (resolvedStatus !== 'unknown') {
           topLine.appendChild(buildStatusPill(resolvedStatus));
         }
 
-        var uTxt = document.createElement('div');
-        uTxt.className = 'agy-remote-hint';
-        uTxt.style.overflow = 'hidden';
-        uTxt.style.textOverflow = 'ellipsis';
-        uTxt.style.whiteSpace = 'nowrap';
+        var bottomLine = document.createElement('div');
+        bottomLine.className = 'agy-remote-card-bottom';
+        var uTxt = document.createElement('span');
+        uTxt.className = 'agy-remote-card-id';
         uTxt.textContent = itemUuid || item.url || '';
-        meta.appendChild(topLine);
-        meta.appendChild(uTxt);
 
         var btns = document.createElement('div');
         btns.className = 'agy-remote-row';
+        btns.style.flexWrap = 'nowrap';
+        btns.style.flexShrink = '0';
         var goBtn = document.createElement('button');
         goBtn.type = 'button';
         goBtn.className = 'agy-remote-btn' + (isOffline || isActive ? '' : ' agy-remote-btn-primary');
@@ -561,8 +549,10 @@ function openRemoteModal(autoStartScanner) {
         btns.appendChild(goBtn);
         btns.appendChild(delBtn);
 
-        card.appendChild(meta);
-        card.appendChild(btns);
+        bottomLine.appendChild(uTxt);
+        bottomLine.appendChild(btns);
+        card.appendChild(topLine);
+        card.appendChild(bottomLine);
         body.appendChild(card);
       });
     }

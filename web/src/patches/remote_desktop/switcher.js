@@ -123,7 +123,7 @@ function renderRemoteStatusOverlay(mode, detailText) {
     card.appendChild(spinner);
 
     var title = document.createElement('div');
-    title.style.fontSize = '15px';
+    title.style.fontSize = 'var(--text-base, 14px)';
     title.style.fontWeight = '600';
     title.textContent = 'Connecting to ' + targetName + '...';
     card.appendChild(title);
@@ -148,7 +148,7 @@ function renderRemoteStatusOverlay(mode, detailText) {
     card.appendChild(actions);
   } else {
     var errTitle = document.createElement('div');
-    errTitle.style.fontSize = '15px';
+    errTitle.style.fontSize = 'var(--text-base, 14px)';
     errTitle.style.fontWeight = '600';
     errTitle.textContent = 'Disconnected from ' + targetName;
     card.appendChild(errTitle);

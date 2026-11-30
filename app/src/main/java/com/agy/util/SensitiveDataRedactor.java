@@ -29,6 +29,12 @@ public final class SensitiveDataRedactor {
         if (value == null || value.isEmpty()) {
             return "<url>";
         }
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            String out = com.agy.nativebridge.AgyNative.nativeSafeUrl(value);
+            if (out != null) {
+                return out;
+            }
+        }
         try {
             Uri uri = Uri.parse(value);
             String scheme = uri.getScheme();
@@ -52,6 +58,12 @@ public final class SensitiveDataRedactor {
     public static String redactLine(String line) {
         if (line == null || line.isEmpty()) {
             return line;
+        }
+        if (com.agy.nativebridge.AgyNative.isAvailable()) {
+            String out = com.agy.nativebridge.AgyNative.nativeRedactLine(line);
+            if (out != null) {
+                return out;
+            }
         }
         Matcher urls = URL.matcher(line);
         StringBuffer output = new StringBuffer();

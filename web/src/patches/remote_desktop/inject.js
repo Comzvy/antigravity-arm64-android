@@ -107,23 +107,24 @@ function injectRemoteAppCard() {
 
     var info = document.createElement('div');
     info.style.flex = '1';
-    info.style.minWidth = '180px';
+    info.style.minWidth = '0';
     var t = document.createElement('div');
-    t.style.fontSize = '14px';
+    t.style.fontSize = 'var(--text-sm, 12px)';
     t.style.fontWeight = '600';
     t.textContent = isRemoteWorkspace()
       ? ('Workspace: Desktop (' + (st.name || 'Connected') + ')')
       : 'Remote Desktop Workspace';
     var d = document.createElement('div');
     d.className = 'agy-remote-hint';
-    d.textContent = 'Switch between Android and Desktop workspaces or pair a Desktop PC inside this app.';
+    d.style.marginTop = '2px';
+    d.textContent = 'Switch between Android and Desktop workspaces or pair a Desktop PC.';
     info.appendChild(t);
     info.appendChild(d);
 
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'agy-remote-btn agy-remote-btn-primary';
-    btn.textContent = 'Open Remote Settings';
+    btn.textContent = 'Open Remote';
     btn.addEventListener('click', function () {
       openRemoteModal(false);
     });

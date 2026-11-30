@@ -15,5 +15,9 @@ name = "agy-notify"
 version = "0.1.0"
 
 [[package]]
+name = "agy-upgrade"
+version = "2.36.0"
+
+[[package]]
 name = "libagy_native"
 version = "0.1.0"

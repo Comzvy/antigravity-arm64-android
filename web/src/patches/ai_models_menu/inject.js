@@ -40,16 +40,16 @@ function createInlineSettingsCard() {
 
   var info = document.createElement('div');
   info.style.flex = '1';
-  info.style.minWidth = '180px';
+  info.style.minWidth = '0';
 
   var title = document.createElement('div');
-  title.style.fontSize = '14px';
+  title.style.fontSize = 'var(--text-sm, 12px)';
   title.style.fontWeight = '600';
-  title.textContent = 'AI Models & API Keys (Multi-Provider BYOK)';
+  title.textContent = 'AI Models & API Keys';
 
   var desc = document.createElement('div');
   desc.className = 'agy-ai-hint';
-  desc.style.marginTop = '3px';
+  desc.style.marginTop = '2px';
   desc.setAttribute('data-agy-ai-summary', '1');
   desc.textContent = getActiveSummaryText();
 
@@ -59,7 +59,7 @@ function createInlineSettingsCard() {
   var openBtn = document.createElement('button');
   openBtn.type = 'button';
   openBtn.className = 'agy-ai-btn agy-ai-btn-primary';
-  openBtn.textContent = 'Manage API Keys & Models';
+  openBtn.textContent = 'Manage Keys';
   openBtn.addEventListener('click', function () {
     openAiModelsModal();
   });

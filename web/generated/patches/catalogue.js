@@ -373,7 +373,8 @@ function restartCoreViaBridge() {
 }
 
 /**
- * patches/catalogue/styles.js - Theme-aware CSS for the Skills & Plugins Catalogue UI.
+ * patches/catalogue/styles.js - Native Antigravity token-matched CSS
+ * for the Skills & Plugins Catalogue UI.
  */
 
 var CATALOGUE_STYLE_ID = 'agy-catalogue-styles';
@@ -385,124 +386,136 @@ function ensureCatalogueStyles() {
   style.textContent = [
     '.agy-cat-backdrop {',
     '  position: fixed; inset: 0; z-index: 99999;',
-    '  background: rgba(0, 0, 0, 0.62);',
-    '  backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);',
+    '  background: rgba(0, 0, 0, 0.56);',
+    '  backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);',
     '  display: flex; align-items: center; justify-content: center;',
-    '  padding: 12px; animation: agyCatFadeIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);',
+    '  padding: 12px; box-sizing: border-box;',
     '}',
-    '@keyframes agyCatFadeIn { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }',
     '.agy-cat-modal {',
-    '  width: 100%; max-width: 720px; max-height: min(calc(var(--agy-vvh, 100vh) - 20px), 800px);',
-    '  background: var(--card, #141824); color: var(--foreground, #f1f5f9);',
-    '  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));',
-    '  border-radius: 16px; box-shadow: 0 22px 55px rgba(0, 0, 0, 0.55);',
+    '  width: 100%; max-width: 660px; max-height: min(calc(var(--agy-vvh, 100vh) - 20px), 760px);',
+    '  background: var(--background, #101010); color: var(--foreground, #cccccc);',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.25)));',
+    '  border-radius: var(--radius-xl, 12px); box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);',
     '  display: flex; flex-direction: column; overflow: hidden; font-family: inherit;',
     '}',
     '.agy-cat-drag-pill {',
-    '  width: 38px; height: 4px; border-radius: 999px;',
-    '  background: rgba(148, 163, 184, 0.36); margin: 8px auto 0 auto; display: none;',
+    '  width: 36px; height: 4px; border-radius: 999px;',
+    '  background: var(--border, rgba(128,128,128,0.35)); margin: 7px auto 0 auto; display: none; flex-shrink: 0;',
     '}',
     '@media (max-width: 640px) {',
     '  .agy-cat-backdrop { align-items: flex-end; padding: 0; }',
     '  .agy-cat-modal {',
-    '    max-width: 100%; max-height: calc(var(--agy-vvh, 100vh) - 12px);',
-    '    border-radius: 20px 20px 0 0; border-bottom: none;',
+    '    max-width: 100%; max-height: calc(var(--agy-vvh, 100vh) - 10px);',
+    '    border-radius: var(--radius-2xl, 16px) var(--radius-2xl, 16px) 0 0; border-bottom: none;',
     '  }',
     '  .agy-cat-drag-pill { display: block; }',
     '}',
-    'html.light .agy-cat-modal {',
-    '  background: #ffffff; color: #0f172a;',
-    '  border-color: rgba(15, 23, 42, 0.15);',
-    '  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);',
-    '}',
     '.agy-cat-header {',
-    '  padding: 12px 18px 14px 18px; border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.18));',
-    '  display: flex; align-items: center; justify-content: space-between; gap: 12px;',
+    '  padding: 10px 14px; border-bottom: 1px solid var(--border, rgba(128,128,128,0.18));',
+    '  display: flex; align-items: center; justify-content: space-between; gap: 10px;',
     '}',
-    '.agy-cat-title { font-size: 16px; font-weight: 600; margin: 0; }',
-    '.agy-cat-subtitle { font-size: 12px; opacity: 0.72; margin-top: 2px; line-height: 1.35; }',
+    '.agy-cat-title { font-size: var(--text-base, 14px); font-weight: 600; line-height: 1.3; margin: 0; }',
+    '.agy-cat-subtitle { font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93); margin-top: 2px; line-height: 1.35; }',
     '.agy-cat-body {',
-    '  padding: 14px 18px; overflow-y: auto; -webkit-overflow-scrolling: touch;',
-    '  flex: 1; display: flex; flex-direction: column; gap: 12px;',
+    '  padding: 12px 14px; overflow-y: auto; -webkit-overflow-scrolling: touch;',
+    '  flex: 1; display: flex; flex-direction: column; gap: 10px;',
     '}',
     '.agy-cat-footer {',
-    '  padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px)) 18px;',
-    '  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.18));',
-    '  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;',
-    '  background: rgba(128, 128, 128, 0.04);',
+    '  padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px)) 14px;',
+    '  border-top: 1px solid var(--border, rgba(128,128,128,0.18));',
+    '  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;',
+    '  background: var(--card, rgba(128,128,128,0.04));',
     '}',
     '.agy-cat-tabs {',
-    '  display: grid; grid-template-columns: 1fr 1fr; gap: 8px;',
-    '  background: rgba(128, 128, 128, 0.1); padding: 4px; border-radius: 10px;',
+    '  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;',
+    '  background: var(--secondary, rgba(128,128,128,0.12)); padding: 3px;',
+    '  border-radius: var(--radius-lg, 10px);',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.2)));',
     '}',
     '.agy-cat-tab {',
-    '  border: none; background: transparent; color: inherit;',
-    '  padding: 9px 10px; border-radius: 8px; font-size: 12.5px; font-weight: 600;',
-    '  cursor: pointer; transition: all 0.15s ease; text-align: center;',
+    '  border: 1px solid transparent; background: transparent;',
+    '  color: var(--muted-foreground, #8e8e93); font-family: inherit;',
+    '  height: 30px; padding: 0 8px; border-radius: var(--radius-md, 7px);',
+    '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.25;',
+    '  cursor: pointer; transition: all 0.14s ease; text-align: center;',
+    '  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;',
     '}',
     '.agy-cat-tab.active {',
-    '  background: #0284c7; color: #ffffff; box-shadow: 0 2px 8px rgba(2, 132, 199, 0.35);',
+    '  background: var(--primary, #007acc); color: var(--primary-foreground, #ffffff);',
     '}',
-    '.agy-cat-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
+    '.agy-cat-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }',
     '.agy-cat-input {',
-    '  flex: 1; min-width: 160px; height: 36px; padding: 0 11px; border-radius: 8px;',
-    '  border: 1px solid var(--border, rgba(148, 163, 184, 0.28));',
-    '  background: rgba(128, 128, 128, 0.08); color: inherit; font-size: 13px; outline: none;',
+    '  flex: 1; min-width: 0; width: 100%; height: 32px; padding: 0 9px; box-sizing: border-box;',
+    '  border-radius: var(--radius-md, 7px);',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.26)));',
+    '  background: var(--card, transparent); color: var(--foreground, inherit);',
+    '  font-size: var(--text-sm, 12px); font-family: inherit; outline: none;',
     '}',
-    '.agy-cat-input:focus { border-color: #38bdf8; }',
-    '.agy-cat-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }',
+    '.agy-cat-input:focus { border-color: var(--primary, #007acc); }',
+    '.agy-cat-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }',
     '.agy-cat-chip {',
-    '  font-size: 11px; padding: 4px 10px; border-radius: 999px; font-weight: 600;',
-    '  cursor: pointer; border: 1px solid var(--border, rgba(148, 163, 184, 0.26));',
-    '  background: rgba(128, 128, 128, 0.08); color: inherit; transition: all 0.14s ease;',
+    '  font-size: var(--text-xs, 11px); padding: 3px 9px; border-radius: 999px; font-weight: 600;',
+    '  cursor: pointer; border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.24)));',
+    '  background: var(--secondary, rgba(128,128,128,0.08)); color: var(--foreground, inherit);',
+    '  font-family: inherit; transition: all 0.14s ease;',
     '}',
     '.agy-cat-chip.active {',
-    '  border-color: #38bdf8; background: rgba(56, 189, 248, 0.16); color: #38bdf8;',
+    '  border-color: var(--primary, #007acc);',
+    '  background: color-mix(in srgb, var(--primary, #007acc) 14%, transparent);',
+    '  color: var(--primary, #007acc);',
     '}',
-    'html.light .agy-cat-chip.active {',
-    '  border-color: #0284c7; background: rgba(2, 132, 199, 0.12); color: #0284c7;',
-    '}',
-    '.agy-cat-list { display: flex; flex-direction: column; gap: 8px; }',
+    '.agy-cat-list { display: flex; flex-direction: column; gap: 7px; }',
     '.agy-cat-card {',
-    '  border: 1px solid var(--border, rgba(148, 163, 184, 0.2));',
-    '  border-radius: 10px; padding: 11px 13px; background: rgba(128, 128, 128, 0.04);',
-    '  display: flex; flex-direction: column; gap: 8px;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.2)));',
+    '  border-radius: var(--radius-lg, 9px); padding: 10px 11px;',
+    '  background: var(--card, rgba(128,128,128,0.04));',
+    '  display: flex; flex-direction: column; gap: 6px; box-sizing: border-box;',
     '}',
-    '.agy-cat-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }',
-    '.agy-cat-name-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }',
-    '.agy-cat-name { font-size: 13.5px; font-weight: 600; }',
+    '.agy-cat-card-top {',
+    '  display: flex; align-items: flex-start; justify-content: space-between;',
+    '  gap: 8px; flex-wrap: wrap; min-width: 0;',
+    '}',
+    '.agy-cat-name-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }',
+    '.agy-cat-name { font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.3; word-break: break-word; }',
     '.agy-cat-pill {',
-    '  font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 600;',
-    '  border: 1px solid var(--border, rgba(148, 163, 184, 0.28)); opacity: 0.85;',
+    '  font-size: var(--text-xs, 10px); padding: 2px 6px; border-radius: 999px; font-weight: 600;',
+    '  border: 1px solid var(--border, rgba(128,128,128,0.26)); color: var(--muted-foreground, #8e8e93);',
+    '  white-space: nowrap;',
     '}',
     '.agy-cat-pill.installed {',
-    '  border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.14); color: #4ade80; opacity: 1;',
+    '  border-color: color-mix(in srgb, var(--success, #22c55e) 40%, transparent);',
+    '  background: color-mix(in srgb, var(--success, #22c55e) 14%, transparent);',
+    '  color: var(--success, #22c55e);',
     '}',
-    'html.light .agy-cat-pill.installed { color: #15803d; }',
-    '.agy-cat-desc { font-size: 12px; opacity: 0.78; line-height: 1.45; }',
-    '.agy-cat-meta { font-size: 11px; opacity: 0.6; font-family: monospace; word-break: break-all; }',
+    '.agy-cat-desc { font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93); line-height: 1.4; }',
+    '.agy-cat-meta { font-size: var(--text-xs, 10.5px); color: var(--muted-foreground, #8e8e93); font-family: var(--font-mono, monospace); word-break: break-all; }',
     '.agy-cat-btn {',
-    '  height: 32px; padding: 0 12px; border-radius: 7px; font-size: 12px; font-weight: 600;',
-    '  cursor: pointer; border: 1px solid var(--border, rgba(148, 163, 184, 0.28));',
-    '  background: rgba(128, 128, 128, 0.12); color: inherit; white-space: nowrap;',
+    '  height: 30px; padding: 0 10px; border-radius: var(--radius-md, 7px);',
+    '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.25;',
+    '  font-family: inherit; cursor: pointer; box-sizing: border-box; flex-shrink: 0;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.26)));',
+    '  background: var(--secondary, rgba(128,128,128,0.12)); color: var(--foreground, inherit); white-space: nowrap;',
     '}',
-    '.agy-cat-btn:disabled { opacity: 0.55; cursor: not-allowed; }',
-    '.agy-cat-btn-primary { background: #0284c7; color: #ffffff; border-color: #0284c7; }',
-    '.agy-cat-btn-danger { border-color: rgba(239, 68, 68, 0.45); color: #f87171; background: rgba(239, 68, 68, 0.1); }',
-    'html.light .agy-cat-btn-danger { color: #b91c1c; }',
-    '.agy-cat-status { font-size: 12px; padding: 8px 11px; border-radius: 8px; }',
-    '.agy-cat-status.ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3); }',
-    'html.light .agy-cat-status.ok { color: #15803d; }',
-    '.agy-cat-status.err { background: rgba(239, 68, 68, 0.14); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }',
-    'html.light .agy-cat-status.err { color: #b91c1c; }',
-    '.agy-cat-status.info { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); }',
-    'html.light .agy-cat-status.info { color: #0284c7; }',
+    '.agy-cat-btn:disabled { opacity: 0.5; cursor: not-allowed; }',
+    '.agy-cat-btn-primary {',
+    '  background: var(--primary, #007acc); color: var(--primary-foreground, #ffffff);',
+    '  border-color: var(--primary, #007acc);',
+    '}',
+    '.agy-cat-btn-danger {',
+    '  border-color: color-mix(in srgb, var(--error, #ef4444) 38%, transparent);',
+    '  color: var(--error, #ef4444);',
+    '  background: color-mix(in srgb, var(--error, #ef4444) 12%, transparent);',
+    '}',
+    '.agy-cat-status { font-size: var(--text-xs, 11px); padding: 8px 10px; border-radius: var(--radius-md, 7px); line-height: 1.4; }',
+    '.agy-cat-status.ok { background: color-mix(in srgb, var(--success, #22c55e) 14%, transparent); color: var(--success, #22c55e); border: 1px solid color-mix(in srgb, var(--success, #22c55e) 35%, transparent); }',
+    '.agy-cat-status.err { background: color-mix(in srgb, var(--error, #ef4444) 14%, transparent); color: var(--error, #ef4444); border: 1px solid color-mix(in srgb, var(--error, #ef4444) 35%, transparent); }',
+    '.agy-cat-status.info { background: color-mix(in srgb, var(--primary, #007acc) 12%, transparent); color: var(--primary, #007acc); border: 1px solid color-mix(in srgb, var(--primary, #007acc) 32%, transparent); }',
     '.agy-cat-inline-card {',
     '  width: 100%; box-sizing: border-box;',
-    '  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));',
-    '  border-radius: 12px; padding: 14px 16px;',
-    '  background: rgba(56, 189, 248, 0.06);',
-    '  display: flex; flex-direction: column; gap: 10px;',
+    '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.22)));',
+    '  border-radius: var(--radius-lg, 10px); padding: 12px 14px;',
+    '  background: var(--card, rgba(128,128,128,0.06));',
+    '  display: flex; flex-direction: column; gap: 8px;',
     '}'
   ].join('\n');
   (document.head || document.documentElement).appendChild(style);
@@ -706,10 +719,11 @@ function openCatalogueModal(initialTab) {
     // Custom GitHub URL install row
     var customRow = document.createElement('div');
     customRow.className = 'agy-cat-row';
+    customRow.style.flexWrap = 'nowrap';
     var urlInput = document.createElement('input');
     urlInput.type = 'text';
     urlInput.className = 'agy-cat-input';
-    urlInput.placeholder = 'Install custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from GitHub URL (https://github.com/owner/repo)';
+    urlInput.placeholder = 'GitHub URL (https://github.com/owner/repo)';
     urlInput.value = customRepoUrl;
     urlInput.addEventListener('input', function (e) {
       customRepoUrl = e.target.value || '';
@@ -789,7 +803,7 @@ function openCatalogueModal(initialTab) {
         top.className = 'agy-cat-card-top';
 
         var info = document.createElement('div');
-        info.style.flex = '1';
+        info.style.flex = '1 1 180px';
         info.style.minWidth = '0';
 
         var nameRow = document.createElement('div');
@@ -956,17 +970,17 @@ function createCatalogueInlineCard() {
 
   var info = document.createElement('div');
   info.style.flex = '1';
-  info.style.minWidth = '180px';
+  info.style.minWidth = '0';
 
   var title = document.createElement('div');
-  title.style.fontSize = '14px';
+  title.style.fontSize = 'var(--text-sm, 12px)';
   title.style.fontWeight = '600';
-  title.textContent = 'Skills & Plugins Catalogue (' + CATALOGUE_PLUGINS.length + ' Plugins · ' + CATALOGUE_SKILLS.length + ' Skills)';
+  title.textContent = 'Skills & Plugins Catalogue (' + CATALOGUE_PLUGINS.length + ' · ' + CATALOGUE_SKILLS.length + ')';
 
   var desc = document.createElement('div');
   desc.className = 'agy-cat-desc';
-  desc.style.marginTop = '3px';
-  desc.textContent = 'Browse and install RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, Agents Suite, Sepia, and 20+ agent skills.';
+  desc.style.marginTop = '2px';
+  desc.textContent = 'Install RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, and 20+ agent skills.';
 
   info.appendChild(title);
   info.appendChild(desc);

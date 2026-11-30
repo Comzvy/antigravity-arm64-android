@@ -33,7 +33,7 @@ cargo build --manifest-path "$RUST_DIR/Cargo.toml" --release --target "$TARGET"
 OUT_DIR="$RUST_DIR/target/$TARGET/release"
 mkdir -p "$OVERLAY_BIN" "$JNILIBS_DIR"
 
-for bin in agy-daemon agy-fix-paths agy-notify; do
+for bin in agy-daemon agy-fix-paths agy-notify agy-upgrade; do
     if [ ! -f "$OUT_DIR/$bin" ]; then
         echo "[ERROR] Missing compiled Rust binary: $OUT_DIR/$bin" >&2
         exit 1
@@ -54,7 +54,7 @@ echo "  [OK] $JNILIBS_DIR/libagy_native.so ($(stat -c%s "$JNILIBS_DIR/libagy_nat
 
 # Verify dynamic dependencies only use standard Android Bionic libs
 if command -v readelf >/dev/null 2>&1; then
-    for artifact in "$OVERLAY_BIN/agy-daemon" "$OVERLAY_BIN/agy-fix-paths" "$OVERLAY_BIN/agy-notify" "$JNILIBS_DIR/libagy_native.so"; do
+    for artifact in "$OVERLAY_BIN/agy-daemon" "$OVERLAY_BIN/agy-fix-paths" "$OVERLAY_BIN/agy-notify" "$OVERLAY_BIN/agy-upgrade" "$JNILIBS_DIR/libagy_native.so"; do
         bad_deps="$(readelf -d "$artifact" 2>/dev/null | grep '(NEEDED)' | grep -vE 'libc\.so|libdl\.so|libm\.so' || true)"
         if [ -n "$bad_deps" ]; then
             echo "[ERROR] Unexpected shared library dependency in $artifact:" >&2

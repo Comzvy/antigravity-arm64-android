@@ -52,6 +52,7 @@ public final class RemoteAuthClient {
     private final CoreEndpointProvider endpointProvider;
     private String cachedToken;
     private long cachedExpiryMs;
+    private String lastRejectedToken;
     private String cachedSelfInstanceId;
     private long selfInstanceFetchedAtMs;
 
@@ -61,8 +62,18 @@ public final class RemoteAuthClient {
     }
 
     public synchronized void invalidate() {
+        if (cachedToken != null && !cachedToken.isEmpty()) {
+            lastRejectedToken = cachedToken;
+        }
         cachedToken = null;
         cachedExpiryMs = 0L;
+    }
+
+    public boolean hasLocalAuthSession() {
+        if (cachedToken != null && !cachedToken.isEmpty()) {
+            return true;
+        }
+        return OAuthTokenStore.hasToken(appContext);
     }
 
     public synchronized String getAccessToken(boolean forceRefresh)
@@ -73,45 +84,58 @@ public final class RemoteAuthClient {
             return cachedToken;
         }
 
-        // 1. Read token persisted by local core in OAuthTokenStore (jetski-standalone-oauth-token)
-        TokenSnapshot disk = readTokenFromStore();
-        if (!forceRefresh && disk != null && !disk.accessToken.isEmpty()
-                && (disk.expiryMs - REFRESH_MARGIN_MS) > now) {
-            cachedToken = disk.accessToken;
-            cachedExpiryMs = disk.expiryMs;
-            return cachedToken;
-        }
-
-        // 2. If forced refresh or disk token is near/past expiry, nudge local core to refresh
-        //    its persisted token, then re-read from OAuthTokenStore.
-        if (disk != null && !disk.accessToken.isEmpty()) {
-            triggerCoreTokenRefresh();
-            TokenSnapshot refreshed = readTokenFromStore();
-            if (refreshed != null && !refreshed.accessToken.isEmpty()) {
-                cachedToken = refreshed.accessToken;
-                cachedExpiryMs = refreshed.expiryMs;
-                return cachedToken;
-            }
-            // Fall back to existing disk token if still non-empty (caller handles 401 cleanly)
-            if (!forceRefresh) {
-                cachedToken = disk.accessToken;
-                cachedExpiryMs = Math.max(disk.expiryMs, now + 60_000L);
-                return cachedToken;
-            }
-        }
-
-        // 3. Fallback: query GetHubOAuthAccessToken on local core if supported
+        // 1. Primary: query live in-memory token from local core (GetHubOAuthAccessToken).
+        //    language_server refreshes OAuth tokens in memory without rewriting disk.
         TokenSnapshot hub = tryGetHubOAuthToken();
-        if (hub != null && !hub.accessToken.isEmpty()) {
+        if (hub != null && !hub.accessToken.isEmpty()
+                && (!forceRefresh || !hub.accessToken.equals(lastRejectedToken)
+                        || (hub.expiryMs - REFRESH_MARGIN_MS) > now)) {
             cachedToken = hub.accessToken;
             cachedExpiryMs = hub.expiryMs;
             return cachedToken;
         }
 
+        // 2. Secondary: read unexpired persisted token from OAuthTokenStore.
+        TokenSnapshot disk = readTokenFromStore();
+        if (disk != null && !disk.accessToken.isEmpty()
+                && (disk.expiryMs - REFRESH_MARGIN_MS) > now
+                && (!forceRefresh || !disk.accessToken.equals(lastRejectedToken))) {
+            cachedToken = disk.accessToken;
+            cachedExpiryMs = disk.expiryMs;
+            return cachedToken;
+        }
+
+        // 3. Tertiary: nudge local core auth endpoints, then re-query Hub RPC and disk store.
+        triggerCoreTokenRefresh();
+        TokenSnapshot hubRetry = tryGetHubOAuthToken();
+        if (hubRetry != null && !hubRetry.accessToken.isEmpty()
+                && (!forceRefresh || !hubRetry.accessToken.equals(lastRejectedToken))) {
+            cachedToken = hubRetry.accessToken;
+            cachedExpiryMs = hubRetry.expiryMs;
+            return cachedToken;
+        }
+
+        TokenSnapshot refreshed = readTokenFromStore();
+        if (refreshed != null && !refreshed.accessToken.isEmpty()) {
+            boolean unexpired = (refreshed.expiryMs - REFRESH_MARGIN_MS) > now;
+            String prevDiskToken = disk != null ? disk.accessToken : "";
+            boolean changedFromPrev = !refreshed.accessToken.equals(prevDiskToken);
+            boolean notRejected = !refreshed.accessToken.equals(lastRejectedToken);
+            if ((unexpired || changedFromPrev) && notRejected) {
+                cachedToken = refreshed.accessToken;
+                cachedExpiryMs = refreshed.expiryMs;
+                return cachedToken;
+            }
+        }
+
         cachedToken = null;
         cachedExpiryMs = 0L;
-        throw new AuthRequiredException(
-                "Sign in with Google in Antigravity Android first to use Remote Desktop.");
+        if (!OAuthTokenStore.hasToken(appContext)) {
+            throw new AuthRequiredException(
+                    "Sign in with Google in Antigravity Android first to use Remote Desktop.");
+        }
+        throw new IOException(
+                "Unable to refresh your Google session token from the local core. Tap Refresh or restart Antigravity.");
     }
 
     /**
@@ -131,7 +155,7 @@ public final class RemoteAuthClient {
         try {
             String url = "https://127.0.0.1:" + port
                     + "/exa.language_server_pb.LanguageServerService/GetRemoteControlInfo";
-            HttpResult res = postLocalCore(url, csrf, "{}");
+            HttpResult res = postLocalCore(url, csrf, "{}", null);
             if (res.status >= 200 && res.status < 300 && res.body != null) {
                 JSONObject obj = new JSONObject(res.body);
                 String id = obj.optString("instanceId", "").trim();
@@ -188,12 +212,16 @@ public final class RemoteAuthClient {
         if (port <= 0 || csrf == null || csrf.isEmpty()) {
             return;
         }
+        String base = "https://127.0.0.1:" + port + "/exa.language_server_pb.LanguageServerService/";
         try {
-            String url = "https://127.0.0.1:" + port
-                    + "/exa.language_server_pb.LanguageServerService/GetUserStatus";
-            postLocalCore(url, csrf, "{}");
+            postLocalCore(base + "GetUserStatus", csrf, "{}", null);
         } catch (Throwable t) {
-            Log.d(TAG, "Core token refresh trigger failed: " + t.getMessage());
+            Log.d(TAG, "Core GetUserStatus wake-up failed: " + t.getMessage());
+        }
+        try {
+            postLocalCore(base + "GetAuthStatus", csrf, "{}", null);
+        } catch (Throwable t) {
+            Log.d(TAG, "Core GetAuthStatus wake-up failed: " + t.getMessage());
         }
     }
 
@@ -206,7 +234,10 @@ public final class RemoteAuthClient {
         try {
             String url = "https://127.0.0.1:" + port
                     + "/exa.language_server_pb.LanguageServerService/GetHubOAuthAccessToken";
-            HttpResult res = postLocalCore(url, csrf, "{}");
+            HttpResult res = postLocalCore(url, csrf, "{}", null);
+            if (res.status == 403) {
+                res = postLocalCore(url, csrf, "{}", "https://127.0.0.1:" + port);
+            }
             if (res.status >= 200 && res.status < 300 && res.body != null) {
                 JSONObject obj = new JSONObject(res.body);
                 String token = obj.optString("accessToken", "").trim();
@@ -218,14 +249,16 @@ public final class RemoteAuthClient {
                             System.currentTimeMillis() + DEFAULT_TTL_MS);
                     return new TokenSnapshot(token, expiryMs);
                 }
+            } else {
+                Log.w(TAG, "GetHubOAuthAccessToken returned HTTP " + res.status);
             }
         } catch (Throwable t) {
-            Log.d(TAG, "GetHubOAuthAccessToken unavailable: " + t.getMessage());
+            Log.w(TAG, "GetHubOAuthAccessToken unavailable: " + t.getMessage());
         }
         return null;
     }
 
-    private static HttpResult postLocalCore(String urlStr, String csrf, String jsonBody)
+    private static HttpResult postLocalCore(String urlStr, String csrf, String jsonBody, String originHeader)
             throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         try {
@@ -236,6 +269,9 @@ public final class RemoteAuthClient {
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Connect-Protocol-Version", "1");
             conn.setRequestProperty("X-Codeium-Csrf-Token", csrf);
+            if (originHeader != null && !originHeader.isEmpty()) {
+                conn.setRequestProperty("Origin", originHeader);
+            }
             byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(bytes.length);
             try (OutputStream os = conn.getOutputStream()) {
