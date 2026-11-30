@@ -729,7 +729,7 @@ function ensureStyles() {
     '.agy-ai-hint { font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93); line-height: 1.4; }',
     '.agy-ai-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; width: 100%; min-width: 0; }',
     '.agy-ai-input, .agy-ai-select {',
-    '  flex: 1; min-width: 0; height: 32px; padding: 0 9px; box-sizing: border-box;',
+    '  flex: 1 1 160px; min-width: min(100%, 140px); height: 32px; padding: 0 9px; box-sizing: border-box;',
     '  border-radius: var(--radius-md, 7px); border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.26)));',
     '  background: var(--background, transparent); color: var(--foreground, inherit);',
     '  font-size: var(--text-sm, 12px); font-family: inherit; outline: none;',
@@ -757,7 +757,7 @@ function ensureStyles() {
     '  border: 1px solid var(--card-border, var(--border, rgba(128,128,128,0.18)));',
     '  background: var(--background, rgba(128,128,128,0.03));',
     '}',
-    '.agy-ai-model-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 180px; }',
+    '.agy-ai-model-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 190px; }',
     '.agy-ai-model-info { min-width: 0; flex: 1; }',
     '.agy-ai-model-name { font-size: var(--text-sm, 12px); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
     '.agy-ai-model-id { font-size: var(--text-xs, 10.5px); color: var(--muted-foreground, #8e8e93); font-family: var(--font-mono, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
@@ -1065,6 +1065,8 @@ function openAiModelsModal(initialProvider) {
     var header = document.createElement('div');
     header.className = 'agy-ai-header';
     var titleWrap = document.createElement('div');
+    titleWrap.style.minWidth = '0';
+    titleWrap.style.flex = '1';
     var h2 = document.createElement('h2');
     h2.className = 'agy-ai-title';
     h2.textContent = 'AI Models & API Keys';
@@ -1147,6 +1149,7 @@ function openAiModelsModal(initialProvider) {
       var profLabel = document.createElement('label');
       profLabel.className = 'agy-ai-label';
       profLabel.style.margin = '0';
+      profLabel.style.flex = '1 1 160px';
       var enabledProfCount = cfg.profiles.filter(function (p) { return p && p.enabled !== false; }).length;
       profLabel.textContent = '1. Saved API Profiles (' + enabledProfCount + '/' + cfg.profiles.length + ' enabled)';
 
@@ -1649,7 +1652,7 @@ function openAiModelsModal(initialProvider) {
 
         var protoSelect = document.createElement('select');
         protoSelect.className = 'agy-ai-select';
-        protoSelect.style.maxWidth = '210px';
+        protoSelect.style.maxWidth = '100%';
         var optOpenAi = document.createElement('option');
         optOpenAi.value = 'openai';
         optOpenAi.textContent = 'Protocol: OpenAI (/v1/chat)';
@@ -1782,6 +1785,7 @@ function openAiModelsModal(initialProvider) {
         var modLabel = document.createElement('label');
         modLabel.className = 'agy-ai-label';
         modLabel.style.margin = '0';
+        modLabel.style.flex = '1 1 160px';
         var allModels = curProf.models || [];
         var activeCount = allModels.filter(function (m) { return m && m.enabled !== false; }).length;
         modLabel.textContent = '3. AI Models (' + activeCount + ' / ' + allModels.length + ' enabled)';
@@ -1895,7 +1899,7 @@ function openAiModelsModal(initialProvider) {
 
           var thinkTag = document.createElement('span');
           thinkTag.className = 'agy-ai-tag' + (m.supportsThinking ? '' : ' off');
-          thinkTag.textContent = m.supportsThinking ? 'Thinking: ON' : 'Thinking: OFF';
+          thinkTag.textContent = 'Thinking';
           thinkTag.title = 'Click to toggle Thinking/Reasoning support for this model';
           thinkTag.addEventListener('click', function () {
             m.supportsThinking = !m.supportsThinking;
@@ -2133,9 +2137,10 @@ function createInlineSettingsCard() {
   var top = document.createElement('div');
   top.className = 'agy-ai-row';
   top.style.justifyContent = 'space-between';
+  top.style.gap = '10px';
 
   var info = document.createElement('div');
-  info.style.flex = '1';
+  info.style.flex = '1 1 220px';
   info.style.minWidth = '0';
 
   var title = document.createElement('div');

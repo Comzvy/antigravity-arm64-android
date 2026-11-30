@@ -167,7 +167,7 @@ function ensureRemoteStyles() {
     '.agy-remote-card-id {',
     '  font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93);',
     '  font-family: var(--font-mono, monospace); overflow: hidden; text-overflow: ellipsis;',
-    '  white-space: nowrap; min-width: 0; flex: 1;',
+    '  white-space: nowrap; min-width: 0; flex: 1 1 130px;',
     '}',
     '.agy-remote-card-active {',
     '  border-color: color-mix(in srgb, var(--primary, #007acc) 55%, transparent);',

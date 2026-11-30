@@ -826,7 +826,7 @@ function ensureRemoteStyles() {
     '.agy-remote-card-id {',
     '  font-size: var(--text-xs, 11px); color: var(--muted-foreground, #8e8e93);',
     '  font-family: var(--font-mono, monospace); overflow: hidden; text-overflow: ellipsis;',
-    '  white-space: nowrap; min-width: 0; flex: 1;',
+    '  white-space: nowrap; min-width: 0; flex: 1 1 130px;',
     '}',
     '.agy-remote-card-active {',
     '  border-color: color-mix(in srgb, var(--primary, #007acc) 55%, transparent);',
@@ -1802,9 +1802,10 @@ function injectRemoteAppCard() {
     var row = document.createElement('div');
     row.className = 'agy-remote-row';
     row.style.justifyContent = 'space-between';
+    row.style.gap = '10px';
 
     var info = document.createElement('div');
-    info.style.flex = '1';
+    info.style.flex = '1 1 220px';
     info.style.minWidth = '0';
     var t = document.createElement('div');
     t.style.fontSize = 'var(--text-sm, 12px)';

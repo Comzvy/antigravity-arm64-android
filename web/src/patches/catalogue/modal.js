@@ -114,6 +114,8 @@ function openCatalogueModal(initialTab) {
     var header = document.createElement('div');
     header.className = 'agy-cat-header';
     var titleWrap = document.createElement('div');
+    titleWrap.style.minWidth = '0';
+    titleWrap.style.flex = '1';
     var h2 = document.createElement('h2');
     h2.className = 'agy-cat-title';
     h2.textContent = 'Skills & Plugins Catalogue';
@@ -200,7 +202,7 @@ function openCatalogueModal(initialTab) {
     var urlInput = document.createElement('input');
     urlInput.type = 'text';
     urlInput.className = 'agy-cat-input';
-    urlInput.placeholder = 'GitHub URL (https://github.com/owner/repo)';
+    urlInput.placeholder = 'GitHub repo URL...';
     urlInput.value = customRepoUrl;
     urlInput.addEventListener('input', function (e) {
       customRepoUrl = e.target.value || '';
@@ -280,7 +282,7 @@ function openCatalogueModal(initialTab) {
         top.className = 'agy-cat-card-top';
 
         var info = document.createElement('div');
-        info.style.flex = '1 1 180px';
+        info.style.flex = '1 1 200px';
         info.style.minWidth = '0';
 
         var nameRow = document.createElement('div');

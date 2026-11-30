@@ -216,6 +216,8 @@ function openAiModelsModal(initialProvider) {
     var header = document.createElement('div');
     header.className = 'agy-ai-header';
     var titleWrap = document.createElement('div');
+    titleWrap.style.minWidth = '0';
+    titleWrap.style.flex = '1';
     var h2 = document.createElement('h2');
     h2.className = 'agy-ai-title';
     h2.textContent = 'AI Models & API Keys';
@@ -298,6 +300,7 @@ function openAiModelsModal(initialProvider) {
       var profLabel = document.createElement('label');
       profLabel.className = 'agy-ai-label';
       profLabel.style.margin = '0';
+      profLabel.style.flex = '1 1 160px';
       var enabledProfCount = cfg.profiles.filter(function (p) { return p && p.enabled !== false; }).length;
       profLabel.textContent = '1. Saved API Profiles (' + enabledProfCount + '/' + cfg.profiles.length + ' enabled)';
 
@@ -800,7 +803,7 @@ function openAiModelsModal(initialProvider) {
 
         var protoSelect = document.createElement('select');
         protoSelect.className = 'agy-ai-select';
-        protoSelect.style.maxWidth = '210px';
+        protoSelect.style.maxWidth = '100%';
         var optOpenAi = document.createElement('option');
         optOpenAi.value = 'openai';
         optOpenAi.textContent = 'Protocol: OpenAI (/v1/chat)';
@@ -933,6 +936,7 @@ function openAiModelsModal(initialProvider) {
         var modLabel = document.createElement('label');
         modLabel.className = 'agy-ai-label';
         modLabel.style.margin = '0';
+        modLabel.style.flex = '1 1 160px';
         var allModels = curProf.models || [];
         var activeCount = allModels.filter(function (m) { return m && m.enabled !== false; }).length;
         modLabel.textContent = '3. AI Models (' + activeCount + ' / ' + allModels.length + ' enabled)';
@@ -1046,7 +1050,7 @@ function openAiModelsModal(initialProvider) {
 
           var thinkTag = document.createElement('span');
           thinkTag.className = 'agy-ai-tag' + (m.supportsThinking ? '' : ' off');
-          thinkTag.textContent = m.supportsThinking ? 'Thinking: ON' : 'Thinking: OFF';
+          thinkTag.textContent = 'Thinking';
           thinkTag.title = 'Click to toggle Thinking/Reasoning support for this model';
           thinkTag.addEventListener('click', function () {
             m.supportsThinking = !m.supportsThinking;

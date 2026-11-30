@@ -26,20 +26,21 @@ function createCatalogueInlineCard() {
   var top = document.createElement('div');
   top.className = 'agy-cat-row';
   top.style.justifyContent = 'space-between';
+  top.style.gap = '10px';
 
   var info = document.createElement('div');
-  info.style.flex = '1';
+  info.style.flex = '1 1 220px';
   info.style.minWidth = '0';
 
   var title = document.createElement('div');
   title.style.fontSize = 'var(--text-sm, 12px)';
   title.style.fontWeight = '600';
-  title.textContent = 'Skills & Plugins Catalogue (' + CATALOGUE_PLUGINS.length + ' · ' + CATALOGUE_SKILLS.length + ')';
+  title.textContent = 'Skills & Plugins Catalogue';
 
   var desc = document.createElement('div');
   desc.className = 'agy-cat-desc';
   desc.style.marginTop = '2px';
-  desc.textContent = 'Install RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, and 20+ agent skills.';
+  desc.textContent = CATALOGUE_PLUGINS.length + ' plugins · ' + CATALOGUE_SKILLS.length + ' skills — RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, and more.';
 
   info.appendChild(title);
   info.appendChild(desc);

@@ -104,9 +104,10 @@ function injectRemoteAppCard() {
     var row = document.createElement('div');
     row.className = 'agy-remote-row';
     row.style.justifyContent = 'space-between';
+    row.style.gap = '10px';
 
     var info = document.createElement('div');
-    info.style.flex = '1';
+    info.style.flex = '1 1 220px';
     info.style.minWidth = '0';
     var t = document.createElement('div');
     t.style.fontSize = 'var(--text-sm, 12px)';

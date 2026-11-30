@@ -37,9 +37,10 @@ function createInlineSettingsCard() {
   var top = document.createElement('div');
   top.className = 'agy-ai-row';
   top.style.justifyContent = 'space-between';
+  top.style.gap = '10px';
 
   var info = document.createElement('div');
-  info.style.flex = '1';
+  info.style.flex = '1 1 220px';
   info.style.minWidth = '0';
 
   var title = document.createElement('div');
