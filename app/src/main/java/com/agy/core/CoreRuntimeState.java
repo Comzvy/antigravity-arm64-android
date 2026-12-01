@@ -12,6 +12,7 @@ public final class CoreRuntimeState {
     public static volatile String serverUrl = null;
     public static volatile int httpsPort = RuntimeConfig.DEFAULT_HTTPS_PORT;
     public static volatile String csrfToken = null;
+    public static volatile String hubAuthSecret = null;
 
     /** Fail-closed startup error, surfaced to the UI instead of a hung splash. */
     public static volatile String lastError = null;

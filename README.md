@@ -3,7 +3,7 @@
   <h1>Antigravity for Android</h1>
   <p>
     Run the <strong>Antigravity AI coding agent on Android</strong> (ARM64 APK).<br />
-    Antigravity <strong>v2.36.0</strong> (Linux ARM64) runs natively on Android Bionic — no PRoot or chroot.
+    Antigravity <strong>v2.37.0</strong> (Linux ARM64) runs natively on Android Bionic — no PRoot or chroot.
   </p>
   <p>
     <a href="https://github.com/Comzvy/antigravity-arm64-android/releases/latest"><img src="https://img.shields.io/github/v/release/Comzvy/antigravity-arm64-android?style=flat-square&color=38bdf8" alt="Release" /></a>
@@ -31,7 +31,7 @@
 
 ## Features
 
-- **Native Bionic core** — runs Antigravity v2.36.0 (`language_server`) directly on Android ARM64 with `liblse_compat.so` (ARMv8.0-A+ LSE/SIMD emulation, no PRoot/chroot).
+- **Native Bionic core** — runs Antigravity v2.37.0 (`language_server`) directly on Android ARM64 with `liblse_compat.so` (ARMv8.0-A+ LSE/SIMD emulation, no PRoot/chroot).
 - **Native Rust runtime (`rust/`)** — `agy-daemon`, `agy-fix-paths`, `agy-notify`, and `libagy_native.so` (JNI) compiled to ARMv8.0-A (`-lse`) for low memory and fast startup.
 - **Remote Desktop (QR Scanner)** — pair with Desktop Antigravity via **Settings ➔ Remote** (live camera QR scan or link) to run desktop projects directly from Android.
 - **Multi-provider AI (BYOK)** — Gemini, OpenAI, Anthropic Claude, OpenRouter, Groq, DeepSeek, or any OpenAI/Anthropic-compatible endpoint.

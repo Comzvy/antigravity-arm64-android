@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-web/patch_main.py - Dynamic patcher for web/main.js (supports v2.36.0, v2.35.0, v2.34.0, and v2.33.0).
+web/patch_main.py - Dynamic patcher for web/main.js (supports v2.37.0, v2.36.0, v2.35.0, v2.34.0, and v2.33.0).
 
 Locates and patches:
 1. Appearance settings: Desktop Mode toggle (leaving AI Models & Catalogue in Settings nav / Customizations).
@@ -614,7 +614,10 @@ def patch_mobile_project_settings(content):
     )
     m_tec = tec_re.search(content)
     # Find Ugc (Project Settings component) right after tG/uG selector
-    ugc_m = re.search(r'function ([A-Za-z0-9_$]+)\(\)\{var a=Bl\(([A-Za-z0-9_$]+)\),b=Bl\(([A-Za-z0-9_$]+)\),c=wp\(\)', content)
+    ugc_m = re.search(
+        r'function ([A-Za-z0-9_$]+)\(\)\{var a=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),b=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),c=[A-Za-z0-9_$]+\(\),d=[A-Za-z0-9_$]+\(\),\{logEvent:f\}=[A-Za-z0-9_$]+\(\),\[g,h\]=[A-Za-z0-9_$]+\("main"\)',
+        content,
+    )
     if m_tec and ugc_m:
         tec_hdr, tec_body, react_id = m_tec.groups()
         ugc_fn, tg_sel, _ug_sel = ugc_m.groups()
@@ -639,9 +642,9 @@ def patch_mobile_project_settings(content):
     xec_ws = 0
     xec_we = len(content)
     xec_hdr_re = re.compile(
-        r'(var [A-Za-z0-9_$]+=\(\)=>\{var a=[A-Za-z0-9_$]+\(\),b=([A-Za-z0-9_$]+)\(\),c=lk\(\)\.settings\.isScreenVisible\("Provide Feedback"\),\{sharedNavItems:d,globalScreens:f,workspaces:g,showWorkspacesSection:h\}=([A-Za-z0-9_$]+)\(\);'
+        r'(var [A-Za-z0-9_$]+=\(\)=>\{var a=[A-Za-z0-9_$]+\(\),b=([A-Za-z0-9_$]+)\(\),c=([A-Za-z0-9_$]+)\(\)\.settings\.isScreenVisible\("Provide Feedback"\),\{sharedNavItems:d,globalScreens:f,workspaces:g,showWorkspacesSection:h\}=([A-Za-z0-9_$]+)\(\);'
         r'c=\[\.\.\.d\.filter\(w=>w!=="Account"\),\.\.\.f,\.\.\.\(c\?\["Provide Feedback"\]:\[\]\)\];'
-        r'var k=([A-Za-z0-9_$]+)\(!0\),l=Bl\(([A-Za-z0-9_$]+)\),m=Bl\(([A-Za-z0-9_$]+)\),\[n,p\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(void 0\),q=c\.includes\(l\)\|\|d\.includes\(l\);'
+        r'var k=([A-Za-z0-9_$]+)\(!0\),l=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),m=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),\[n,p\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(void 0\),q=c\.includes\(l\)\|\|d\.includes\(l\);'
         r'm===void 0&&n!==void 0\?p\(void 0\):m!==void 0&&m!==n&&q&&\(p\(m\),k\.path\[0\]!==l&&k\.replace\(\[l\]\)\);)'
         r'l=k\.path\.length;q=l===0;var r=k\.path\[0\]\?\?k\.exiting\[0\],t=r\?\.startsWith\("workspace:"\),v=\s*\(\)=>\{m!==void 0&&b\(([A-Za-z0-9_$]+)\(void 0\)\);k\.pop\(\)\};'
     )
@@ -670,7 +673,7 @@ def patch_mobile_project_settings(content):
     ehc_win = content[max(0, ehc_anc - 220):ehc_anc + 60] if ehc_anc != -1 else ''
     ehc_m = re.search(r'function ([A-Za-z0-9_$]+)\(\)\{var a=[A-Za-z0-9_$]+\(\),b=[A-Za-z0-9_$]+\(a\.projectsStateProvider\)', ehc_win)
     if m_xec_hdr and m_xec_ws and sg_m and po_m and uec_m and lhc_m and ehc_m:
-        xec_p1, _b_fn, _pec_fn, _tfb_fn, _qg_sel, _vg_sel, react_id, og_fn = m_xec_hdr.groups()
+        xec_p1, _b_fn, lk_fn, _pec_fn, _tfb_fn, _qg_sel, _vg_sel, react_id, og_fn = m_xec_hdr.groups()
         _r2, vec_fn = m_xec_ws.groups()
         mg_fn, _lg_obj, pg_fn, gbb_fn, sg_sel, tg_sel = sg_m.groups()
         _m_var, po_fn, el_fn = po_m.groups()
@@ -682,7 +685,7 @@ def patch_mobile_project_settings(content):
             f'var _agCtxPid={bl_fn}({tg_sel});'
             f'var _agSelPid={bl_fn}({sg_sel});'
             f'var _agPid=_agCtxPid||_agSelPid;'
-            f'var _agHideProjs=!!lk().get("settings")?.hideProjects;'
+            f'var _agHideProjs=!!{lk_fn}().get("settings")?.hideProjects;'
             f'var _agApIds={bl_fn}({ap_sel});'
             f'var _agProjRaw={el_fn}({po_fn}().projectsStateProvider);'
             f'var _agArchived={ghc_fn}();'

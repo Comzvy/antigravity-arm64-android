@@ -22,6 +22,7 @@ public final class RuntimeManager {
 
     private final Context appContext;
     private final String csrfToken;
+    private final String hubAuthSecret;
     private final RuntimePaths paths;
     private final NetworkMonitorHolder network;
     /** Guards against starting the background env install more than once. */
@@ -30,8 +31,19 @@ public final class RuntimeManager {
     public RuntimeManager(Context context) {
         this.appContext = context.getApplicationContext();
         this.csrfToken = UUID.randomUUID().toString();
+        this.hubAuthSecret = generateHexSecret(32);
         this.paths = new RuntimePaths(context);
         this.network = new NetworkMonitorHolder(context);
+    }
+
+    private static String generateHexSecret(int byteCount) {
+        byte[] bytes = new byte[byteCount];
+        new java.security.SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(byteCount * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(java.util.Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
     }
 
     public Context appContext() {
@@ -44,6 +56,10 @@ public final class RuntimeManager {
 
     public String getCsrfToken() {
         return csrfToken;
+    }
+
+    public String getHubAuthSecret() {
+        return hubAuthSecret;
     }
 
     public File getRuntimeDir() {
@@ -138,6 +154,7 @@ public final class RuntimeManager {
         cmd.add("--web_bundle_path");
         cmd.add(getWebDir().getAbsolutePath());
         cmd.add("--enable_sidecars");
+        cmd.add("--read_hub_auth_secret_from_stdin");
 
         return cmd.toArray(new String[0]);
     }

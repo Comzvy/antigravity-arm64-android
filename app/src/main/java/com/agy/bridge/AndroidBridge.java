@@ -540,6 +540,10 @@ public final class AndroidBridge {
         return engine.getCsrfToken();
     }
 
+    public String getHubAuthSecret() {
+        return engine.getHubAuthSecret();
+    }
+
     public String getConfig() {
         return config.get();
     }

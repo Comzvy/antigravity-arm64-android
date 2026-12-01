@@ -509,8 +509,8 @@ public final class RemoteRelayServer {
                 + "img-src 'self' " + origin + " https: data: blob:; "
                 + "font-src 'self' https: data:; "
                 + "media-src 'self' https: data: blob:; "
-                + "connect-src 'self' " + origin + " ws://127.0.0.1:" + boundPort + " https: wss: ws:; "
-                + "frame-src https: data: blob:; "
+                + "connect-src 'self' " + origin + " http://localhost:* http://127.0.0.1:* ws://127.0.0.1:" + boundPort + " https: wss: ws:; "
+                + "frame-src 'self' https: http://localhost:* http://127.0.0.1:* data: blob:; "
                 + "worker-src 'self' blob: data:; object-src 'none'; base-uri 'self'";
 
         String boot;

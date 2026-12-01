@@ -983,7 +983,7 @@ function openAiModelsModal(initialProvider) {
         if (allModels.length > 5) {
           var filterInput = document.createElement('input');
           filterInput.type = 'text';
-          filterInput.className = 'agy-ai-input';
+          filterInput.className = 'agy-ai-input agy-ai-filter-input';
           filterInput.style.height = '28px';
           filterInput.style.fontSize = 'var(--text-xs, 11.5px)';
           filterInput.placeholder = 'Filter models by name or ID...';

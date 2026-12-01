@@ -97,6 +97,7 @@ public final class CoreServerService extends Service {
                 + " runtime=" + runtime.getRuntimeDir().getAbsolutePath());
         CoreRuntimeState.httpsPort = runtime.getHttpsPort();
         CoreRuntimeState.csrfToken = runtime.getCsrfToken();
+        CoreRuntimeState.hubAuthSecret = runtime.getHubAuthSecret();
         CoreRuntimeState.restarting = false;
         CoreRuntimeState.lastError = null;
         CoreRuntimeState.serverUrl = null;

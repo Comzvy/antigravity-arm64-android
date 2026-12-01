@@ -312,7 +312,7 @@ function patchMobileProjectSettings(content) {
 
   const tecRe = /(function [A-Za-z0-9_$]+\(a,b=!0\)\{)(if\([A-Za-z0-9_$]+\.includes\(a\)\)return ([A-Za-z0-9_$]+)\.createElement\([A-Za-z0-9_$]+,\{screen:a\}\);switch\(a\)\{case "Account":)/;
   const mTec = tecRe.exec(content);
-  const ugcM = /function ([A-Za-z0-9_$]+)\(\)\{var a=Bl\(([A-Za-z0-9_$]+)\),b=Bl\(([A-Za-z0-9_$]+)\),c=wp\(\)/.exec(content);
+  const ugcM = /function ([A-Za-z0-9_$]+)\(\)\{var a=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),b=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),c=[A-Za-z0-9_$]+\(\),d=[A-Za-z0-9_$]+\(\),\{logEvent:f\}=[A-Za-z0-9_$]+\(\),\[g,h\]=[A-Za-z0-9_$]+\("main"\)/.exec(content);
   if (mTec && ugcM) {
     const [full, tecHdr, tecBody, reactId] = mTec;
     const ugcFn = ugcM[1];
@@ -329,7 +329,7 @@ function patchMobileProjectSettings(content) {
   const xecWs = xecAnc !== -1 ? Math.max(0, xecAnc - 200) : 0;
   const xecWe = xecAnc !== -1 ? Math.min(content.length, xecAnc + 2400) : content.length;
   const xecWin = xecAnc !== -1 ? content.slice(xecWs, xecWe) : '';
-  const xecHdrRe = /(var [A-Za-z0-9_$]+=\(\)=>\{var a=[A-Za-z0-9_$]+\(\),b=([A-Za-z0-9_$]+)\(\),c=lk\(\)\.settings\.isScreenVisible\("Provide Feedback"\),\{sharedNavItems:d,globalScreens:f,workspaces:g,showWorkspacesSection:h\}=([A-Za-z0-9_$]+)\(\);c=\[\.\.\.d\.filter\(w=>w!=="Account"\),\.\.\.f,\.\.\.\(c\?\["Provide Feedback"\]:\[\]\)\];var k=([A-Za-z0-9_$]+)\(!0\),l=Bl\(([A-Za-z0-9_$]+)\),m=Bl\(([A-Za-z0-9_$]+)\),\[n,p\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(void 0\),q=c\.includes\(l\)\|\|d\.includes\(l\);m===void 0&&n!==void 0\?p\(void 0\):m!==void 0&&m!==n&&q&&\(p\(m\),k\.path\[0\]!==l&&k\.replace\(\[l\]\)\);)l=k\.path\.length;q=l===0;var r=k\.path\[0\]\?\?k\.exiting\[0\],t=r\?\.startsWith\("workspace:"\),v=\s*\(\)=>\{m!==void 0&&b\(([A-Za-z0-9_$]+)\(void 0\)\);k\.pop\(\)\};/;
+  const xecHdrRe = /(var [A-Za-z0-9_$]+=\(\)=>\{var a=[A-Za-z0-9_$]+\(\),b=([A-Za-z0-9_$]+)\(\),c=([A-Za-z0-9_$]+)\(\)\.settings\.isScreenVisible\("Provide Feedback"\),\{sharedNavItems:d,globalScreens:f,workspaces:g,showWorkspacesSection:h\}=([A-Za-z0-9_$]+)\(\);c=\[\.\.\.d\.filter\(w=>w!=="Account"\),\.\.\.f,\.\.\.\(c\?\["Provide Feedback"\]:\[\]\)\];var k=([A-Za-z0-9_$]+)\(!0\),l=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),m=[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\),\[n,p\]=\(0,([A-Za-z0-9_$]+)\.useState\)\(void 0\),q=c\.includes\(l\)\|\|d\.includes\(l\);m===void 0&&n!==void 0\?p\(void 0\):m!==void 0&&m!==n&&q&&\(p\(m\),k\.path\[0\]!==l&&k\.replace\(\[l\]\)\);)l=k\.path\.length;q=l===0;var r=k\.path\[0\]\?\?k\.exiting\[0\],t=r\?\.startsWith\("workspace:"\),v=\s*\(\)=>\{m!==void 0&&b\(([A-Za-z0-9_$]+)\(void 0\)\);k\.pop\(\)\};/;
   const xecWsRe = /h&&([A-Za-z0-9_$]+)\.createElement\(\1\.Fragment,null,\1\.createElement\(([A-Za-z0-9_$]+),\{text:"Workspaces"\}\)/;
   const mXecHdr = xecWin ? xecHdrRe.exec(xecWin) : null;
   const mXecWs = xecWin ? xecWsRe.exec(xecWin) : null;
@@ -348,7 +348,7 @@ function patchMobileProjectSettings(content) {
   const ehcWin = ehcAnc !== -1 ? content.slice(Math.max(0, ehcAnc - 220), ehcAnc + 60) : '';
   const ehcM = /function ([A-Za-z0-9_$]+)\(\)\{var a=[A-Za-z0-9_$]+\(\),b=[A-Za-z0-9_$]+\(a\.projectsStateProvider\)/.exec(ehcWin);
   if (mXecHdr && mXecWs && sgM && poM && uecM && lhcM && ehcM) {
-    const [, xecP1, , , , , , reactId, ogFn] = mXecHdr;
+    const [, xecP1, , lkFn, , , , , reactId, ogFn] = mXecHdr;
     const vecFn = mXecWs[2];
     const [, mgFn, , pgFn, gbbFn, sgSel, tgSel] = sgM;
     const poFn = poM[2];
@@ -361,7 +361,7 @@ function patchMobileProjectSettings(content) {
       `var _agCtxPid=${blFn}(${tgSel});` +
       `var _agSelPid=${blFn}(${sgSel});` +
       `var _agPid=_agCtxPid||_agSelPid;` +
-      `var _agHideProjs=!!lk().get("settings")?.hideProjects;` +
+      `var _agHideProjs=!!${lkFn}().get("settings")?.hideProjects;` +
       `var _agApIds=${blFn}(${apSel});` +
       `var _agProjRaw=${elFn}(${poFn}().projectsStateProvider);` +
       `var _agArchived=${ghcFn}();` +

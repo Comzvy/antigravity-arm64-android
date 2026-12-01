@@ -1,5 +1,18 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## v2.37.0
+
+### Core Runtime & Web Sync
+- **Upstream Antigravity v2.37.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`223,040,224` bytes, Go `go1.28-20261102-RC01`, build `2.37.0-6712985268387840`) and updated web workbench assets (`main.js`, `compiled_tailwind.css`, `jetbox.css`, `page_agent_bundle.js`, `page_facade_bundle.js`, `prism_bundle.js`, `diff_worker.js`, `audio_processor.js`).
+- **Updated Web Patchers (`web/patch_main.py`, `web/patch_main.js`):** Generalized minified identifiers in `patch_mobile_project_settings` for v2.37.0 `main.js` while maintaining byte-for-byte Python/Node parity.
+
+### Remote Desktop, Plugin CSP & Mobile UI Fixes
+- **Remote Desktop OAuth Auto-Refresh:** Added `--read_hub_auth_secret_from_stdin` / `X-Codeium-Hub-Auth-Secret` plumbing (`RuntimeManager`, `CoreLauncher`, `CoreServerService`, `EngineBridge`, `AndroidBridge`, `RemoteSessionHost`) and direct OAuth2 `refresh_token` exchange with account-safe `SharedPreferences` caching in `RemoteAuthClient`, preventing expired session errors after restart without requiring sign-out/sign-in.
+- **UI Plugin & Swarm Loopback CSP Fix:** Updated `AppHtmlInjector`, `RemoteRelayServer`, and `AgyWebViewClient` to allow loopback `http://localhost:*` and `http://127.0.0.1:*` in CSP `frame-src`/`connect-src` and subframe navigation, resolving `net::ERR_BLOCKED_BY_CSP` when opening Swarm and other local sidecar plugin UIs.
+- **Compact AI Model Filter Input:** Fixed flex-column sizing on `"Filter models by name or ID..."` in `web/src/patches/ai_models_menu/` so it renders as a compact 28px single-line input.
+
+---
+
 ## v2.36.0
 
 ### Core Runtime & Web Sync

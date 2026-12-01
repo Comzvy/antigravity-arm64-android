@@ -159,7 +159,7 @@ public final class RemoteRelayClient {
     public RemoteRelayClient(TokenSource tokenSource, String[] baseUrls, String userAgent) {
         this.tokenSource = tokenSource;
         this.baseUrls = (baseUrls != null && baseUrls.length > 0) ? baseUrls : DEFAULT_BASE_URLS;
-        this.userAgent = (userAgent != null && !userAgent.isEmpty()) ? userAgent : "antigravity/2.36.0";
+        this.userAgent = (userAgent != null && !userAgent.isEmpty()) ? userAgent : "antigravity/2.37.0";
     }
 
     public JSONObject listInstances() {

@@ -19,8 +19,8 @@ import assemble
 import manifest_verifier
 import pipeline
 
-TARGET_SHA_FULL = "8b4aaf34fce89109b7435a72ecc6cc33fd4dcebfa3cfe57687e80aa72c42e91d"
-TARGET_SHA_NO_BYPASS = "3ad2be173539edf98f04c7593c19799b0b61fe017f97a35ea39806697ce405bf"
+TARGET_SHA_FULL = "821d4ddecd311e5ac30fe1863430f9db73378e3f2be2d65db23a42be25157cf4"
+TARGET_SHA_NO_BYPASS = "c3d589809b6e139b8cda84ff1d781cfe6a5d05ab635582a097d15a24752492cc"
 DEFAULT_DEST = "/data/user/0/com.agy/files/standalone_runtime"
 
 def prepare(dest_runtime_dir: str = DEFAULT_DEST, no_bypass: bool = False) -> bool:

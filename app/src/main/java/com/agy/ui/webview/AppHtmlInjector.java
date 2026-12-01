@@ -19,7 +19,8 @@ public final class AppHtmlInjector {
             + "style-src 'self' 'unsafe-inline' https:; "
             + "img-src 'self' https: data: blob:; font-src 'self' https: data:; "
             + "media-src 'self' https: data: blob:; "
-            + "connect-src 'self' https: wss: ws:; frame-src https: data: blob:; "
+            + "connect-src 'self' https: http://localhost:* http://127.0.0.1:* wss: ws:; "
+            + "frame-src 'self' https: http://localhost:* http://127.0.0.1:* data: blob:; "
             + "worker-src 'self' blob: data:; object-src 'none'; base-uri 'self'";
 
     private AppHtmlInjector() {

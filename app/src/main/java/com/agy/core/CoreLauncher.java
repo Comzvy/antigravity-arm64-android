@@ -88,6 +88,18 @@ public final class CoreLauncher {
         pb.directory(filesDir);
         pb.redirectErrorStream(true);
         runtime.applyEnvironment(pb);
-        return pb.start();
+        Process proc = pb.start();
+        String hubSecret = runtime.getHubAuthSecret();
+        if (hubSecret != null && !hubSecret.isEmpty()) {
+            try {
+                java.io.OutputStream stdin = proc.getOutputStream();
+                stdin.write((hubSecret + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                stdin.flush();
+                // Keep stdin open: language_server monitors stdin for parent EOF.
+            } catch (IOException e) {
+                Log.w(TAG, "Failed to write hub auth secret to core stdin", e);
+            }
+        }
+        return proc;
     }
 }

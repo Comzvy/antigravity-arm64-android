@@ -97,6 +97,11 @@ public final class RemoteSessionHost {
             public String getCsrfToken() {
                 return androidBridge != null ? androidBridge.getCsrfToken() : "";
             }
+
+            @Override
+            public String getHubAuthSecret() {
+                return androidBridge != null ? androidBridge.getHubAuthSecret() : "";
+            }
         });
         this.relayClient = new RemoteRelayClient(this.authClient);
         this.relayServer = new RemoteRelayServer(activity, this.relayClient);

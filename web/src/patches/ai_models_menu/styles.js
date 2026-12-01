@@ -105,6 +105,8 @@ function ensureStyles() {
     '  font-size: var(--text-sm, 12px); font-family: inherit; outline: none;',
     '}',
     '.agy-ai-input:focus, .agy-ai-select:focus { border-color: var(--primary, #007acc); }',
+    '.agy-ai-section > .agy-ai-input, .agy-ai-section > .agy-ai-select { flex: 0 0 auto; width: 100%; }',
+    '.agy-ai-filter-input { flex: 0 0 auto; width: 100%; height: 28px; min-height: 28px; padding: 0 8px; font-size: var(--text-xs, 11.5px); }',
     '.agy-ai-btn {',
     '  height: 30px; padding: 0 10px; border-radius: var(--radius-md, 7px);',
     '  font-size: var(--text-sm, 12px); font-weight: 600; line-height: 1.25;',

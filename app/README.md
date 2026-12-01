@@ -1,6 +1,6 @@
 # Antigravity Android Host (`app/`)
 
-Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for running Antigravity **v2.36.0** on device without PRoot or root access.
+Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for running Antigravity **v2.37.0** on device without PRoot or root access.
 
 ## Package Structure
 

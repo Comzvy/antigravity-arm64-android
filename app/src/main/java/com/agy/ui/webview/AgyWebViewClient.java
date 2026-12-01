@@ -55,13 +55,27 @@ public final class AgyWebViewClient extends WebViewClient {
         Log.i(TAG, "shouldOverrideUrlLoading url="
                 + SensitiveDataRedactor.safeUrl(uri.toString()));
         if (!request.isForMainFrame()) {
-            // The web UI intentionally embeds HTTPS previews. Keep those working,
-            // while refusing file/javascript/intent and other non-web subframes.
+            // Allow HTTPS, about:, and local loopback HTTP plugin sidecar iframes
+            // (e.g. Swarm, Device Hub, Compose Preview) while refusing external HTTP
+            // and file/javascript/intent subframes.
             String scheme = uri.getScheme();
-            return !"https".equalsIgnoreCase(scheme)
-                    && !"about".equalsIgnoreCase(scheme);
+            if ("https".equalsIgnoreCase(scheme) || "about".equalsIgnoreCase(scheme)) {
+                return false;
+            }
+            if ("http".equalsIgnoreCase(scheme) && isLoopbackHost(uri.getHost())) {
+                return false;
+            }
+            return true;
         }
         return handleNavigation(v, uri.toString());
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.toLowerCase(java.util.Locale.US);
+        return "localhost".equals(h) || "127.0.0.1".equals(h) || "::1".equals(h) || "[::1]".equals(h);
     }
 
     @Override

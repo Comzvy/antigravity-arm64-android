@@ -34,4 +34,9 @@ public final class EngineBridge {
         String token = CoreRuntimeState.csrfToken;
         return token != null ? token : runtime.getCsrfToken();
     }
+
+    public String getHubAuthSecret() {
+        String secret = CoreRuntimeState.hubAuthSecret;
+        return secret != null ? secret : runtime.getHubAuthSecret();
+    }
 }

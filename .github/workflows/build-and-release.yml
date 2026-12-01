@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v2.36.0)'
+        description: 'Release Tag (e.g. v2.37.0)'
         required: false
-        default: 'v2.36.0'
+        default: 'v2.37.0'
       draft:
         description: 'Create Draft Release'
         type: boolean
@@ -86,11 +86,11 @@ jobs:
           fi
           bash env/build.sh assets
 
-          # 2. Hydrate pristine Antigravity v2.36.0 Linux ARM64 language_server if absent
+          # 2. Hydrate pristine Antigravity v2.37.0 Linux ARM64 language_server if absent
           if [ ! -f "modules/core/pristine/language_server.tar.gz" ]; then
-            echo "[CI] Downloading Antigravity v2.36.0 Linux ARM64 language_server..."
-            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/unsigned/language_server-linux-arm64"
-            echo "55a576b25af47332e8523031d7feb44e0dbefc219289dae6c593534802e73e49  /tmp/language_server" | sha256sum -c -
+            echo "[CI] Downloading Antigravity v2.37.0 Linux ARM64 language_server..."
+            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/unsigned/language_server-linux-arm64"
+            echo "fb69ae2716a7e7e125cb7565a85bcffb5d94354a710464fad115ecf4046089e9  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
             tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
             rm -f /tmp/language_server
@@ -175,14 +175,12 @@ jobs:
             | **`antigravity.apk`** | `com.agy` | Production release (`port 45157`, Android 7.0+ ARM64) |
             | **`SHA256SUMS.txt`** | — | SHA-256 checksum for package verification |
 
-            ### What's New in v2.36.0
+            ### What's New in v2.37.0
 
-            - **Upstream v2.36.0 Core & Web Sync:** Updated native Linux ARM64 `language_server` (`go1.28-20261102-RC01`, `222,450,352` bytes) and web workbench assets (`main.js`, `compiled_tailwind.css`, `prism/`, `symbols-icons/`).
-            - **Native Rust Runtime (`rust/`):** Replaced Python/Bash `agy-daemon`, `agy-fix-paths`, and `agy-notify` with compiled ARMv8.0-A (`-lse`) Rust binaries, plus `libagy_native.so` JNI acceleration for SHA-256 verification, orphan core cleanup, and env tree preparation.
-            - **Remote Desktop (QR Scanner) in Settings:** Added **Settings ➔ Remote** (and inline card in **Settings ➔ Application**) with live camera QR/barcode scanning to pair and run Desktop Antigravity projects directly from Android.
-            - **Mobile Project Settings Fix:** Fixed touch-hold **Project Settings** on project folders and added mobile Settings navigation for Projects.
-            - **Default Project Folder Path:** Defaulted the new project folder picker to `/storage/emulated/0/`.
-            - **Removed Conversation-to-Project Move:** Removed `__agDragFoldersPatch` and `enable-move-conversation-to-project` overrides.
+            - **Upstream v2.37.0 Core & Web Sync:** Updated native Linux ARM64 `language_server` (`go1.28-20261102-RC01`, `223,040,224` bytes) and web workbench assets (`main.js`, `compiled_tailwind.css`, `jetbox.css`, `page_agent_bundle.js`, `page_facade_bundle.js`, `prism_bundle.js`).
+            - **Remote Desktop OAuth Auto-Refresh:** Added `--read_hub_auth_secret_from_stdin` / `X-Codeium-Hub-Auth-Secret` plumbing and direct OAuth2 `refresh_token` exchange with account-safe caching in `RemoteAuthClient`, preventing expired session errors after restart without requiring sign-out/sign-in.
+            - **UI Plugin & Swarm Loopback CSP Fix:** Allowed loopback `http://localhost:*` and `http://127.0.0.1:*` in WebView CSP (`frame-src`/`connect-src`) and subframe navigation so Swarm and other sidecar plugin UIs load cleanly instead of `net::ERR_BLOCKED_BY_CSP`.
+            - **Compact AI Model Filter Input:** Fixed flex-column sizing on `"Filter models by name or ID..."` in **AI Models & API Keys** so it renders as a compact 28px single-line input.
 
             ### Core Capabilities
 

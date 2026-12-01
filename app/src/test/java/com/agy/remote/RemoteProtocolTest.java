@@ -364,6 +364,81 @@ public final class RemoteProtocolTest {
         }
     }
 
+    private static void testOAuthClientExtractionAndDirectRefresh() throws Exception {
+        String fakeSecret1 = "GOCSPX" + "-0000000000000000000000000001";
+        String fakeSecret2 = "GOCSPX" + "-0000000000000000000000000002";
+        String packedBinary = "runtime"
+                + "111111111111-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apps.googleusercontent.com[Auth]"
+                + "222222222222-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.apps.googleusercontent.com"
+                + fakeSecret1 + "https://cloudcode-pa.googleapis.com"
+                + fakeSecret2 + "extra-trailing-chars";
+        List<RemoteAuthClient.OAuthClientPair> pairs = RemoteAuthClient.extractOAuthClientPairs(
+                new ByteArrayInputStream(packedBinary.getBytes(StandardCharsets.ISO_8859_1)));
+        assertTrue("extracted at least 2 pairs", pairs.size() >= 2);
+        assertEq("pair 0 id", "111111111111-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apps.googleusercontent.com",
+                pairs.get(0).clientId);
+        assertEq("pair 0 secret exact 35 chars", fakeSecret1, pairs.get(0).clientSecret);
+        assertEq("pair 1 secret exact 35 chars", fakeSecret2, pairs.get(1).clientSecret);
+
+        // Mock OAuth token endpoint: pair 0 -> 401 invalid_client, pair 1 -> 200 fresh token
+        final java.net.ServerSocket ss = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        Thread server = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    for (int i = 0; i < 3; i++) {
+                        try (java.net.Socket s = ss.accept()) {
+                            java.io.InputStream in = s.getInputStream();
+                            byte[] buf = new byte[4096];
+                            int n = in.read(buf);
+                            String req = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                            java.io.OutputStream out = s.getOutputStream();
+                            int code;
+                            String body;
+                            if (req.contains("rt-revoked")) {
+                                code = 400;
+                                body = "{\"error\":\"invalid_grant\"}";
+                            } else if (req.contains("111111111111-")) {
+                                code = 401;
+                                body = "{\"error\":\"invalid_client\"}";
+                            } else {
+                                code = 200;
+                                body = "{\"access_token\":\"ya29.fresh\",\"expires_in\":3600}";
+                            }
+                            String resp = "HTTP/1.1 " + code + " OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + body.length() + "\r\nConnection: close\r\n\r\n" + body;
+                            out.write(resp.getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        server.start();
+        try {
+            String endpoint = "http://127.0.0.1:" + ss.getLocalPort() + "/token";
+            long before = System.currentTimeMillis();
+            RemoteAuthClient.RefreshResult res = RemoteAuthClient.refreshWithOAuthEndpoint(
+                    endpoint, "rt-valid", pairs.subList(0, 2));
+            assertTrue("refresh result non-null", res != null && res.token != null);
+            assertEq("fresh access token", "ya29.fresh", res.token.accessToken);
+            assertEq("winning client id", pairs.get(1).clientId, res.winningPair.clientId);
+            assertTrue("expiry in future", res.token.expiryMs > before + 3500_000L);
+
+            boolean threwAuthReq = false;
+            try {
+                RemoteAuthClient.refreshWithOAuthEndpoint(endpoint, "rt-revoked", pairs.subList(0, 2));
+            } catch (RemoteAuthClient.AuthRequiredException expected) {
+                threwAuthReq = true;
+            }
+            assertTrue("invalid_grant throws AuthRequiredException", threwAuthReq);
+        } finally {
+            try { ss.close(); } catch (Throwable ignored) {}
+            server.join(2000);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testBase64Roundtrip();
         testWebSocketAcceptKey();
@@ -372,6 +447,7 @@ public final class RemoteProtocolTest {
         testErrorCodeMapping();
         testLoopbackWebSocketHandshakeAndEcho();
         testRelayFallbackOn401AndExpiryParsing();
+        testOAuthClientExtractionAndDirectRefresh();
         System.out.println("PASS: RemoteProtocolTest (" + passed + " assertions)");
     }
 }
