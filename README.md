@@ -41,9 +41,33 @@
 - **Built-in terminal** — PTY bash shell, `pkg` package manager, and `agy-daemon` background task scheduler.
 - **Shizuku integration** — optional elevated ADB shell (`rish`) and status bar notifications (`agy-notify`).
 
+## Download
+
+Get the latest release from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest):
+
+| File | Details |
+| :--- | :--- |
+| **`antigravity-vX.Y.Z-arm64.apk`** | Production release (`com.agy`, port `45157`, Android 7.0+ ARM64) |
+| **`SHA256SUMS.txt`** | SHA-256 checksum for package verification |
+
+Verify the download:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+```
+
+## Requirements
+
+| Requirement | Details |
+| :--- | :--- |
+| **OS** | Android 7.0+ (API 24) |
+| **Architecture** | ARM64 (`aarch64` / ARMv8.0-A+, LSE emulated via `liblse_compat.so`) |
+| **Storage** | ~130 MB APK plus space for the extracted Bionic runtime & packages |
+| **Optional** | [Shizuku](https://shizuku.rikka.app/) for elevated ADB shell (`rish`) |
+
 ## Quick Start
 
-1. Download `antigravity.apk` from the [latest release](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) (Android 7.0+ ARM64; installs cleanly over existing `v2.x` builds).
+1. Download `antigravity-v2.37.0-arm64.apk` from the [latest release](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) (installs cleanly over existing `v2.x` builds).
 2. Grant **All Files Access**, and **Microphone** if using voice mode (optional: Shizuku).
 3. Install CLI tools inside the built-in terminal:
    ```bash
@@ -55,6 +79,7 @@
 
 ```bash
 bash build.sh            # dist/antigravity.apk (production, com.agy, port 45157)
+                         # CI renames the release asset to antigravity-v<APP_VERSION_NAME>-arm64.apk
 bash build.sh --dev      # dist/antigravity-dev.apk
 bash test_all_modules.sh # full modular & live core test suite
 ```
@@ -63,6 +88,7 @@ bash test_all_modules.sh # full modular & live core test suite
 
 | Directory | Purpose |
 | :--- | :--- |
+| [`.github/`](.github/) | CI build workflow and release-notes generator |
 | [`app/`](app/) | Android host — Activities, WebView bridge, AI router, `CatalogueManager`, foreground service |
 | [`web/`](web/) | Workbench UI bundle and modular JS patches |
 | [`modules/`](modules/) | APK builder, runtime packager, ELF binary patchers, standalone runner |

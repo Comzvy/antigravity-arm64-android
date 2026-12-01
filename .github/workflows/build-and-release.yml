@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v2.37.0)'
+        description: 'Release tag (e.g. v2.37.0); empty = v<APP_VERSION_NAME> from config/app.env'
         required: false
-        default: 'v2.37.0'
+        default: ''
       draft:
         description: 'Create Draft Release'
         type: boolean
@@ -137,57 +137,38 @@ jobs:
         run: |
           bash build.sh
 
-      - name: Compute Cryptographic Checksums
+      - name: Stage Versioned Release Assets
+        id: version
         run: |
-          cd dist
-          sha256sum antigravity.apk > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          APP_VER=$(grep '^APP_VERSION_NAME=' config/app.env | cut -d= -f2)
+          TAG="${{ github.event.inputs.tag_name }}"
+          if [ -z "$TAG" ] && [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}"; fi
+          TAG="${TAG:-v$APP_VER}"; VERSION="${TAG#v}"
+          [ "$VERSION" = "$APP_VER" ] || echo "::warning::Tag $TAG does not match APP_VERSION_NAME=$APP_VER"
+          APK="antigravity-v${VERSION}-arm64.apk"
+          mv dist/antigravity.apk "dist/$APK"
+          (cd dist && sha256sum "$APK" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          bash .github/scripts/release_notes.sh "$VERSION" dist > dist/RELEASE_BODY.md
+          { echo "tag=$TAG"; echo "version=$VERSION"; echo "apk=$APK"; } >> "$GITHUB_OUTPUT"
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: antigravity-binaries
+          name: antigravity-${{ steps.version.outputs.version }}
           path: |
-            dist/antigravity.apk
+            dist/${{ steps.version.outputs.apk }}
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
-          name: ${{ format('Antigravity for Android {0}', github.event.inputs.tag_name || github.ref_name) }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Antigravity for Android ${{ steps.version.outputs.tag }}
           draft: ${{ github.event.inputs.draft || false }}
           prerelease: ${{ github.event.inputs.prerelease || false }}
           make_latest: true
           files: |
-            dist/antigravity.apk
+            dist/${{ steps.version.outputs.apk }}
             dist/SHA256SUMS.txt
-          body: |
-            ## Antigravity for Android
-
-            Native Android ARM64 port of Antigravity running directly on Bionic userspace — no PRoot or chroot.
-
-            ### Downloads
-
-            | Artifact | Package ID | Description |
-            | :--- | :--- | :--- |
-            | **`antigravity.apk`** | `com.agy` | Production release (`port 45157`, Android 7.0+ ARM64) |
-            | **`SHA256SUMS.txt`** | — | SHA-256 checksum for package verification |
-
-            ### What's New in v2.37.0
-
-            - **Upstream v2.37.0 Core & Web Sync:** Updated native Linux ARM64 `language_server` (`go1.28-20261102-RC01`, `223,040,224` bytes) and web workbench assets (`main.js`, `compiled_tailwind.css`, `jetbox.css`, `page_agent_bundle.js`, `page_facade_bundle.js`, `prism_bundle.js`).
-            - **Remote Desktop OAuth Auto-Refresh:** Added `--read_hub_auth_secret_from_stdin` / `X-Codeium-Hub-Auth-Secret` plumbing and direct OAuth2 `refresh_token` exchange with account-safe caching in `RemoteAuthClient`, preventing expired session errors after restart without requiring sign-out/sign-in.
-            - **UI Plugin & Swarm Loopback CSP Fix:** Allowed loopback `http://localhost:*` and `http://127.0.0.1:*` in WebView CSP (`frame-src`/`connect-src`) and subframe navigation so Swarm and other sidecar plugin UIs load cleanly instead of `net::ERR_BLOCKED_BY_CSP`.
-            - **Compact AI Model Filter Input:** Fixed flex-column sizing on `"Filter models by name or ID..."` in **AI Models & API Keys** so it renders as a compact 28px single-line input.
-
-            ### Core Capabilities
-
-            - **Multi-Provider AI Gateway (BYOK):** Google Gemini, OpenAI, Anthropic Claude (incl. custom Anthropic endpoints), OpenRouter, Groq, DeepSeek, or any OpenAI-compatible endpoint.
-            - **Voice Mode & AudioWorklet:** Real-time `SpeechRecognizer`, 16 kHz PCM cloud transcription (Whisper / Gemini), and native TTS.
-            - **Built-in Web Terminal & Shizuku:** PTY bash shell, `pkg` package manager, `agy-daemon` scheduler, and elevated ADB shell (`rish`).
-            - **ARMv8.0-A Compatibility:** Transparent atomic & SIMD emulation (`liblse_compat.so`) for devices without hardware LSE.
-
-            > [!NOTE]
-            > **Seamless Upgrades:** Signed with the repository keystore so you can install directly over previous `v2.x` releases without losing local data. See [RELEASE_NOTES.md](https://github.com/Comzvy/antigravity-arm64-android/blob/main/RELEASE_NOTES.md) for the full changelog.
+          body_path: dist/RELEASE_BODY.md
