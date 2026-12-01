@@ -6,10 +6,15 @@
 - **Upstream Antigravity v2.37.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`223,040,224` bytes, Go `go1.28-20261102-RC01`, build `2.37.0-6712985268387840`) and updated web workbench assets (`main.js`, `compiled_tailwind.css`, `jetbox.css`, `page_agent_bundle.js`, `page_facade_bundle.js`, `prism_bundle.js`, `diff_worker.js`, `audio_processor.js`).
 - **Updated Web Patchers (`web/patch_main.py`, `web/patch_main.js`):** Generalized minified identifiers in `patch_mobile_project_settings` for v2.37.0 `main.js` while maintaining byte-for-byte Python/Node parity.
 
-### Remote Desktop, Plugin CSP & Mobile UI Fixes
+### Native Remote Desktop Workspace & Multi-Profile BYOK
+- **Native In-App Remote Desktop Workspace:** Dual-WebView workspace switcher (**Android** ⇄ **Desktop**), local multiplexed WebSocket relay (`127.0.0.1:45162`), `$rpc` cloud relay client with pre-flight offline detection and recovery overlay, and per-desktop storage isolation.
 - **Remote Desktop OAuth Auto-Refresh:** Added `--read_hub_auth_secret_from_stdin` / `X-Codeium-Hub-Auth-Secret` plumbing (`RuntimeManager`, `CoreLauncher`, `CoreServerService`, `EngineBridge`, `AndroidBridge`, `RemoteSessionHost`) and direct OAuth2 `refresh_token` exchange with account-safe `SharedPreferences` caching in `RemoteAuthClient`, preventing expired session errors after restart without requiring sign-out/sign-in.
+- **Multi-Profile BYOK API Key Management & Auto-Failover:** Added multiple saved API profiles with priority ordering, live health/cooldown tracking, automatic credit/error failover with sticky promotion, and single-profile or combined model listing (`AiModelManager`, `AiProfileStore`, `AiProfileHealth`).
+
+### Appearance, Rust Runtime & Mobile UI Fixes
+- **Unified Native Appearance & Expanded Rust Runtime:** Aligned custom modals and Settings cards with native Antigravity CSS tokens (`--primary`, `--card`, `--text-sm`, `--text-xs`), migrated `agy-upgrade` to native Rust, and expanded `libagy_native.so` JNI acceleration (`redact`, `remote_util`, extensible `nativeDispatch`).
 - **UI Plugin & Swarm Loopback CSP Fix:** Updated `AppHtmlInjector`, `RemoteRelayServer`, and `AgyWebViewClient` to allow loopback `http://localhost:*` and `http://127.0.0.1:*` in CSP `frame-src`/`connect-src` and subframe navigation, resolving `net::ERR_BLOCKED_BY_CSP` when opening Swarm and other local sidecar plugin UIs.
-- **Compact AI Model Filter Input:** Fixed flex-column sizing on `"Filter models by name or ID..."` in `web/src/patches/ai_models_menu/` so it renders as a compact 28px single-line input.
+- **Mobile Settings Layout & Compact AI Model Filter:** Prevented mobile text crushing in Settings rows and custom cards, and fixed flex-column sizing on `"Filter models by name or ID..."` in `web/src/patches/ai_models_menu/` so it renders as a compact 28px single-line input.
 
 ---
 
@@ -26,6 +31,7 @@
 ### Remote Desktop, Project Settings & Folder Picker
 - **Remote Desktop (QR Scanner) in Settings:** Added **Settings ➔ Remote** (and an inline card in **Settings ➔ Application**) backed by `RemoteDesktopManager` and isolated `RemoteSessionHost` WebView overlay, allowing live camera QR/barcode scanning or pasting a Desktop Remote Control URL to run desktop projects directly.
 - **Working Touch-Hold Project Settings (`__agMobileProjectSettingsPatch`):** Wired mobile `xec`/`tec` Settings navigation to handle `Project General`, `Project Folders`, `Project Agent`, and `project:<id>` so long-pressing a project folder and tapping **Project Settings** opens Project Settings cleanly.
+- **Project Settings Stability & Project Filtering:** Fixed mobile Project Settings React hook crash (`#310`) and filtered internal/sidecar projects from the project list.
 - **Default Project Folder (`/storage/emulated/0/`):** Defaulted the interactive folder picker (`__agDefaultProjectDirPatch`) to `/storage/emulated/0/`.
 - **Removed Conversation-to-Project Move:** Removed `__agDragFoldersPatch` and `enable-move-conversation-to-project` overrides.
 
@@ -59,13 +65,6 @@
 
 ### Skills & Plugins Catalogue
 - **Skills & Plugins Catalogue (`10` Plugins, `23` Skills):** Added the Beta APK catalogue UI (`web/generated/patches/catalogue.js`) backed by `CatalogueManager` (`com.agy.plugins`) and `AndroidBridge` (`listInstalledCatalogue`, `installCatalogueItem`, `uninstallCatalogueItem`, `restartCoreForCatalogue`) supporting built-in skill installation, safe GitHub archive extraction, and RTK binary setup. Accessible via **Settings ➔ Skills & Plugins**, **Settings ➔ Appearance**, and the `/customizations` Marketplace view.
-
-### Release Package
-
-| Artifact | Package ID | Runtime Port | Description |
-| :--- | :--- | :--- | :--- |
-| **`antigravity.apk`** | `com.agy` | `45157` | Standard production release. |
-| **`SHA256SUMS.txt`** | — | — | Cryptographic SHA-256 checksum for verification. |
 
 ---
 
