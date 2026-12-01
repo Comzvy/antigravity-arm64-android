@@ -328,14 +328,331 @@ function listInstalledFromBridge() {
         return {
           plugins: Array.isArray(parsed.plugins) ? parsed.plugins : [],
           skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-          builtinSkills: Array.isArray(parsed.builtinSkills) ? parsed.builtinSkills : []
+          builtinSkills: Array.isArray(parsed.builtinSkills) ? parsed.builtinSkills : [],
+          pluginDetails: Array.isArray(parsed.pluginDetails) ? parsed.pluginDetails : [],
+          skillDetails: Array.isArray(parsed.skillDetails) ? parsed.skillDetails : []
         };
       }
     }
   } catch (e) {
     console.warn('[AGY Catalogue] listInstalledCatalogue error:', e);
   }
-  return { plugins: [], skills: [], builtinSkills: [] };
+  return { plugins: [], skills: [], builtinSkills: [], pluginDetails: [], skillDetails: [] };
+}
+
+function getCustomizationsStore() {
+  return window.__agCustomizationsStore || null;
+}
+
+function syncCustomizationsStore() {
+  try {
+    window.dispatchEvent(new CustomEvent('agy:catalogue-updated'));
+  } catch (_) {}
+  var store = getCustomizationsStore();
+  if (store && typeof store.refresh === 'function') {
+    try { store.refresh(); } catch (_) {}
+    setTimeout(function () {
+      var latest = getCustomizationsStore();
+      if (latest && typeof latest.refresh === 'function') {
+        try { latest.refresh(); } catch (_) {}
+      }
+    }, 450);
+  }
+}
+
+function normalizeCatalogueId(raw) {
+  return String(raw || '').trim().toLowerCase();
+}
+
+function extractDirFromPath(pathStr, segment) {
+  var s = String(pathStr || '').replace(/\\/g, '/');
+  var idx = s.lastIndexOf(segment);
+  if (idx === -1) return '';
+  var rest = s.slice(idx + segment.length);
+  return rest.split('/')[0] || '';
+}
+
+function buildSyncedCatalogueState() {
+  var disk = listInstalledFromBridge();
+  var store = getCustomizationsStore();
+  var liveState = (store && typeof store.getState === 'function') ? (store.getState() || {}) : {};
+  var livePlugins = Array.isArray(liveState.installedPlugins) ? liveState.installedPlugins : [];
+  var liveSkills = Array.isArray(liveState.installedSkills) ? liveState.installedSkills : [];
+  var processingIds = liveState.processingIds;
+
+  var diskPluginMap = {};
+  disk.plugins.forEach(function (id) {
+    diskPluginMap[normalizeCatalogueId(id)] = id;
+  });
+
+  var diskPluginDetailsMap = {};
+  disk.pluginDetails.forEach(function (d) {
+    if (!d || !d.id) return;
+    diskPluginDetailsMap[normalizeCatalogueId(d.id)] = d;
+    if (d.name) diskPluginDetailsMap[normalizeCatalogueId(d.name)] = d;
+  });
+
+  var livePluginMap = {};
+  livePlugins.forEach(function (p) {
+    if (!p) return;
+    var pid = (store && typeof store.getPluginId === 'function') ? store.getPluginId(p) : extractDirFromPath(p.path, '/plugins/');
+    if (pid) livePluginMap[normalizeCatalogueId(pid)] = p;
+    if (p.name) livePluginMap[normalizeCatalogueId(p.name)] = p;
+    if (p.installedFrom && p.installedFrom.id) {
+      livePluginMap[normalizeCatalogueId(p.installedFrom.id)] = p;
+    }
+  });
+
+  var skillsByPlugin = {};
+  function addPluginSkill(pluginKey, skillName) {
+    var k = normalizeCatalogueId(pluginKey);
+    var sn = String(skillName || '').trim();
+    if (!k || !sn) return;
+    if (!skillsByPlugin[k]) skillsByPlugin[k] = [];
+    var snNorm = normalizeCatalogueId(sn);
+    for (var i = 0; i < skillsByPlugin[k].length; i++) {
+      if (normalizeCatalogueId(skillsByPlugin[k][i]) === snNorm) return;
+    }
+    skillsByPlugin[k].push(sn);
+  }
+
+  disk.pluginDetails.forEach(function (d) {
+    if (!d || !Array.isArray(d.skills)) return;
+    d.skills.forEach(function (sn) {
+      addPluginSkill(d.id, sn);
+      if (d.name) addPluginSkill(d.name, sn);
+    });
+  });
+
+  liveSkills.forEach(function (s) {
+    if (s && s.pluginName) {
+      var sid = extractDirFromPath(s.path, '/skills/') || s.name;
+      addPluginSkill(s.pluginName, sid);
+    }
+  });
+
+  var mergedPlugins = [];
+  var seenPlugins = {};
+
+  function resolvePluginEntry(base, isCurated) {
+    var normId = normalizeCatalogueId(base.id);
+    var normName = normalizeCatalogueId(base.name);
+    var detail = diskPluginDetailsMap[normId] || diskPluginDetailsMap[normName] || null;
+    var live = livePluginMap[normId] || livePluginMap[normName] || (detail && livePluginMap[normalizeCatalogueId(detail.id)]) || null;
+    var livePid = live ? ((store && typeof store.getPluginId === 'function') ? store.getPluginId(live) : extractDirFromPath(live.path, '/plugins/')) : '';
+    var diskId = diskPluginMap[normId] || (detail && detail.id) || '';
+    var effectiveId = diskId || livePid || base.id;
+    var effectiveNorm = normalizeCatalogueId(effectiveId);
+
+    if (seenPlugins[effectiveNorm] || seenPlugins[normId]) return null;
+    seenPlugins[effectiveNorm] = true;
+    seenPlugins[normId] = true;
+    if (live && live.name) seenPlugins[normalizeCatalogueId(live.name)] = true;
+
+    var isDiskInstalled = Boolean(diskId);
+    var isLiveInstalled = Boolean(live);
+    var isInstalled = isDiskInstalled || isLiveInstalled;
+    var isBuiltin = Boolean(live && live.isBuiltin);
+    var disabled = Boolean(live && live.disabled);
+    var forceDisabled = Boolean(live && live.forceDisabled);
+    var provided = (skillsByPlugin[effectiveNorm] || skillsByPlugin[normId] || (live && live.name ? skillsByPlugin[normalizeCatalogueId(live.name)] : null) || []).slice();
+
+    return {
+      id: effectiveId,
+      pluginId: livePid || diskId || base.id,
+      name: base.name || (detail && (detail.displayName || detail.name)) || (live && (live.displayName || live.name)) || effectiveId,
+      displayName: (live && live.displayName) || (detail && detail.displayName) || base.name || effectiveId,
+      category: base.category || (isBuiltin ? 'Built-in' : 'Installed'),
+      isPlugin: true,
+      repoUrl: base.repoUrl || '',
+      subPath: base.subPath || '',
+      description: base.description || (live && live.description) || (detail && detail.description) || '',
+      isInCatalogue: isCurated,
+      isInstalled: isInstalled,
+      isBuiltin: isBuiltin,
+      disabled: disabled,
+      forceDisabled: forceDisabled,
+      livePlugin: live,
+      providedSkills: provided
+    };
+  }
+
+  CATALOGUE_PLUGINS.forEach(function (item) {
+    var entry = resolvePluginEntry(item, true);
+    if (entry) mergedPlugins.push(entry);
+  });
+
+  livePlugins.forEach(function (p) {
+    if (!p) return;
+    var pid = (store && typeof store.getPluginId === 'function') ? store.getPluginId(p) : extractDirFromPath(p.path, '/plugins/');
+    var id = pid || p.name;
+    if (!id) return;
+    var entry = resolvePluginEntry({
+      id: id,
+      name: p.displayName || p.name || id,
+      description: p.description || '',
+      category: p.isBuiltin ? 'Built-in' : 'Installed'
+    }, false);
+    if (entry) mergedPlugins.push(entry);
+  });
+
+  disk.plugins.forEach(function (id) {
+    var d = diskPluginDetailsMap[normalizeCatalogueId(id)];
+    var entry = resolvePluginEntry({
+      id: id,
+      name: (d && (d.displayName || d.name)) || id,
+      description: (d && d.description) || '',
+      category: 'Installed'
+    }, false);
+    if (entry) mergedPlugins.push(entry);
+  });
+
+  var diskSkillSet = {};
+  disk.skills.forEach(function (id) { diskSkillSet[normalizeCatalogueId(id)] = id; });
+  var builtinSkillSet = {};
+  disk.builtinSkills.forEach(function (id) { builtinSkillSet[normalizeCatalogueId(id)] = id; });
+
+  var diskSkillDetailsMap = {};
+  disk.skillDetails.forEach(function (d) {
+    if (!d || !d.id) return;
+    diskSkillDetailsMap[normalizeCatalogueId(d.id)] = d;
+  });
+
+  var liveSkillByKey = {};
+  var livePluginSkillMap = {};
+  liveSkills.forEach(function (s) {
+    if (!s) return;
+    var dirId = extractDirFromPath(s.path, '/skills/');
+    var key = normalizeCatalogueId(dirId || s.name);
+    if (!key) return;
+    if (s.pluginName) {
+      if (!livePluginSkillMap[key]) livePluginSkillMap[key] = s;
+    } else {
+      if (!liveSkillByKey[key]) liveSkillByKey[key] = s;
+    }
+  });
+
+  // Map every skill folder/name exposed by an installed plugin
+  var pluginProviderBySkill = {};
+  mergedPlugins.forEach(function (pl) {
+    if (!pl.isInstalled || pl.disabled) return;
+    var pLabel = pl.displayName || pl.name || pl.id;
+    (pl.providedSkills || []).forEach(function (skName) {
+      var k = normalizeCatalogueId(skName);
+      if (k && !pluginProviderBySkill[k]) {
+        pluginProviderBySkill[k] = { pluginName: pLabel, pluginId: pl.pluginId };
+      }
+    });
+    // Also map plugin-named skills (e.g. impeccable, superpowers, antislop)
+    var pNorm = normalizeCatalogueId(pl.id);
+    if (pNorm && !pluginProviderBySkill[pNorm]) {
+      pluginProviderBySkill[pNorm] = { pluginName: pLabel, pluginId: pl.pluginId };
+    }
+  });
+
+  var mergedSkills = [];
+  var seenSkills = {};
+
+  function resolveSkillEntry(base, isCurated) {
+    var normId = normalizeCatalogueId(base.id);
+    var normName = normalizeCatalogueId(base.name);
+    var diskId = diskSkillSet[normId] || diskSkillSet[normName] || '';
+    var builtinId = builtinSkillSet[normId] || builtinSkillSet[normName] || '';
+    var liveStandalone = liveSkillByKey[normId] || liveSkillByKey[normName] || null;
+    var liveFromPlugin = livePluginSkillMap[normId] || livePluginSkillMap[normName] || null;
+    var provider = pluginProviderBySkill[normId] || pluginProviderBySkill[normName] || null;
+    var detail = diskSkillDetailsMap[normId] || diskSkillDetailsMap[normName] || null;
+
+    var effectiveId = diskId || builtinId || base.id;
+    var effectiveNorm = normalizeCatalogueId(effectiveId);
+    if (seenSkills[effectiveNorm] || seenSkills[normId]) return null;
+    seenSkills[effectiveNorm] = true;
+    seenSkills[normId] = true;
+
+    var isStandalone = Boolean(diskId || liveStandalone);
+    var isBuiltin = Boolean(builtinId || (!isStandalone && !base.repoUrl && !liveFromPlugin && !provider && isCurated));
+    var viaPlugin = (liveFromPlugin && liveFromPlugin.pluginName) || (provider && provider.pluginName) || '';
+    var viaPluginId = (provider && provider.pluginId) || '';
+    var isInstalled = isStandalone || isBuiltin || Boolean(viaPlugin);
+    var liveSkill = liveStandalone || liveFromPlugin || null;
+    var liveSkillId = liveStandalone ? ((store && typeof store.getSkillId === 'function') ? store.getSkillId(liveStandalone) : (diskId || effectiveId)) : '';
+
+    return {
+      id: effectiveId,
+      name: base.name || (liveSkill && liveSkill.name) || (detail && detail.name) || effectiveId,
+      category: base.category || (isBuiltin ? 'Built-in' : (viaPlugin ? 'Plugin Skill' : 'Custom')),
+      isPlugin: false,
+      repoUrl: base.repoUrl || '',
+      subPath: base.subPath || '',
+      description: base.description || (liveSkill && liveSkill.description) || (detail && detail.description) || '',
+      isInCatalogue: isCurated,
+      isInstalled: isInstalled,
+      isStandalone: isStandalone,
+      isBuiltin: isBuiltin,
+      viaPlugin: viaPlugin,
+      viaPluginId: viaPluginId,
+      liveSkill: liveSkill,
+      liveSkillId: liveSkillId
+    };
+  }
+
+  CATALOGUE_SKILLS.forEach(function (item) {
+    var entry = resolveSkillEntry(item, true);
+    if (entry) mergedSkills.push(entry);
+  });
+
+  liveSkills.forEach(function (s) {
+    if (!s) return;
+    var dirId = extractDirFromPath(s.path, '/skills/');
+    var id = dirId || s.name;
+    if (!id) return;
+    var entry = resolveSkillEntry({
+      id: id,
+      name: s.name || id,
+      description: s.description || '',
+      category: s.pluginName ? 'Plugin Skill' : 'Custom'
+    }, false);
+    if (entry) mergedSkills.push(entry);
+  });
+
+  disk.skills.forEach(function (id) {
+    var d = diskSkillDetailsMap[normalizeCatalogueId(id)];
+    var entry = resolveSkillEntry({
+      id: id,
+      name: (d && d.name) || id,
+      description: (d && d.description) || '',
+      category: 'Custom'
+    }, false);
+    if (entry) mergedSkills.push(entry);
+  });
+
+  disk.builtinSkills.forEach(function (id) {
+    var d = diskSkillDetailsMap[normalizeCatalogueId(id)];
+    var entry = resolveSkillEntry({
+      id: id,
+      name: (d && d.name) || id,
+      description: (d && d.description) || '',
+      category: 'Built-in'
+    }, false);
+    if (entry) mergedSkills.push(entry);
+  });
+
+  var installedPlugins = mergedPlugins.filter(function (p) { return p.isInstalled; });
+  var installedSkills = mergedSkills.filter(function (s) { return s.isInstalled; });
+
+  return {
+    plugins: mergedPlugins,
+    skills: mergedSkills,
+    installedPlugins: installedPlugins,
+    installedSkills: installedSkills,
+    processingIds: processingIds,
+    hasLiveStore: Boolean(store),
+    counts: {
+      installedPlugins: installedPlugins.length,
+      installedSkills: installedSkills.length,
+      totalInstalled: installedPlugins.length + installedSkills.length
+    }
+  };
 }
 
 function installCatalogueItemViaBridge(item) {

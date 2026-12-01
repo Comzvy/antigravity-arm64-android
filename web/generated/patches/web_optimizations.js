@@ -48,8 +48,8 @@ function installTaps(doc) {
     (doc.head || doc.documentElement).appendChild(style);
 
     var lastHapticMs = 0;
-    var plusTouch = null;
-    var lastPlusSyntheticClickMs = 0;
+    var menuTouch = null;
+    var lastMenuSyntheticClickMs = 0;
 
     function isEditableEl(el) {
       if (!el) return false;
@@ -58,9 +58,32 @@ function installTaps(doc) {
       return tag === 'textarea' || tag === 'input' || tag === 'select';
     }
 
-    function getComposerPlusButton(target) {
+    function getComposerMenuTrigger(target) {
       if (!target || typeof target.closest !== 'function') return null;
-      return target.closest('button[aria-label="Add context"]');
+      return target.closest(
+        'button[aria-label="Add context"],' +
+        'button[data-testid="model-selector-trigger"],' +
+        'button[data-testid="permissions-selector-trigger"]'
+      );
+    }
+
+    function isComposerTriggerDisabled(btn) {
+      return !btn || Boolean(btn.disabled) || btn.getAttribute('aria-disabled') === 'true';
+    }
+
+    function isComposerMenuOpen(btn) {
+      try {
+        if (btn && (btn.getAttribute('aria-expanded') === 'true' || btn.hasAttribute('data-popup-open'))) {
+          return true;
+        }
+        return Boolean(
+          doc.querySelector(
+            '[data-testid="model-selector-panel"],[data-testid="permissions-menu"],[role="menu"][data-open],[role="dialog"][data-open]'
+          )
+        );
+      } catch (_) {
+        return false;
+      }
     }
 
     doc.addEventListener('pointerdown', function (ev) {
@@ -77,21 +100,22 @@ function installTaps(doc) {
       } catch (_) {}
     }, { passive: true, capture: true });
 
-    // Issue #1 fix: prevent mousedown on the composer "+" button from blurring the
-    // editable input mid-tap (which shrinks the IME and shifts the viewport away
-    // before click fires), then dismiss the keyboard when click opens the menu.
+    // Prevent mousedown on composer menu triggers ("+", AI model, permissions) from
+    // blurring the editable input mid-tap (which shrinks the IME and shifts the
+    // viewport away before click fires), then dismiss the keyboard when opened.
     doc.addEventListener('touchstart', function (ev) {
       try {
-        if (!ev.touches || ev.touches.length !== 1) { plusTouch = null; return; }
-        var btn = getComposerPlusButton(ev.target);
-        if (!btn || btn.disabled) { plusTouch = null; return; }
+        if (!ev.touches || ev.touches.length !== 1) { menuTouch = null; return; }
+        var btn = getComposerMenuTrigger(ev.target);
+        if (isComposerTriggerDisabled(btn)) { menuTouch = null; return; }
         var touch = ev.touches[0];
-        plusTouch = {
+        var kbOpenAttr = doc.documentElement && doc.documentElement.getAttribute('data-agy-kb-open') === 'true';
+        menuTouch = {
           btn: btn,
           x: touch.clientX,
           y: touch.clientY,
           time: Date.now(),
-          wasEditable: isEditableEl(doc.activeElement),
+          wasEditable: isEditableEl(doc.activeElement) || kbOpenAttr,
           clicked: false
         };
       } catch (_) {}
@@ -99,8 +123,8 @@ function installTaps(doc) {
 
     doc.addEventListener('mousedown', function (ev) {
       try {
-        var btn = getComposerPlusButton(ev.target);
-        if (btn && !btn.disabled && isEditableEl(doc.activeElement)) {
+        var btn = getComposerMenuTrigger(ev.target);
+        if (btn && !isComposerTriggerDisabled(btn) && isEditableEl(doc.activeElement)) {
           ev.preventDefault();
         }
       } catch (_) {}
@@ -108,16 +132,16 @@ function installTaps(doc) {
 
     doc.addEventListener('click', function (ev) {
       try {
-        var btn = getComposerPlusButton(ev.target);
+        var btn = getComposerMenuTrigger(ev.target);
         if (!btn) return;
         var now = Date.now();
-        if (ev.isTrusted && (now - lastPlusSyntheticClickMs < 140)) {
+        if (ev.isTrusted && (now - lastMenuSyntheticClickMs < 140)) {
           ev.preventDefault();
           ev.stopPropagation();
           return;
         }
-        if (plusTouch && plusTouch.btn === btn && ev.isTrusted) {
-          plusTouch.clicked = true;
+        if (menuTouch && menuTouch.btn === btn && ev.isTrusted) {
+          menuTouch.clicked = true;
         }
         if (isEditableEl(doc.activeElement)) {
           doc.activeElement.blur();
@@ -127,33 +151,45 @@ function installTaps(doc) {
 
     doc.addEventListener('touchend', function (ev) {
       try {
-        var state = plusTouch;
+        var state = menuTouch;
         if (!state || !ev.changedTouches || ev.changedTouches.length === 0) return;
         var touch = ev.changedTouches[0];
         var dt = Date.now() - state.time;
         var dx = touch.clientX - state.x;
         var dy = touch.clientY - state.y;
         if (dt > 600 || (dx * dx + dy * dy) > 196) {
-          plusTouch = null;
+          menuTouch = null;
           return;
         }
         setTimeout(function () {
           try {
-            if (!state.clicked && state.wasEditable && state.btn && state.btn.isConnected) {
+            if (state.wasEditable && state.btn && state.btn.isConnected &&
+                !isComposerTriggerDisabled(state.btn) &&
+                (!state.clicked || !isComposerMenuOpen(state.btn))) {
               if (isEditableEl(doc.activeElement)) {
                 doc.activeElement.blur();
               }
-              lastPlusSyntheticClickMs = Date.now();
+              lastMenuSyntheticClickMs = Date.now();
               state.btn.click();
+              setTimeout(function () {
+                try {
+                  if (state.btn && state.btn.isConnected &&
+                      !isComposerTriggerDisabled(state.btn) &&
+                      !isComposerMenuOpen(state.btn)) {
+                    lastMenuSyntheticClickMs = Date.now();
+                    state.btn.click();
+                  }
+                } catch (_) {}
+              }, 40);
             }
           } catch (_) {}
-          if (plusTouch === state) plusTouch = null;
+          if (menuTouch === state) menuTouch = null;
         }, 80);
       } catch (_) {}
     }, { passive: true, capture: true });
 
     doc.addEventListener('touchcancel', function () {
-      plusTouch = null;
+      menuTouch = null;
     }, { passive: true, capture: true });
   } catch (e) {}
 }
@@ -174,6 +210,7 @@ function installViewport(global, doc) {
     function updateViewportMetrics() {
       var vv = global.visualViewport;
       var vvh = vv && vv.height ? Math.round(vv.height) : (global.innerHeight || 0);
+      var vw = vv && vv.width ? Math.round(vv.width) : (global.innerWidth || 0);
       var winH = Math.max(global.innerHeight || 0, vvh);
       if (winH > maxSeenHeight) {
         maxSeenHeight = winH;
@@ -187,6 +224,27 @@ function installViewport(global, doc) {
         rootEl.setAttribute('data-agy-kb-open', 'true');
       } else {
         rootEl.removeAttribute('data-agy-kb-open');
+      }
+
+      var isDesktop = false;
+      try {
+        isDesktop = (global.Android && typeof global.Android.isDesktopMode === 'function')
+          ? Boolean(global.Android.isDesktopMode())
+          : (global.localStorage && global.localStorage.getItem('ag_desktop_mode') === 'true');
+      } catch (_) {}
+      if (isDesktop) {
+        rootEl.setAttribute('data-agy-desktop-mode', 'true');
+      } else {
+        rootEl.removeAttribute('data-agy-desktop-mode');
+      }
+
+      var isPortrait = vvh >= vw;
+      var isNarrow = vw > 0 && vw < 768;
+      rootEl.setAttribute('data-agy-orientation', isPortrait ? 'portrait' : 'landscape');
+      if (isNarrow) {
+        rootEl.setAttribute('data-agy-narrow', 'true');
+      } else {
+        rootEl.removeAttribute('data-agy-narrow');
       }
 
       if (kbOpen && doc.activeElement) {
@@ -293,8 +351,23 @@ function installAndroidBackHandler(global, doc) {
         return true;
       }
 
-      // 2. Close any open Radix / HeadlessUI / standard dialog or popover
-      var openDialogs = doc.querySelectorAll('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [data-radix-popper-content-wrapper]');
+      // 2. Close open responsive sidebar drawer if open
+      var sidebarBackdrop = doc.querySelector('[data-testid="sidebar-popover-backdrop"]');
+      if (sidebarBackdrop) {
+        var sbPointerEvents = sidebarBackdrop.style ? sidebarBackdrop.style.pointerEvents : '';
+        if (sbPointerEvents !== 'auto' && global.getComputedStyle) {
+          try { sbPointerEvents = global.getComputedStyle(sidebarBackdrop).pointerEvents; } catch (_) {}
+        }
+        if (sbPointerEvents === 'auto') {
+          sidebarBackdrop.click();
+          return true;
+        }
+      }
+
+      // 3. Close any open Radix / Base UI / standard dialog or popover
+      var openDialogs = doc.querySelectorAll(
+        '[role="dialog"][data-state="open"], [role="dialog"][data-open], [role="alertdialog"][data-state="open"], [role="alertdialog"][data-open], [role="menu"][data-open], [data-radix-popper-content-wrapper]'
+      );
       if (openDialogs && openDialogs.length > 0) {
         doc.dispatchEvent(new KeyboardEvent('keydown', {
           key: 'Escape',
@@ -383,6 +456,19 @@ function installMobileLayoutStyles(doc) {
     '  .agy-card > div > div.flex.justify-between > div.shrink-0 select {',
     '    max-width: 100% !important;',
     '  }',
+    '}',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] [data-testid="sidebar-popover-backdrop"] + div[role="dialog"] {',
+    '  width: min(296px, 84vw) !important;',
+    '  min-width: min(260px, 84vw) !important;',
+    '  max-width: 86vw !important;',
+    '}',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell {',
+    '  overflow-x: clip !important;',
+    '}',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell header,',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell main {',
+    '  min-width: 0 !important;',
+    '  max-width: 100% !important;',
     '}'
   ].join('\n');
   (doc.head || doc.documentElement).appendChild(style);

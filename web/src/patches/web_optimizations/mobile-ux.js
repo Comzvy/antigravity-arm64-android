@@ -51,8 +51,23 @@ function installAndroidBackHandler(global, doc) {
         return true;
       }
 
-      // 2. Close any open Radix / HeadlessUI / standard dialog or popover
-      var openDialogs = doc.querySelectorAll('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [data-radix-popper-content-wrapper]');
+      // 2. Close open responsive sidebar drawer if open
+      var sidebarBackdrop = doc.querySelector('[data-testid="sidebar-popover-backdrop"]');
+      if (sidebarBackdrop) {
+        var sbPointerEvents = sidebarBackdrop.style ? sidebarBackdrop.style.pointerEvents : '';
+        if (sbPointerEvents !== 'auto' && global.getComputedStyle) {
+          try { sbPointerEvents = global.getComputedStyle(sidebarBackdrop).pointerEvents; } catch (_) {}
+        }
+        if (sbPointerEvents === 'auto') {
+          sidebarBackdrop.click();
+          return true;
+        }
+      }
+
+      // 3. Close any open Radix / Base UI / standard dialog or popover
+      var openDialogs = doc.querySelectorAll(
+        '[role="dialog"][data-state="open"], [role="dialog"][data-open], [role="alertdialog"][data-state="open"], [role="alertdialog"][data-open], [role="menu"][data-open], [data-radix-popper-content-wrapper]'
+      );
       if (openDialogs && openDialogs.length > 0) {
         doc.dispatchEvent(new KeyboardEvent('keydown', {
           key: 'Escape',
@@ -141,6 +156,19 @@ function installMobileLayoutStyles(doc) {
     '  .agy-card > div > div.flex.justify-between > div.shrink-0 select {',
     '    max-width: 100% !important;',
     '  }',
+    '}',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] [data-testid="sidebar-popover-backdrop"] + div[role="dialog"] {',
+    '  width: min(296px, 84vw) !important;',
+    '  min-width: min(260px, 84vw) !important;',
+    '  max-width: 86vw !important;',
+    '}',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell {',
+    '  overflow-x: clip !important;',
+    '}',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell header,',
+    'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell main {',
+    '  min-width: 0 !important;',
+    '  max-width: 100% !important;',
     '}'
   ].join('\n');
   (doc.head || doc.documentElement).appendChild(style);

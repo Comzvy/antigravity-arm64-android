@@ -13,6 +13,7 @@ function installViewport(global, doc) {
     function updateViewportMetrics() {
       var vv = global.visualViewport;
       var vvh = vv && vv.height ? Math.round(vv.height) : (global.innerHeight || 0);
+      var vw = vv && vv.width ? Math.round(vv.width) : (global.innerWidth || 0);
       var winH = Math.max(global.innerHeight || 0, vvh);
       if (winH > maxSeenHeight) {
         maxSeenHeight = winH;
@@ -26,6 +27,27 @@ function installViewport(global, doc) {
         rootEl.setAttribute('data-agy-kb-open', 'true');
       } else {
         rootEl.removeAttribute('data-agy-kb-open');
+      }
+
+      var isDesktop = false;
+      try {
+        isDesktop = (global.Android && typeof global.Android.isDesktopMode === 'function')
+          ? Boolean(global.Android.isDesktopMode())
+          : (global.localStorage && global.localStorage.getItem('ag_desktop_mode') === 'true');
+      } catch (_) {}
+      if (isDesktop) {
+        rootEl.setAttribute('data-agy-desktop-mode', 'true');
+      } else {
+        rootEl.removeAttribute('data-agy-desktop-mode');
+      }
+
+      var isPortrait = vvh >= vw;
+      var isNarrow = vw > 0 && vw < 768;
+      rootEl.setAttribute('data-agy-orientation', isPortrait ? 'portrait' : 'landscape');
+      if (isNarrow) {
+        rootEl.setAttribute('data-agy-narrow', 'true');
+      } else {
+        rootEl.removeAttribute('data-agy-narrow');
       }
 
       if (kbOpen && doc.activeElement) {

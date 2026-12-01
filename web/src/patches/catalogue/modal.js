@@ -4,6 +4,7 @@
 
 var activeCatalogueBackdrop = null;
 var activeCatalogueRender = null;
+var activeCatalogueCleanup = null;
 var catalogueJobsInFlight = {};
 var catalogueChangesMade = false;
 var catalogueStatus = { type: '', message: '' };
@@ -23,6 +24,7 @@ function installCatalogueEventListener() {
       if (ev.ok) {
         catalogueChangesMade = true;
         catalogueStatus = { type: 'ok', message: ev.message || (ev.id + ' installed successfully.') };
+        syncCustomizationsStore();
       } else {
         catalogueStatus = { type: 'err', message: ev.message || ('Failed installing ' + ev.id) };
       }
@@ -37,6 +39,10 @@ function installCatalogueEventListener() {
 }
 
 function closeCatalogueModal() {
+  if (typeof activeCatalogueCleanup === 'function') {
+    try { activeCatalogueCleanup(); } catch (_) {}
+  }
+  activeCatalogueCleanup = null;
   if (activeCatalogueBackdrop && activeCatalogueBackdrop.parentNode) {
     activeCatalogueBackdrop.parentNode.removeChild(activeCatalogueBackdrop);
   }
@@ -49,7 +55,7 @@ function openCatalogueModal(initialTab) {
   installCatalogueEventListener();
   closeCatalogueModal();
 
-  var activeTab = initialTab === 'skills' ? 'skills' : 'plugins';
+  var activeTab = initialTab === 'skills' ? 'skills' : (initialTab === 'installed' ? 'installed' : 'plugins');
   var selectedCategory = 'All';
   var searchQuery = '';
   var customRepoUrl = '';
@@ -69,36 +75,323 @@ function openCatalogueModal(initialTab) {
   backdrop.appendChild(modal);
   activeCatalogueBackdrop = backdrop;
 
+  var storeUnsub = null;
+  function attachStoreSubscription() {
+    if (storeUnsub) {
+      try { storeUnsub(); } catch (_) {}
+      storeUnsub = null;
+    }
+    var st = getCustomizationsStore();
+    if (st && typeof st.subscribe === 'function') {
+      storeUnsub = st.subscribe(function () {
+        if (typeof activeCatalogueRender === 'function') {
+          activeCatalogueRender();
+        }
+      });
+    }
+  }
+  function onStoreReady() {
+    attachStoreSubscription();
+    if (typeof activeCatalogueRender === 'function') {
+      activeCatalogueRender();
+    }
+  }
+  window.addEventListener('agy:customizations-store-ready', onStoreReady);
+  attachStoreSubscription();
+  activeCatalogueCleanup = function () {
+    window.removeEventListener('agy:customizations-store-ready', onStoreReady);
+    if (storeUnsub) {
+      try { storeUnsub(); } catch (_) {}
+      storeUnsub = null;
+    }
+  };
+
+  var initialStore = getCustomizationsStore();
+  if (initialStore && typeof initialStore.refresh === 'function') {
+    try { initialStore.refresh(); } catch (_) {}
+  }
+
+  function renderItemCard(item, store) {
+    var key = (item.isPlugin ? 'plugin:' : 'skill:') + item.id;
+    var isBusy = Boolean(catalogueJobsInFlight[key]);
+    var isInstalled = Boolean(item.isInstalled);
+
+    var card = document.createElement('div');
+    card.className = 'agy-cat-card';
+
+    var top = document.createElement('div');
+    top.className = 'agy-cat-card-top';
+
+    var info = document.createElement('div');
+    info.style.flex = '1 1 200px';
+    info.style.minWidth = '0';
+
+    var nameRow = document.createElement('div');
+    nameRow.className = 'agy-cat-name-row';
+    var nameEl = document.createElement('span');
+    nameEl.className = 'agy-cat-name';
+    nameEl.textContent = item.displayName || item.name;
+    nameRow.appendChild(nameEl);
+
+    if (item.category) {
+      var catPill = document.createElement('span');
+      catPill.className = 'agy-cat-pill';
+      catPill.textContent = item.category;
+      nameRow.appendChild(catPill);
+    }
+
+    if (item.isPlugin) {
+      if (isInstalled) {
+        var instPill = document.createElement('span');
+        instPill.className = 'agy-cat-pill ' + (item.disabled ? 'disabled' : 'installed');
+        instPill.textContent = item.forceDisabled ? 'Blocked' : (item.disabled ? 'Disabled' : (item.isBuiltin ? 'Built In' : 'Installed'));
+        nameRow.appendChild(instPill);
+      }
+    } else {
+      if (item.viaPlugin) {
+        var viaBtn = document.createElement('button');
+        viaBtn.type = 'button';
+        viaBtn.className = 'agy-cat-pill plugin-link';
+        viaBtn.textContent = 'Via plugin: ' + item.viaPlugin;
+        viaBtn.addEventListener('click', function () {
+          if (store && item.viaPluginId && typeof store.navigateToPlugin === 'function') {
+            closeCatalogueModal();
+            store.navigateToPlugin(item.viaPluginId);
+          } else {
+            activeTab = 'plugins';
+            selectedCategory = 'All';
+            searchQuery = item.viaPluginId || item.viaPlugin;
+            render();
+          }
+        });
+        nameRow.appendChild(viaBtn);
+      } else if (isInstalled) {
+        var sPill = document.createElement('span');
+        sPill.className = 'agy-cat-pill installed';
+        sPill.textContent = item.isBuiltin ? 'Built In' : 'Installed';
+        nameRow.appendChild(sPill);
+      }
+    }
+
+    info.appendChild(nameRow);
+
+    var actions = document.createElement('div');
+    actions.className = 'agy-cat-row';
+    actions.style.flexWrap = 'nowrap';
+
+    if (item.isPlugin) {
+      if (isInstalled && item.livePlugin && store && !item.forceDisabled && typeof store.togglePlugin === 'function') {
+        var toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'agy-cat-btn';
+        toggleBtn.disabled = isBusy;
+        toggleBtn.textContent = item.disabled ? 'Enable' : 'Disable';
+        toggleBtn.addEventListener('click', function () {
+          Promise.resolve(store.togglePlugin(item.livePlugin, Boolean(item.disabled))).then(function (res) {
+            if (res && res.ok === false) {
+              catalogueStatus = { type: 'err', message: res.error || ('Failed to toggle ' + (item.displayName || item.name)) };
+            } else {
+              catalogueStatus = { type: 'ok', message: (item.displayName || item.name) + (item.disabled ? ' enabled.' : ' disabled.') };
+            }
+            render();
+          });
+        });
+        actions.appendChild(toggleBtn);
+      }
+
+      if (isInstalled && item.livePlugin && store && typeof store.navigateToPlugin === 'function') {
+        var openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'agy-cat-btn';
+        openBtn.textContent = 'Open';
+        openBtn.addEventListener('click', function () {
+          closeCatalogueModal();
+          store.navigateToPlugin(item.pluginId);
+        });
+        actions.appendChild(openBtn);
+      }
+
+      if (item.isInCatalogue) {
+        var pInstBtn = document.createElement('button');
+        pInstBtn.type = 'button';
+        pInstBtn.className = 'agy-cat-btn ' + (isInstalled ? '' : 'agy-cat-btn-primary');
+        pInstBtn.disabled = isBusy;
+        pInstBtn.textContent = isBusy ? 'Installing...' : (isInstalled ? 'Reinstall' : 'Install');
+        pInstBtn.addEventListener('click', function () {
+          catalogueJobsInFlight[key] = true;
+          catalogueStatus = { type: 'info', message: 'Starting installation of ' + item.name + '...' };
+          var res = installCatalogueItemViaBridge(item);
+          if (!res.ok) {
+            delete catalogueJobsInFlight[key];
+            catalogueStatus = { type: 'err', message: res.error || 'Failed to start installation' };
+          }
+          render();
+        });
+        actions.appendChild(pInstBtn);
+      }
+
+      if (isInstalled && !item.isBuiltin && !isBusy) {
+        var pUninstBtn = document.createElement('button');
+        pUninstBtn.type = 'button';
+        pUninstBtn.className = 'agy-cat-btn agy-cat-btn-danger';
+        pUninstBtn.textContent = 'Remove';
+        pUninstBtn.addEventListener('click', function () {
+          var removeViaStore = (item.livePlugin && store && typeof store.uninstallPlugin === 'function')
+            ? Promise.resolve(store.uninstallPlugin(item.pluginId))
+            : Promise.resolve({ ok: false });
+          removeViaStore.then(function (sRes) {
+            var diskRes = uninstallCatalogueItemViaBridge(item.id, true);
+            if ((sRes && sRes.ok) || diskRes.ok) {
+              catalogueChangesMade = true;
+              catalogueStatus = { type: 'ok', message: 'Removed ' + (item.displayName || item.name) + '.' };
+              syncCustomizationsStore();
+            } else {
+              catalogueStatus = { type: 'err', message: (sRes && sRes.error) || diskRes.error || ('Failed to remove ' + item.name) };
+            }
+            render();
+          });
+        });
+        actions.appendChild(pUninstBtn);
+      }
+    } else {
+      if (item.isInCatalogue && (!item.viaPlugin || item.isStandalone)) {
+        var sInstBtn = document.createElement('button');
+        sInstBtn.type = 'button';
+        sInstBtn.className = 'agy-cat-btn ' + (isInstalled ? '' : 'agy-cat-btn-primary');
+        sInstBtn.disabled = isBusy;
+        sInstBtn.textContent = isBusy ? 'Installing...' : (item.isStandalone ? 'Reinstall' : 'Install');
+        sInstBtn.addEventListener('click', function () {
+          catalogueJobsInFlight[key] = true;
+          catalogueStatus = { type: 'info', message: 'Starting installation of ' + item.name + '...' };
+          var res = installCatalogueItemViaBridge(item);
+          if (!res.ok) {
+            delete catalogueJobsInFlight[key];
+            catalogueStatus = { type: 'err', message: res.error || 'Failed to start installation' };
+          }
+          render();
+        });
+        actions.appendChild(sInstBtn);
+      } else if (item.viaPlugin && !item.isStandalone) {
+        var activePill = document.createElement('span');
+        activePill.className = 'agy-cat-pill installed';
+        activePill.textContent = 'Active via plugin';
+        actions.appendChild(activePill);
+      }
+
+      if (item.isStandalone && !item.isBuiltin && !isBusy) {
+        var sUninstBtn = document.createElement('button');
+        sUninstBtn.type = 'button';
+        sUninstBtn.className = 'agy-cat-btn agy-cat-btn-danger';
+        sUninstBtn.textContent = 'Remove';
+        sUninstBtn.addEventListener('click', function () {
+          var removeViaStore = (item.liveSkillId && store && typeof store.uninstallSkill === 'function')
+            ? Promise.resolve(store.uninstallSkill(item.liveSkillId))
+            : Promise.resolve({ ok: false });
+          removeViaStore.then(function (sRes) {
+            var diskRes = uninstallCatalogueItemViaBridge(item.id, false);
+            if ((sRes && sRes.ok) || diskRes.ok) {
+              catalogueChangesMade = true;
+              catalogueStatus = { type: 'ok', message: 'Removed ' + item.name + '.' };
+              syncCustomizationsStore();
+            } else {
+              catalogueStatus = { type: 'err', message: (sRes && sRes.error) || diskRes.error || ('Failed to remove ' + item.name) };
+            }
+            render();
+          });
+        });
+        actions.appendChild(sUninstBtn);
+      }
+    }
+
+    top.appendChild(info);
+    top.appendChild(actions);
+    card.appendChild(top);
+
+    if (item.description) {
+      var desc = document.createElement('div');
+      desc.className = 'agy-cat-desc';
+      desc.textContent = item.description;
+      card.appendChild(desc);
+    }
+
+    if (item.isPlugin && item.providedSkills && item.providedSkills.length > 0) {
+      var skMeta = document.createElement('div');
+      skMeta.className = 'agy-cat-meta';
+      var preview = item.providedSkills.slice(0, 6).join(', ');
+      if (item.providedSkills.length > 6) {
+        preview += ' +' + (item.providedSkills.length - 6) + ' more';
+      }
+      skMeta.textContent = 'Provides ' + item.providedSkills.length + ' skill(s): ' + preview;
+      card.appendChild(skMeta);
+    }
+
+    if (item.repoUrl || item.subPath) {
+      var meta = document.createElement('div');
+      meta.className = 'agy-cat-meta';
+      meta.textContent = item.repoUrl + (item.subPath ? ' (' + item.subPath + ')' : '');
+      card.appendChild(meta);
+    } else if (!item.isPlugin && item.isBuiltin) {
+      var builtMeta = document.createElement('div');
+      builtMeta.className = 'agy-cat-meta';
+      builtMeta.textContent = 'Built-in Antigravity system skill';
+      card.appendChild(builtMeta);
+    }
+
+    return card;
+  }
+
   function render() {
     var bodyEl = modal.querySelector('.agy-cat-body');
     var prevScroll = bodyEl ? bodyEl.scrollTop : 0;
 
-    var installed = listInstalledFromBridge();
-    var installedPluginsSet = {};
-    installed.plugins.forEach(function (n) { installedPluginsSet[n] = true; });
-    var installedSkillsSet = {};
-    installed.skills.forEach(function (n) { installedSkillsSet[n] = true; });
+    var store = getCustomizationsStore();
+    var synced = buildSyncedCatalogueState();
+    var items;
+    if (activeTab === 'installed') {
+      items = synced.installedPlugins.concat(synced.installedSkills);
+    } else if (activeTab === 'plugins') {
+      items = synced.plugins;
+    } else {
+      items = synced.skills;
+    }
 
-    var items = activeTab === 'plugins' ? CATALOGUE_PLUGINS : CATALOGUE_SKILLS;
-    var installedSet = activeTab === 'plugins' ? installedPluginsSet : installedSkillsSet;
-
-    var catMap = { All: true };
     var categories = ['All'];
-    items.forEach(function (it) {
-      if (it.category && !catMap[it.category]) {
-        catMap[it.category] = true;
-        categories.push(it.category);
+    var catMap = { All: true };
+    if (activeTab === 'installed') {
+      ['Plugins', 'Skills', 'Plugin Skills', 'Built-in'].forEach(function (c) {
+        catMap[c] = true;
+        categories.push(c);
+      });
+    } else {
+      catMap.Installed = true;
+      categories.push('Installed');
+      if (activeTab === 'skills') {
+        catMap['Plugin Skills'] = true;
+        categories.push('Plugin Skills');
       }
-    });
+      items.forEach(function (it) {
+        if (it.category && !catMap[it.category]) {
+          catMap[it.category] = true;
+          categories.push(it.category);
+        }
+      });
+    }
     if (!catMap[selectedCategory]) {
       selectedCategory = 'All';
     }
 
     var qLower = searchQuery.trim().toLowerCase();
     var filtered = items.filter(function (it) {
-      if (selectedCategory !== 'All' && it.category !== selectedCategory) return false;
+      if (selectedCategory === 'Installed' && !it.isInstalled) return false;
+      else if (selectedCategory === 'Plugins' && !it.isPlugin) return false;
+      else if (selectedCategory === 'Skills' && it.isPlugin) return false;
+      else if (selectedCategory === 'Plugin Skills' && (it.isPlugin || !it.viaPlugin)) return false;
+      else if (selectedCategory === 'Built-in' && !it.isBuiltin) return false;
+      else if (selectedCategory !== 'All' && selectedCategory !== 'Installed' && selectedCategory !== 'Plugins' && selectedCategory !== 'Skills' && selectedCategory !== 'Plugin Skills' && selectedCategory !== 'Built-in' && it.category !== selectedCategory) {
+        return false;
+      }
       if (qLower) {
-        var hay = (it.name + ' ' + it.id + ' ' + it.category + ' ' + it.description).toLowerCase();
+        var hay = ((it.displayName || '') + ' ' + it.name + ' ' + it.id + ' ' + (it.category || '') + ' ' + (it.viaPlugin || '') + ' ' + (it.description || '')).toLowerCase();
         if (hay.indexOf(qLower) === -1) return false;
       }
       return true;
@@ -121,7 +414,9 @@ function openCatalogueModal(initialTab) {
     h2.textContent = 'Skills & Plugins Catalogue';
     var sub = document.createElement('div');
     sub.className = 'agy-cat-subtitle';
-    sub.textContent = 'Install community plugins, quality filters, and agent skills directly into ~/.gemini/config';
+    sub.textContent = synced.hasLiveStore
+      ? 'Synced with Customizations -> Installed (' + synced.counts.installedPlugins + ' plugins, ' + synced.counts.installedSkills + ' skills)'
+      : 'Install community plugins, quality filters, and agent skills directly into ~/.gemini/config';
     titleWrap.appendChild(h2);
     titleWrap.appendChild(sub);
 
@@ -143,10 +438,20 @@ function openCatalogueModal(initialTab) {
     var tabs = document.createElement('div');
     tabs.className = 'agy-cat-tabs';
 
+    var tabInstalled = document.createElement('button');
+    tabInstalled.type = 'button';
+    tabInstalled.className = 'agy-cat-tab' + (activeTab === 'installed' ? ' active' : '');
+    tabInstalled.textContent = 'Installed (' + synced.counts.totalInstalled + ')';
+    tabInstalled.addEventListener('click', function () {
+      activeTab = 'installed';
+      selectedCategory = 'All';
+      render();
+    });
+
     var tabPlugins = document.createElement('button');
     tabPlugins.type = 'button';
     tabPlugins.className = 'agy-cat-tab' + (activeTab === 'plugins' ? ' active' : '');
-    tabPlugins.textContent = 'Plugins (' + CATALOGUE_PLUGINS.length + ')';
+    tabPlugins.textContent = 'Plugins (' + synced.plugins.length + ')';
     tabPlugins.addEventListener('click', function () {
       activeTab = 'plugins';
       selectedCategory = 'All';
@@ -156,13 +461,14 @@ function openCatalogueModal(initialTab) {
     var tabSkills = document.createElement('button');
     tabSkills.type = 'button';
     tabSkills.className = 'agy-cat-tab' + (activeTab === 'skills' ? ' active' : '');
-    tabSkills.textContent = 'Skills (' + CATALOGUE_SKILLS.length + ')';
+    tabSkills.textContent = 'Skills (' + synced.skills.length + ')';
     tabSkills.addEventListener('click', function () {
       activeTab = 'skills';
       selectedCategory = 'All';
       render();
     });
 
+    tabs.appendChild(tabInstalled);
     tabs.appendChild(tabPlugins);
     tabs.appendChild(tabSkills);
     body.appendChild(tabs);
@@ -174,13 +480,13 @@ function openCatalogueModal(initialTab) {
       body.appendChild(st);
     }
 
-    // Search + Custom URL install bar
+    // Search bar
     var searchRow = document.createElement('div');
     searchRow.className = 'agy-cat-row';
     var searchInput = document.createElement('input');
     searchInput.type = 'text';
     searchInput.className = 'agy-cat-input';
-    searchInput.placeholder = 'Search ' + activeTab + ' by name, category, or description...';
+    searchInput.placeholder = 'Search ' + activeTab + ' by name, plugin, category, or description...';
     searchInput.value = searchQuery;
     searchInput.setAttribute('data-agy-cat-search', '1');
     searchInput.addEventListener('input', function (e) {
@@ -195,53 +501,55 @@ function openCatalogueModal(initialTab) {
     searchRow.appendChild(searchInput);
     body.appendChild(searchRow);
 
-    // Custom GitHub URL install row
-    var customRow = document.createElement('div');
-    customRow.className = 'agy-cat-row';
-    customRow.style.flexWrap = 'nowrap';
-    var urlInput = document.createElement('input');
-    urlInput.type = 'text';
-    urlInput.className = 'agy-cat-input';
-    urlInput.placeholder = 'GitHub repo URL...';
-    urlInput.value = customRepoUrl;
-    urlInput.addEventListener('input', function (e) {
-      customRepoUrl = e.target.value || '';
-    });
-    var urlBtn = document.createElement('button');
-    urlBtn.type = 'button';
-    urlBtn.className = 'agy-cat-btn agy-cat-btn-primary';
-    urlBtn.textContent = 'Install URL';
-    urlBtn.addEventListener('click', function () {
-      var u = customRepoUrl.trim();
-      if (!u) {
-        catalogueStatus = { type: 'err', message: 'Enter a GitHub repository URL first.' };
-        render();
-        return;
-      }
-      var tail = u.replace(/\/+$/, '').replace(/\.git$/i, '').split('/').pop() || 'custom-item';
-      var cleanId = tail.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
-      var res = installCatalogueItemViaBridge({
-        id: cleanId,
-        name: tail,
-        description: 'Custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from ' + u,
-        category: 'Custom',
-        isPlugin: activeTab === 'plugins',
-        repoUrl: u,
-        subPath: ''
+    if (activeTab !== 'installed') {
+      // Custom GitHub URL install row
+      var customRow = document.createElement('div');
+      customRow.className = 'agy-cat-row';
+      customRow.style.flexWrap = 'nowrap';
+      var urlInput = document.createElement('input');
+      urlInput.type = 'text';
+      urlInput.className = 'agy-cat-input';
+      urlInput.placeholder = 'GitHub repo URL...';
+      urlInput.value = customRepoUrl;
+      urlInput.addEventListener('input', function (e) {
+        customRepoUrl = e.target.value || '';
       });
-      if (!res.ok) {
-        catalogueStatus = { type: 'err', message: res.error || 'Failed starting installation' };
-        render();
-      } else {
-        customRepoUrl = '';
-        catalogueJobsInFlight[(activeTab === 'plugins' ? 'plugin:' : 'skill:') + cleanId] = true;
-        catalogueStatus = { type: 'info', message: 'Installing ' + tail + '...' };
-        render();
-      }
-    });
-    customRow.appendChild(urlInput);
-    customRow.appendChild(urlBtn);
-    body.appendChild(customRow);
+      var urlBtn = document.createElement('button');
+      urlBtn.type = 'button';
+      urlBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+      urlBtn.textContent = 'Install URL';
+      urlBtn.addEventListener('click', function () {
+        var u = customRepoUrl.trim();
+        if (!u) {
+          catalogueStatus = { type: 'err', message: 'Enter a GitHub repository URL first.' };
+          render();
+          return;
+        }
+        var tail = u.replace(/\/+$/, '').replace(/\.git$/i, '').split('/').pop() || 'custom-item';
+        var cleanId = tail.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+        var res = installCatalogueItemViaBridge({
+          id: cleanId,
+          name: tail,
+          description: 'Custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from ' + u,
+          category: 'Custom',
+          isPlugin: activeTab === 'plugins',
+          repoUrl: u,
+          subPath: ''
+        });
+        if (!res.ok) {
+          catalogueStatus = { type: 'err', message: res.error || 'Failed starting installation' };
+          render();
+        } else {
+          customRepoUrl = '';
+          catalogueJobsInFlight[(activeTab === 'plugins' ? 'plugin:' : 'skill:') + cleanId] = true;
+          catalogueStatus = { type: 'info', message: 'Installing ' + tail + '...' };
+          render();
+        }
+      });
+      customRow.appendChild(urlInput);
+      customRow.appendChild(urlBtn);
+      body.appendChild(customRow);
+    }
 
     // Category filter chips
     var chips = document.createElement('div');
@@ -267,106 +575,30 @@ function openCatalogueModal(initialTab) {
       empty.className = 'agy-cat-desc';
       empty.style.padding = '16px 0';
       empty.style.textAlign = 'center';
-      empty.textContent = 'No ' + activeTab + ' match your search.';
+      empty.textContent = activeTab === 'installed'
+        ? 'No installed plugins or skills match your filter.'
+        : 'No ' + activeTab + ' match your search.';
       list.appendChild(empty);
+    } else if (activeTab === 'installed') {
+      var instPlugins = filtered.filter(function (it) { return it.isPlugin; });
+      var instSkills = filtered.filter(function (it) { return !it.isPlugin; });
+      if (instPlugins.length > 0) {
+        var pHdr = document.createElement('div');
+        pHdr.className = 'agy-cat-section-label';
+        pHdr.textContent = 'Plugins (' + instPlugins.length + ')';
+        list.appendChild(pHdr);
+        instPlugins.forEach(function (it) { list.appendChild(renderItemCard(it, store)); });
+      }
+      if (instSkills.length > 0) {
+        var sHdr = document.createElement('div');
+        sHdr.className = 'agy-cat-section-label';
+        sHdr.textContent = 'Skills (' + instSkills.length + ')';
+        list.appendChild(sHdr);
+        instSkills.forEach(function (it) { list.appendChild(renderItemCard(it, store)); });
+      }
     } else {
       filtered.forEach(function (item) {
-        var key = (item.isPlugin ? 'plugin:' : 'skill:') + item.id;
-        var isBusy = Boolean(catalogueJobsInFlight[key]);
-        var isInstalled = Boolean(installedSet[item.id]);
-
-        var card = document.createElement('div');
-        card.className = 'agy-cat-card';
-
-        var top = document.createElement('div');
-        top.className = 'agy-cat-card-top';
-
-        var info = document.createElement('div');
-        info.style.flex = '1 1 200px';
-        info.style.minWidth = '0';
-
-        var nameRow = document.createElement('div');
-        nameRow.className = 'agy-cat-name-row';
-        var nameEl = document.createElement('span');
-        nameEl.className = 'agy-cat-name';
-        nameEl.textContent = item.name;
-        nameRow.appendChild(nameEl);
-
-        if (item.category) {
-          var catPill = document.createElement('span');
-          catPill.className = 'agy-cat-pill';
-          catPill.textContent = item.category;
-          nameRow.appendChild(catPill);
-        }
-        if (isInstalled) {
-          var instPill = document.createElement('span');
-          instPill.className = 'agy-cat-pill installed';
-          instPill.textContent = 'Installed';
-          nameRow.appendChild(instPill);
-        }
-        info.appendChild(nameRow);
-
-        var actions = document.createElement('div');
-        actions.className = 'agy-cat-row';
-        actions.style.flexWrap = 'nowrap';
-
-        var instBtn = document.createElement('button');
-        instBtn.type = 'button';
-        instBtn.className = 'agy-cat-btn ' + (isInstalled ? '' : 'agy-cat-btn-primary');
-        instBtn.disabled = isBusy;
-        instBtn.textContent = isBusy ? 'Installing...' : (isInstalled ? 'Reinstall' : 'Install');
-        instBtn.addEventListener('click', function () {
-          catalogueJobsInFlight[key] = true;
-          catalogueStatus = { type: 'info', message: 'Starting installation of ' + item.name + '...' };
-          var res = installCatalogueItemViaBridge(item);
-          if (!res.ok) {
-            delete catalogueJobsInFlight[key];
-            catalogueStatus = { type: 'err', message: res.error || 'Failed to start installation' };
-          }
-          render();
-        });
-        actions.appendChild(instBtn);
-
-        if (isInstalled && !isBusy) {
-          var uninstBtn = document.createElement('button');
-          uninstBtn.type = 'button';
-          uninstBtn.className = 'agy-cat-btn agy-cat-btn-danger';
-          uninstBtn.textContent = 'Remove';
-          uninstBtn.addEventListener('click', function () {
-            var res = uninstallCatalogueItemViaBridge(item.id, item.isPlugin);
-            if (res.ok) {
-              catalogueChangesMade = true;
-              catalogueStatus = { type: 'ok', message: 'Removed ' + item.name + '.' };
-            } else {
-              catalogueStatus = { type: 'err', message: res.error || ('Failed to remove ' + item.name) };
-            }
-            render();
-          });
-          actions.appendChild(uninstBtn);
-        }
-
-        top.appendChild(info);
-        top.appendChild(actions);
-        card.appendChild(top);
-
-        var desc = document.createElement('div');
-        desc.className = 'agy-cat-desc';
-        desc.textContent = item.description;
-        card.appendChild(desc);
-
-        if (item.repoUrl || item.subPath) {
-          var meta = document.createElement('div');
-          meta.className = 'agy-cat-meta';
-          meta.textContent = item.repoUrl + (item.subPath ? ' (' + item.subPath + ')' : '');
-          card.appendChild(meta);
-        } else {
-          var builtMeta = document.createElement('div');
-          builtMeta.className = 'agy-cat-meta';
-          builtMeta.textContent = 'Built-in Antigravity system skill';
-          card.appendChild(builtMeta);
-        }
-
-        list.appendChild(card);
+        list.appendChild(renderItemCard(item, store));
       });
     }
     body.appendChild(list);
@@ -381,10 +613,22 @@ function openCatalogueModal(initialTab) {
 
     var countHint = document.createElement('div');
     countHint.className = 'agy-cat-subtitle';
-    countHint.textContent = 'Installed: ' + installed.plugins.length + ' plugin(s), ' + installed.skills.length + ' skill(s)';
+    countHint.textContent = 'Synced: ' + synced.counts.installedPlugins + ' plugin(s), ' + synced.counts.installedSkills + ' skill(s)';
 
     var footerBtns = document.createElement('div');
     footerBtns.className = 'agy-cat-row';
+
+    if (store && typeof store.navigateToInstalled === 'function') {
+      var openInstBtn = document.createElement('button');
+      openInstBtn.type = 'button';
+      openInstBtn.className = 'agy-cat-btn';
+      openInstBtn.textContent = 'Open Installed Tab';
+      openInstBtn.addEventListener('click', function () {
+        closeCatalogueModal();
+        store.navigateToInstalled();
+      });
+      footerBtns.appendChild(openInstBtn);
+    }
 
     if (catalogueChangesMade) {
       var reloadBtn = document.createElement('button');

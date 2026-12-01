@@ -40,7 +40,6 @@ function createCatalogueInlineCard() {
   var desc = document.createElement('div');
   desc.className = 'agy-cat-desc';
   desc.style.marginTop = '2px';
-  desc.textContent = CATALOGUE_PLUGINS.length + ' plugins · ' + CATALOGUE_SKILLS.length + ' skills — RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, and more.';
 
   info.appendChild(title);
   info.appendChild(desc);
@@ -48,9 +47,16 @@ function createCatalogueInlineCard() {
   var btns = document.createElement('div');
   btns.className = 'agy-cat-row';
 
+  var instBtn = document.createElement('button');
+  instBtn.type = 'button';
+  instBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+  instBtn.addEventListener('click', function () {
+    openCatalogueModal('installed');
+  });
+
   var plugBtn = document.createElement('button');
   plugBtn.type = 'button';
-  plugBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+  plugBtn.className = 'agy-cat-btn';
   plugBtn.textContent = 'Browse Plugins';
   plugBtn.addEventListener('click', function () {
     openCatalogueModal('plugins');
@@ -64,13 +70,52 @@ function createCatalogueInlineCard() {
     openCatalogueModal('skills');
   });
 
+  btns.appendChild(instBtn);
   btns.appendChild(plugBtn);
   btns.appendChild(skillBtn);
+
+  function updateCounts() {
+    if (!card.isConnected && card.parentNode === null) return;
+    try {
+      var s = buildSyncedCatalogueState();
+      desc.textContent = s.counts.installedPlugins + ' plugins · ' + s.counts.installedSkills + ' skills installed — synced with Installed tab.';
+      instBtn.textContent = 'Installed (' + s.counts.totalInstalled + ')';
+    } catch (_) {
+      desc.textContent = CATALOGUE_PLUGINS.length + ' plugins · ' + CATALOGUE_SKILLS.length + ' skills — RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, and more.';
+      instBtn.textContent = 'Installed';
+    }
+  }
+  updateCounts();
+  card.__agyUpdateCounts = updateCounts;
 
   top.appendChild(info);
   top.appendChild(btns);
   card.appendChild(top);
   return card;
+}
+
+var catalogueCardsRefreshHooked = false;
+function refreshAllCatalogueInlineCards() {
+  var cards = document.querySelectorAll('[' + CATALOGUE_CARD_MARKER + ']');
+  for (var i = 0; i < cards.length; i++) {
+    if (typeof cards[i].__agyUpdateCounts === 'function') {
+      cards[i].__agyUpdateCounts();
+    }
+  }
+}
+function ensureCatalogueInlineCardSync() {
+  if (catalogueCardsRefreshHooked) return;
+  catalogueCardsRefreshHooked = true;
+  window.addEventListener('agy:catalogue-updated', refreshAllCatalogueInlineCards);
+  function bindStore() {
+    var st = getCustomizationsStore();
+    if (st && typeof st.subscribe === 'function') {
+      st.subscribe(refreshAllCatalogueInlineCards);
+    }
+    refreshAllCatalogueInlineCards();
+  }
+  window.addEventListener('agy:customizations-store-ready', bindStore);
+  bindStore();
 }
 
 function injectSettingsNavItems() {
@@ -250,6 +295,7 @@ function installCatalogueInjector() {
 
   function start() {
     if (!document.body) return;
+    ensureCatalogueInlineCardSync();
     scanAndInjectCatalogueCard();
     observer.observe(document.body, { childList: true, subtree: true });
   }

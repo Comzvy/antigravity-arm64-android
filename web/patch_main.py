@@ -813,6 +813,131 @@ def patch_google_accounts_hooks(content):
     return content, modified
 
 
+def patch_desktop_portrait_ux(content):
+    """Make Desktop Mode responsive & touch-friendly in portrait orientation."""
+    if "__agDesktopPortraitPatch" in content:
+        print("[web-patch] Desktop portrait UX patch already present in main.js")
+        return content, False
+
+    modified = False
+
+    sb_target = (
+        'sidebarComponent:{feature:{layout:"SIDEBAR",defaultCollapsed:!1,peekOnHover:!1,showWslLabel:!1},'
+        'applyFirst:[{runtimeGating:{host:[nj.Extension]},feature:{layout:"RESPONSIVE",hideSidebar:!1,defaultCollapsed:!0}}],'
+    )
+    sb_repl = (
+        'sidebarComponent:{feature:{layout:"SIDEBAR",defaultCollapsed:!1,peekOnHover:!1,showWslLabel:!1},'
+        'applyFirst:[{runtimeGating:{host:[nj.Extension]},feature:{layout:"RESPONSIVE",hideSidebar:!1,defaultCollapsed:!0}},'
+        '{runtimeGating:{host:[nj.Web.Desktop]},feature:{/*__agDesktopPortraitPatch*/layout:"RESPONSIVE",hideSidebar:!1,'
+        'defaultCollapsed:typeof window!=="undefined"&&window.innerWidth<768}}],'
+    )
+    if sb_target in content:
+        content = content.replace(sb_target, sb_repl, 1)
+        modified = True
+
+    aux_target = (
+        'auxPaneComponent:{feature:{location:"sidebar",redesignEnabled:!0,bottomTerminalPanelEnabled:!1,\n'
+        'overviewPanelMode:"full"},applyAll:[{runtimeGating:{host:[nj.Extension]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},'
+    )
+    aux_repl = (
+        'auxPaneComponent:{feature:{location:"sidebar",redesignEnabled:!0,bottomTerminalPanelEnabled:!1,\n'
+        'overviewPanelMode:"full"},applyAll:[{runtimeGating:{host:[nj.Extension]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},'
+        '{runtimeGating:{host:[nj.Web.Desktop]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},'
+    )
+    if aux_target in content:
+        content = content.replace(aux_target, aux_repl, 1)
+        modified = True
+
+    touch_target = 'touchInput:{feature:{enabled:!1},applyFirst:[{runtimeGating:{host:bde},feature:{enabled:!0}}]}'
+    touch_repl = (
+        'touchInput:{feature:{enabled:!1},applyFirst:[{runtimeGating:{host:bde},feature:{enabled:!0}},'
+        '{runtimeGating:{host:[nj.Web.Desktop]},feature:{enabled:typeof window!=="undefined"&&(!!window.Android||navigator.maxTouchPoints>0)}}]}'
+    )
+    if touch_target in content:
+        content = content.replace(touch_target, touch_repl, 1)
+        modified = True
+
+    tic_target = 'n=Il(AG);g=g.get("settingsNavigation")?.modalFullScreen===!0;'
+    tic_repl = 'n=Il(AG);var _agNarrow=uPb()<1;g=g.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;'
+    if tic_target in content:
+        content = content.replace(tic_target, tic_repl, 1)
+        modified = True
+
+    yic_target = 'h=f.get("settingsNavigation")?.modalFullScreen===!0;'
+    yic_repl = '_agNarrow=uPb()<1,h=f.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;'
+    if yic_target in content:
+        content = content.replace(yic_target, yic_repl, 1)
+        modified = True
+
+    uq_target = 'function uQ({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var l=ZP(),'
+    uq_repl = 'function uQ({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var _agNarrowMenu=uPb()<2,l=ZP()||(_agNarrowMenu&&rO()),'
+    if uq_target in content:
+        content = content.replace(uq_target, uq_repl, 1)
+        modified = True
+
+    vq_target = 'function vQ({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(sQ),k=ZP();'
+    vq_repl = 'function vQ({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(sQ),_agNarrowMenu=uPb()<2,k=ZP()||(_agNarrowMenu&&rO());'
+    if vq_target in content:
+        content = content.replace(vq_target, vq_repl, 1)
+        modified = True
+
+    mmd_target = 'var mmd=({footerExtra:a})=>{var b=ZP(),'
+    mmd_repl = 'var mmd=({footerExtra:a})=>{var _agNarrowMenu=uPb()<2,b=ZP()||(_agNarrowMenu&&rO()),'
+    if mmd_target in content:
+        content = content.replace(mmd_target, mmd_repl, 1)
+        modified = True
+
+    smd_target = 'isModelListLoading:t,finalFocus:D?E:void 0,footerExtra:h,'
+    smd_repl = 'isModelListLoading:t,/*__agComposerMenusPatch*/finalFocus:!1,footerExtra:h,'
+    if smd_target in content:
+        content = content.replace(smd_target, smd_repl, 1)
+        modified = True
+
+    gkd_target = 'F.createElement(wQ,{side:b,align:"end",offset:6,"data-testid":"permissions-menu",'
+    gkd_repl = 'F.createElement(wQ,{side:b,align:"end",offset:6,finalFocus:!1,"data-testid":"permissions-menu",'
+    if gkd_target in content:
+        content = content.replace(gkd_target, gkd_repl, 1)
+        modified = True
+
+    if modified and "__agDesktopPortraitPatch" in content and "__agComposerMenusPatch" in content:
+        print("[web-patch] Successfully patched Desktop portrait UX (__agDesktopPortraitPatch)")
+    else:
+        print("[web-patch] WARNING: Desktop portrait UX patterns did not match in main.js", file=sys.stderr)
+    return content, modified
+
+
+def patch_customizations_store_bridge(content):
+    """Expose live CustomizationsStore (Ruc) on window.__agCustomizationsStore for Catalogue sync."""
+    if "__agCustomizationsStorePatch" in content:
+        print("[web-patch] Customizations store bridge already present in main.js")
+        return content, False
+
+    vuc_target = 'var [n]=(0,F.useState)(()=>new Ruc(()=>m.current)),p=(0,F.useRef)(!1),[q,r]=(0,F.useState)(!1),t=g&&!!c&&!q;'
+    vuc_repl = (
+        'var [n]=(0,F.useState)(()=>new Ruc(()=>m.current)),p=(0,F.useRef)(!1),[q,r]=(0,F.useState)(!1),t=g&&!!c&&!q;'
+        'var _agRouter=$l();(0,F.useEffect)(()=>{var _api={/*__agCustomizationsStorePatch*/'
+        'getState:()=>n.state.getState(),'
+        'subscribe:fn=>{if(typeof fn!=="function")return()=>{};var d=n.state.onDidChange(fn);return()=>{try{d&&d.dispose&&d.dispose()}catch(_){}}},'
+        'refresh:async()=>{try{m.current?.onMutationSuccess?.()}catch(_){}try{await n.refresh()}catch(_){}try{await n.refreshSkills()}catch(_){}},'
+        'togglePlugin:(pl,en)=>n.togglePlugin(pl,en),'
+        'uninstallPlugin:id=>n.uninstallPlugin(id),'
+        'uninstallSkill:id=>n.uninstallSkill(id),'
+        'getPluginId:pl=>{try{return GX(pl)}catch(_){return pl?.name||""}},'
+        'getSkillId:sk=>{try{return I_(sk)}catch(_){return""}},'
+        'navigateToInstalled:()=>{try{_agRouter?.navigate?.({to:"/customizations/installed"});return!0}catch(_){return!1}},'
+        'navigateToPlugin:id=>{try{if(!id)return!1;_agRouter?.navigate?.({to:"/customizations/plugins/$pluginId",params:{pluginId:String(id)}});return!0}catch(_){return!1}}};'
+        'window.__agCustomizationsStore=_api;try{window.dispatchEvent(new CustomEvent("agy:customizations-store-ready"))}catch(_){}'
+        'return()=>{if(window.__agCustomizationsStore===_api)delete window.__agCustomizationsStore}},[n,_agRouter]);'
+    )
+    if vuc_target not in content:
+        print("[web-patch] WARNING: Customizations store bridge pattern did not match in main.js", file=sys.stderr)
+        return content, False
+
+    content = content.replace(vuc_target, vuc_repl, 1)
+    print("[web-patch] Successfully patched Customizations store bridge (__agCustomizationsStorePatch)")
+    return content, True
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -833,8 +958,10 @@ def patch_main(file_path):
     content, mod10 = patch_mobile_project_settings(content)
     content, mod11 = patch_remote_avatar_spacer(content)
     content, mod12 = patch_google_accounts_hooks(content)
+    content, mod13 = patch_desktop_portrait_ux(content)
+    content, mod14 = patch_customizations_store_bridge(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -852,6 +979,9 @@ def patch_main(file_path):
         and "__agMobileProjectSettingsPatch" in content
         and "__agRemoteAvatarSpacerPatch" in content
         and "__agGoogleAccountsPatch" in content
+        and "__agDesktopPortraitPatch" in content
+        and "__agComposerMenusPatch" in content
+        and "__agCustomizationsStorePatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

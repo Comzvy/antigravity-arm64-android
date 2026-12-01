@@ -6,6 +6,8 @@ window.__agCatalogue = {
   __installed: true,
   openModal: openCatalogueModal,
   closeModal: closeCatalogueModal,
+  syncInstalled: syncCustomizationsStore,
+  getSyncedState: buildSyncedCatalogueState,
   PLUGINS: CATALOGUE_PLUGINS,
   SKILLS: CATALOGUE_SKILLS
 };

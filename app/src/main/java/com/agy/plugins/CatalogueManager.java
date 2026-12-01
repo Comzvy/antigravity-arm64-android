@@ -69,13 +69,26 @@ public final class CatalogueManager {
         return new File(context.getFilesDir(), ".gemini/antigravity-app/builtin/skills");
     }
 
+    private static final String[] SKILL_CONTAINERS = {
+            "skills", ".claude/skills", ".gemini/skills", "plugin/skills", ".agents/skills"
+    };
+
     public static String listInstalledJson(Context context) {
         JSONObject resp = new JSONObject();
         try {
+            File pluginsDir = getPluginsDir(context);
+            File skillsDir = getSkillsDir(context);
+            File builtinDir = getBuiltinSkillsDir(context);
+            List<String> pluginNames = listSubdirNames(pluginsDir, false);
+            List<String> skillNames = listSubdirNames(skillsDir, true);
+            List<String> builtinNames = listSubdirNames(builtinDir, false);
+
             resp.put("ok", true);
-            resp.put("plugins", toJsonArray(listSubdirNames(getPluginsDir(context), false)));
-            resp.put("skills", toJsonArray(listSubdirNames(getSkillsDir(context), true)));
-            resp.put("builtinSkills", toJsonArray(listSubdirNames(getBuiltinSkillsDir(context), false)));
+            resp.put("plugins", toJsonArray(pluginNames));
+            resp.put("skills", toJsonArray(skillNames));
+            resp.put("builtinSkills", toJsonArray(builtinNames));
+            resp.put("pluginDetails", collectPluginDetails(pluginsDir, pluginNames));
+            resp.put("skillDetails", collectSkillDetails(skillsDir, skillNames, builtinDir, builtinNames));
         } catch (Exception e) {
             try {
                 resp.put("ok", false);
@@ -84,6 +97,170 @@ public final class CatalogueManager {
             }
         }
         return resp.toString();
+    }
+
+    private static JSONArray collectPluginDetails(File pluginsDir, List<String> pluginNames) {
+        JSONArray arr = new JSONArray();
+        for (String id : pluginNames) {
+            File dir = new File(pluginsDir, id);
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("id", id);
+                String name = id;
+                String displayName = "";
+                String description = "";
+                String version = "";
+
+                JSONObject manifest = readPluginManifestJson(dir);
+                if (manifest != null) {
+                    String mName = manifest.optString("name", "").trim();
+                    String mDisplay = manifest.optString("displayName", "").trim();
+                    String mDesc = manifest.optString("description", "").trim();
+                    String mVer = manifest.optString("version", "").trim();
+                    if (!mName.isEmpty()) {
+                        name = mName;
+                    }
+                    if (!mDisplay.isEmpty()) {
+                        displayName = mDisplay;
+                    }
+                    if (!mDesc.isEmpty()) {
+                        description = mDesc;
+                    }
+                    if (!mVer.isEmpty()) {
+                        version = mVer;
+                    }
+                }
+                obj.put("name", name);
+                obj.put("displayName", !displayName.isEmpty() ? displayName : name);
+                obj.put("description", description);
+                obj.put("version", version);
+
+                List<String> childSkills = new ArrayList<>();
+                for (String rel : SKILL_CONTAINERS) {
+                    File sdir = new File(dir, rel);
+                    for (String sk : listSubdirNames(sdir, true)) {
+                        if (!childSkills.contains(sk)) {
+                            childSkills.add(sk);
+                        }
+                    }
+                }
+                Collections.sort(childSkills);
+                obj.put("skills", toJsonArray(childSkills));
+                File rulesDir = new File(dir, "rules");
+                obj.put("hasRules", rulesDir.isDirectory() && rulesDir.list() != null && rulesDir.list().length > 0);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+        return arr;
+    }
+
+    private static JSONArray collectSkillDetails(File skillsDir, List<String> skillNames,
+                                                 File builtinDir, List<String> builtinNames) {
+        JSONArray arr = new JSONArray();
+        appendSkillDetails(arr, skillsDir, skillNames, false);
+        appendSkillDetails(arr, builtinDir, builtinNames, true);
+        return arr;
+    }
+
+    private static void appendSkillDetails(JSONArray arr, File baseDir, List<String> names, boolean isBuiltin) {
+        for (String id : names) {
+            File dir = new File(baseDir, id);
+            JSONObject obj = new JSONObject();
+            try {
+                String name = id;
+                String description = "";
+                File skillMd = new File(dir, "SKILL.md");
+                if (skillMd.isFile()) {
+                    String head = readBoundedUtf8(skillMd, 2048);
+                    String[] parsed = parseSkillFrontmatter(head);
+                    if (!parsed[0].isEmpty()) {
+                        name = parsed[0];
+                    }
+                    if (!parsed[1].isEmpty()) {
+                        description = parsed[1];
+                    }
+                }
+                obj.put("id", id);
+                obj.put("name", name);
+                obj.put("description", description);
+                obj.put("isBuiltin", isBuiltin);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static JSONObject readPluginManifestJson(File pluginDir) {
+        String[] candidates = {
+                "plugin.json", ".antigravity-plugin/plugin.json", ".claude-plugin/plugin.json"
+        };
+        for (String rel : candidates) {
+            File f = new File(pluginDir, rel);
+            if (f.isFile()) {
+                try {
+                    String raw = readBoundedUtf8(f, 65536);
+                    if (!raw.isEmpty()) {
+                        return new JSONObject(raw);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String readBoundedUtf8(File file, int maxBytes) {
+        byte[] buf = new byte[Math.min(maxBytes, 8192)];
+        StringBuilder sb = new StringBuilder();
+        int total = 0;
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
+            int n;
+            while (total < maxBytes && (n = in.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
+                sb.append(new String(buf, 0, n, "UTF-8"));
+                total += n;
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+        return sb.toString();
+    }
+
+    private static String[] parseSkillFrontmatter(String head) {
+        String name = "";
+        String desc = "";
+        if (head == null || head.isEmpty()) {
+            return new String[]{name, desc};
+        }
+        String[] lines = head.split("\\r?\\n");
+        boolean inFrontmatter = false;
+        for (int i = 0; i < lines.length; i++) {
+            String trimmed = lines[i].trim();
+            if (i == 0 && "---".equals(trimmed)) {
+                inFrontmatter = true;
+                continue;
+            }
+            if (inFrontmatter) {
+                if ("---".equals(trimmed)) {
+                    break;
+                }
+                if (trimmed.startsWith("name:")) {
+                    name = stripQuotes(trimmed.substring("name:".length()).trim());
+                } else if (trimmed.startsWith("description:")) {
+                    desc = stripQuotes(trimmed.substring("description:".length()).trim());
+                }
+            } else {
+                break;
+            }
+        }
+        return new String[]{name, desc};
+    }
+
+    private static String stripQuotes(String s) {
+        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1).trim();
+        }
+        return s;
     }
 
     private static List<String> listSubdirNames(File dir, boolean requireNonEmptyOrSkillMd) {
@@ -534,7 +711,8 @@ public final class CatalogueManager {
         try {
             JSONObject meta = new JSONObject();
             meta.put("uid", safeId);
-            meta.put("name", !TextUtils.isEmpty(name) ? name : safeId);
+            meta.put("name", safeId);
+            meta.put("displayName", !TextUtils.isEmpty(name) ? name : safeId);
             meta.put("version", "1.0.0");
             meta.put("description", description != null ? description : "");
             AtomicFileWriter.writeText(new File(pluginDir, "plugin.json"), meta.toString(2) + "\n");
@@ -548,8 +726,7 @@ public final class CatalogueManager {
         if (repoRoot == null || !repoRoot.isDirectory()) {
             return;
         }
-        String[] containers = {"skills", ".gemini/skills", "plugin/skills", ".agents/skills"};
-        for (String rel : containers) {
+        for (String rel : SKILL_CONTAINERS) {
             File sdir = new File(repoRoot, rel);
             if (!sdir.isDirectory()) {
                 continue;

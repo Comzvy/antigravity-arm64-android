@@ -47,8 +47,8 @@ function installTaps(doc) {
     (doc.head || doc.documentElement).appendChild(style);
 
     var lastHapticMs = 0;
-    var plusTouch = null;
-    var lastPlusSyntheticClickMs = 0;
+    var menuTouch = null;
+    var lastMenuSyntheticClickMs = 0;
 
     function isEditableEl(el) {
       if (!el) return false;
@@ -57,9 +57,32 @@ function installTaps(doc) {
       return tag === 'textarea' || tag === 'input' || tag === 'select';
     }
 
-    function getComposerPlusButton(target) {
+    function getComposerMenuTrigger(target) {
       if (!target || typeof target.closest !== 'function') return null;
-      return target.closest('button[aria-label="Add context"]');
+      return target.closest(
+        'button[aria-label="Add context"],' +
+        'button[data-testid="model-selector-trigger"],' +
+        'button[data-testid="permissions-selector-trigger"]'
+      );
+    }
+
+    function isComposerTriggerDisabled(btn) {
+      return !btn || Boolean(btn.disabled) || btn.getAttribute('aria-disabled') === 'true';
+    }
+
+    function isComposerMenuOpen(btn) {
+      try {
+        if (btn && (btn.getAttribute('aria-expanded') === 'true' || btn.hasAttribute('data-popup-open'))) {
+          return true;
+        }
+        return Boolean(
+          doc.querySelector(
+            '[data-testid="model-selector-panel"],[data-testid="permissions-menu"],[role="menu"][data-open],[role="dialog"][data-open]'
+          )
+        );
+      } catch (_) {
+        return false;
+      }
     }
 
     doc.addEventListener('pointerdown', function (ev) {
@@ -76,21 +99,22 @@ function installTaps(doc) {
       } catch (_) {}
     }, { passive: true, capture: true });
 
-    // Issue #1 fix: prevent mousedown on the composer "+" button from blurring the
-    // editable input mid-tap (which shrinks the IME and shifts the viewport away
-    // before click fires), then dismiss the keyboard when click opens the menu.
+    // Prevent mousedown on composer menu triggers ("+", AI model, permissions) from
+    // blurring the editable input mid-tap (which shrinks the IME and shifts the
+    // viewport away before click fires), then dismiss the keyboard when opened.
     doc.addEventListener('touchstart', function (ev) {
       try {
-        if (!ev.touches || ev.touches.length !== 1) { plusTouch = null; return; }
-        var btn = getComposerPlusButton(ev.target);
-        if (!btn || btn.disabled) { plusTouch = null; return; }
+        if (!ev.touches || ev.touches.length !== 1) { menuTouch = null; return; }
+        var btn = getComposerMenuTrigger(ev.target);
+        if (isComposerTriggerDisabled(btn)) { menuTouch = null; return; }
         var touch = ev.touches[0];
-        plusTouch = {
+        var kbOpenAttr = doc.documentElement && doc.documentElement.getAttribute('data-agy-kb-open') === 'true';
+        menuTouch = {
           btn: btn,
           x: touch.clientX,
           y: touch.clientY,
           time: Date.now(),
-          wasEditable: isEditableEl(doc.activeElement),
+          wasEditable: isEditableEl(doc.activeElement) || kbOpenAttr,
           clicked: false
         };
       } catch (_) {}
@@ -98,8 +122,8 @@ function installTaps(doc) {
 
     doc.addEventListener('mousedown', function (ev) {
       try {
-        var btn = getComposerPlusButton(ev.target);
-        if (btn && !btn.disabled && isEditableEl(doc.activeElement)) {
+        var btn = getComposerMenuTrigger(ev.target);
+        if (btn && !isComposerTriggerDisabled(btn) && isEditableEl(doc.activeElement)) {
           ev.preventDefault();
         }
       } catch (_) {}
@@ -107,16 +131,16 @@ function installTaps(doc) {
 
     doc.addEventListener('click', function (ev) {
       try {
-        var btn = getComposerPlusButton(ev.target);
+        var btn = getComposerMenuTrigger(ev.target);
         if (!btn) return;
         var now = Date.now();
-        if (ev.isTrusted && (now - lastPlusSyntheticClickMs < 140)) {
+        if (ev.isTrusted && (now - lastMenuSyntheticClickMs < 140)) {
           ev.preventDefault();
           ev.stopPropagation();
           return;
         }
-        if (plusTouch && plusTouch.btn === btn && ev.isTrusted) {
-          plusTouch.clicked = true;
+        if (menuTouch && menuTouch.btn === btn && ev.isTrusted) {
+          menuTouch.clicked = true;
         }
         if (isEditableEl(doc.activeElement)) {
           doc.activeElement.blur();
@@ -126,33 +150,45 @@ function installTaps(doc) {
 
     doc.addEventListener('touchend', function (ev) {
       try {
-        var state = plusTouch;
+        var state = menuTouch;
         if (!state || !ev.changedTouches || ev.changedTouches.length === 0) return;
         var touch = ev.changedTouches[0];
         var dt = Date.now() - state.time;
         var dx = touch.clientX - state.x;
         var dy = touch.clientY - state.y;
         if (dt > 600 || (dx * dx + dy * dy) > 196) {
-          plusTouch = null;
+          menuTouch = null;
           return;
         }
         setTimeout(function () {
           try {
-            if (!state.clicked && state.wasEditable && state.btn && state.btn.isConnected) {
+            if (state.wasEditable && state.btn && state.btn.isConnected &&
+                !isComposerTriggerDisabled(state.btn) &&
+                (!state.clicked || !isComposerMenuOpen(state.btn))) {
               if (isEditableEl(doc.activeElement)) {
                 doc.activeElement.blur();
               }
-              lastPlusSyntheticClickMs = Date.now();
+              lastMenuSyntheticClickMs = Date.now();
               state.btn.click();
+              setTimeout(function () {
+                try {
+                  if (state.btn && state.btn.isConnected &&
+                      !isComposerTriggerDisabled(state.btn) &&
+                      !isComposerMenuOpen(state.btn)) {
+                    lastMenuSyntheticClickMs = Date.now();
+                    state.btn.click();
+                  }
+                } catch (_) {}
+              }, 40);
             }
           } catch (_) {}
-          if (plusTouch === state) plusTouch = null;
+          if (menuTouch === state) menuTouch = null;
         }, 80);
       } catch (_) {}
     }, { passive: true, capture: true });
 
     doc.addEventListener('touchcancel', function () {
-      plusTouch = null;
+      menuTouch = null;
     }, { passive: true, capture: true });
   } catch (e) {}
 }

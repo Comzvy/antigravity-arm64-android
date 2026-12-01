@@ -475,6 +475,138 @@ function patchGoogleAccountsHooks(content) {
   return [content, mod];
 }
 
+function patchDesktopPortraitUx(content) {
+  if (content.includes('__agDesktopPortraitPatch')) {
+    console.log('[web-patch] Desktop portrait UX patch already present in main.js');
+    return [content, false];
+  }
+
+  let mod = false;
+
+  const sbTarget =
+    'sidebarComponent:{feature:{layout:"SIDEBAR",defaultCollapsed:!1,peekOnHover:!1,showWslLabel:!1},' +
+    'applyFirst:[{runtimeGating:{host:[nj.Extension]},feature:{layout:"RESPONSIVE",hideSidebar:!1,defaultCollapsed:!0}}],';
+  const sbRepl =
+    'sidebarComponent:{feature:{layout:"SIDEBAR",defaultCollapsed:!1,peekOnHover:!1,showWslLabel:!1},' +
+    'applyFirst:[{runtimeGating:{host:[nj.Extension]},feature:{layout:"RESPONSIVE",hideSidebar:!1,defaultCollapsed:!0}},' +
+    '{runtimeGating:{host:[nj.Web.Desktop]},feature:{/*__agDesktopPortraitPatch*/layout:"RESPONSIVE",hideSidebar:!1,' +
+    'defaultCollapsed:typeof window!=="undefined"&&window.innerWidth<768}}],';
+  if (content.includes(sbTarget)) {
+    content = content.replace(sbTarget, sbRepl);
+    mod = true;
+  }
+
+  const auxTarget =
+    'auxPaneComponent:{feature:{location:"sidebar",redesignEnabled:!0,bottomTerminalPanelEnabled:!1,\n' +
+    'overviewPanelMode:"full"},applyAll:[{runtimeGating:{host:[nj.Extension]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},';
+  const auxRepl =
+    'auxPaneComponent:{feature:{location:"sidebar",redesignEnabled:!0,bottomTerminalPanelEnabled:!1,\n' +
+    'overviewPanelMode:"full"},applyAll:[{runtimeGating:{host:[nj.Extension]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},' +
+    '{runtimeGating:{host:[nj.Web.Desktop]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},';
+  if (content.includes(auxTarget)) {
+    content = content.replace(auxTarget, auxRepl);
+    mod = true;
+  }
+
+  const touchTarget = 'touchInput:{feature:{enabled:!1},applyFirst:[{runtimeGating:{host:bde},feature:{enabled:!0}}]}';
+  const touchRepl =
+    'touchInput:{feature:{enabled:!1},applyFirst:[{runtimeGating:{host:bde},feature:{enabled:!0}},' +
+    '{runtimeGating:{host:[nj.Web.Desktop]},feature:{enabled:typeof window!=="undefined"&&(!!window.Android||navigator.maxTouchPoints>0)}}]}';
+  if (content.includes(touchTarget)) {
+    content = content.replace(touchTarget, touchRepl);
+    mod = true;
+  }
+
+  const ticTarget = 'n=Il(AG);g=g.get("settingsNavigation")?.modalFullScreen===!0;';
+  const ticRepl = 'n=Il(AG);var _agNarrow=uPb()<1;g=g.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;';
+  if (content.includes(ticTarget)) {
+    content = content.replace(ticTarget, ticRepl);
+    mod = true;
+  }
+
+  const yicTarget = 'h=f.get("settingsNavigation")?.modalFullScreen===!0;';
+  const yicRepl = '_agNarrow=uPb()<1,h=f.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;';
+  if (content.includes(yicTarget)) {
+    content = content.replace(yicTarget, yicRepl);
+    mod = true;
+  }
+
+  const uqTarget = 'function uQ({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var l=ZP(),';
+  const uqRepl = 'function uQ({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var _agNarrowMenu=uPb()<2,l=ZP()||(_agNarrowMenu&&rO()),';
+  if (content.includes(uqTarget)) {
+    content = content.replace(uqTarget, uqRepl);
+    mod = true;
+  }
+
+  const vqTarget = 'function vQ({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(sQ),k=ZP();';
+  const vqRepl = 'function vQ({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(sQ),_agNarrowMenu=uPb()<2,k=ZP()||(_agNarrowMenu&&rO());';
+  if (content.includes(vqTarget)) {
+    content = content.replace(vqTarget, vqRepl);
+    mod = true;
+  }
+
+  const mmdTarget = 'var mmd=({footerExtra:a})=>{var b=ZP(),';
+  const mmdRepl = 'var mmd=({footerExtra:a})=>{var _agNarrowMenu=uPb()<2,b=ZP()||(_agNarrowMenu&&rO()),';
+  if (content.includes(mmdTarget)) {
+    content = content.replace(mmdTarget, mmdRepl);
+    mod = true;
+  }
+
+  const smdTarget = 'isModelListLoading:t,finalFocus:D?E:void 0,footerExtra:h,';
+  const smdRepl = 'isModelListLoading:t,/*__agComposerMenusPatch*/finalFocus:!1,footerExtra:h,';
+  if (content.includes(smdTarget)) {
+    content = content.replace(smdTarget, smdRepl);
+    mod = true;
+  }
+
+  const gkdTarget = 'F.createElement(wQ,{side:b,align:"end",offset:6,"data-testid":"permissions-menu",';
+  const gkdRepl = 'F.createElement(wQ,{side:b,align:"end",offset:6,finalFocus:!1,"data-testid":"permissions-menu",';
+  if (content.includes(gkdTarget)) {
+    content = content.replace(gkdTarget, gkdRepl);
+    mod = true;
+  }
+
+  if (mod && content.includes('__agDesktopPortraitPatch') && content.includes('__agComposerMenusPatch')) {
+    console.log('[web-patch] Successfully patched Desktop portrait UX (__agDesktopPortraitPatch)');
+  } else {
+    console.error('[web-patch] WARNING: Desktop portrait UX patterns did not match in main.js');
+  }
+  return [content, mod];
+}
+
+function patchCustomizationsStoreBridge(content) {
+  if (content.includes('__agCustomizationsStorePatch')) {
+    console.log('[web-patch] Customizations store bridge already present in main.js');
+    return [content, false];
+  }
+
+  const vucTarget = 'var [n]=(0,F.useState)(()=>new Ruc(()=>m.current)),p=(0,F.useRef)(!1),[q,r]=(0,F.useState)(!1),t=g&&!!c&&!q;';
+  const vucRepl =
+    'var [n]=(0,F.useState)(()=>new Ruc(()=>m.current)),p=(0,F.useRef)(!1),[q,r]=(0,F.useState)(!1),t=g&&!!c&&!q;' +
+    'var _agRouter=$l();(0,F.useEffect)(()=>{var _api={/*__agCustomizationsStorePatch*/' +
+    'getState:()=>n.state.getState(),' +
+    'subscribe:fn=>{if(typeof fn!=="function")return()=>{};var d=n.state.onDidChange(fn);return()=>{try{d&&d.dispose&&d.dispose()}catch(_){}}},' +
+    'refresh:async()=>{try{m.current?.onMutationSuccess?.()}catch(_){}try{await n.refresh()}catch(_){}try{await n.refreshSkills()}catch(_){}},' +
+    'togglePlugin:(pl,en)=>n.togglePlugin(pl,en),' +
+    'uninstallPlugin:id=>n.uninstallPlugin(id),' +
+    'uninstallSkill:id=>n.uninstallSkill(id),' +
+    'getPluginId:pl=>{try{return GX(pl)}catch(_){return pl?.name||""}},' +
+    'getSkillId:sk=>{try{return I_(sk)}catch(_){return""}},' +
+    'navigateToInstalled:()=>{try{_agRouter?.navigate?.({to:"/customizations/installed"});return!0}catch(_){return!1}},' +
+    'navigateToPlugin:id=>{try{if(!id)return!1;_agRouter?.navigate?.({to:"/customizations/plugins/$pluginId",params:{pluginId:String(id)}});return!0}catch(_){return!1}}};' +
+    'window.__agCustomizationsStore=_api;try{window.dispatchEvent(new CustomEvent("agy:customizations-store-ready"))}catch(_){}' +
+    'return()=>{if(window.__agCustomizationsStore===_api)delete window.__agCustomizationsStore}},[n,_agRouter]);';
+
+  if (!content.includes(vucTarget)) {
+    console.error('[web-patch] WARNING: Customizations store bridge pattern did not match in main.js');
+    return [content, false];
+  }
+
+  content = content.replace(vucTarget, vucRepl);
+  console.log('[web-patch] Successfully patched Customizations store bridge (__agCustomizationsStorePatch)');
+  return [content, true];
+}
+
 function patchMain(filePath) {
   let content = fs.readFileSync(filePath, 'utf8');
   let changed = false;
@@ -491,6 +623,8 @@ function patchMain(filePath) {
     patchMobileProjectSettings,
     patchRemoteAvatarSpacer,
     patchGoogleAccountsHooks,
+    patchDesktopPortraitUx,
+    patchCustomizationsStoreBridge,
   ]) {
     const [next, mod] = fn(content);
     content = next;
@@ -512,6 +646,9 @@ function patchMain(filePath) {
     content.includes('__agMobileProjectSettingsPatch') &&
     content.includes('__agRemoteAvatarSpacerPatch') &&
     content.includes('__agGoogleAccountsPatch') &&
+    content.includes('__agDesktopPortraitPatch') &&
+    content.includes('__agComposerMenusPatch') &&
+    content.includes('__agCustomizationsStorePatch') &&
     content.includes('_agPid=') &&
     !content.includes('__agDragFoldersPatch') &&
     content.includes('moveConversationToProject:{feature:{enabled:!1}');
