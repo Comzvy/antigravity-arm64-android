@@ -66,6 +66,13 @@ src/patches/ai_models_menu/inject.js
 src/patches/ai_models_menu/mcp_plugins_fallback.js
 src/patches/ai_models_menu/public-api.js
 
+bundle iife patches/google_accounts.js
+src/patches/google_accounts/config.js
+src/patches/google_accounts/styles.js
+src/patches/google_accounts/modal.js
+src/patches/google_accounts/inject.js
+src/patches/google_accounts/public-api.js
+
 bundle iife patches/catalogue.js
 src/patches/catalogue/config.js
 src/patches/catalogue/styles.js

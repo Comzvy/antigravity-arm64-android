@@ -132,6 +132,9 @@ public final class OpenUrlWatcher {
         }
         lastDispatchedUrl = url;
         lastDispatchedTime = now;
+        if (com.agy.oauth.GoogleAccountManager.isPendingAddAccount(appContext)) {
+            url = com.agy.oauth.GoogleAccountPool.ensureSelectAccountPrompt(url);
+        }
         Log.i(TAG, "dispatching external URL: " + SensitiveDataRedactor.safeUrl(url));
         openUrl(url);
     }

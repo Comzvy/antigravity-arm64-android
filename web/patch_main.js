@@ -408,6 +408,73 @@ function patchRemoteAvatarSpacer(content) {
   return [content.replace(target, repl), true];
 }
 
+function patchGoogleAccountsHooks(content) {
+  if (content.includes('__agGoogleAccountsPatch')) return [content, false];
+  let mod = false;
+
+  const usTarget = 'var {userStatus:m}=l(await k(a.getUserStatus()));if(!f()){if(m){';
+  const usRepl = usTarget + 'try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a)}catch(_){}';
+  if (content.includes(usTarget)) {
+    content = content.replace(usTarget, usRepl);
+    mod = true;
+  }
+
+  const h9aTarget = 'let {response:g}=f(await d(a(c)));return{groups:g?.groups??[],description:g?.description,isInitialized:!0}';
+  const h9aRepl = 'let {response:g}=f(await d(a(c)));try{window.__agGoogleAccounts?.onQuotaSummary?.(g)}catch(_){}return{groups:g?.groups??[],description:g?.description,isInitialized:!0}';
+  if (content.includes(h9aTarget)) {
+    content = content.replace(h9aTarget, h9aRepl);
+    mod = true;
+  }
+
+  const axcTarget = 'if(k&&h!==void 0&&y&&(y.kind!=="tosViolation"||!n))return Axc(y,{';
+  const axcRepl =
+    'if(k&&h!==void 0&&y&&(y.kind!=="tosViolation"||!n))return ' +
+    '(y.kind==="longTermQuotaExceeded"||y.kind==="insufficientCredits"||y.kind==="prepaidBalanceExhausted"' +
+    '||k.errorCode===429||k.errorCode===8' +
+    '||/third[- ]?party\\s+quota|quota\\s+(?:reached|exceeded|exhausted|limit)|resource_exhausted|quota_exhausted|rate_limit_exceeded/i.test((k.shortError||"")+" "+(k.fullError||"")+" "+(k.userErrorMessage||"")+" "+(k.details||"")))&&' +
+    '(()=>{try{window.__agGoogleAccounts?.onTaskQuotaError?.({kind:y.kind,cascadeId:f,stepIndex:h,' +
+    'modelLabel:t||a?.cascadeContext?.state?.selectedModel?.label||y?.quotaLimitMessage?.modelName||"",' +
+    'modelValue:a?.cascadeContext?.state?.selectedModel?.value,' +
+    'errorText:(k.shortError||"")+" "+(k.fullError||"")+" "+(k.userErrorMessage||""),' +
+    'resetTimestamp:y?.quotaLimitMessage?.resetTimestamp||"",userStatus:p,' +
+    'retry:()=>{d({type:7,cascadeId:f})}})}catch(_){}})(),Axc(y,{';
+  if (content.includes(axcTarget)) {
+    content = content.replace(axcTarget, axcRepl);
+    mod = true;
+  }
+
+  const i0cTarget = 'stepDisplayElement:b?.errorId?F.createElement("div",{className:"text-sm text-muted-foreground select-none pb-1 flex flex-col gap-y-0.5"},F.createElement("div",null,"Error ID: ",b.errorId)):void 0';
+  const i0cRepl =
+    'stepDisplayElement:((()=>{try{window.__agGoogleAccounts?.onStepQuotaError?.({' +
+    'errorId:b?.errorId||"",message:f||b?.shortError||b?.fullError||b?.userErrorMessage||"",' +
+    'details:b?.details||"",errorCode:b?.errorCode||0,' +
+    'stepTime:a?.metadata?.completedAt||a?.metadata?.createdAt||null,userStatus:k})}catch(_){}})(),' +
+    'b?.errorId?F.createElement("div",{className:"text-sm text-muted-foreground select-none pb-1 flex flex-col gap-y-0.5"},F.createElement("div",null,"Error ID: ",b.errorId)):void 0)';
+  if (content.includes(i0cTarget)) {
+    content = content.replace(i0cTarget, i0cRepl);
+    mod = true;
+  }
+
+  const ojbTarget =
+    'var oJb=(a,b,c,d,f)=>(f=kJb(a,b,c,d,f))?b&&c!==void 0&&d!==void 0&&c>=d?{code:void 0}:' +
+    '{message:f,code:b&&a?.quotaInfo?.remainingFraction===0&&c!==void 0&&d!==void 0&&c<d?"LOW_CREDITS":"MODEL_QUOTA_LIMIT_EXCEEDED"}:{code:void 0};';
+  const ojbRepl =
+    '/*__agGoogleAccountsPatch*/var oJb=(a,b,c,d,f)=>{var _r=(f=kJb(a,b,c,d,f))?b&&c!==void 0&&d!==void 0&&c>=d?{code:void 0}:' +
+    '{message:f,code:b&&a?.quotaInfo?.remainingFraction===0&&c!==void 0&&d!==void 0&&c<d?"LOW_CREDITS":"MODEL_QUOTA_LIMIT_EXCEEDED"}:{code:void 0};' +
+    'if(_r.code==="MODEL_QUOTA_LIMIT_EXCEEDED"||_r.code==="LOW_CREDITS"){try{window.__agGoogleAccounts?.onModelQuotaBlocked?.({code:_r.code,modelLabel:a?.label||"",resetTime:a?.quotaInfo?.resetTime||""})}catch(_){}}return _r};';
+  if (content.includes(ojbTarget)) {
+    content = content.replace(ojbTarget, ojbRepl);
+    mod = true;
+  }
+
+  if (mod && content.includes('__agGoogleAccountsPatch')) {
+    console.log('[web-patch] Successfully patched Google Accounts quota hooks (__agGoogleAccountsPatch)');
+  } else {
+    console.error('[web-patch] WARNING: Google Accounts quota hooks did not match in main.js');
+  }
+  return [content, mod];
+}
+
 function patchMain(filePath) {
   let content = fs.readFileSync(filePath, 'utf8');
   let changed = false;
@@ -423,6 +490,7 @@ function patchMain(filePath) {
     patchDefaultProjectDir,
     patchMobileProjectSettings,
     patchRemoteAvatarSpacer,
+    patchGoogleAccountsHooks,
   ]) {
     const [next, mod] = fn(content);
     content = next;
@@ -443,6 +511,7 @@ function patchMain(filePath) {
     content.includes('__agDefaultProjectDirPatch') &&
     content.includes('__agMobileProjectSettingsPatch') &&
     content.includes('__agRemoteAvatarSpacerPatch') &&
+    content.includes('__agGoogleAccountsPatch') &&
     content.includes('_agPid=') &&
     !content.includes('__agDragFoldersPatch') &&
     content.includes('moveConversationToProject:{feature:{enabled:!1}');

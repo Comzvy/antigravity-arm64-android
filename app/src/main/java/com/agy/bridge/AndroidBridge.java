@@ -157,6 +157,121 @@ public final class AndroidBridge {
         return true;
     }
 
+    /** Returns safe multi-account Google OAuth status JSON (never exposes raw tokens). */
+    @JavascriptInterface
+    public String getGoogleAccounts(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.getAccountsStatusJson(appContext);
+    }
+
+    /** Snapshots current account, clears local token file without revoking, and restarts core for new login. */
+    @JavascriptInterface
+    public String beginAddGoogleAccount(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.beginAddAccount(appContext);
+    }
+
+    /** Cancels an in-flight add-account flow and restores the previous account. */
+    @JavascriptInterface
+    public String cancelAddGoogleAccount(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.cancelAddAccount(appContext);
+    }
+
+    /** Manually switches active Google account and restarts core. */
+    @JavascriptInterface
+    public String switchGoogleAccount(String token, String accountId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"switched\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.switchToAccount(
+                appContext, accountId, "Manual switch", false);
+    }
+
+    /** Removes a saved Google account from the vault. */
+    @JavascriptInterface
+    public String removeGoogleAccount(String token, String accountId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.removeAccount(appContext, accountId);
+    }
+
+    /** Enables or disables a saved Google account for auto-failover. */
+    @JavascriptInterface
+    public String setGoogleAccountEnabled(String token, String accountId, boolean enabled) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.setAccountEnabled(appContext, accountId, enabled);
+    }
+
+    /** Moves a saved Google account up (-1) or down (+1) in failover priority. */
+    @JavascriptInterface
+    public String moveGoogleAccountPriority(String token, String accountId, int delta) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.moveAccountPriority(appContext, accountId, delta);
+    }
+
+    /** Clears cooldown/exhausted state for one account or all accounts if accountId is empty. */
+    @JavascriptInterface
+    public String resetGoogleAccountCooldown(String token, String accountId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.resetAccountCooldown(appContext, accountId);
+    }
+
+    /** Updates auto-switch toggle and fallback cooldown seconds. */
+    @JavascriptInterface
+    public String saveGoogleAccountSettings(String token, boolean autoSwitchEnabled, int defaultCooldownSeconds) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.updateSettings(
+                appContext, autoSwitchEnabled, defaultCooldownSeconds);
+    }
+
+    /** Reports quota exhaustion for the active Google account and triggers auto-switch if eligible. */
+    @JavascriptInterface
+    public String reportGoogleQuotaExhausted(String token, String modelLabel, String resetTimestamp, String reason) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"switched\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.reportQuotaExhausted(
+                appContext, modelLabel, resetTimestamp, reason);
+    }
+
+    /** Updates active Google account display metadata and quota summary from userStatus. */
+    @JavascriptInterface
+    public void syncGoogleAccountMetadata(String token, String email, String displayName,
+                                          String planName, String quotaSummary) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        com.agy.oauth.GoogleAccountManager.updateUserMetadata(
+                appContext, email, displayName, planName, quotaSummary);
+    }
+
+    /** Updates active Google account metadata and detailed per-model quota breakdown. */
+    @JavascriptInterface
+    public void syncGoogleAccountQuotaDetails(String token, String email, String displayName,
+                                              String planName, String quotaSummary, String quotaModelsJson) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        com.agy.oauth.GoogleAccountManager.updateUserMetadata(
+                appContext, email, displayName, planName, quotaSummary, quotaModelsJson);
+    }
+
     /** Checks whether the core engine is ready after a configuration restart. */
     @JavascriptInterface
     public boolean checkEngineReady(String token) {

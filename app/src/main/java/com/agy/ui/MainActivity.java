@@ -379,6 +379,7 @@ public class MainActivity extends Activity
         super.onResume();
         activityResumed = true;
         activeActivity = this;
+        com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(this);
         if (webViewHost != null && (remoteSessionHost == null || !remoteSessionHost.isShowing())) {
             AppLifecycle.resume(webViewHost.getWebView());
         }

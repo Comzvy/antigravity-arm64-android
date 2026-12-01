@@ -95,6 +95,7 @@ public final class CoreProcessSupervisor {
             try {
                 CoreRuntimeState.lastError = null;
                 CoreRuntimeState.restarting = false;
+                com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(appContext);
                 Process proc = CoreLauncher.launch(runtime, appContext.getFilesDir());
                 process = proc;
 
@@ -227,6 +228,7 @@ public final class CoreProcessSupervisor {
                 }
                 CoreLogWriter.writeLine(log, safeLine);
                 openUrlWatcher.handleStreamLine(line);
+                com.agy.oauth.GoogleAccountManager.observeCoreLogLine(appContext, line);
             }
         } catch (Exception e) {
             Log.w(TAG, "log stream ended", e);

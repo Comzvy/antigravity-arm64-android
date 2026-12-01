@@ -744,6 +744,75 @@ def patch_remote_avatar_spacer(content):
     return content, True
 
 
+def patch_google_accounts_hooks(content):
+    """Hook userStatus sync, quota summary (H9a), active task errors (Axc), and model quota check (oJb)."""
+    if "__agGoogleAccountsPatch" in content:
+        print("[web-patch] Google Accounts quota hooks already present in main.js")
+        return content, False
+
+    modified = False
+
+    us_target = "var {userStatus:m}=l(await k(a.getUserStatus()));if(!f()){if(m){"
+    us_repl = us_target + "try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a)}catch(_){}"
+    if us_target in content:
+        content = content.replace(us_target, us_repl, 1)
+        modified = True
+
+    h9a_target = "let {response:g}=f(await d(a(c)));return{groups:g?.groups??[],description:g?.description,isInitialized:!0}"
+    h9a_repl = "let {response:g}=f(await d(a(c)));try{window.__agGoogleAccounts?.onQuotaSummary?.(g)}catch(_){}return{groups:g?.groups??[],description:g?.description,isInitialized:!0}"
+    if h9a_target in content:
+        content = content.replace(h9a_target, h9a_repl, 1)
+        modified = True
+
+    axc_target = 'if(k&&h!==void 0&&y&&(y.kind!=="tosViolation"||!n))return Axc(y,{'
+    axc_repl = (
+        'if(k&&h!==void 0&&y&&(y.kind!=="tosViolation"||!n))return '
+        '(y.kind==="longTermQuotaExceeded"||y.kind==="insufficientCredits"||y.kind==="prepaidBalanceExhausted"'
+        '||k.errorCode===429||k.errorCode===8'
+        '||/third[- ]?party\\s+quota|quota\\s+(?:reached|exceeded|exhausted|limit)|resource_exhausted|quota_exhausted|rate_limit_exceeded/i.test((k.shortError||"")+" "+(k.fullError||"")+" "+(k.userErrorMessage||"")+" "+(k.details||"")))&&'
+        '(()=>{try{window.__agGoogleAccounts?.onTaskQuotaError?.({kind:y.kind,cascadeId:f,stepIndex:h,'
+        'modelLabel:t||a?.cascadeContext?.state?.selectedModel?.label||y?.quotaLimitMessage?.modelName||"",'
+        'modelValue:a?.cascadeContext?.state?.selectedModel?.value,'
+        'errorText:(k.shortError||"")+" "+(k.fullError||"")+" "+(k.userErrorMessage||""),'
+        'resetTimestamp:y?.quotaLimitMessage?.resetTimestamp||"",userStatus:p,'
+        'retry:()=>{d({type:7,cascadeId:f})}})}catch(_){}})(),Axc(y,{'
+    )
+    if axc_target in content:
+        content = content.replace(axc_target, axc_repl, 1)
+        modified = True
+
+    i0c_target = 'stepDisplayElement:b?.errorId?F.createElement("div",{className:"text-sm text-muted-foreground select-none pb-1 flex flex-col gap-y-0.5"},F.createElement("div",null,"Error ID: ",b.errorId)):void 0'
+    i0c_repl = (
+        'stepDisplayElement:((()=>{try{window.__agGoogleAccounts?.onStepQuotaError?.({'
+        'errorId:b?.errorId||"",message:f||b?.shortError||b?.fullError||b?.userErrorMessage||"",'
+        'details:b?.details||"",errorCode:b?.errorCode||0,'
+        'stepTime:a?.metadata?.completedAt||a?.metadata?.createdAt||null,userStatus:k})}catch(_){}})(),'
+        'b?.errorId?F.createElement("div",{className:"text-sm text-muted-foreground select-none pb-1 flex flex-col gap-y-0.5"},F.createElement("div",null,"Error ID: ",b.errorId)):void 0)'
+    )
+    if i0c_target in content:
+        content = content.replace(i0c_target, i0c_repl, 1)
+        modified = True
+
+    ojb_target = (
+        'var oJb=(a,b,c,d,f)=>(f=kJb(a,b,c,d,f))?b&&c!==void 0&&d!==void 0&&c>=d?{code:void 0}:'
+        '{message:f,code:b&&a?.quotaInfo?.remainingFraction===0&&c!==void 0&&d!==void 0&&c<d?"LOW_CREDITS":"MODEL_QUOTA_LIMIT_EXCEEDED"}:{code:void 0};'
+    )
+    ojb_repl = (
+        '/*__agGoogleAccountsPatch*/var oJb=(a,b,c,d,f)=>{var _r=(f=kJb(a,b,c,d,f))?b&&c!==void 0&&d!==void 0&&c>=d?{code:void 0}:'
+        '{message:f,code:b&&a?.quotaInfo?.remainingFraction===0&&c!==void 0&&d!==void 0&&c<d?"LOW_CREDITS":"MODEL_QUOTA_LIMIT_EXCEEDED"}:{code:void 0};'
+        'if(_r.code==="MODEL_QUOTA_LIMIT_EXCEEDED"||_r.code==="LOW_CREDITS"){try{window.__agGoogleAccounts?.onModelQuotaBlocked?.({code:_r.code,modelLabel:a?.label||"",resetTime:a?.quotaInfo?.resetTime||""})}catch(_){}}return _r};'
+    )
+    if ojb_target in content:
+        content = content.replace(ojb_target, ojb_repl, 1)
+        modified = True
+
+    if modified and "__agGoogleAccountsPatch" in content:
+        print("[web-patch] Successfully patched Google Accounts quota hooks (__agGoogleAccountsPatch)")
+    else:
+        print("[web-patch] WARNING: Google Accounts quota hooks did not match in main.js", file=sys.stderr)
+    return content, modified
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -763,8 +832,9 @@ def patch_main(file_path):
     content, mod9 = patch_default_project_dir(content)
     content, mod10 = patch_mobile_project_settings(content)
     content, mod11 = patch_remote_avatar_spacer(content)
+    content, mod12 = patch_google_accounts_hooks(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -781,6 +851,7 @@ def patch_main(file_path):
         and "__agDefaultProjectDirPatch" in content
         and "__agMobileProjectSettingsPatch" in content
         and "__agRemoteAvatarSpacerPatch" in content
+        and "__agGoogleAccountsPatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

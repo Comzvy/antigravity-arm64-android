@@ -59,6 +59,9 @@ public final class CustomTabLauncher {
         if (context == null || url == null || url.trim().isEmpty()) {
             return false;
         }
+        if (GoogleAccountManager.isPendingAddAccount(context)) {
+            url = GoogleAccountPool.ensureSelectAccountPrompt(url);
+        }
         final Uri uri;
         try {
             uri = Uri.parse(url.trim());

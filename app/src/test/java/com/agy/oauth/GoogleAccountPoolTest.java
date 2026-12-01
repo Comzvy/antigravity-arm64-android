@@ -1,0 +1,263 @@
+package com.agy.oauth;
+
+/**
+ * Pure-JVM unit test suite for {@link GoogleAccountPool}: token validation,
+ * email extraction, upsert/deduplication, resetTimestamp parsing, cooldown
+ * recovery, anti-loop candidate selection, prompt=select_account rewriting,
+ * and core log quota-exhaustion detection.
+ */
+public final class GoogleAccountPoolTest {
+
+    private static int passed = 0;
+
+    private static void assertEq(String label, Object expected, Object actual) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(label + ": expected <" + expected + "> but got <" + actual + ">");
+        }
+        passed++;
+    }
+
+    private static void assertTrue(String label, boolean cond) {
+        if (!cond) {
+            throw new AssertionError(label + ": expected true");
+        }
+        passed++;
+    }
+
+    private static void assertFalse(String label, boolean cond) {
+        if (cond) {
+            throw new AssertionError(label + ": expected false");
+        }
+        passed++;
+    }
+
+    private static String makeToken(String email, String access, String refresh) {
+        return "{\"token\":{\"access_token\":\"" + access + "\",\"token_type\":\"Bearer\","
+                + "\"refresh_token\":\"" + refresh + "\",\"expiry\":\"2026-12-01T10:00:00Z\",\"expires_in\":3599},"
+                + "\"auth_method\":\"oauth\",\"id_token_email\":\"" + email + "\",\"writer_id\":\"ls\"}";
+    }
+
+    private static void testTokenValidationAndEmailExtraction() {
+        assertFalse("null token", GoogleAccountPool.isValidTokenJson(null));
+        assertFalse("empty token", GoogleAccountPool.isValidTokenJson("  "));
+        assertFalse("placeholder null token", GoogleAccountPool.isValidTokenJson("{\"token\":null}"));
+        assertFalse("empty access+refresh", GoogleAccountPool.isValidTokenJson("{\"token\":{\"access_token\":\"\"}}"));
+
+        String valid = makeToken("UserOne@Gmail.com", "ya29.abc", "1//ref");
+        assertTrue("valid token", GoogleAccountPool.isValidTokenJson(valid));
+        assertEq("email extracted", "UserOne@Gmail.com", GoogleAccountPool.extractEmailFromTokenJson(valid));
+        assertEq("deterministic id case-insensitive",
+                GoogleAccountPool.makeAccountId("userone@gmail.com"),
+                GoogleAccountPool.makeAccountId("UserOne@Gmail.com"));
+    }
+
+    private static void testUpsertDeduplicationAndPriority() {
+        GoogleAccountPool.PoolState state = new GoogleAccountPool.PoolState();
+        long t0 = 1_700_000_000_000L;
+
+        GoogleAccountPool.AccountEntry a1 = GoogleAccountPool.upsertToken(
+                state, makeToken("alice@gmail.com", "a1", "r1"), "", t0, true);
+        GoogleAccountPool.AccountEntry a2 = GoogleAccountPool.upsertToken(
+                state, makeToken("bob@gmail.com", "b1", "r2"), "", t0 + 1000L, true);
+        assertEq("two accounts added", 2, state.accounts.size());
+        assertEq("active is bob", a2.id, state.activeAccountId);
+
+        // Re-upsert Alice with different casing should deduplicate and preserve priority 0
+        a1.planName = "Pro";
+        GoogleAccountPool.AccountEntry a1Updated = GoogleAccountPool.upsertToken(
+                state, makeToken("ALICE@gmail.com", "a2", "r1-new"), "", t0 + 2000L, true);
+        assertEq("deduplicated size stays 2", 2, state.accounts.size());
+        assertEq("same id", a1.id, a1Updated.id);
+        assertEq("priority preserved", 0, a1Updated.priority);
+        assertEq("metadata preserved", "Pro", a1Updated.planName);
+        assertEq("active switched back to alice", a1.id, state.activeAccountId);
+    }
+
+    private static void testCooldownAndCandidateSelection() {
+        GoogleAccountPool.PoolState state = new GoogleAccountPool.PoolState();
+        long now = 1_796_097_600_000L; // 2026-12-01T04:00:00Z approx
+
+        GoogleAccountPool.AccountEntry a1 = GoogleAccountPool.upsertToken(
+                state, makeToken("a1@gmail.com", "t1", "r1"), "", now, true);
+        GoogleAccountPool.AccountEntry a2 = GoogleAccountPool.upsertToken(
+                state, makeToken("a2@gmail.com", "t2", "r2"), "", now, false);
+        GoogleAccountPool.AccountEntry a3 = GoogleAccountPool.upsertToken(
+                state, makeToken("a3@gmail.com", "t3", "r3"), "", now, false);
+
+        // Disable a2; candidate should skip a1 (excluded) and a2 (disabled) -> pick a3
+        a2.enabled = false;
+        GoogleAccountPool.AccountEntry next = GoogleAccountPool.selectNextHealthyAccount(state, a1.id, now);
+        assertEq("skips disabled a2 -> a3", a3.id, next.id);
+
+        // Re-enable a2, mark a1 exhausted with ISO resetTimestamp 1 hour in future
+        a2.enabled = true;
+        long futureMs = now + 3600_000L;
+        long parsed = GoogleAccountPool.parseResetTimestampMs("2030-01-01T00:00:00Z", now);
+        assertTrue("future ISO timestamp parsed", parsed > now);
+
+        long cdFallback = GoogleAccountPool.computeCooldownUntilMs("", 1800, now);
+        assertEq("fallback 1800s cooldown", now + 1800_000L, cdFallback);
+
+        a1.status = GoogleAccountPool.STATUS_EXHAUSTED;
+        a1.cooldownUntilMs = futureMs;
+        a2.status = GoogleAccountPool.STATUS_EXHAUSTED;
+        a2.cooldownUntilMs = now + 600_000L;
+        a3.status = GoogleAccountPool.STATUS_EXHAUSTED;
+        a3.cooldownUntilMs = now + 1200_000L;
+
+        // Anti-loop: all accounts exhausted -> selectNextHealthyAccount returns null
+        assertEq("all exhausted -> null", null,
+                GoogleAccountPool.selectNextHealthyAccount(state, a1.id, now));
+        GoogleAccountPool.AccountEntry earliest = GoogleAccountPool.findEarliestCooldownAccount(state, now);
+        assertEq("earliest cooldown is a2", a2.id, earliest.id);
+
+        // Advance time past a2's cooldown -> a2 auto-recovers
+        assertFalse("a2 cooldown expired", GoogleAccountPool.isInCooldown(a2, now + 600_001L));
+        assertEq("a2 status recovered", GoogleAccountPool.STATUS_HEALTHY, a2.status);
+        GoogleAccountPool.AccountEntry recovered = GoogleAccountPool.selectNextHealthyAccount(
+                state, a1.id, now + 600_001L);
+        assertEq("recovered candidate is a2", a2.id, recovered.id);
+    }
+
+    private static void testOAuthPromptAndLogDetection() {
+        String gUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&prompt=consent";
+        String rewritten = GoogleAccountPool.ensureSelectAccountPrompt(gUrl);
+        assertTrue("select_account added", rewritten.contains("prompt=select_account%20consent"));
+
+        String gUrlNoPrompt = "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&scope=email";
+        assertEq("appends prompt=select_account",
+                gUrlNoPrompt + "&prompt=select_account",
+                GoogleAccountPool.ensureSelectAccountPrompt(gUrlNoPrompt));
+
+        String already = "https://accounts.google.com/o/oauth2/v2/auth?prompt=select_account&client_id=123";
+        assertEq("already has select_account", already,
+                GoogleAccountPool.ensureSelectAccountPrompt(already));
+
+        String otherUrl = "https://antigravity.google/auth?foo=bar";
+        assertEq("non-Google URL untouched", otherUrl,
+                GoogleAccountPool.ensureSelectAccountPrompt(otherUrl));
+
+        assertTrue("detects QUOTA_EXHAUSTED",
+                GoogleAccountPool.isCoreLogQuotaExhaustedLine("rpc error: reason=QUOTA_EXHAUSTED reset=2026-12-01T12:00:00Z"));
+        assertEq("extracts ISO timestamp from log",
+                "2026-12-01T12:00:00Z",
+                GoogleAccountPool.extractResetTimestampFromLogLine("rpc error: reason=QUOTA_EXHAUSTED reset=2026-12-01T12:00:00Z"));
+        assertTrue("detects RESOURCE_EXHAUSTED + quota",
+                GoogleAccountPool.isCoreLogQuotaExhaustedLine("code=RESOURCE_EXHAUSTED: quota exceeded for model"));
+        assertFalse("ignores monitor log line",
+                GoogleAccountPool.isCoreLogQuotaExhaustedLine("Monitor sir_flash_lite FINISHED: triggered=false QUOTA_EXHAUSTED"));
+        assertFalse("ignores benign log line",
+                GoogleAccountPool.isCoreLogQuotaExhaustedLine("Auth succeeded, refreshing features"));
+    }
+
+    private static void testClaudeGuardAndPerModelSelection() {
+        GoogleAccountPool.PoolState state = new GoogleAccountPool.PoolState();
+        long now = 1_796_097_600_000L;
+
+        GoogleAccountPool.AccountEntry a1 = GoogleAccountPool.upsertToken(
+                state, makeToken("a1@gmail.com", "t1", "r1"), "", now, true);
+        GoogleAccountPool.AccountEntry a2 = GoogleAccountPool.upsertToken(
+                state, makeToken("a2@gmail.com", "t2", "r2"), "", now, false);
+        GoogleAccountPool.AccountEntry a3 = GoogleAccountPool.upsertToken(
+                state, makeToken("a3@gmail.com", "t3", "r3"), "", now, false);
+
+        // a1 has Gemini exhausted (0%) but Claude Sonnet still at 60% -> hasRemainingClaudeQuota = true
+        a1.quotaModels.add(new GoogleAccountPool.ModelQuota("Gemini 2.5 Pro", "gemini", 0, now + 3600_000L, false));
+        a1.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude Sonnet 4", "claude", 60, 0L, false));
+        assertTrue("Claude still has quota", GoogleAccountPool.hasRemainingClaudeQuota(a1, now));
+        assertEq("maxClaudeRemainingPercent", 60, GoogleAccountPool.maxClaudeRemainingPercent(a1, now));
+
+        // Exhaust Claude Sonnet on a1 -> now hasRemainingClaudeQuota = false
+        GoogleAccountPool.markModelExhausted(a1, "Claude Sonnet 4", now + 1800_000L);
+        assertFalse("Claude now exhausted", GoogleAccountPool.hasRemainingClaudeQuota(a1, now));
+        assertEq("Gemini still 0%", 0, a1.quotaModels.get(0).remainingPercent);
+        // Once resetTime passes, Claude is available again
+        assertTrue("Claude recovered after resetTime",
+                GoogleAccountPool.hasRemainingClaudeQuota(a1, now + 1800_001L));
+
+        // a2 (priority 1) has Claude Sonnet 4 at 0%, Gemini at 80%
+        a2.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude Sonnet 4", "claude", 0, now + 3600_000L, false));
+        a2.quotaModels.add(new GoogleAccountPool.ModelQuota("Gemini 2.5 Pro", "gemini", 80, 0L, false));
+        // a3 (priority 2) has Claude Sonnet 4 at 75%
+        a3.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude Sonnet 4", "claude", 75, 0L, false));
+
+        // Requesting Claude Sonnet 4 must prefer a3 (same model available) over a2 (higher priority but 0% on Claude Sonnet 4)
+        GoogleAccountPool.AccountEntry bestSame = GoogleAccountPool.selectBestAccountForModel(
+                state, a1.id, "Claude Sonnet 4", now);
+        assertEq("prefers a3 with same model", a3.id, bestSame.id);
+
+        // Requesting an unavailable model (Claude Opus 4) falls back to any available account by priority (a2)
+        GoogleAccountPool.AccountEntry bestAny = GoogleAccountPool.selectBestAccountForModel(
+                state, a1.id, "Claude Opus 4", now);
+        assertEq("falls back to a2 with any available model", a2.id, bestAny.id);
+
+        // stripThinkingEffort collapses effort suffixes and Orchestrator variants
+        assertEq("strip Gemini effort", "Gemini 4 Neon",
+                GoogleAccountPool.stripThinkingEffort("Gemini 4 Neon (High)"));
+        assertEq("strip Claude effort", "Claude Opus 5.5",
+                GoogleAccountPool.stripThinkingEffort("Claude Opus 5.5 (Low)"));
+        assertEq("strip Orchestrator", "Orchestrator",
+                GoogleAccountPool.stripThinkingEffort("Orchestrator (Argon)"));
+
+        // Shared Claude / Third-party exhaustion zeroes ALL Claude models together
+        GoogleAccountPool.AccountEntry a4 = GoogleAccountPool.upsertToken(
+                state, makeToken("a4@gmail.com", "t4", "r4"), "", now, false);
+        a4.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude Opus 5.5 (Low)", "claude", 100, 0L, false));
+        a4.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude Opus 5.5 (High)", "claude", 100, 0L, false));
+        a4.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude Sonnet 5.5 (High)", "claude", 100, 0L, false));
+        a4.quotaModels.add(new GoogleAccountPool.ModelQuota("Gemini 4 Neon (High)", "gemini", 0, now + 51L * 3600_000L, false));
+        GoogleAccountPool.markModelExhausted(a4, "", "Error Third-party quota reached. Please switch", now + 3L * 3600_000L);
+        assertFalse("Third-party error zeroes all Claude models",
+                GoogleAccountPool.hasRemainingClaudeQuota(a4, now));
+        assertEq("Claude Sonnet also zeroed", 0, a4.quotaModels.get(2).remainingPercent);
+
+        // Nearest model reset picks 3h over 51h, and preserves 51h (>24h) when it is the only reset
+        long nearest3h = GoogleAccountPool.computeNearestModelResetMs(a4, "", 1800, now);
+        assertEq("nearest reset is 3h + 10s", now + 3L * 3600_000L + 10_000L, nearest3h);
+        a4.quotaModels.get(0).resetTimeMs = 0L;
+        a4.quotaModels.get(1).resetTimeMs = 0L;
+        a4.quotaModels.get(2).resetTimeMs = 0L;
+        long nearest51h = GoogleAccountPool.computeNearestModelResetMs(a4, "", 1800, now);
+        assertEq("51h preserved without 24h cap", now + 51L * 3600_000L + 10_000L, nearest51h);
+        assertEq("51h formats as 2d 3h", "2d 3h",
+                GoogleAccountPool.formatCooldownRemaining(51L * 3600_000L));
+
+        // Core log detection for Third-party quota reached
+        assertTrue("detects Third-party quota reached",
+                GoogleAccountPool.isCoreLogQuotaExhaustedLine("Error: Third-party quota reached. Please switch model"));
+        assertEq("extracts Claude hint", "Claude",
+                GoogleAccountPool.extractModelHintFromLogLine("Error: Third-party quota reached. Please switch model"));
+
+        // Grouped "Claude and GPT models" / "Claude & GPT • 5-Hour" bucket matches Claude model lookup
+        GoogleAccountPool.AccountEntry a5 = GoogleAccountPool.upsertToken(
+                state, makeToken("a5@gmail.com", "t5", "r5"), "", now, false);
+        a5.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude & GPT • 5-Hour", "claude", 80, 0L, false));
+        assertTrue("grouped Claude & GPT matches Claude Opus 5.5",
+                GoogleAccountPool.hasModelAvailable(a5, "Claude Opus 5.5", now));
+        GoogleAccountPool.AccountEntry bestGrouped = GoogleAccountPool.selectBestAccountForModel(
+                state, a1.id, "Claude Opus 5.5", now);
+        assertEq("selectBestAccountForModel picks grouped Claude account", a5.id, bestGrouped.id);
+
+        // Account with all models exhausted (0% + future reset or disabled) is excluded even if not in cooldown
+        GoogleAccountPool.PoolState exhState = new GoogleAccountPool.PoolState();
+        GoogleAccountPool.AccountEntry activeAcct = GoogleAccountPool.upsertToken(
+                exhState, makeToken("act@gmail.com", "ta", "ra"), "", now, true);
+        GoogleAccountPool.AccountEntry allExh = GoogleAccountPool.upsertToken(
+                exhState, makeToken("exh@gmail.com", "te", "re"), "", now, false);
+        allExh.quotaModels.add(new GoogleAccountPool.ModelQuota("Gemini • Weekly", "gemini", 0, now + 3600_000L, false));
+        allExh.quotaModels.add(new GoogleAccountPool.ModelQuota("Claude & GPT • 5-Hour", "claude", 100, 0L, true));
+        assertFalse("allExh hasAnyModelAvailable is false",
+                GoogleAccountPool.hasAnyModelAvailable(allExh, now));
+        assertEq("selectBestAccountForModel excludes all-exhausted account", null,
+                GoogleAccountPool.selectBestAccountForModel(exhState, activeAcct.id, "Claude Opus 5.5", now));
+    }
+
+    public static void main(String[] args) {
+        testTokenValidationAndEmailExtraction();
+        testUpsertDeduplicationAndPriority();
+        testCooldownAndCandidateSelection();
+        testOAuthPromptAndLogDetection();
+        testClaudeGuardAndPerModelSelection();
+        System.out.println("GoogleAccountPoolTest: ALL " + passed + " ASSERTIONS PASSED");
+    }
+}
