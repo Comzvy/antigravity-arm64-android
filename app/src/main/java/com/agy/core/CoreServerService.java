@@ -68,10 +68,14 @@ public final class CoreServerService extends Service {
         CoreServerService svc = activeService;
         if (svc != null && !svc.destroyed && svc.supervisor != null) {
             svc.supervisor.restart();
+            com.agy.ui.MainActivity.notifyCoreRestarting();
             return true;
         }
         if (context != null) {
+            CoreRuntimeState.restarting = true;
+            CoreRuntimeState.serverUrl = null;
             CoreServiceLauncher.start(context.getApplicationContext());
+            com.agy.ui.MainActivity.notifyCoreRestarting();
             return true;
         }
         return false;

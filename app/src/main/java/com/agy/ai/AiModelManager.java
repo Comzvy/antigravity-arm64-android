@@ -62,45 +62,48 @@ public final class AiModelManager {
         return getConfig(context).toString();
     }
 
-    public static synchronized boolean saveConfigJson(Context context, String jsonStr) {
+    public static boolean saveConfigJson(Context context, String jsonStr) {
         if (TextUtils.isEmpty(jsonStr)) {
             return false;
         }
         try {
             Context appContext = context.getApplicationContext();
-            JSONObject oldCfg = getConfig(appContext);
-            Map<String, AiProfileStore.ProfileSpec> oldById = new HashMap<>();
-            for (AiProfileStore.ProfileSpec s : AiProfileStore.extractSpecs(oldCfg)) {
-                oldById.put(s.id, s);
-            }
-
-            JSONObject incoming = new JSONObject(jsonStr);
-            JSONObject merged = AiProfileStore.migrateAndNormalizeConfig(buildDefaultConfig(), incoming);
-
-            AiProfileHealth health = AiProfileHealth.getInstance();
-            List<AiProfileStore.ProfileSpec> newSpecs = AiProfileStore.extractSpecs(merged);
-            Map<String, AiProfileStore.ProfileSpec> newById = new HashMap<>();
-            for (AiProfileStore.ProfileSpec n : newSpecs) {
-                newById.put(n.id, n);
-                AiProfileStore.ProfileSpec prev = oldById.get(n.id);
-                if (prev == null
-                        || !prev.apiKey.equals(n.apiKey)
-                        || !prev.baseUrl.equals(n.baseUrl)
-                        || !prev.wireProtocol.equals(n.wireProtocol)
-                        || prev.enabled != n.enabled) {
-                    health.clearProfile(n.id);
+            boolean hybridMode = isHybridModeActive(appContext);
+            synchronized (AiModelManager.class) {
+                JSONObject oldCfg = getConfig(appContext);
+                Map<String, AiProfileStore.ProfileSpec> oldById = new HashMap<>();
+                for (AiProfileStore.ProfileSpec s : AiProfileStore.extractSpecs(oldCfg)) {
+                    oldById.put(s.id, s);
                 }
-            }
-            for (String oldId : oldById.keySet()) {
-                if (!newById.containsKey(oldId)) {
-                    health.clearProfile(oldId);
-                }
-            }
 
-            SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            prefs.edit().putString(KEY_CONFIG_JSON, merged.toString()).commit();
-            syncSettingsFile(appContext, merged);
-            return true;
+                JSONObject incoming = new JSONObject(jsonStr);
+                JSONObject merged = AiProfileStore.migrateAndNormalizeConfig(buildDefaultConfig(), incoming);
+
+                AiProfileHealth health = AiProfileHealth.getInstance();
+                List<AiProfileStore.ProfileSpec> newSpecs = AiProfileStore.extractSpecs(merged);
+                Map<String, AiProfileStore.ProfileSpec> newById = new HashMap<>();
+                for (AiProfileStore.ProfileSpec n : newSpecs) {
+                    newById.put(n.id, n);
+                    AiProfileStore.ProfileSpec prev = oldById.get(n.id);
+                    if (prev == null
+                            || !prev.apiKey.equals(n.apiKey)
+                            || !prev.baseUrl.equals(n.baseUrl)
+                            || !prev.wireProtocol.equals(n.wireProtocol)
+                            || prev.enabled != n.enabled) {
+                        health.clearProfile(n.id);
+                    }
+                }
+                for (String oldId : oldById.keySet()) {
+                    if (!newById.containsKey(oldId)) {
+                        health.clearProfile(oldId);
+                    }
+                }
+
+                SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().putString(KEY_CONFIG_JSON, merged.toString()).commit();
+                syncSettingsFileLocked(appContext, merged, hybridMode);
+                return true;
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to save AI config: " + e.getMessage());
             return false;
@@ -124,19 +127,34 @@ public final class AiModelManager {
     }
 
     /**
-     * Returns true when a Google OAuth token is present on disk, so language_server runs
-     * in Google OAuth mode through our local CloudCodeHybridProxy (allowing Google Account
-     * and Custom API Key models to coexist simultaneously).
+     * Pure helper determining whether {@code language_server} should run in Google OAuth / Hybrid
+     * mode rather than Pure BYOK mode. Keeps Pure BYOK gateway injection suppressed both while a
+     * Google OAuth token is present and while an in-flight {@code + Add Account} sign-in is pending.
      */
-    public static synchronized boolean isHybridModeActive(Context context) {
-        return context != null && com.agy.oauth.OAuthTokenStore.hasToken(context.getApplicationContext());
+    static boolean shouldUseHybridGoogleMode(boolean hasOAuthToken, boolean pendingAddAccount) {
+        return hasOAuthToken || pendingAddAccount;
+    }
+
+    /**
+     * Returns true when a Google OAuth token is present on disk (or an {@code + Add Account}
+     * sign-in is pending), so {@code language_server} runs in Google OAuth mode through our
+     * local {@link CloudCodeHybridProxy} instead of Pure BYOK mode.
+     */
+    public static boolean isHybridModeActive(Context context) {
+        if (context == null) {
+            return false;
+        }
+        Context app = context.getApplicationContext();
+        return shouldUseHybridGoogleMode(
+                com.agy.oauth.OAuthTokenStore.hasToken(app),
+                com.agy.oauth.GoogleAccountManager.isPendingAddAccount(app));
     }
 
     /**
      * Returns true when no Google OAuth token is present and Custom API Key (BYOK) mode
      * is enabled as the sole standalone provider.
      */
-    public static synchronized boolean isPureByokMode(Context context) {
+    public static boolean isPureByokMode(Context context) {
         return !isHybridModeActive(context) && getConfig(context).optBoolean("enabled", false);
     }
 
@@ -170,68 +188,71 @@ public final class AiModelManager {
      * Writes $HOME/.antigravity/settings.json and injects environment variables
      * before language_server starts.
      */
-    public static synchronized void applyEnvironment(Context context, Map<String, String> env) {
+    public static void applyEnvironment(Context context, Map<String, String> env) {
         try {
             Context appContext = context.getApplicationContext();
-            JSONObject cfg = getConfig(appContext);
-            syncSettingsFile(appContext, cfg);
+            boolean hybridMode = isHybridModeActive(appContext);
+            synchronized (AiModelManager.class) {
+                JSONObject cfg = getConfig(appContext);
+                syncSettingsFileLocked(appContext, cfg, hybridMode);
 
-            int gwPort = resolveGatewayPort(appContext);
-            env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
+                int gwPort = resolveGatewayPort(appContext);
+                env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
 
-            if (isHybridModeActive(appContext)) {
-                env.remove("AGY_LLM_GATEWAY_URL");
-                env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
-                env.remove("AGY_LLM_GATEWAY_API_KEY");
-                env.remove("AGY_LLM_GATEWAY_HEADERS");
-                env.remove("AGY_LLM_GATEWAY_MODELS");
-                env.remove("GEMINI_API_KEY");
-                Log.i(TAG, "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
-                        + "/cloudcode (BYOK coexistence=" + cfg.optBoolean("enabled", false) + ")");
-                return;
-            }
-
-            boolean enabled = cfg.optBoolean("enabled", false);
-            if (!enabled) {
-                env.remove("AGY_LLM_GATEWAY_URL");
-                env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
-                env.remove("AGY_LLM_GATEWAY_API_KEY");
-                env.remove("AGY_LLM_GATEWAY_HEADERS");
-                env.remove("AGY_LLM_GATEWAY_MODELS");
-                env.remove("GEMINI_API_KEY");
-                return;
-            }
-
-            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
-            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
-                    usable, allSpecs, cfg.optString("activeProfileId", ""));
-            boolean autoFailover = cfg.optBoolean("autoFailover", true);
-            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
-                    || "multi".equals(cfg.optString("activeProvider", ""));
-
-            if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
-                String localGenAiUrl = "http://127.0.0.1:" + gwPort;
-                env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
-                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
-                env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
-                if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
-                    env.put("GEMINI_API_KEY", activeSpec.apiKey);
-                } else {
+                if (hybridMode) {
+                    env.remove("AGY_LLM_GATEWAY_URL");
+                    env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
+                    env.remove("AGY_LLM_GATEWAY_API_KEY");
+                    env.remove("AGY_LLM_GATEWAY_HEADERS");
+                    env.remove("AGY_LLM_GATEWAY_MODELS");
                     env.remove("GEMINI_API_KEY");
+                    Log.i(TAG, "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
+                            + "/cloudcode (BYOK coexistence=" + cfg.optBoolean("enabled", false) + ")");
+                    return;
                 }
-                Log.i(TAG, "Configured Native GenAI Gateway at " + localGenAiUrl
-                        + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")");
-                return;
-            }
 
-            String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
-            env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
-            env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
-            env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
-            env.remove("GEMINI_API_KEY");
-            Log.i(TAG, "Configured Local AI Failover Gateway at " + localOpenAiUrl
-                    + " (profiles=" + usable.size() + ", multi=" + multiMode + ")");
+                boolean enabled = cfg.optBoolean("enabled", false);
+                if (!enabled) {
+                    env.remove("AGY_LLM_GATEWAY_URL");
+                    env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
+                    env.remove("AGY_LLM_GATEWAY_API_KEY");
+                    env.remove("AGY_LLM_GATEWAY_HEADERS");
+                    env.remove("AGY_LLM_GATEWAY_MODELS");
+                    env.remove("GEMINI_API_KEY");
+                    return;
+                }
+
+                List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+                List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+                AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                        usable, allSpecs, cfg.optString("activeProfileId", ""));
+                boolean autoFailover = cfg.optBoolean("autoFailover", true);
+                boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                        || "multi".equals(cfg.optString("activeProvider", ""));
+
+                if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
+                    String localGenAiUrl = "http://127.0.0.1:" + gwPort;
+                    env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
+                    env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
+                    env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
+                    if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
+                        env.put("GEMINI_API_KEY", activeSpec.apiKey);
+                    } else {
+                        env.remove("GEMINI_API_KEY");
+                    }
+                    Log.i(TAG, "Configured Native GenAI Gateway at " + localGenAiUrl
+                            + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")");
+                    return;
+                }
+
+                String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
+                env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
+                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
+                env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
+                env.remove("GEMINI_API_KEY");
+                Log.i(TAG, "Configured Local AI Failover Gateway at " + localOpenAiUrl
+                        + " (profiles=" + usable.size() + ", multi=" + multiMode + ")");
+            }
         } catch (Exception e) {
             Log.w(TAG, "Failed to apply AI environment: " + e.getMessage());
         }
@@ -278,7 +299,12 @@ public final class AiModelManager {
      * Synchronizes $HOME/.antigravity/settings.json for language_server Tier 1 model discovery
      * and gateway configuration.
      */
-    public static synchronized void syncSettingsFile(Context context, JSONObject cfg) {
+    public static void syncSettingsFile(Context context, JSONObject cfg) {
+        boolean hybridMode = isHybridModeActive(context);
+        syncSettingsFileLocked(context, cfg, hybridMode);
+    }
+
+    private static synchronized void syncSettingsFileLocked(Context context, JSONObject cfg, boolean hybridMode) {
         try {
             File homeDir = context.getFilesDir();
             File agyDir = new File(homeDir, ".antigravity");
@@ -288,7 +314,7 @@ public final class AiModelManager {
             }
             File settingsFile = new File(agyDir, "settings.json");
 
-            boolean enabled = cfg.optBoolean("enabled", false) && !isHybridModeActive(context);
+            boolean enabled = cfg.optBoolean("enabled", false) && !hybridMode;
             if (!enabled) {
                 if (settingsFile.isFile()) {
                     JSONObject disabledRoot = new JSONObject();
@@ -1480,24 +1506,28 @@ public final class AiModelManager {
         }
     }
 
-    static synchronized void promoteActiveProfileOnFailover(Context context,
-                                                                      AiProfileStore.ProfileSpec from,
-                                                                      AiProfileStore.ProfileSpec to,
-                                                                      String reason,
-                                                                      String modelUsed) {
+    static void promoteActiveProfileOnFailover(Context context,
+                                                 AiProfileStore.ProfileSpec from,
+                                                 AiProfileStore.ProfileSpec to,
+                                                 String reason,
+                                                 String modelUsed) {
         if (to == null) return;
         try {
             Context appContext = context.getApplicationContext();
-            JSONObject cfg = getConfig(appContext);
-            cfg.put("activeProfileId", to.id);
-            if (!cfg.optBoolean("multiProviderMode", false)) {
-                cfg.put("activeProvider", to.providerId);
-            }
-            AiProfileStore.syncLegacyProvidersFromProfiles(cfg);
+            boolean hybridMode = isHybridModeActive(appContext);
+            final JSONObject ev = new JSONObject();
+            synchronized (AiModelManager.class) {
+                JSONObject cfg = getConfig(appContext);
+                cfg.put("activeProfileId", to.id);
+                if (!cfg.optBoolean("multiProviderMode", false)) {
+                    cfg.put("activeProvider", to.providerId);
+                }
+                AiProfileStore.syncLegacyProvidersFromProfiles(cfg);
 
-            SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            prefs.edit().putString(KEY_CONFIG_JSON, cfg.toString()).commit();
-            syncSettingsFile(appContext, cfg);
+                SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().putString(KEY_CONFIG_JSON, cfg.toString()).commit();
+                syncSettingsFileLocked(appContext, cfg, hybridMode);
+            }
 
             long nowMs = System.currentTimeMillis();
             AiProfileHealth.getInstance().recordSwitchEvent(new AiProfileHealth.SwitchEvent(
@@ -1510,7 +1540,6 @@ public final class AiModelManager {
                     modelUsed
             ));
 
-            final JSONObject ev = new JSONObject();
             ev.put("timestampMs", nowMs);
             ev.put("fromId", from != null ? from.id : "");
             ev.put("fromName", from != null ? from.name : "");

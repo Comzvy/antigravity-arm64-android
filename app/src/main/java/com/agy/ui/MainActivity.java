@@ -83,6 +83,18 @@ public class MainActivity extends Activity
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
+    private final Runnable splashWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (appLoaded && CoreRuntimeState.serverUrl != null
+                    && !CoreRuntimeState.restarting
+                    && splash != null && !splash.isFatalShown()) {
+                Log.w(TAG, "watchdog: auto-dismissing splash after timeout");
+                dismissSplash();
+            }
+        }
+    };
+
     /**
      * Runs for the whole activity life: it drives the splash, loads the app on
      * ready, and keeps watching for a post-ready core death.
@@ -92,8 +104,9 @@ public class MainActivity extends Activity
         public void run() {
             watchCore();
             if (activityResumed) {
-                handler.postDelayed(this, appLoaded
-                        ? POLL_READY_INTERVAL_MS : POLL_STARTUP_INTERVAL_MS);
+                boolean fast = !appLoaded || CoreRuntimeState.restarting || CoreRuntimeState.serverUrl == null;
+                handler.postDelayed(this, fast
+                        ? POLL_STARTUP_INTERVAL_MS : POLL_READY_INTERVAL_MS);
             }
         }
     };
@@ -109,30 +122,48 @@ public class MainActivity extends Activity
             return;
         }
         if (CoreRuntimeState.serverUrl != null && webViewHost != null) {
+            splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
             int generation = CoreRuntimeState.readyGeneration;
-            if (!appLoaded || (loadedGeneration > 0 && generation != loadedGeneration)) {
+            if (!appLoaded || generation != loadedGeneration) {
                 appLoaded = true;
                 loadedGeneration = generation;
                 splash.clearFatal();
                 if (generation > 1) {
                     splash.showLoading();
                 }
+                handler.removeCallbacks(splashWatchdog);
                 webViewHost.loadApp();
-                handler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (appLoaded && !splash.isFatalShown()) {
-                            Log.w(TAG, "watchdog: auto-dismissing splash after timeout");
-                            dismissSplash();
-                        }
-                    }
-                }, 10000);
+                handler.postDelayed(splashWatchdog, 10000);
             }
             return;
         }
-        if (!appLoaded && CoreRuntimeState.serverUrl == null && !splash.isFatalShown()
+        if (appLoaded && CoreRuntimeState.restarting && splash != null && !splash.isFatalShown()) {
+            splash.showLoading();
+        }
+        if (CoreRuntimeState.serverUrl == null && splash != null && !splash.isFatalShown()
                 && System.currentTimeMillis() > splashDeadline) {
             splash.showFatalError("core did not start within " + (SPLASH_TIMEOUT_MS / 1000) + "s");
+        }
+    }
+
+    /** Shows the loading splash and switches to fast polling during an intentional core restart. */
+    public static void notifyCoreRestarting() {
+        final MainActivity act = activeActivity;
+        if (act != null) {
+            act.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    act.handler.removeCallbacks(act.splashWatchdog);
+                    act.splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+                    if (act.splash != null && !act.splash.isFatalShown()) {
+                        act.splash.showLoading();
+                    }
+                    if (act.activityResumed) {
+                        act.handler.removeCallbacks(act.pollServer);
+                        act.handler.postDelayed(act.pollServer, POLL_STARTUP_INTERVAL_MS);
+                    }
+                }
+            });
         }
     }
 
@@ -245,6 +276,7 @@ public class MainActivity extends Activity
 
     /** Idempotent; called by AndroidBridge.onUiReady() on the main thread. */
     public void dismissSplash() {
+        handler.removeCallbacks(splashWatchdog);
         Log.i(TAG, "dismissSplash: fading out splashView (280ms)");
         splash.dismiss();
     }

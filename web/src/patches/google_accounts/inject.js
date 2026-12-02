@@ -117,6 +117,8 @@ function updateFloatingBanner(data) {
   cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
   cancelBtn.textContent = 'Cancel & Restore';
   cancelBtn.addEventListener('click', function () {
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Restoring...';
     callBridge('cancelAddGoogleAccount');
   });
   existing.appendChild(cancelBtn);

@@ -107,11 +107,11 @@ public final class GoogleAccountManager {
             return "{\"ok\":false,\"error\":\"null context\"}";
         }
         Context app = context.getApplicationContext();
+        boolean byokEnabled = isByokEnabled(app);
         synchronized (LOCK) {
             GoogleAccountPool.PoolState state = loadStateLocked(app);
             syncActiveTokenLocked(app, state, System.currentTimeMillis());
             boolean hasDiskToken = OAuthTokenStore.hasToken(app);
-            boolean byokEnabled = isByokEnabled(app);
             return GoogleAccountPool.toSafePublicJson(
                     state, System.currentTimeMillis(), hasDiskToken, byokEnabled).toString();
         }
@@ -202,6 +202,7 @@ public final class GoogleAccountManager {
             return "{\"ok\":false,\"error\":\"null context\"}";
         }
         Context app = context.getApplicationContext();
+        boolean byokEnabled = isByokEnabled(app);
         synchronized (LOCK) {
             GoogleAccountPool.PoolState state = loadStateLocked(app);
             state.autoSwitchEnabled = false;
@@ -209,7 +210,7 @@ public final class GoogleAccountManager {
             saveStateLocked(app, state);
             return GoogleAccountPool.toSafePublicJson(
                     state, System.currentTimeMillis(),
-                    OAuthTokenStore.hasToken(app), isByokEnabled(app)).toString();
+                    OAuthTokenStore.hasToken(app), byokEnabled).toString();
         }
     }
 
@@ -253,9 +254,11 @@ public final class GoogleAccountManager {
         }
         Context app = context.getApplicationContext();
         boolean restored = false;
+        boolean wasPending;
         synchronized (LOCK) {
             long now = System.currentTimeMillis();
             GoogleAccountPool.PoolState state = loadStateLocked(app);
+            wasPending = state.pendingAddAccount;
             state.pendingAddAccount = false;
 
             GoogleAccountPool.AccountEntry target = GoogleAccountPool.findById(state, state.previousAccountId);
@@ -277,7 +280,7 @@ public final class GoogleAccountManager {
             }
             saveStateLocked(app, state);
         }
-        if (restored) {
+        if (restored || (wasPending && isByokEnabled(app))) {
             CloudCodeHybridProxy.clearSwitchedAccountOverride();
             CoreServerService.restartCore(app);
         }
@@ -411,9 +414,11 @@ public final class GoogleAccountManager {
             return "{\"ok\":false,\"switched\":false}";
         }
         Context app = context.getApplicationContext();
+        boolean byokEnabled = isByokEnabled(app);
         synchronized (LOCK) {
             return buildExhaustedResponse(app, loadStateLocked(app),
-                    System.currentTimeMillis(), false, "Auto-switch disabled");
+                    System.currentTimeMillis(), false, "Auto-switch disabled",
+                    false, byokEnabled);
         }
     }
 
@@ -670,15 +675,10 @@ public final class GoogleAccountManager {
     }
 
     private static String buildExhaustedResponse(Context app, GoogleAccountPool.PoolState state,
-                                                 long now, boolean switched, String detail) {
-        return buildExhaustedResponse(app, state, now, switched, detail, false);
-    }
-
-    private static String buildExhaustedResponse(Context app, GoogleAccountPool.PoolState state,
                                                  long now, boolean switched, String detail,
-                                                 boolean claudeHasQuota) {
+                                                 boolean claudeHasQuota, boolean byokEnabled) {
         JSONObject res = GoogleAccountPool.toSafePublicJson(
-                state, now, OAuthTokenStore.hasToken(app), isByokEnabled(app));
+                state, now, OAuthTokenStore.hasToken(app), byokEnabled);
         try {
             res.put("switched", switched);
             res.put("claudeHasQuota", claudeHasQuota);

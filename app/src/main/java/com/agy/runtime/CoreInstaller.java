@@ -99,11 +99,21 @@ public final class CoreInstaller {
         }
     }
 
-    private static boolean isWebExtracted(RuntimeManager rm) {
-        File marker = new File(rm.getWebDir(), RuntimePaths.WEB_MARKER);
-        if (!marker.isFile() || !new File(rm.getWebDir(), "main.js").isFile()) {
+    public static boolean hasExtractedWebBundle(File webDir) {
+        if (webDir == null) {
             return false;
         }
+        return new File(webDir, RuntimePaths.WEB_MARKER).isFile()
+                && new File(webDir, "index.html").isFile()
+                && new File(webDir, "generated/main.js").isFile();
+    }
+
+    private static boolean isWebExtracted(RuntimeManager rm) {
+        File webDir = rm.getWebDir();
+        if (!hasExtractedWebBundle(webDir)) {
+            return false;
+        }
+        File marker = new File(webDir, RuntimePaths.WEB_MARKER);
         try {
             long lastUpdate = rm.appContext().getPackageManager()
                     .getPackageInfo(rm.appContext().getPackageName(), 0).lastUpdateTime;

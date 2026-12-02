@@ -45,6 +45,7 @@ public final class AppLoader {
         }
         String origin = "https://127.0.0.1:" + port + "/";
         String appUrl = origin + "?hostTheme=" + hostTheme + "&wsTransport=3";
+        webView.stopLoading();
         webView.loadDataWithBaseURL(appUrl, AppHtmlInjector.inject(html, bridge, theme),
                 "text/html", "UTF-8", appUrl);
     }

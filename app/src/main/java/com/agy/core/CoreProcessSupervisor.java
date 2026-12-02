@@ -71,7 +71,11 @@ public final class CoreProcessSupervisor {
         restartRequested = true;
         CoreRuntimeState.restarting = true;
         CoreRuntimeState.serverUrl = null;
-        destroy(process);
+        terminateProcessOnly(process);
+        if (worker == null || !worker.isAlive()) {
+            restartRequested = false;
+            start();
+        }
     }
 
     private void runCore() {
@@ -94,7 +98,6 @@ public final class CoreProcessSupervisor {
             Writer log = CoreLogWriter.open(appContext.getFilesDir());
             try {
                 CoreRuntimeState.lastError = null;
-                CoreRuntimeState.restarting = false;
                 com.agy.ai.CloudCodeHybridProxy.clearSwitchedAccountOverride();
                 com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(appContext);
                 Process proc = CoreLauncher.launch(runtime, appContext.getFilesDir());
@@ -115,6 +118,7 @@ public final class CoreProcessSupervisor {
                         destroy(proc);
                         continue;
                     }
+                    CoreRuntimeState.restarting = false;
                     // Ready timeout / launch death is fatal: no blind auto-restart.
                     if (CoreRuntimeState.lastError == null) {
                         CoreRuntimeState.lastError =
@@ -176,6 +180,7 @@ public final class CoreProcessSupervisor {
                     break;
                 }
                 Log.e(TAG, "core start failed", e);
+                CoreRuntimeState.restarting = false;
                 CoreRuntimeState.lastError = ErrorText.describe(e);
                 CoreLogWriter.writeLine(log, "core start failed: " + CoreRuntimeState.lastError);
                 // install/launch failure: fail-closed, user retries from the splash.
@@ -191,7 +196,7 @@ public final class CoreProcessSupervisor {
         String csrf = runtime.getCsrfToken();
         int port = CoreRuntimeState.httpsPort;
         while (System.currentTimeMillis() - start < CoreReadyProbe.READY_TIMEOUT_MS) {
-            if (stopping) {
+            if (stopping || restartRequested) {
                 return false;
             }
             if (!ProcessUtils.isAlive(proc)) {
@@ -204,10 +209,10 @@ public final class CoreProcessSupervisor {
                 return false;
             }
             if (CoreReadyProbe.probeOnce(appContext, port)) {
-                CoreRuntimeState.serverUrl = CoreUrl.startUrl(port, csrf);
                 CoreRuntimeState.lastError = null;
                 CoreRuntimeState.restarting = false;
                 CoreRuntimeState.readyGeneration++;
+                CoreRuntimeState.serverUrl = CoreUrl.startUrl(port, csrf);
                 String readyStatus = "core ready on 127.0.0.1:" + port;
                 Log.i(TAG, readyStatus);
                 CoreLogWriter.writeLine(log, readyStatus);
@@ -247,8 +252,12 @@ public final class CoreProcessSupervisor {
         }
     }
 
-    private static void destroy(Process proc) {
+    private static void terminateProcessOnly(Process proc) {
         if (proc != null) {
+            try {
+                proc.getOutputStream().close();
+            } catch (Exception ignored) {
+            }
             try {
                 proc.destroy();
             } catch (Exception ignored) {
@@ -258,6 +267,10 @@ public final class CoreProcessSupervisor {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private static void destroy(Process proc) {
+        terminateProcessOnly(proc);
         CoreLauncher.killOrphanCoreProcesses();
     }
 

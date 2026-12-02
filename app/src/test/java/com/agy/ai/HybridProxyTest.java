@@ -119,6 +119,71 @@ public final class HybridProxyTest {
         assertEq("do not reject when override inactive",
                 Boolean.FALSE,
                 CloudCodeHybridProxy.shouldRejectMissingOverrideToken(false, ""));
+
+        assertEq("hybrid mode when token present",
+                Boolean.TRUE,
+                AiModelManager.shouldUseHybridGoogleMode(true, false));
+        assertEq("hybrid mode when pendingAddAccount suppresses pure BYOK",
+                Boolean.TRUE,
+                AiModelManager.shouldUseHybridGoogleMode(false, true));
+        assertEq("hybrid mode when both token and pendingAddAccount",
+                Boolean.TRUE,
+                AiModelManager.shouldUseHybridGoogleMode(true, true));
+        assertEq("pure BYOK allowed when no token and not adding account",
+                Boolean.FALSE,
+                AiModelManager.shouldUseHybridGoogleMode(false, false));
+    }
+
+    private static void testExtractedWebBundleCheck() throws Exception {
+        java.nio.file.Path tmpBase = java.nio.file.Paths.get(
+                System.getProperty("java.io.tmpdir", "/tmp"));
+        boolean createdFallbackBase = false;
+        if (!java.nio.file.Files.isDirectory(tmpBase) || !java.nio.file.Files.isWritable(tmpBase)) {
+            tmpBase = java.nio.file.Paths.get(System.getProperty("user.dir", "."), ".tmp-test");
+            createdFallbackBase = !java.nio.file.Files.exists(tmpBase);
+            java.nio.file.Files.createDirectories(tmpBase);
+        }
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory(tmpBase, "agy-web-check");
+        try {
+            java.io.File webDir = tmpDir.toFile();
+            assertEq("null webDir", Boolean.FALSE,
+                    com.agy.runtime.CoreInstaller.hasExtractedWebBundle(null));
+            assertEq("empty webDir", Boolean.FALSE,
+                    com.agy.runtime.CoreInstaller.hasExtractedWebBundle(webDir));
+
+            java.io.File marker = new java.io.File(webDir, ".web_installed");
+            java.io.File legacyMain = new java.io.File(webDir, "main.js");
+            java.nio.file.Files.writeString(marker.toPath(), "1\n");
+            java.nio.file.Files.writeString(legacyMain.toPath(), "// legacy\n");
+            assertEq("legacy root main.js alone is insufficient", Boolean.FALSE,
+                    com.agy.runtime.CoreInstaller.hasExtractedWebBundle(webDir));
+
+            java.io.File indexHtml = new java.io.File(webDir, "index.html");
+            java.nio.file.Files.writeString(indexHtml.toPath(), "<html></html>");
+            assertEq("missing generated/main.js", Boolean.FALSE,
+                    com.agy.runtime.CoreInstaller.hasExtractedWebBundle(webDir));
+
+            java.io.File generatedMain = new java.io.File(webDir, "generated/main.js");
+            generatedMain.getParentFile().mkdirs();
+            java.nio.file.Files.writeString(generatedMain.toPath(), "// main\n");
+            assertEq("complete extracted web bundle", Boolean.TRUE,
+                    com.agy.runtime.CoreInstaller.hasExtractedWebBundle(webDir));
+        } finally {
+            java.nio.file.Files.walk(tmpDir)
+                    .sorted(java.util.Comparator.reverseOrder())
+                    .forEach(p -> {
+                        try {
+                            java.nio.file.Files.deleteIfExists(p);
+                        } catch (Exception ignored) {
+                        }
+                    });
+            if (createdFallbackBase) {
+                try {
+                    java.nio.file.Files.deleteIfExists(tmpBase);
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -126,6 +191,7 @@ public final class HybridProxyTest {
         testSchemaTypeNormalization();
         testAuthorizationHeaderPreservation();
         testProxyEpochAndProjectHelpers();
+        testExtractedWebBundleCheck();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

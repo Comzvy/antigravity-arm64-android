@@ -888,6 +888,8 @@ function renderModalContent(body, footer) {
     cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
     cancelBtn.textContent = 'Cancel & Restore';
     cancelBtn.addEventListener('click', function () {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = 'Restoring...';
       callBridge('cancelAddGoogleAccount');
       closeGoogleAccountsModal();
     });
@@ -923,6 +925,8 @@ function renderModalContent(body, footer) {
   addBtn.textContent = '+ Add Account';
   addBtn.disabled = !!data.pendingAddAccount;
   addBtn.addEventListener('click', function () {
+    addBtn.disabled = true;
+    addBtn.textContent = 'Starting...';
     callBridge('beginAddGoogleAccount');
     closeGoogleAccountsModal();
   });
@@ -1204,6 +1208,8 @@ function updateFloatingBanner(data) {
   cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
   cancelBtn.textContent = 'Cancel & Restore';
   cancelBtn.addEventListener('click', function () {
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Restoring...';
     callBridge('cancelAddGoogleAccount');
   });
   existing.appendChild(cancelBtn);
