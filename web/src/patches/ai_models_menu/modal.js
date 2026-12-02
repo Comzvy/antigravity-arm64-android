@@ -19,6 +19,7 @@ function openAiModelsModal(initialProvider) {
   var cfg = loadAiConfig();
   var health = getAiProfileHealthFromBridge();
   var defaults = getDefaultConfig();
+  var hybridMode = isHybridModeViaBridge();
 
   if (!Array.isArray(cfg.profiles)) {
     cfg.profiles = [];
@@ -241,37 +242,82 @@ function openAiModelsModal(initialProvider) {
     var body = document.createElement('div');
     body.className = 'agy-ai-body';
 
-    // Mode Selector Bar
-    var modeBar = document.createElement('div');
-    modeBar.className = 'agy-ai-mode-bar';
+    if (hybridMode) {
+      // Coexistence Mode Toggle Banner
+      var coexSec = document.createElement('div');
+      coexSec.className = 'agy-ai-section';
+      var coexRow = document.createElement('div');
+      coexRow.className = 'agy-ai-row';
+      coexRow.style.justifyContent = 'space-between';
 
-    var btnDefault = document.createElement('button');
-    btnDefault.type = 'button';
-    btnDefault.className = 'agy-ai-mode-btn' + (!cfg.enabled ? ' active' : '');
-    btnDefault.textContent = 'Google Account';
-    btnDefault.addEventListener('click', function () {
-      cfg.enabled = false;
-      statusMsg = '';
-      render();
-    });
+      var coexInfo = document.createElement('div');
+      coexInfo.style.flex = '1 1 200px';
+      var coexTitle = document.createElement('div');
+      coexTitle.style.fontWeight = '600';
+      coexTitle.style.fontSize = 'var(--text-sm, 12px)';
+      coexTitle.textContent = 'Coexist with Google Account';
+      var coexHint = document.createElement('div');
+      coexHint.className = 'agy-ai-hint';
+      coexHint.textContent = 'Custom API Key models appear in their own section of the Model Picker while Google Account stays active.';
+      coexInfo.appendChild(coexTitle);
+      coexInfo.appendChild(coexHint);
 
-    var btnCustom = document.createElement('button');
-    btnCustom.type = 'button';
-    btnCustom.className = 'agy-ai-mode-btn' + (cfg.enabled ? ' active' : '');
-    btnCustom.textContent = 'Custom API Key';
-    btnCustom.addEventListener('click', function () {
-      cfg.enabled = true;
-      ensureAtLeastOneProfile();
-      if (!editingProfileId && cfg.profiles[0]) {
-        editingProfileId = cfg.profiles[0].id;
-      }
-      statusMsg = '';
-      render();
-    });
+      var coexCheckLabel = document.createElement('label');
+      coexCheckLabel.className = 'agy-ai-check-label';
+      var coexCheck = document.createElement('input');
+      coexCheck.type = 'checkbox';
+      coexCheck.checked = !!cfg.enabled;
+      coexCheck.addEventListener('change', function (e) {
+        cfg.enabled = e.target.checked;
+        if (cfg.enabled) {
+          ensureAtLeastOneProfile();
+          if (!editingProfileId && cfg.profiles[0]) editingProfileId = cfg.profiles[0].id;
+        }
+        statusMsg = '';
+        render();
+      });
+      var coexSpan = document.createElement('span');
+      coexSpan.textContent = cfg.enabled ? 'Enabled' : 'Disabled';
+      coexCheckLabel.appendChild(coexCheck);
+      coexCheckLabel.appendChild(coexSpan);
 
-    modeBar.appendChild(btnDefault);
-    modeBar.appendChild(btnCustom);
-    body.appendChild(modeBar);
+      coexRow.appendChild(coexInfo);
+      coexRow.appendChild(coexCheckLabel);
+      coexSec.appendChild(coexRow);
+      body.appendChild(coexSec);
+    } else {
+      // Standalone Mode Selector Bar (no Google Account signed in)
+      var modeBar = document.createElement('div');
+      modeBar.className = 'agy-ai-mode-bar';
+
+      var btnDefault = document.createElement('button');
+      btnDefault.type = 'button';
+      btnDefault.className = 'agy-ai-mode-btn' + (!cfg.enabled ? ' active' : '');
+      btnDefault.textContent = 'Google Account';
+      btnDefault.addEventListener('click', function () {
+        cfg.enabled = false;
+        statusMsg = '';
+        render();
+      });
+
+      var btnCustom = document.createElement('button');
+      btnCustom.type = 'button';
+      btnCustom.className = 'agy-ai-mode-btn' + (cfg.enabled ? ' active' : '');
+      btnCustom.textContent = 'Custom API Key';
+      btnCustom.addEventListener('click', function () {
+        cfg.enabled = true;
+        ensureAtLeastOneProfile();
+        if (!editingProfileId && cfg.profiles[0]) {
+          editingProfileId = cfg.profiles[0].id;
+        }
+        statusMsg = '';
+        render();
+      });
+
+      modeBar.appendChild(btnDefault);
+      modeBar.appendChild(btnCustom);
+      body.appendChild(modeBar);
+    }
 
     if (!cfg.enabled) {
       var infoSec = document.createElement('div');
@@ -280,9 +326,13 @@ function openAiModelsModal(initialProvider) {
       infoText.className = 'agy-ai-hint';
       infoText.style.fontSize = 'var(--text-sm, 12px)';
       var savedCount = cfg.profiles.filter(isProfileUsable).length;
-      infoText.innerHTML = '<b>Default Google Account (OAuth)</b> mode is currently active.<br><br>'
-        + 'Switch to <b>"Use Custom API Key (BYOK)"</b> above to configure multiple API profiles (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, etc.) with automatic credit/error failover ('
-        + savedCount + ' saved profile(s) ready).';
+      infoText.innerHTML = hybridMode
+        ? ('<b>Google Account (OAuth)</b> is active.<br><br>'
+          + 'Enable <b>"Coexist with Google Account"</b> above to show Custom API Key models (Gemini, OpenRouter, OpenAI, Claude, DeepSeek, Groq, etc.) alongside Google models in a separate section ('
+          + savedCount + ' saved profile(s) ready).')
+        : ('<b>Default Google Account (OAuth)</b> mode is currently active.<br><br>'
+          + 'Switch to <b>"Custom API Key"</b> above to configure multiple API profiles (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, etc.) with automatic credit/error failover ('
+          + savedCount + ' saved profile(s) ready).');
       infoSec.appendChild(infoText);
       body.appendChild(infoSec);
     } else {
@@ -1206,16 +1256,32 @@ function openAiModelsModal(initialProvider) {
       syncLegacyProvidersFromProfiles(cfg);
 
       isSaving = true;
-      setStatus('ok', 'Saving API Profiles & reloading AI models...');
+      setStatus('ok', hybridMode ? 'Saving & refreshing models seamlessly...' : 'Saving API Profiles & reloading AI models...');
       var ok = saveAiConfigToBridge(cfg);
       if (!ok) {
         isSaving = false;
         setStatus('err', 'Failed to save configuration to Android Bridge.');
         return;
       }
-      waitForCoreRestart(12000).then(function () {
-        window.location.reload();
-      });
+      if (hybridMode) {
+        isSaving = false;
+        try {
+          var summaryEls = document.querySelectorAll('[data-agy-ai-summary="1"]');
+          for (var si = 0; si < summaryEls.length; si++) {
+            if (typeof getActiveSummaryText === 'function') {
+              summaryEls[si].textContent = getActiveSummaryText();
+            }
+          }
+          if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.refreshCatalog === 'function') {
+            window.__agGoogleAccounts.refreshCatalog();
+          }
+        } catch (_) {}
+        closeAiModelsModal();
+      } else {
+        waitForCoreRestart(12000).then(function () {
+          window.location.reload();
+        });
+      }
     });
 
     footerBtns.appendChild(cancelBtn);

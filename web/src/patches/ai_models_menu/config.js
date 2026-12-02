@@ -489,6 +489,7 @@ function mergeConfigs(defaults, loaded) {
   }
   out.activeProfileId = activeId;
   out.schemaVersion = 2;
+
   syncLegacyProvidersFromProfiles(out);
   return out;
 }
@@ -600,6 +601,15 @@ window.__onAgAiProfileSwitched = function (ev) {
     }
   } catch (_) {}
 };
+
+function isHybridModeViaBridge() {
+  try {
+    if (window.Android && typeof window.Android.isHybridAiMode === 'function') {
+      return Boolean(window.Android.isHybridAiMode(getBridgeToken()));
+    }
+  } catch (_) {}
+  return false;
+}
 
 function waitForCoreRestart(maxWaitMs) {
   var start = Date.now();

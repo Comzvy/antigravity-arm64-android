@@ -20,6 +20,9 @@ public final class AiProfileStore {
 
     public static final int CURRENT_SCHEMA_VERSION = 2;
     public static final int DEFAULT_COOLDOWN_SECONDS = 300;
+    public static final String BYOK_MODEL_PREFIX = "agy-byok::";
+    public static final int BYOK_PLACEHOLDER_START = 1500;
+    public static final int BYOK_PLACEHOLDER_MAX = 1650;
 
     private static final String[] PROVIDER_ORDER = new String[]{
             "gemini", "openrouter", "openai", "anthropic", "custom_anthropic",
@@ -353,6 +356,33 @@ public final class AiProfileStore {
             }
         }
         return cleanPath.substring(0, modelStart) + newModelId.trim() + cleanPath.substring(end);
+    }
+
+    public static String makeByokModelKey(String profileId, String rawModelId) {
+        String pid = profileId != null ? profileId.trim() : "";
+        String mid = rawModelId != null ? rawModelId.trim() : "";
+        return BYOK_MODEL_PREFIX + pid + "::" + mid;
+    }
+
+    /**
+     * Parses a hybrid BYOK model key {@code agy-byok::<profileId>::<rawModelId>}.
+     * Returns a 2-element array {@code [profileId, rawModelId]}, or {@code null} if invalid.
+     */
+    public static String[] parseByokModelKey(String key) {
+        if (key == null || !key.startsWith(BYOK_MODEL_PREFIX)) {
+            return null;
+        }
+        String rest = key.substring(BYOK_MODEL_PREFIX.length());
+        int sep = rest.indexOf("::");
+        if (sep <= 0 || sep + 2 >= rest.length()) {
+            return null;
+        }
+        String pid = rest.substring(0, sep).trim();
+        String mid = rest.substring(sep + 2).trim();
+        if (pid.isEmpty() || mid.isEmpty()) {
+            return null;
+        }
+        return new String[]{pid, mid};
     }
 
     // -------------------------------------------------------------------------

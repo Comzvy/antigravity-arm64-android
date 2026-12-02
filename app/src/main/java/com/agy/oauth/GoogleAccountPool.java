@@ -296,6 +296,35 @@ public final class GoogleAccountPool {
     }
 
     /**
+     * Resolves the active account for metadata/quota sync, rejecting stale updates
+     * whose email belongs to a different account.
+     */
+    public static AccountEntry resolveActiveMetadataTarget(PoolState state, String email) {
+        if (state == null) {
+            return null;
+        }
+        AccountEntry active = findById(state, state.activeAccountId);
+        if (active == null) {
+            return null;
+        }
+        String trimmed = email == null ? "" : email.trim();
+        if (!trimmed.isEmpty()) {
+            if (!active.email.isEmpty()) {
+                if (!trimmed.equalsIgnoreCase(active.email)) {
+                    return null;
+                }
+            } else {
+                for (AccountEntry entry : state.accounts) {
+                    if (entry != null && entry != active && trimmed.equalsIgnoreCase(entry.email)) {
+                        return null;
+                    }
+                }
+            }
+        }
+        return active;
+    }
+
+    /**
      * Parses ISO-8601 UTC timestamps or epoch milliseconds.
      * Returns {@code 0L} when invalid or not strictly after {@code nowMs}.
      */

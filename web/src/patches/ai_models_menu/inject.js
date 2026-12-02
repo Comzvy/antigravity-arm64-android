@@ -7,7 +7,11 @@ var LOGIN_BTN_MARKER = 'data-agy-ai-login-btn';
 
 function getActiveSummaryText() {
   var cfg = loadAiConfig();
+  var hybrid = typeof isHybridModeViaBridge === 'function' && isHybridModeViaBridge();
   if (!cfg.enabled) {
+    if (hybrid) {
+      return 'Google Account active — Enable Custom API Key models to use both side-by-side';
+    }
     return 'Mode: Default Google Account (OAuth) — Click to use your own API Keys with multi-profile auto-failover';
   }
   var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
@@ -21,11 +25,8 @@ function getActiveSummaryText() {
   }
   if (!activeProf && profiles.length > 0) activeProf = profiles[0];
   var activeName = activeProf ? activeProf.name : (cfg.activeProvider || 'BYOK');
-  var failoverLabel = cfg.autoFailover !== false ? 'Auto-Failover ON' : 'Auto-Failover OFF';
-  if (cfg.multiProviderMode) {
-    return 'Active: ' + activeName + ' • Multi-Profile (' + enabledCount + ' active) • ' + failoverLabel;
-  }
-  return 'Active: ' + activeName + ' (' + enabledCount + ' profile(s)) • ' + failoverLabel;
+  var prefix = hybrid ? 'Hybrid (Google + API Key): ' : 'Active: ';
+  return prefix + activeName + ' (' + enabledCount + ' profile(s))';
 }
 
 function createInlineSettingsCard() {

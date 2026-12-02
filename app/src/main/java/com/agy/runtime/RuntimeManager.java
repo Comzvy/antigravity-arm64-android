@@ -153,6 +153,8 @@ public final class RuntimeManager {
         cmd.add(RuntimePaths.APP_DATA_DIR_NAME);
         cmd.add("--web_bundle_path");
         cmd.add(getWebDir().getAbsolutePath());
+        cmd.add("--cloud_code_endpoint");
+        cmd.add("http://127.0.0.1:" + com.agy.ai.AiModelManager.resolveGatewayPort(appContext) + "/cloudcode");
         cmd.add("--enable_sidecars");
         cmd.add("--read_hub_auth_secret_from_stdin");
 

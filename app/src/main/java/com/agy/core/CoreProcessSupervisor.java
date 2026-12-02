@@ -95,6 +95,7 @@ public final class CoreProcessSupervisor {
             try {
                 CoreRuntimeState.lastError = null;
                 CoreRuntimeState.restarting = false;
+                com.agy.ai.CloudCodeHybridProxy.clearSwitchedAccountOverride();
                 com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(appContext);
                 Process proc = CoreLauncher.launch(runtime, appContext.getFilesDir());
                 process = proc;

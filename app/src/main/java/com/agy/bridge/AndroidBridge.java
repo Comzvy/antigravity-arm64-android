@@ -168,6 +168,15 @@ public final class AndroidBridge {
         ui.setDesktopMode(enabled);
     }
 
+    /** Returns true when a Google OAuth session is active and BYOK coexists via CloudCodeHybridProxy. */
+    @JavascriptInterface
+    public boolean isHybridAiMode(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        return com.agy.ai.AiModelManager.isHybridModeActive(appContext);
+    }
+
     /** Returns the user's AI Provider, API Key, and Model configuration JSON. */
     @JavascriptInterface
     public String getAiConfig(String token) {
@@ -177,7 +186,10 @@ public final class AndroidBridge {
         return com.agy.ai.AiModelManager.getConfigJson(appContext);
     }
 
-    /** Saves the user's AI configuration, writes ~/.antigravity/settings.json, and restarts the core engine. */
+    /**
+     * Saves the user's AI configuration, writes ~/.antigravity/settings.json, and either
+     * refreshes the hybrid CloudCode catalog in place or restarts the core engine in pure BYOK mode.
+     */
     @JavascriptInterface
     public boolean saveAiConfig(String token, String jsonConfig) {
         if (!matchesNativeBridgeToken(token)) {
@@ -185,7 +197,12 @@ public final class AndroidBridge {
         }
         boolean saved = com.agy.ai.AiModelManager.saveConfigJson(appContext, jsonConfig);
         if (saved) {
-            com.agy.core.CoreServerService.restartCore(appContext);
+            if (com.agy.ai.AiModelManager.isHybridModeActive(appContext)
+                    && com.agy.core.CoreRuntimeState.serverUrl != null) {
+                com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(appContext);
+            } else {
+                com.agy.core.CoreServerService.restartCore(appContext);
+            }
         }
         return saved;
     }

@@ -252,12 +252,43 @@ public final class GoogleAccountPoolTest {
                 GoogleAccountPool.selectBestAccountForModel(exhState, activeAcct.id, "Claude Opus 5.5", now));
     }
 
+    private static void testResolveActiveMetadataTarget() {
+        GoogleAccountPool.PoolState state = new GoogleAccountPool.PoolState();
+        GoogleAccountPool.AccountEntry a1 = new GoogleAccountPool.AccountEntry();
+        a1.id = "acc_1";
+        a1.email = "alice@gmail.com";
+        GoogleAccountPool.AccountEntry a2 = new GoogleAccountPool.AccountEntry();
+        a2.id = "acc_2";
+        a2.email = "bob@gmail.com";
+        GoogleAccountPool.AccountEntry a3 = new GoogleAccountPool.AccountEntry();
+        a3.id = "acc_3";
+        a3.email = "";
+        state.accounts.add(a1);
+        state.accounts.add(a2);
+        state.accounts.add(a3);
+
+        state.activeAccountId = "acc_2";
+        assertEq("active match returns active", "acc_2",
+                GoogleAccountPool.resolveActiveMetadataTarget(state, "BOB@GMAIL.COM").id);
+        assertEq("non-active email rejected", null,
+                GoogleAccountPool.resolveActiveMetadataTarget(state, "alice@gmail.com"));
+        assertEq("empty email targets active", "acc_2",
+                GoogleAccountPool.resolveActiveMetadataTarget(state, "").id);
+
+        state.activeAccountId = "acc_3";
+        assertEq("empty active email with unused email targets active", "acc_3",
+                GoogleAccountPool.resolveActiveMetadataTarget(state, "carol@gmail.com").id);
+        assertEq("empty active email with another account email rejected", null,
+                GoogleAccountPool.resolveActiveMetadataTarget(state, "alice@gmail.com"));
+    }
+
     public static void main(String[] args) {
         testTokenValidationAndEmailExtraction();
         testUpsertDeduplicationAndPriority();
         testCooldownAndCandidateSelection();
         testOAuthPromptAndLogDetection();
         testClaudeGuardAndPerModelSelection();
+        testResolveActiveMetadataTarget();
         System.out.println("GoogleAccountPoolTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

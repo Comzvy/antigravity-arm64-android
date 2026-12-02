@@ -1,0 +1,937 @@
+package com.agy.ai;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Translates between CloudCode / Gemini {@code GenerateContentRequest} / {@code GenerateContentResponse}
+ * payloads and OpenAI {@code /v1/chat/completions}, Anthropic {@code /v1/messages}, and native GenAI.
+ */
+public final class GeminiWireTranslator {
+
+    private GeminiWireTranslator() {
+    }
+
+    /**
+     * Pure-Java helper mapping Gemini protobuf SchemaType names (e.g. {@code "OBJECT"}, {@code "STRING"})
+     * to standard lowercase JSON Schema types ({@code "object"}, {@code "string"}).
+     */
+    public static String normalizeJsonSchemaType(String rawType) {
+        if (rawType == null) {
+            return "";
+        }
+        String t = rawType.trim();
+        if (t.isEmpty()) {
+            return "";
+        }
+        String upper = t.toUpperCase(Locale.US);
+        if ("OBJECT".equals(upper)) return "object";
+        if ("STRING".equals(upper)) return "string";
+        if ("NUMBER".equals(upper)) return "number";
+        if ("INTEGER".equals(upper)) return "integer";
+        if ("BOOLEAN".equals(upper)) return "boolean";
+        if ("ARRAY".equals(upper)) return "array";
+        if ("NULL".equals(upper)) return "null";
+        if ("TYPE_UNSPECIFIED".equals(upper)) return "string";
+        return t.toLowerCase(Locale.US);
+    }
+
+    /** Recursively normalizes Gemini uppercase {@code type} fields in a JSON Schema tree. */
+    public static Object normalizeSchemaTypes(Object node) {
+        try {
+            if (node instanceof JSONObject) {
+                JSONObject src = (JSONObject) node;
+                JSONObject dst = new JSONObject();
+                Iterator<String> keys = src.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    Object v = src.get(k);
+                    if ("type".equals(k) && v instanceof String) {
+                        dst.put(k, normalizeJsonSchemaType((String) v));
+                    } else if ("nullable".equals(k)) {
+                        // Omit Gemini-specific nullable flag when forwarding to strict OpenAI/Anthropic schemas
+                        continue;
+                    } else {
+                        dst.put(k, normalizeSchemaTypes(v));
+                    }
+                }
+                return dst;
+            }
+            if (node instanceof JSONArray) {
+                JSONArray src = (JSONArray) node;
+                JSONArray dst = new JSONArray();
+                for (int i = 0; i < src.length(); i++) {
+                    dst.put(normalizeSchemaTypes(src.get(i)));
+                }
+                return dst;
+            }
+        } catch (Exception ignored) {
+        }
+        return node;
+    }
+
+    private static String extractPartsText(JSONArray parts) {
+        if (parts == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject p = parts.optJSONObject(i);
+            if (p == null) continue;
+            if (p.optBoolean("thought", false)) continue;
+            String txt = p.optString("text", "");
+            if (!txt.isEmpty()) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(txt);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String sanitizeToolCallId(String rawId, String fallbackPrefix, int seq) {
+        String id = rawId != null ? rawId.trim() : "";
+        if (id.isEmpty()) {
+            return fallbackPrefix + "_" + seq;
+        }
+        String cleaned = id.replaceAll("[^a-zA-Z0-9_-]", "_");
+        return cleaned.isEmpty() ? (fallbackPrefix + "_" + seq) : cleaned;
+    }
+
+    // -------------------------------------------------------------------------
+    // Gemini -> OpenAI
+    // -------------------------------------------------------------------------
+
+    public static JSONObject geminiToOpenAiRequest(JSONObject geminiReq,
+                                                   String actualModelId,
+                                                   boolean stream) throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("model", actualModelId);
+        out.put("stream", stream);
+        if (stream) {
+            JSONObject streamOpts = new JSONObject();
+            streamOpts.put("include_usage", true);
+            out.put("stream_options", streamOpts);
+        }
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysInst = geminiReq.optJSONObject("systemInstruction");
+        if (sysInst == null) {
+            sysInst = geminiReq.optJSONObject("system_instruction");
+        }
+        if (sysInst != null) {
+            String sysText = extractPartsText(sysInst.optJSONArray("parts"));
+            if (!sysText.isEmpty()) {
+                JSONObject sysMsg = new JSONObject();
+                sysMsg.put("role", "system");
+                sysMsg.put("content", sysText);
+                messages.put(sysMsg);
+            }
+        }
+
+        JSONArray contents = geminiReq.optJSONArray("contents");
+        Map<String, String> lastCallIdByName = new HashMap<>();
+        int toolSeq = 0;
+
+        if (contents != null) {
+            for (int i = 0; i < contents.length(); i++) {
+                JSONObject turn = contents.optJSONObject(i);
+                if (turn == null) continue;
+                String role = turn.optString("role", "user").trim().toLowerCase(Locale.US);
+                JSONArray parts = turn.optJSONArray("parts");
+                if (parts == null) continue;
+
+                if ("model".equals(role) || "assistant".equals(role)) {
+                    StringBuilder textBuf = new StringBuilder();
+                    JSONArray toolCalls = new JSONArray();
+                    for (int j = 0; j < parts.length(); j++) {
+                        JSONObject p = parts.optJSONObject(j);
+                        if (p == null) continue;
+                        if (p.optBoolean("thought", false)) continue;
+                        if (p.has("text")) {
+                            textBuf.append(p.optString("text", ""));
+                        }
+                        JSONObject fc = p.optJSONObject("functionCall");
+                        if (fc == null) fc = p.optJSONObject("function_call");
+                        if (fc != null) {
+                            String name = fc.optString("name", "").trim();
+                            if (name.isEmpty()) continue;
+                            String callId = sanitizeToolCallId(fc.optString("id", ""), "call_" + name, ++toolSeq);
+                            lastCallIdByName.put(name, callId);
+                            JSONObject argsObj = fc.optJSONObject("args");
+                            JSONObject tc = new JSONObject();
+                            tc.put("id", callId);
+                            tc.put("type", "function");
+                            JSONObject fn = new JSONObject();
+                            fn.put("name", name);
+                            fn.put("arguments", argsObj != null ? argsObj.toString() : "{}");
+                            tc.put("function", fn);
+                            toolCalls.put(tc);
+                        }
+                    }
+                    if (textBuf.length() > 0 || toolCalls.length() > 0) {
+                        JSONObject asst = new JSONObject();
+                        asst.put("role", "assistant");
+                        if (textBuf.length() > 0) {
+                            asst.put("content", textBuf.toString());
+                        } else {
+                            asst.put("content", JSONObject.NULL);
+                        }
+                        if (toolCalls.length() > 0) {
+                            asst.put("tool_calls", toolCalls);
+                        }
+                        messages.put(asst);
+                    }
+                } else {
+                    JSONArray contentBlocks = new JSONArray();
+                    JSONArray toolResponses = new JSONArray();
+                    boolean hasMedia = false;
+                    StringBuilder plainText = new StringBuilder();
+
+                    for (int j = 0; j < parts.length(); j++) {
+                        JSONObject p = parts.optJSONObject(j);
+                        if (p == null) continue;
+                        JSONObject fr = p.optJSONObject("functionResponse");
+                        if (fr == null) fr = p.optJSONObject("function_response");
+                        if (fr != null) {
+                            String name = fr.optString("name", "").trim();
+                            String callId = fr.optString("id", "").trim();
+                            if (callId.isEmpty()) {
+                                callId = lastCallIdByName.get(name);
+                            }
+                            callId = sanitizeToolCallId(callId, "call_" + name, ++toolSeq);
+                            Object respObj = fr.opt("response");
+                            String respText = respObj != null ? respObj.toString() : "{}";
+                            JSONObject tm = new JSONObject();
+                            tm.put("role", "tool");
+                            tm.put("tool_call_id", callId);
+                            tm.put("content", respText);
+                            toolResponses.put(tm);
+                            continue;
+                        }
+                        JSONObject inline = p.optJSONObject("inlineData");
+                        if (inline == null) inline = p.optJSONObject("inline_data");
+                        if (inline != null) {
+                            String mime = inline.optString("mimeType", inline.optString("mime_type", "image/png"));
+                            String data = inline.optString("data", "");
+                            if (!data.isEmpty()) {
+                                hasMedia = true;
+                                JSONObject imgPart = new JSONObject();
+                                imgPart.put("type", "image_url");
+                                JSONObject imgUrl = new JSONObject();
+                                imgUrl.put("url", "data:" + mime + ";base64," + data);
+                                imgPart.put("image_url", imgUrl);
+                                contentBlocks.put(imgPart);
+                            }
+                            continue;
+                        }
+                        String txt = p.optString("text", "");
+                        if (!txt.isEmpty()) {
+                            plainText.append(txt);
+                            JSONObject txtPart = new JSONObject();
+                            txtPart.put("type", "text");
+                            txtPart.put("text", txt);
+                            contentBlocks.put(txtPart);
+                        }
+                    }
+
+                    for (int tr = 0; tr < toolResponses.length(); tr++) {
+                        messages.put(toolResponses.getJSONObject(tr));
+                    }
+                    if (hasMedia) {
+                        JSONObject um = new JSONObject();
+                        um.put("role", "user");
+                        um.put("content", contentBlocks);
+                        messages.put(um);
+                    } else if (plainText.length() > 0) {
+                        JSONObject um = new JSONObject();
+                        um.put("role", "user");
+                        um.put("content", plainText.toString());
+                        messages.put(um);
+                    }
+                }
+            }
+        }
+        out.put("messages", messages);
+
+        // Tools
+        JSONArray gTools = geminiReq.optJSONArray("tools");
+        if (gTools != null) {
+            JSONArray openAiTools = new JSONArray();
+            for (int i = 0; i < gTools.length(); i++) {
+                JSONObject gt = gTools.optJSONObject(i);
+                if (gt == null) continue;
+                JSONArray decls = gt.optJSONArray("functionDeclarations");
+                if (decls == null) decls = gt.optJSONArray("function_declarations");
+                if (decls == null) continue;
+                for (int j = 0; j < decls.length(); j++) {
+                    JSONObject fd = decls.optJSONObject(j);
+                    if (fd == null) continue;
+                    String fnName = fd.optString("name", "").trim();
+                    if (fnName.isEmpty()) continue;
+                    JSONObject fnObj = new JSONObject();
+                    fnObj.put("name", fnName);
+                    String desc = fd.optString("description", "");
+                    if (!desc.isEmpty()) fnObj.put("description", desc);
+                    JSONObject params = fd.optJSONObject("parameters");
+                    if (params == null) params = fd.optJSONObject("parametersJsonSchema");
+                    if (params != null) {
+                        fnObj.put("parameters", normalizeSchemaTypes(params));
+                    } else {
+                        JSONObject emptyParams = new JSONObject();
+                        emptyParams.put("type", "object");
+                        emptyParams.put("properties", new JSONObject());
+                        fnObj.put("parameters", emptyParams);
+                    }
+                    JSONObject toolWrap = new JSONObject();
+                    toolWrap.put("type", "function");
+                    toolWrap.put("function", fnObj);
+                    openAiTools.put(toolWrap);
+                }
+            }
+            if (openAiTools.length() > 0) {
+                out.put("tools", openAiTools);
+            }
+        }
+
+        // GenerationConfig
+        JSONObject genCfg = geminiReq.optJSONObject("generationConfig");
+        if (genCfg == null) genCfg = geminiReq.optJSONObject("generation_config");
+        if (genCfg != null) {
+            if (genCfg.has("temperature")) out.put("temperature", genCfg.optDouble("temperature"));
+            if (genCfg.has("topP")) out.put("top_p", genCfg.optDouble("topP"));
+            if (genCfg.has("maxOutputTokens")) {
+                int maxOut = genCfg.optInt("maxOutputTokens", 0);
+                if (maxOut > 0) out.put("max_tokens", maxOut);
+            }
+            JSONArray stops = genCfg.optJSONArray("stopSequences");
+            if (stops != null && stops.length() > 0) out.put("stop", stops);
+        }
+
+        return out;
+    }
+
+    public static void streamOpenAiSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
+        writeSseHeaders(clientOut);
+        Map<Integer, String> tcIds = new HashMap<>();
+        Map<Integer, String> tcNames = new HashMap<>();
+        Map<Integer, StringBuilder> tcArgs = new HashMap<>();
+        boolean toolCallsFlushed = false;
+
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(upstream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (!line.startsWith("data:")) continue;
+                String data = line.substring(5).trim();
+                if (data.isEmpty()) continue;
+                if ("[DONE]".equals(data)) {
+                    if (!toolCallsFlushed && !tcNames.isEmpty()) {
+                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, "STOP", clientOut);
+                        toolCallsFlushed = true;
+                    }
+                    break;
+                }
+                JSONObject chunk;
+                try {
+                    chunk = new JSONObject(data);
+                } catch (Exception ignored) {
+                    continue;
+                }
+
+                JSONObject usage = chunk.optJSONObject("usage");
+                JSONArray choices = chunk.optJSONArray("choices");
+                if (choices == null || choices.length() == 0) {
+                    if (usage != null) {
+                        JSONObject resp = new JSONObject();
+                        resp.put("usageMetadata", openAiUsageToGemini(usage));
+                        writeCloudCodeSseEvent(clientOut, resp);
+                    }
+                    continue;
+                }
+                JSONObject ch = choices.optJSONObject(0);
+                if (ch == null) continue;
+                JSONObject delta = ch.optJSONObject("delta");
+                String finishReason = ch.optString("finish_reason", "");
+
+                if (delta != null) {
+                    String reasoning = delta.optString("reasoning_content", delta.optString("reasoning", ""));
+                    if (!reasoning.isEmpty()) {
+                        JSONObject p = new JSONObject();
+                        p.put("text", reasoning);
+                        p.put("thought", true);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage);
+                    }
+                    String text = delta.optString("content", "");
+                    if (!text.isEmpty()) {
+                        JSONObject p = new JSONObject();
+                        p.put("text", text);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage);
+                    }
+                    JSONArray tcs = delta.optJSONArray("tool_calls");
+                    if (tcs != null) {
+                        for (int i = 0; i < tcs.length(); i++) {
+                            JSONObject tc = tcs.optJSONObject(i);
+                            if (tc == null) continue;
+                            int idx = tc.optInt("index", i);
+                            String id = tc.optString("id", "");
+                            if (!id.isEmpty()) tcIds.put(idx, id);
+                            JSONObject fn = tc.optJSONObject("function");
+                            if (fn != null) {
+                                String name = fn.optString("name", "");
+                                if (!name.isEmpty()) tcNames.put(idx, name);
+                                String argFrag = fn.optString("arguments", "");
+                                if (!argFrag.isEmpty()) {
+                                    StringBuilder sb = tcArgs.get(idx);
+                                    if (sb == null) {
+                                        sb = new StringBuilder();
+                                        tcArgs.put(idx, sb);
+                                    }
+                                    sb.append(argFrag);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!finishReason.isEmpty() && !"null".equals(finishReason)) {
+                    String gFinish = mapOpenAiFinishReason(finishReason);
+                    if (!tcNames.isEmpty() && !toolCallsFlushed) {
+                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, clientOut);
+                        toolCallsFlushed = true;
+                    } else {
+                        JSONArray emptyParts = new JSONArray();
+                        writeCloudCodePartsEvent(clientOut, emptyParts, gFinish, usage);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void flushPendingOpenAiToolCalls(Map<Integer, String> tcIds,
+                                                    Map<Integer, String> tcNames,
+                                                    Map<Integer, StringBuilder> tcArgs,
+                                                    String finishReason,
+                                                    OutputStream clientOut) throws Exception {
+        JSONArray parts = new JSONArray();
+        for (Map.Entry<Integer, String> e : tcNames.entrySet()) {
+            int idx = e.getKey();
+            String name = e.getValue();
+            String id = tcIds.containsKey(idx) ? tcIds.get(idx) : ("call_" + idx);
+            String rawArgs = tcArgs.containsKey(idx) ? tcArgs.get(idx).toString() : "{}";
+            JSONObject argsObj;
+            try {
+                argsObj = rawArgs.trim().isEmpty() ? new JSONObject() : new JSONObject(rawArgs);
+            } catch (Exception ex) {
+                argsObj = new JSONObject();
+            }
+            JSONObject fc = new JSONObject();
+            fc.put("id", id);
+            fc.put("name", name);
+            fc.put("args", argsObj);
+            JSONObject part = new JSONObject();
+            part.put("functionCall", fc);
+            parts.put(part);
+        }
+        writeCloudCodePartsEvent(clientOut, parts, finishReason, null);
+    }
+
+    public static JSONObject convertOpenAiJsonToCloudCode(JSONObject openAiResp) throws Exception {
+        JSONArray parts = new JSONArray();
+        String finishReason = "STOP";
+        JSONArray choices = openAiResp.optJSONArray("choices");
+        if (choices != null && choices.length() > 0) {
+            JSONObject ch = choices.optJSONObject(0);
+            if (ch != null) {
+                finishReason = mapOpenAiFinishReason(ch.optString("finish_reason", "stop"));
+                JSONObject msg = ch.optJSONObject("message");
+                if (msg != null) {
+                    String reasoning = msg.optString("reasoning_content", msg.optString("reasoning", ""));
+                    if (!reasoning.isEmpty()) {
+                        JSONObject tp = new JSONObject();
+                        tp.put("text", reasoning);
+                        tp.put("thought", true);
+                        parts.put(tp);
+                    }
+                    String content = msg.optString("content", "");
+                    if (!content.isEmpty()) {
+                        JSONObject p = new JSONObject();
+                        p.put("text", content);
+                        parts.put(p);
+                    }
+                    JSONArray tcs = msg.optJSONArray("tool_calls");
+                    if (tcs != null) {
+                        for (int i = 0; i < tcs.length(); i++) {
+                            JSONObject tc = tcs.optJSONObject(i);
+                            if (tc == null) continue;
+                            JSONObject fn = tc.optJSONObject("function");
+                            if (fn == null) continue;
+                            String name = fn.optString("name", "");
+                            String rawArgs = fn.optString("arguments", "{}");
+                            JSONObject argsObj;
+                            try {
+                                argsObj = rawArgs.trim().isEmpty() ? new JSONObject() : new JSONObject(rawArgs);
+                            } catch (Exception ex) {
+                                argsObj = new JSONObject();
+                            }
+                            JSONObject fc = new JSONObject();
+                            fc.put("id", tc.optString("id", "call_" + i));
+                            fc.put("name", name);
+                            fc.put("args", argsObj);
+                            JSONObject p = new JSONObject();
+                            p.put("functionCall", fc);
+                            parts.put(p);
+                        }
+                    }
+                }
+            }
+        }
+        JSONObject inner = buildCloudCodeResponseObject(parts, finishReason, openAiResp.optJSONObject("usage"), false);
+        JSONObject wrapper = new JSONObject();
+        wrapper.put("response", inner);
+        return wrapper;
+    }
+
+    // -------------------------------------------------------------------------
+    // Gemini -> Anthropic
+    // -------------------------------------------------------------------------
+
+    public static JSONObject geminiToAnthropicRequest(JSONObject geminiReq,
+                                                      String actualModelId,
+                                                      JSONObject profileJson,
+                                                      boolean stream) throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("model", actualModelId);
+        out.put("stream", stream);
+
+        int maxTokens = 0;
+        JSONObject genCfg = geminiReq.optJSONObject("generationConfig");
+        if (genCfg == null) genCfg = geminiReq.optJSONObject("generation_config");
+        if (genCfg != null) {
+            maxTokens = genCfg.optInt("maxOutputTokens", 0);
+            if (genCfg.has("temperature")) out.put("temperature", genCfg.optDouble("temperature"));
+            if (genCfg.has("topP")) out.put("top_p", genCfg.optDouble("topP"));
+            JSONArray stops = genCfg.optJSONArray("stopSequences");
+            if (stops != null && stops.length() > 0) out.put("stop_sequences", stops);
+        }
+        if (maxTokens <= 0 && profileJson != null) {
+            JSONArray mArr = profileJson.optJSONArray("models");
+            if (mArr != null) {
+                for (int i = 0; i < mArr.length(); i++) {
+                    JSONObject m = mArr.optJSONObject(i);
+                    if (m != null && actualModelId.equals(m.optString("modelId"))) {
+                        maxTokens = (int) m.optLong("maxOutputTokens", 16384L);
+                        break;
+                    }
+                }
+            }
+        }
+        if (maxTokens <= 0) maxTokens = 16384;
+        out.put("max_tokens", maxTokens);
+
+        JSONObject sysInst = geminiReq.optJSONObject("systemInstruction");
+        if (sysInst == null) sysInst = geminiReq.optJSONObject("system_instruction");
+        if (sysInst != null) {
+            String sysText = extractPartsText(sysInst.optJSONArray("parts"));
+            if (!sysText.isEmpty()) {
+                out.put("system", sysText);
+            }
+        }
+
+        JSONArray contents = geminiReq.optJSONArray("contents");
+        JSONArray anthMessages = new JSONArray();
+        Map<String, String> lastCallIdByName = new HashMap<>();
+        int toolSeq = 0;
+
+        if (contents != null) {
+            for (int i = 0; i < contents.length(); i++) {
+                JSONObject turn = contents.optJSONObject(i);
+                if (turn == null) continue;
+                String rawRole = turn.optString("role", "user").trim().toLowerCase(Locale.US);
+                String anthRole = ("model".equals(rawRole) || "assistant".equals(rawRole)) ? "assistant" : "user";
+                JSONArray parts = turn.optJSONArray("parts");
+                if (parts == null) continue;
+
+                JSONArray blocks = new JSONArray();
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject p = parts.optJSONObject(j);
+                    if (p == null) continue;
+                    if (p.optBoolean("thought", false)) continue;
+                    JSONObject fc = p.optJSONObject("functionCall");
+                    if (fc == null) fc = p.optJSONObject("function_call");
+                    if (fc != null) {
+                        String name = fc.optString("name", "").trim();
+                        if (name.isEmpty()) continue;
+                        String callId = sanitizeToolCallId(fc.optString("id", ""), "toolu_" + name, ++toolSeq);
+                        lastCallIdByName.put(name, callId);
+                        JSONObject tu = new JSONObject();
+                        tu.put("type", "tool_use");
+                        tu.put("id", callId);
+                        tu.put("name", name);
+                        tu.put("input", fc.optJSONObject("args") != null ? fc.optJSONObject("args") : new JSONObject());
+                        blocks.put(tu);
+                        continue;
+                    }
+                    JSONObject fr = p.optJSONObject("functionResponse");
+                    if (fr == null) fr = p.optJSONObject("function_response");
+                    if (fr != null) {
+                        String name = fr.optString("name", "").trim();
+                        String callId = fr.optString("id", "").trim();
+                        if (callId.isEmpty()) callId = lastCallIdByName.get(name);
+                        callId = sanitizeToolCallId(callId, "toolu_" + name, ++toolSeq);
+                        Object respObj = fr.opt("response");
+                        JSONObject tr = new JSONObject();
+                        tr.put("type", "tool_result");
+                        tr.put("tool_use_id", callId);
+                        tr.put("content", respObj != null ? respObj.toString() : "{}");
+                        blocks.put(tr);
+                        anthRole = "user";
+                        continue;
+                    }
+                    JSONObject inline = p.optJSONObject("inlineData");
+                    if (inline == null) inline = p.optJSONObject("inline_data");
+                    if (inline != null) {
+                        String mime = inline.optString("mimeType", inline.optString("mime_type", "image/png"));
+                        String data = inline.optString("data", "");
+                        if (!data.isEmpty()) {
+                            JSONObject img = new JSONObject();
+                            img.put("type", "image");
+                            JSONObject src = new JSONObject();
+                            src.put("type", "base64");
+                            src.put("media_type", mime);
+                            src.put("data", data);
+                            img.put("source", src);
+                            blocks.put(img);
+                        }
+                        continue;
+                    }
+                    String txt = p.optString("text", "");
+                    if (!txt.isEmpty()) {
+                        JSONObject tb = new JSONObject();
+                        tb.put("type", "text");
+                        tb.put("text", txt);
+                        blocks.put(tb);
+                    }
+                }
+                if (blocks.length() > 0) {
+                    appendAnthropicMessage(anthMessages, anthRole, blocks);
+                }
+            }
+        }
+        out.put("messages", anthMessages);
+
+        // Tools
+        JSONArray gTools = geminiReq.optJSONArray("tools");
+        if (gTools != null) {
+            JSONArray anthTools = new JSONArray();
+            for (int i = 0; i < gTools.length(); i++) {
+                JSONObject gt = gTools.optJSONObject(i);
+                if (gt == null) continue;
+                JSONArray decls = gt.optJSONArray("functionDeclarations");
+                if (decls == null) decls = gt.optJSONArray("function_declarations");
+                if (decls == null) continue;
+                for (int j = 0; j < decls.length(); j++) {
+                    JSONObject fd = decls.optJSONObject(j);
+                    if (fd == null) continue;
+                    String fnName = fd.optString("name", "").trim();
+                    if (fnName.isEmpty()) continue;
+                    JSONObject toolObj = new JSONObject();
+                    toolObj.put("name", fnName);
+                    String desc = fd.optString("description", "");
+                    if (!desc.isEmpty()) toolObj.put("description", desc);
+                    JSONObject params = fd.optJSONObject("parameters");
+                    if (params == null) params = fd.optJSONObject("parametersJsonSchema");
+                    if (params != null) {
+                        toolObj.put("input_schema", normalizeSchemaTypes(params));
+                    } else {
+                        JSONObject emptySchema = new JSONObject();
+                        emptySchema.put("type", "object");
+                        emptySchema.put("properties", new JSONObject());
+                        toolObj.put("input_schema", emptySchema);
+                    }
+                    anthTools.put(toolObj);
+                }
+            }
+            if (anthTools.length() > 0) {
+                out.put("tools", anthTools);
+            }
+        }
+
+        return out;
+    }
+
+    private static void appendAnthropicMessage(JSONArray messages, String role, JSONArray newBlocks) throws Exception {
+        if (messages.length() > 0) {
+            JSONObject prev = messages.optJSONObject(messages.length() - 1);
+            if (prev != null && role.equals(prev.optString("role"))) {
+                JSONArray prevContent = prev.optJSONArray("content");
+                if (prevContent != null) {
+                    for (int i = 0; i < newBlocks.length(); i++) {
+                        prevContent.put(newBlocks.get(i));
+                    }
+                    return;
+                }
+            }
+        }
+        JSONObject msg = new JSONObject();
+        msg.put("role", role);
+        msg.put("content", newBlocks);
+        messages.put(msg);
+    }
+
+    public static void streamAnthropicSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
+        writeSseHeaders(clientOut);
+        Map<Integer, String> toolIds = new HashMap<>();
+        Map<Integer, String> toolNames = new HashMap<>();
+        Map<Integer, StringBuilder> toolInputJson = new HashMap<>();
+        int inputTokens = 0;
+        int outputTokens = 0;
+
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(upstream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (!line.startsWith("data:")) continue;
+                String data = line.substring(5).trim();
+                if (data.isEmpty() || "[DONE]".equals(data)) continue;
+
+                JSONObject ev;
+                try {
+                    ev = new JSONObject(data);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String type = ev.optString("type", "");
+                if ("message_start".equals(type)) {
+                    JSONObject msg = ev.optJSONObject("message");
+                    if (msg != null && msg.optJSONObject("usage") != null) {
+                        inputTokens = msg.optJSONObject("usage").optInt("input_tokens", 0);
+                    }
+                } else if ("content_block_start".equals(type)) {
+                    int idx = ev.optInt("index", 0);
+                    JSONObject cb = ev.optJSONObject("content_block");
+                    if (cb != null && "tool_use".equals(cb.optString("type"))) {
+                        toolIds.put(idx, cb.optString("id", "toolu_" + idx));
+                        toolNames.put(idx, cb.optString("name", ""));
+                        toolInputJson.put(idx, new StringBuilder());
+                    }
+                } else if ("content_block_delta".equals(type)) {
+                    int idx = ev.optInt("index", 0);
+                    JSONObject delta = ev.optJSONObject("delta");
+                    if (delta == null) continue;
+                    String dt = delta.optString("type", "");
+                    if ("thinking_delta".equals(dt)) {
+                        String th = delta.optString("thinking", "");
+                        if (!th.isEmpty()) {
+                            JSONObject p = new JSONObject();
+                            p.put("text", th);
+                            p.put("thought", true);
+                            writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null);
+                        }
+                    } else if ("text_delta".equals(dt)) {
+                        String txt = delta.optString("text", "");
+                        if (!txt.isEmpty()) {
+                            JSONObject p = new JSONObject();
+                            p.put("text", txt);
+                            writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null);
+                        }
+                    } else if ("input_json_delta".equals(dt)) {
+                        String frag = delta.optString("partial_json", "");
+                        StringBuilder sb = toolInputJson.get(idx);
+                        if (sb != null && !frag.isEmpty()) {
+                            sb.append(frag);
+                        }
+                    }
+                } else if ("content_block_stop".equals(type)) {
+                    int idx = ev.optInt("index", 0);
+                    if (toolNames.containsKey(idx)) {
+                        String name = toolNames.remove(idx);
+                        String id = toolIds.remove(idx);
+                        StringBuilder sb = toolInputJson.remove(idx);
+                        String rawJson = sb != null ? sb.toString() : "{}";
+                        JSONObject argsObj;
+                        try {
+                            argsObj = rawJson.trim().isEmpty() ? new JSONObject() : new JSONObject(rawJson);
+                        } catch (Exception ex) {
+                            argsObj = new JSONObject();
+                        }
+                        JSONObject fc = new JSONObject();
+                        fc.put("id", id);
+                        fc.put("name", name);
+                        fc.put("args", argsObj);
+                        JSONObject p = new JSONObject();
+                        p.put("functionCall", fc);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null);
+                    }
+                } else if ("message_delta".equals(type)) {
+                    JSONObject delta = ev.optJSONObject("delta");
+                    JSONObject usage = ev.optJSONObject("usage");
+                    if (usage != null) {
+                        outputTokens = usage.optInt("output_tokens", outputTokens);
+                    }
+                    String stopReason = delta != null ? delta.optString("stop_reason", "") : "";
+                    if (!stopReason.isEmpty() && !"null".equals(stopReason)) {
+                        JSONObject uObj = new JSONObject();
+                        uObj.put("prompt_tokens", inputTokens);
+                        uObj.put("completion_tokens", outputTokens);
+                        uObj.put("total_tokens", inputTokens + outputTokens);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray(), mapAnthropicStopReason(stopReason), uObj);
+                    }
+                }
+            }
+        }
+    }
+
+    public static JSONObject convertAnthropicJsonToCloudCode(JSONObject anthResp) throws Exception {
+        JSONArray parts = new JSONArray();
+        JSONArray content = anthResp.optJSONArray("content");
+        if (content != null) {
+            for (int i = 0; i < content.length(); i++) {
+                JSONObject b = content.optJSONObject(i);
+                if (b == null) continue;
+                String t = b.optString("type", "");
+                if ("thinking".equals(t)) {
+                    String th = b.optString("thinking", "");
+                    if (!th.isEmpty()) {
+                        JSONObject p = new JSONObject();
+                        p.put("text", th);
+                        p.put("thought", true);
+                        parts.put(p);
+                    }
+                } else if ("text".equals(t)) {
+                    String txt = b.optString("text", "");
+                    if (!txt.isEmpty()) {
+                        JSONObject p = new JSONObject();
+                        p.put("text", txt);
+                        parts.put(p);
+                    }
+                } else if ("tool_use".equals(t)) {
+                    JSONObject fc = new JSONObject();
+                    fc.put("id", b.optString("id", "toolu_" + i));
+                    fc.put("name", b.optString("name", ""));
+                    fc.put("args", b.optJSONObject("input") != null ? b.optJSONObject("input") : new JSONObject());
+                    JSONObject p = new JSONObject();
+                    p.put("functionCall", fc);
+                    parts.put(p);
+                }
+            }
+        }
+        JSONObject usage = anthResp.optJSONObject("usage");
+        JSONObject normUsage = null;
+        if (usage != null) {
+            normUsage = new JSONObject();
+            int inTok = usage.optInt("input_tokens", 0);
+            int outTok = usage.optInt("output_tokens", 0);
+            normUsage.put("prompt_tokens", inTok);
+            normUsage.put("completion_tokens", outTok);
+            normUsage.put("total_tokens", inTok + outTok);
+        }
+        String finish = mapAnthropicStopReason(anthResp.optString("stop_reason", "end_turn"));
+        JSONObject inner = buildCloudCodeResponseObject(parts, finish, normUsage, false);
+        JSONObject wrapper = new JSONObject();
+        wrapper.put("response", inner);
+        return wrapper;
+    }
+
+    // -------------------------------------------------------------------------
+    // Native GenAI SSE -> CloudCode SSE
+    // -------------------------------------------------------------------------
+
+    public static void wrapGenAiSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
+        writeSseHeaders(clientOut);
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(upstream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (!line.startsWith("data:")) continue;
+                String data = line.substring(5).trim();
+                if (data.isEmpty() || "[DONE]".equals(data)) continue;
+                JSONObject genResp;
+                try {
+                    genResp = new JSONObject(data);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                writeCloudCodeSseEvent(clientOut, genResp);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared CloudCode Response Builders
+    // -------------------------------------------------------------------------
+
+    private static void writeSseHeaders(OutputStream clientOut) throws Exception {
+        String hdr = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "Connection: close\r\n\r\n";
+        clientOut.write(hdr.getBytes(StandardCharsets.UTF_8));
+        clientOut.flush();
+    }
+
+    private static void writeCloudCodePartsEvent(OutputStream clientOut,
+                                                 JSONArray parts,
+                                                 String finishReason,
+                                                 JSONObject openAiUsage) throws Exception {
+        JSONObject inner = buildCloudCodeResponseObject(parts, finishReason, openAiUsage, true);
+        writeCloudCodeSseEvent(clientOut, inner);
+    }
+
+    private static void writeCloudCodeSseEvent(OutputStream clientOut, JSONObject innerResponse) throws Exception {
+        JSONObject wrapper = new JSONObject();
+        wrapper.put("response", innerResponse);
+        byte[] bytes = ("data: " + wrapper.toString() + "\n\n").getBytes(StandardCharsets.UTF_8);
+        clientOut.write(bytes);
+        clientOut.flush();
+    }
+
+    private static JSONObject buildCloudCodeResponseObject(JSONArray parts,
+                                                           String finishReason,
+                                                           JSONObject usage,
+                                                           boolean isSse) throws Exception {
+        JSONObject resp = new JSONObject();
+        JSONArray cands = new JSONArray();
+        JSONObject cand = new JSONObject();
+        cand.put("index", 0);
+        JSONObject content = new JSONObject();
+        content.put("role", "model");
+        content.put("parts", parts != null ? parts : new JSONArray());
+        cand.put("content", content);
+        if (finishReason != null && !finishReason.isEmpty()) {
+            cand.put("finishReason", finishReason);
+        }
+        cands.put(cand);
+        resp.put("candidates", cands);
+        if (usage != null) {
+            resp.put("usageMetadata", openAiUsageToGemini(usage));
+        }
+        return resp;
+    }
+
+    private static JSONObject openAiUsageToGemini(JSONObject usage) throws Exception {
+        JSONObject um = new JSONObject();
+        int prompt = usage.optInt("prompt_tokens", usage.optInt("input_tokens", 0));
+        int comp = usage.optInt("completion_tokens", usage.optInt("output_tokens", 0));
+        int total = usage.optInt("total_tokens", prompt + comp);
+        um.put("promptTokenCount", prompt);
+        um.put("candidatesTokenCount", comp);
+        um.put("totalTokenCount", total);
+        return um;
+    }
+
+    private static String mapOpenAiFinishReason(String reason) {
+        if ("length".equals(reason)) return "MAX_TOKENS";
+        if ("content_filter".equals(reason)) return "SAFETY";
+        return "STOP";
+    }
+
+    private static String mapAnthropicStopReason(String reason) {
+        if ("max_tokens".equals(reason)) return "MAX_TOKENS";
+        return "STOP";
+    }
+}

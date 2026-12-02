@@ -1,0 +1,1138 @@
+package com.agy.ai;
+
+import android.content.Context;
+import android.os.Looper;
+import android.util.Log;
+
+import com.agy.core.CoreRuntimeState;
+import com.agy.oauth.GoogleAccountManager;
+import com.agy.oauth.GoogleAccountPool;
+import com.agy.remote.RemoteAuthClient;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPInputStream;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+/**
+ * Local CloudCode reverse proxy ({@code http://127.0.0.1:<gwPort>/cloudcode/*}) that:
+ * 1. Injects the currently active Google Account's OAuth token and {@code cloudaicompanionProject}
+ *    so switching Google accounts takes effect immediately without restarting {@code language_server}.
+ * 2. Coexists with Custom API Key (BYOK) models by injecting them into
+ *    {@code /v1internal:fetchAvailableModels} and translating {@code generateContent}/{@code streamGenerateContent}
+ *    requests to OpenAI / Anthropic / GenAI upstreams with full auto-failover.
+ */
+public final class CloudCodeHybridProxy {
+
+    private static final String TAG = "CloudCodeHybridProxy";
+    private static final String[] CLOUDCODE_HOSTS = new String[]{
+            "https://daily-cloudcode-pa.googleapis.com",
+            "https://cloudcode-pa.googleapis.com"
+    };
+    private static final long TOKEN_REFRESH_MARGIN_MS = 60_000L;
+    private static final long PROJECT_CACHE_TTL_MS = 10 * 60_000L;
+
+    private static final ConcurrentHashMap<String, CachedAccountAuth> ACCOUNT_CACHE =
+            new ConcurrentHashMap<>();
+    private static final Object AUTH_REFRESH_LOCK = new Object();
+    private static final AtomicInteger PROXY_EPOCH = new AtomicInteger(0);
+    private static volatile String switchedAccountOverrideId = null;
+    private static volatile SSLSocketFactory loopbackSslFactory;
+
+    private static final class CachedAccountAuth {
+        String accessToken = "";
+        long expiryMs = 0L;
+        String projectId = "";
+        long projectFetchedAtMs = 0L;
+    }
+
+    private CloudCodeHybridProxy() {
+    }
+
+    /** Clears any seamless-switch account override (called when core launches or restarts). */
+    public static void clearSwitchedAccountOverride() {
+        switchedAccountOverrideId = null;
+        ACCOUNT_CACHE.clear();
+    }
+
+    /**
+     * Resolves the effective {@code Authorization} header for an upstream Google request.
+     * When {@code overrideAccessToken} is non-empty (after a seamless account switch), it overrides
+     * the incoming header; otherwise {@code language_server}'s own {@code Authorization} header
+     * is preserved verbatim.
+     */
+    public static String resolveEffectiveAuthorizationHeader(String incomingAuthHeader,
+                                                             String overrideAccessToken) {
+        if (overrideAccessToken != null && !overrideAccessToken.trim().isEmpty()) {
+            return "Bearer " + overrideAccessToken.trim();
+        }
+        return incomingAuthHeader != null ? incomingAuthHeader.trim() : "";
+    }
+
+    /**
+     * Called when the active Google account is switched seamlessly.
+     * Pre-warms the new account's access token & project ID, then tells {@code language_server}
+     * to clear its in-memory caches via {@code SetCloudCodeURL}.
+     */
+    public static void onActiveAccountSwitched(final Context context,
+                                               final GoogleAccountPool.AccountEntry target) {
+        if (context == null || target == null) {
+            return;
+        }
+        final Context app = context.getApplicationContext();
+        switchedAccountOverrideId = target.id;
+
+        Runnable work = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String token = resolveAccessToken(app, target, false);
+                    if (token != null && !token.isEmpty()) {
+                        resolveProjectId(app, target.id, token);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Pre-warm on account switch warning: " + e.getMessage());
+                }
+                invalidateCoreCaches(app);
+            }
+        };
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            new Thread(work, "AgyAccountSwitchWarm").start();
+        } else {
+            work.run();
+        }
+    }
+
+    /**
+     * Calls {@code SetCloudCodeURL} on the local {@code language_server} so it invokes
+     * {@code CodeAssistClient.ClearCaches()} and immediately re-fetches user/model state.
+     */
+    public static boolean invalidateCoreCaches(Context context) {
+        if (context == null) {
+            return false;
+        }
+        Context app = context.getApplicationContext();
+        int port = CoreRuntimeState.httpsPort;
+        String csrf = CoreRuntimeState.csrfToken;
+        if (port <= 0 || csrf == null || csrf.isEmpty() || CoreRuntimeState.serverUrl == null) {
+            return false;
+        }
+        int gwPort = AiModelManager.resolveGatewayPort(app);
+        String cloudCodeUrl = "http://127.0.0.1:" + gwPort + "/cloudcode/s" + PROXY_EPOCH.incrementAndGet();
+
+        HttpsURLConnection conn = null;
+        try {
+            URL url = new URL("https://127.0.0.1:" + port
+                    + "/exa.language_server_pb.LanguageServerService/SetCloudCodeURL");
+            conn = (HttpsURLConnection) url.openConnection();
+            conn.setSSLSocketFactory(getLoopbackSslFactory());
+            conn.setHostnameVerifier(new HostnameVerifier() {
+                @Override
+                public boolean verify(String hostname, SSLSession session) {
+                    return "127.0.0.1".equals(hostname) || "localhost".equals(hostname);
+                }
+            });
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(5000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Connect-Protocol-Version", "1");
+            conn.setRequestProperty("X-Codeium-Csrf-Token", csrf);
+
+            JSONObject body = new JSONObject();
+            body.put("url", cloudCodeUrl);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            Log.i(TAG, "SetCloudCodeURL cache invalidation -> HTTP " + code);
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            Log.w(TAG, "SetCloudCodeURL cache invalidation failed: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    public static void handle(Context context,
+                              String method,
+                              String fullPath,
+                              Map<String, String> headers,
+                              byte[] rawBody,
+                              Socket clientSock,
+                              OutputStream clientOut) {
+        try {
+            Context app = context.getApplicationContext();
+            String subPath = fullPath.startsWith("/cloudcode")
+                    ? fullPath.substring("/cloudcode".length())
+                    : fullPath;
+            subPath = stripProxyEpochPrefix(subPath);
+            if (subPath.isEmpty()) {
+                subPath = "/";
+            }
+
+            if (subPath.contains("streamProxyCommand") || subPath.contains("streamGenerateContent")) {
+                try {
+                    clientSock.setSoTimeout(300000);
+                } catch (Exception ignored) {
+                }
+            }
+
+            byte[] plainBody = maybeGunzip(rawBody, headers);
+            String bodyStr = plainBody != null && plainBody.length > 0
+                    ? new String(plainBody, StandardCharsets.UTF_8)
+                    : "";
+
+            if (subPath.startsWith("/v1internal:fetchAvailableModels")) {
+                handleFetchAvailableModels(app, method, subPath, headers, bodyStr, clientOut);
+                return;
+            }
+
+            if (subPath.startsWith("/v1internal:streamGenerateContent")
+                    || subPath.startsWith("/v1internal:generateContent")
+                    || subPath.startsWith("/v1internal:countTokens")) {
+                handleModelInference(app, method, subPath, headers, bodyStr, clientOut);
+                return;
+            }
+
+            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut);
+        } catch (Exception e) {
+            Log.w(TAG, "CloudCode proxy error: " + e.getMessage());
+            try {
+                writeHttpJsonError(clientOut, 502, "CloudCode proxy error: " + e.getMessage());
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static void handleFetchAvailableModels(Context app,
+                                                   String method,
+                                                   String subPath,
+                                                   Map<String, String> headers,
+                                                   String bodyStr,
+                                                   OutputStream clientOut) throws Exception {
+        UpstreamResponse resp = executeGoogleRequestWithRetry(app, method, subPath, headers, bodyStr);
+        if (resp.status < 200 || resp.status >= 300) {
+            writeRawResponseWithEncoding(clientOut, resp.status, resp.contentType, resp.contentEncoding, resp.bodyBytes);
+            return;
+        }
+
+        byte[] plainResp = isGzipped(resp.contentEncoding) ? gunzip(resp.bodyBytes) : resp.bodyBytes;
+        String jsonText = new String(plainResp, StandardCharsets.UTF_8);
+        JSONObject root;
+        try {
+            root = new JSONObject(jsonText.isEmpty() ? "{}" : jsonText);
+        } catch (Exception e) {
+            writeRawResponse(clientOut, resp.status, "application/json; charset=utf-8", plainResp);
+            return;
+        }
+
+        injectHybridModelsIntoCatalog(app, root);
+        byte[] modified = root.toString().getBytes(StandardCharsets.UTF_8);
+        writeRawResponse(clientOut, 200, "application/json; charset=utf-8", modified);
+    }
+
+    private static void injectHybridModelsIntoCatalog(Context app, JSONObject root) {
+        try {
+            JSONObject cfg = AiModelManager.getConfig(app);
+            if (!cfg.optBoolean("enabled", false)) {
+                return;
+            }
+
+            JSONObject modelsObj = root.optJSONObject("models");
+            if (modelsObj == null) {
+                modelsObj = new JSONObject();
+                root.put("models", modelsObj);
+            }
+
+            List<String> injectedIds = new ArrayList<>();
+            List<AiProfileStore.ProfileSpec> profiles = AiModelManager.getUsableProfilesForHybrid(app);
+            int slot = AiProfileStore.BYOK_PLACEHOLDER_START;
+            for (AiProfileStore.ProfileSpec spec : profiles) {
+                if (spec == null || spec.rawJson == null) continue;
+                JSONArray mArr = spec.rawJson.optJSONArray("models");
+                if (mArr == null) continue;
+                for (int i = 0; i < mArr.length(); i++) {
+                    if (slot > AiProfileStore.BYOK_PLACEHOLDER_MAX) break;
+                    JSONObject m = mArr.optJSONObject(i);
+                    if (m == null || !m.optBoolean("enabled", true)) continue;
+                    String rawId = m.optString("modelId", "").trim();
+                    if (rawId.isEmpty()) continue;
+
+                    String disp = m.optString("displayName", rawId).trim();
+                    if (profiles.size() > 1 && !disp.contains(spec.name)) {
+                        disp = disp + " [" + spec.name + "]";
+                    }
+                    String modelKey = AiProfileStore.makeByokModelKey(spec.id, rawId);
+                    String enumName = "MODEL_PLACEHOLDER_M" + slot;
+                    slot++;
+
+                    JSONObject info = buildCatalogModelEntry(
+                            disp,
+                            enumName,
+                            m.optBoolean("supportsThinking", false),
+                            m.optLong("maxTokens", 128000L),
+                            m.optLong("maxOutputTokens", 16384L),
+                            "API Key"
+                    );
+                    modelsObj.put(modelKey, info);
+                    injectedIds.add(modelKey);
+                }
+            }
+
+            if (injectedIds.isEmpty()) {
+                return;
+            }
+
+            // Append injected model IDs into agentModelSorts[0].groups[0].modelIds so UI renders them
+            JSONArray sorts = root.optJSONArray("agentModelSorts");
+            if (sorts == null) {
+                sorts = new JSONArray();
+                root.put("agentModelSorts", sorts);
+            }
+            JSONObject firstSort = sorts.optJSONObject(0);
+            if (firstSort == null) {
+                firstSort = new JSONObject();
+                firstSort.put("displayName", "Recommended");
+                firstSort.put("groups", new JSONArray());
+                sorts.put(firstSort);
+            }
+            JSONArray groups = firstSort.optJSONArray("groups");
+            if (groups == null) {
+                groups = new JSONArray();
+                firstSort.put("groups", groups);
+            }
+            JSONObject targetGroup = groups.optJSONObject(0);
+            if (targetGroup == null) {
+                targetGroup = new JSONObject();
+                targetGroup.put("modelIds", new JSONArray());
+                groups.put(targetGroup);
+            }
+            JSONArray modelIds = targetGroup.optJSONArray("modelIds");
+            if (modelIds == null) {
+                modelIds = new JSONArray();
+                targetGroup.put("modelIds", modelIds);
+            }
+            for (String id : injectedIds) {
+                modelIds.put(id);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "injectHybridModelsIntoCatalog error: " + e.getMessage());
+        }
+    }
+
+    private static JSONObject buildCatalogModelEntry(String displayName,
+                                                     String modelEnumName,
+                                                     boolean supportsThinking,
+                                                     long maxTokens,
+                                                     long maxOutputTokens,
+                                                     String tagTitle) throws Exception {
+        JSONObject info = new JSONObject();
+        info.put("displayName", displayName);
+        info.put("model", modelEnumName);
+        info.put("apiProvider", "API_PROVIDER_GOOGLE_GEMINI");
+        info.put("modelProvider", "MODEL_PROVIDER_GOOGLE");
+        info.put("supportsThinking", supportsThinking);
+        info.put("supportsImages", true);
+        info.put("recommended", true);
+        info.put("maxTokens", maxTokens > 0 ? maxTokens : 128000L);
+        info.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 16384L);
+        if (supportsThinking) {
+            info.put("thinkingBudget", 16384L);
+        }
+        if (tagTitle != null && !tagTitle.isEmpty()) {
+            info.put("tagTitle", tagTitle);
+        }
+        JSONObject quota = new JSONObject();
+        quota.put("remainingFraction", 1.0);
+        info.put("quotaInfo", quota);
+
+        JSONObject mime = new JSONObject();
+        mime.put("text/plain", true);
+        mime.put("image/png", true);
+        mime.put("image/jpeg", true);
+        mime.put("image/webp", true);
+        mime.put("application/pdf", true);
+        info.put("supportedMimeTypes", mime);
+        return info;
+    }
+
+    private static void handleModelInference(Context app,
+                                             String method,
+                                             String subPath,
+                                             Map<String, String> headers,
+                                             String bodyStr,
+                                             OutputStream clientOut) throws Exception {
+        JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
+        String model = reqJson.optString("model", "").trim();
+
+        if (model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
+            if (subPath.startsWith("/v1internal:countTokens")) {
+                int approxTokens = Math.max(1, bodyStr.length() / 4);
+                JSONObject ct = new JSONObject();
+                ct.put("totalTokens", approxTokens);
+                writeRawResponse(clientOut, 200, "application/json; charset=utf-8",
+                        ct.toString().getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            boolean isStream = subPath.contains("streamGenerateContent");
+            proxyByokInference(app, model, reqJson, isStream, clientOut);
+            return;
+        }
+
+        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut);
+    }
+
+    private static void proxyByokInference(Context app,
+                                           String byokModelKey,
+                                           JSONObject cloudCodeReq,
+                                           boolean isStream,
+                                           OutputStream clientOut) throws Exception {
+        String[] parsed = AiProfileStore.parseByokModelKey(byokModelKey);
+        if (parsed == null) {
+            writeHttpJsonError(clientOut, 400, "Invalid BYOK model key: " + byokModelKey);
+            return;
+        }
+        String preferredProfileId = parsed[0];
+        String baseModelId = parsed[1];
+
+        JSONObject cfg = AiModelManager.getConfig(app);
+        List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+        boolean autoFailover = cfg.optBoolean("autoFailover", true);
+        long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
+                AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
+
+        AiProfileHealth health = AiProfileHealth.getInstance();
+        List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
+                allSpecs, cfg.optString("activeProfileId", ""),
+                preferredProfileId, null, autoFailover, health, System.currentTimeMillis());
+
+        if (chain.isEmpty()) {
+            writeHttpJsonError(clientOut, 400, "No enabled BYOK profile with valid credentials found");
+            return;
+        }
+
+        JSONObject innerGeminiReq = cloudCodeReq.optJSONObject("request");
+        if (innerGeminiReq == null) {
+            innerGeminiReq = cloudCodeReq;
+        }
+
+        AiProfileStore.ProfileSpec primary = chain.get(0);
+        boolean requestedIsReasoning = AiProfileStore.isReasoningModelId(baseModelId);
+        StringBuilder failureSummary = new StringBuilder();
+        String lastReason = "";
+        int lastStatus = 502;
+
+        for (int i = 0; i < chain.size(); i++) {
+            AiProfileStore.ProfileSpec cand = chain.get(i);
+            String actualModelId = AiProfileStore.resolveModelForProfile(
+                    cand, baseModelId, primary.providerId, requestedIsReasoning);
+
+            ByokAttemptResult res = executeByokAttempt(cand, actualModelId, innerGeminiReq, isStream, cooldownMs, clientOut);
+            if (res.outcome == AttemptOutcome.SUCCEEDED) {
+                health.recordSuccess(cand.id, System.currentTimeMillis());
+                if (i > 0) {
+                    AiModelManager.promoteActiveProfileOnFailover(app, primary, cand, lastReason, actualModelId);
+                }
+                return;
+            }
+            if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
+                writeRawResponse(clientOut, res.httpStatus, res.contentType,
+                        res.errorBody.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (res.decision != null) {
+                health.recordFailure(cand.id, res.decision, System.currentTimeMillis());
+                lastReason = res.decision.shortReason;
+            } else {
+                lastReason = "HTTP " + res.httpStatus;
+            }
+            if (res.httpStatus > 0) lastStatus = res.httpStatus;
+            if (failureSummary.length() > 0) failureSummary.append("; ");
+            failureSummary.append(cand.name).append(": ").append(lastReason);
+        }
+
+        writeHttpJsonError(clientOut, lastStatus,
+                "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+    }
+
+    private enum AttemptOutcome {
+        SUCCEEDED, FAILOVER_RETRYABLE, TERMINAL_ERROR
+    }
+
+    private static final class ByokAttemptResult {
+        final AttemptOutcome outcome;
+        final AiProfileHealth.FailureDecision decision;
+        final int httpStatus;
+        final String contentType;
+        final String errorBody;
+
+        ByokAttemptResult(AttemptOutcome outcome, AiProfileHealth.FailureDecision decision,
+                          int httpStatus, String contentType, String errorBody) {
+            this.outcome = outcome;
+            this.decision = decision;
+            this.httpStatus = httpStatus;
+            this.contentType = contentType;
+            this.errorBody = errorBody;
+        }
+    }
+
+    private static ByokAttemptResult executeByokAttempt(AiProfileStore.ProfileSpec cand,
+                                                      String actualModelId,
+                                                      JSONObject innerGeminiReq,
+                                                      boolean isStream,
+                                                      long cooldownMs,
+                                                      OutputStream clientOut) {
+        HttpURLConnection conn = null;
+        try {
+            String proto = cand.wireProtocol;
+            String targetUrl;
+            byte[] outBytes;
+
+            if ("genai".equals(proto)) {
+                String baseUrl = cand.baseUrl.isEmpty()
+                        ? "https://generativelanguage.googleapis.com"
+                        : cand.baseUrl;
+                if (baseUrl.endsWith("/v1beta")) {
+                    baseUrl = baseUrl.substring(0, baseUrl.length() - "/v1beta".length());
+                }
+                String action = isStream ? "streamGenerateContent?alt=sse" : "generateContent";
+                targetUrl = baseUrl + "/v1beta/models/" + actualModelId + ":" + action;
+                outBytes = innerGeminiReq.toString().getBytes(StandardCharsets.UTF_8);
+            } else if ("anthropic".equals(proto)) {
+                String baseUrl = cand.baseUrl.isEmpty() ? "https://api.anthropic.com/v1" : cand.baseUrl;
+                targetUrl = AiModelManager.resolveAnthropicMessagesUrl(baseUrl);
+                JSONObject anthReq = GeminiWireTranslator.geminiToAnthropicRequest(
+                        innerGeminiReq, actualModelId, cand.rawJson, isStream);
+                outBytes = anthReq.toString().getBytes(StandardCharsets.UTF_8);
+            } else {
+                targetUrl = AiModelManager.resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, proto);
+                JSONObject oaiReq = GeminiWireTranslator.geminiToOpenAiRequest(
+                        innerGeminiReq, actualModelId, isStream);
+                outBytes = oaiReq.toString().getBytes(StandardCharsets.UTF_8);
+            }
+
+            conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(180000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+            conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
+
+            if ("genai".equals(proto)) {
+                if (!cand.apiKey.isEmpty()) {
+                    conn.setRequestProperty("x-goog-api-key", cand.apiKey);
+                }
+            } else if ("anthropic".equals(proto)) {
+                conn.setRequestProperty("anthropic-version", "2023-06-01");
+                if (!cand.apiKey.isEmpty()) {
+                    conn.setRequestProperty("x-api-key", cand.apiKey);
+                    if (!targetUrl.contains("api.anthropic.com")) {
+                        conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                    }
+                }
+            } else if (!cand.apiKey.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                if ("openrouter".equals(cand.providerId)) {
+                    conn.setRequestProperty("HTTP-Referer", "https://antigravity.google");
+                    conn.setRequestProperty("X-Title", "Antigravity Android");
+                }
+            }
+
+            if (cand.rawJson != null) {
+                JSONObject ch = cand.rawJson.optJSONObject("customHeaders");
+                if (ch != null) {
+                    Iterator<String> it = ch.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        String v = ch.optString(k, "").trim();
+                        if (!k.trim().isEmpty() && !v.isEmpty()) {
+                            conn.setRequestProperty(k.trim(), v);
+                        }
+                    }
+                }
+            }
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(outBytes);
+                os.flush();
+            }
+
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                String errBody = readUtf8(conn.getErrorStream());
+                String retryAfter = conn.getHeaderField("Retry-After");
+                AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                        status, errBody, retryAfter, cooldownMs);
+                if (decision.shouldFailover) {
+                    return new ByokAttemptResult(AttemptOutcome.FAILOVER_RETRYABLE, decision, status,
+                            "application/json; charset=utf-8", errBody);
+                }
+                return new ByokAttemptResult(AttemptOutcome.TERMINAL_ERROR, null, status,
+                        "application/json; charset=utf-8", errBody);
+            }
+
+            if ("genai".equals(proto)) {
+                if (isStream) {
+                    GeminiWireTranslator.wrapGenAiSseToCloudCode(conn.getInputStream(), clientOut);
+                } else {
+                    String body = readUtf8(conn.getInputStream());
+                    JSONObject wrap = new JSONObject();
+                    wrap.put("response", new JSONObject(body.isEmpty() ? "{}" : body));
+                    writeRawResponse(clientOut, 200, "application/json; charset=utf-8",
+                            wrap.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            } else if ("anthropic".equals(proto)) {
+                if (isStream) {
+                    GeminiWireTranslator.streamAnthropicSseToCloudCode(conn.getInputStream(), clientOut);
+                } else {
+                    String body = readUtf8(conn.getInputStream());
+                    JSONObject cc = GeminiWireTranslator.convertAnthropicJsonToCloudCode(
+                            new JSONObject(body.isEmpty() ? "{}" : body));
+                    writeRawResponse(clientOut, 200, "application/json; charset=utf-8",
+                            cc.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            } else {
+                if (isStream) {
+                    GeminiWireTranslator.streamOpenAiSseToCloudCode(conn.getInputStream(), clientOut);
+                } else {
+                    String body = readUtf8(conn.getInputStream());
+                    JSONObject cc = GeminiWireTranslator.convertOpenAiJsonToCloudCode(
+                            new JSONObject(body.isEmpty() ? "{}" : body));
+                    writeRawResponse(clientOut, 200, "application/json; charset=utf-8",
+                            cc.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            return new ByokAttemptResult(AttemptOutcome.SUCCEEDED, null, 200, "", "");
+        } catch (Exception e) {
+            AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
+            return new ByokAttemptResult(AttemptOutcome.FAILOVER_RETRYABLE, decision, 502,
+                    "application/json; charset=utf-8", "");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Google CloudCode Upstream Forwarding & Token/Project Injection
+    // -------------------------------------------------------------------------
+
+    static boolean shouldRejectMissingOverrideToken(boolean hasOverride, String overrideAccessToken) {
+        return hasOverride && (overrideAccessToken == null || overrideAccessToken.trim().isEmpty());
+    }
+
+    private static final class UpstreamConnectionResult {
+        final HttpURLConnection conn;
+        final int status;
+        final GoogleAccountPool.AccountEntry activeAccount;
+        final String errorMessage;
+
+        UpstreamConnectionResult(HttpURLConnection conn, int status,
+                                 GoogleAccountPool.AccountEntry activeAccount, String errorMessage) {
+            this.conn = conn;
+            this.status = status;
+            this.activeAccount = activeAccount;
+            this.errorMessage = errorMessage;
+        }
+    }
+
+    private static UpstreamConnectionResult openGoogleUpstream(Context app,
+                                                             String method,
+                                                             String subPath,
+                                                             Map<String, String> headers,
+                                                             String bodyStr) throws IOException {
+        String overrideId = switchedAccountOverrideId;
+        boolean hasOverride = overrideId != null && !overrideId.isEmpty();
+        GoogleAccountPool.AccountEntry active = hasOverride ? GoogleAccountManager.getActiveAccountCopy(app) : null;
+        String token = (hasOverride && active != null) ? resolveAccessToken(app, active, false) : "";
+        if (shouldRejectMissingOverrideToken(hasOverride, token)) {
+            Log.w(TAG, "Refusing upstream call without active override token (account="
+                    + (active != null ? active.id : overrideId) + ") for " + subPath);
+            return new UpstreamConnectionResult(null, 401, active,
+                    "Active Google account OAuth token unavailable; please sign in again");
+        }
+
+        String projectId = (hasOverride && active != null) ? getCachedProjectId(active.id) : "";
+        if (hasOverride && active != null && projectId.isEmpty() && !subPath.contains("loadCodeAssist")) {
+            projectId = resolveProjectId(app, active.id, token);
+        }
+        String preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath);
+
+        HttpURLConnection conn = openGoogleConnection(method, subPath, headers, preparedBody, token);
+        int status = conn.getResponseCode();
+        if (status == 401 && hasOverride && active != null) {
+            conn.disconnect();
+            token = resolveAccessToken(app, active, true);
+            if (shouldRejectMissingOverrideToken(true, token)) {
+                return new UpstreamConnectionResult(null, 401, active,
+                        "Active Google account OAuth token expired; please sign in again");
+            }
+            if (projectId.isEmpty() && !subPath.contains("loadCodeAssist")) {
+                projectId = resolveProjectId(app, active.id, token);
+                preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath);
+            }
+            conn = openGoogleConnection(method, subPath, headers, preparedBody, token);
+            status = conn.getResponseCode();
+        }
+        if ((status == 404 || status >= 500) && CLOUDCODE_HOSTS.length > 1) {
+            conn.disconnect();
+            conn = openGoogleConnectionToHost(CLOUDCODE_HOSTS[1], method, subPath, headers, preparedBody, token);
+            status = conn.getResponseCode();
+        }
+        return new UpstreamConnectionResult(conn, status, active, "");
+    }
+
+    private static void forwardToGoogleUpstream(Context app,
+                                                String method,
+                                                String subPath,
+                                                Map<String, String> headers,
+                                                String bodyStr,
+                                                boolean allowStream,
+                                                OutputStream clientOut) throws Exception {
+        UpstreamConnectionResult up = openGoogleUpstream(app, method, subPath, headers, bodyStr);
+        if (up.conn == null) {
+            writeHttpJsonError(clientOut, up.status, up.errorMessage);
+            return;
+        }
+        HttpURLConnection conn = up.conn;
+        int status = up.status;
+        GoogleAccountPool.AccountEntry active = up.activeAccount;
+
+        try {
+            String ct = conn.getContentType();
+            if (ct == null || ct.isEmpty()) ct = "application/json; charset=utf-8";
+            String ce = conn.getContentEncoding();
+
+            InputStream in = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+            boolean isLoadCodeAssist = subPath.contains("loadCodeAssist") && status >= 200 && status < 300;
+            boolean isStream = allowStream && (ct.toLowerCase(Locale.US).contains("text/event-stream")
+                    || subPath.contains("streamGenerateContent")
+                    || subPath.contains("streamProxyCommand"));
+
+            if (isStream && !isLoadCodeAssist) {
+                String hdr = "HTTP/1.1 " + status + " " + (status < 400 ? "OK" : "Error") + "\r\n"
+                        + "Content-Type: " + ct + "\r\n"
+                        + (ce != null && !ce.isEmpty() ? ("Content-Encoding: " + ce + "\r\n") : "")
+                        + "Cache-Control: no-cache\r\n"
+                        + "Connection: close\r\n\r\n";
+                clientOut.write(hdr.getBytes(StandardCharsets.UTF_8));
+                clientOut.flush();
+                if (in != null) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        clientOut.write(buf, 0, n);
+                        clientOut.flush();
+                    }
+                }
+                return;
+            }
+
+            byte[] respBytes = readAllBytes(in);
+            if (isLoadCodeAssist && active != null) {
+                try {
+                    byte[] plain = isGzipped(ce) ? gunzip(respBytes) : respBytes;
+                    JSONObject lca = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                    String proj = extractProjectIdFromLoadCodeAssist(lca);
+                    if (!proj.isEmpty()) {
+                        CachedAccountAuth ca = ACCOUNT_CACHE.get(active.id);
+                        if (ca == null) {
+                            ca = new CachedAccountAuth();
+                            ACCOUNT_CACHE.put(active.id, ca);
+                        }
+                        ca.projectId = proj;
+                        ca.projectFetchedAtMs = System.currentTimeMillis();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            writeRawResponseWithEncoding(clientOut, status, ct, ce, respBytes);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static final class UpstreamResponse {
+        final int status;
+        final String contentType;
+        final String contentEncoding;
+        final byte[] bodyBytes;
+
+        UpstreamResponse(int status, String contentType, String contentEncoding, byte[] bodyBytes) {
+            this.status = status;
+            this.contentType = contentType;
+            this.contentEncoding = contentEncoding;
+            this.bodyBytes = bodyBytes;
+        }
+    }
+
+    private static UpstreamResponse executeGoogleRequestWithRetry(Context app,
+                                                                    String method,
+                                                                    String subPath,
+                                                                    Map<String, String> headers,
+                                                                    String bodyStr) throws Exception {
+        UpstreamConnectionResult up = openGoogleUpstream(app, method, subPath, headers, bodyStr);
+        if (up.conn == null) {
+            JSONObject err = new JSONObject();
+            JSONObject inner = new JSONObject();
+            inner.put("message", up.errorMessage);
+            inner.put("code", up.status);
+            err.put("error", inner);
+            return new UpstreamResponse(up.status, "application/json; charset=utf-8", null,
+                    err.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        HttpURLConnection conn = up.conn;
+        int status = up.status;
+        try {
+            String ct = conn.getContentType();
+            if (ct == null || ct.isEmpty()) ct = "application/json; charset=utf-8";
+            String ce = conn.getContentEncoding();
+            InputStream in = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+            return new UpstreamResponse(status, ct, ce, readAllBytes(in));
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static HttpURLConnection openGoogleConnection(String method,
+                                                          String subPath,
+                                                          Map<String, String> headers,
+                                                          String bodyStr,
+                                                          String accessToken) throws IOException {
+        return openGoogleConnectionToHost(CLOUDCODE_HOSTS[0], method, subPath, headers, bodyStr, accessToken);
+    }
+
+    private static HttpURLConnection openGoogleConnectionToHost(String host,
+                                                                String method,
+                                                                String subPath,
+                                                                Map<String, String> headers,
+                                                                String bodyStr,
+                                                                String accessToken) throws IOException {
+        String targetUrl = host + (subPath.startsWith("/") ? subPath : ("/" + subPath));
+        HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(180000);
+        String incomingAuth = "";
+        boolean hasContentType = false;
+        if (headers != null) {
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                String k = e.getKey();
+                if (k == null) continue;
+                String kl = k.toLowerCase(Locale.US);
+                if ("authorization".equals(kl)) {
+                    incomingAuth = e.getValue() != null ? e.getValue() : "";
+                    continue;
+                }
+                if ("content-type".equals(kl)) {
+                    hasContentType = true;
+                }
+                if ("host".equals(kl) || "content-length".equals(kl) || "connection".equals(kl)
+                        || "content-encoding".equals(kl) || "transfer-encoding".equals(kl)) {
+                    continue;
+                }
+                conn.setRequestProperty(k, e.getValue());
+            }
+        }
+        String effectiveAuth = resolveEffectiveAuthorizationHeader(incomingAuth, accessToken);
+        if (!effectiveAuth.isEmpty()) {
+            conn.setRequestProperty("Authorization", effectiveAuth);
+        }
+        if ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method)) {
+            if (!hasContentType) {
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            }
+            conn.setDoOutput(true);
+            byte[] bytes = bodyStr != null ? bodyStr.getBytes(StandardCharsets.UTF_8) : new byte[0];
+            conn.setFixedLengthStreamingMode(bytes.length);
+            if (bytes.length > 0) {
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                    os.flush();
+                }
+            }
+        }
+        return conn;
+    }
+
+    static String stripProxyEpochPrefix(String subPath) {
+        if (subPath == null || subPath.isEmpty()) {
+            return "/";
+        }
+        if (subPath.startsWith("/s") && subPath.length() > 2) {
+            int i = 2;
+            while (i < subPath.length() && Character.isDigit(subPath.charAt(i))) {
+                i++;
+            }
+            if (i > 2) {
+                if (i == subPath.length()) {
+                    return "/";
+                }
+                if (subPath.charAt(i) == '/') {
+                    return subPath.substring(i);
+                }
+            }
+        }
+        return subPath;
+    }
+
+    static String extractProjectIdFromLoadCodeAssist(JSONObject lca) {
+        if (lca == null) {
+            return "";
+        }
+        JSONObject obj = lca.optJSONObject("cloudaicompanionProject");
+        if (obj != null) {
+            return obj.optString("id", "").trim();
+        }
+        return lca.optString("cloudaicompanionProject", "").trim();
+    }
+
+    static String maybeRewriteProjectInJson(String bodyStr, String activeProjectId, String subPath) {
+        if (bodyStr == null || bodyStr.isEmpty() || activeProjectId == null || activeProjectId.isEmpty()) {
+            return bodyStr;
+        }
+        if (subPath != null && subPath.contains("loadCodeAssist")) {
+            return bodyStr;
+        }
+        String bare = activeProjectId.startsWith("projects/")
+                ? activeProjectId.substring("projects/".length()).trim()
+                : activeProjectId.trim();
+        if (bare.isEmpty()) {
+            return bodyStr;
+        }
+        try {
+            JSONObject obj = new JSONObject(bodyStr);
+            if (obj.has("project")) {
+                String cur = obj.optString("project", "");
+                String replacement = cur.startsWith("projects/") ? ("projects/" + bare) : bare;
+                if (!replacement.equals(cur)) {
+                    obj.put("project", replacement);
+                    return obj.toString();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return bodyStr;
+    }
+
+    private static String resolveAccessToken(Context app,
+                                             GoogleAccountPool.AccountEntry acct,
+                                             boolean forceRefresh) {
+        if (acct == null) return "";
+        long now = System.currentTimeMillis();
+        CachedAccountAuth cached = ACCOUNT_CACHE.get(acct.id);
+        if (!forceRefresh && cached != null && !cached.accessToken.isEmpty()
+                && (cached.expiryMs - TOKEN_REFRESH_MARGIN_MS) > now) {
+            return cached.accessToken;
+        }
+        synchronized (AUTH_REFRESH_LOCK) {
+            now = System.currentTimeMillis();
+            cached = ACCOUNT_CACHE.get(acct.id);
+            if (!forceRefresh && cached != null && !cached.accessToken.isEmpty()
+                    && (cached.expiryMs - TOKEN_REFRESH_MARGIN_MS) > now) {
+                return cached.accessToken;
+            }
+            try {
+                RemoteAuthClient.TokenRefreshOutcome out =
+                        RemoteAuthClient.refreshTokenFromStoreJson(app, acct.tokenJson, forceRefresh);
+                if (out != null && !out.accessToken.isEmpty()) {
+                    if (cached == null) {
+                        cached = new CachedAccountAuth();
+                        ACCOUNT_CACHE.put(acct.id, cached);
+                    }
+                    cached.accessToken = out.accessToken;
+                    cached.expiryMs = out.expiryMs;
+                    if (!out.updatedTokenJson.isEmpty() && !out.updatedTokenJson.equals(acct.tokenJson)) {
+                        GoogleAccountManager.updateAccountTokenJson(app, acct.id, out.updatedTokenJson);
+                    }
+                    return out.accessToken;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "resolveAccessToken failed for " + acct.id + ": " + e.getMessage());
+            }
+            return "";
+        }
+    }
+
+    private static String getCachedProjectId(String accountId) {
+        CachedAccountAuth ca = ACCOUNT_CACHE.get(accountId);
+        if (ca != null && !ca.projectId.isEmpty()
+                && (System.currentTimeMillis() - ca.projectFetchedAtMs) < PROJECT_CACHE_TTL_MS) {
+            return ca.projectId;
+        }
+        return "";
+    }
+
+    private static String resolveProjectId(Context app, String accountId, String accessToken) {
+        String cached = getCachedProjectId(accountId);
+        if (!cached.isEmpty()) return cached;
+        synchronized (AUTH_REFRESH_LOCK) {
+            cached = getCachedProjectId(accountId);
+            if (!cached.isEmpty()) return cached;
+            String lcaBody = "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"PLATFORM_UNSPECIFIED\",\"pluginType\":\"GEMINI\"}}";
+            HttpURLConnection conn = null;
+            try {
+                conn = openGoogleConnection("POST", "/v1internal:loadCodeAssist", null, lcaBody, accessToken);
+                int code = conn.getResponseCode();
+                if ((code == 404 || code >= 500) && CLOUDCODE_HOSTS.length > 1) {
+                    conn.disconnect();
+                    conn = openGoogleConnectionToHost(CLOUDCODE_HOSTS[1], "POST", "/v1internal:loadCodeAssist", null, lcaBody, accessToken);
+                    code = conn.getResponseCode();
+                }
+                if (code >= 200 && code < 300) {
+                    byte[] bytes = readAllBytes(conn.getInputStream());
+                    String ce = conn.getContentEncoding();
+                    byte[] plain = isGzipped(ce) ? gunzip(bytes) : bytes;
+                    JSONObject lca = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                    String proj = extractProjectIdFromLoadCodeAssist(lca);
+                    if (!proj.isEmpty()) {
+                        CachedAccountAuth ca = ACCOUNT_CACHE.get(accountId);
+                        if (ca == null) {
+                            ca = new CachedAccountAuth();
+                            ACCOUNT_CACHE.put(accountId, ca);
+                        }
+                        ca.projectId = proj;
+                        ca.projectFetchedAtMs = System.currentTimeMillis();
+                        return proj;
+                    }
+                } else {
+                    Log.w(TAG, "resolveProjectId HTTP " + code + " for account " + accountId);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "resolveProjectId failed for account " + accountId + ": " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            return "";
+        }
+    }
+
+    private static byte[] maybeGunzip(byte[] raw, Map<String, String> headers) throws IOException {
+        if (raw == null || raw.length == 0 || headers == null) return raw;
+        String ce = null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if ("content-encoding".equalsIgnoreCase(e.getKey())) {
+                ce = e.getValue();
+                break;
+            }
+        }
+        return isGzipped(ce) ? gunzip(raw) : raw;
+    }
+
+    private static boolean isGzipped(String contentEncoding) {
+        return contentEncoding != null && contentEncoding.toLowerCase(Locale.US).contains("gzip");
+    }
+
+    private static byte[] gunzip(byte[] compressed) throws IOException {
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(compressed));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gis.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws IOException {
+        if (in == null) return new byte[0];
+        try (InputStream is = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static String readUtf8(InputStream in) throws IOException {
+        return new String(readAllBytes(in), StandardCharsets.UTF_8);
+    }
+
+    private static void writeRawResponse(OutputStream out, int status, String contentType, byte[] body) throws IOException {
+        writeRawResponseWithEncoding(out, status, contentType, null, body);
+    }
+
+    private static void writeRawResponseWithEncoding(OutputStream out, int status, String contentType,
+                                                     String contentEncoding, byte[] body) throws IOException {
+        String ct = (contentType == null || contentType.isEmpty()) ? "application/json; charset=utf-8" : contentType;
+        byte[] payload = body != null ? body : new byte[0];
+        String hdr = "HTTP/1.1 " + status + " " + (status >= 200 && status < 300 ? "OK" : "Error") + "\r\n"
+                + "Content-Type: " + ct + "\r\n"
+                + (contentEncoding != null && !contentEncoding.isEmpty()
+                        ? ("Content-Encoding: " + contentEncoding + "\r\n") : "")
+                + "Content-Length: " + payload.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes(StandardCharsets.UTF_8));
+        out.write(payload);
+        out.flush();
+    }
+
+    private static void writeHttpJsonError(OutputStream out, int status, String message) throws IOException {
+        JSONObject err = new JSONObject();
+        try {
+            JSONObject inner = new JSONObject();
+            inner.put("message", message);
+            inner.put("code", status);
+            err.put("error", inner);
+        } catch (Exception ignored) {
+        }
+        writeRawResponse(out, status, "application/json; charset=utf-8",
+                err.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static SSLSocketFactory getLoopbackSslFactory() throws Exception {
+        SSLSocketFactory cached = loopbackSslFactory;
+        if (cached != null) return cached;
+        synchronized (CloudCodeHybridProxy.class) {
+            if (loopbackSslFactory != null) return loopbackSslFactory;
+            TrustManager[] trustAll = new TrustManager[]{
+                    new X509TrustManager() {
+                        @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                        @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+                        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    }
+            };
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, trustAll, new SecureRandom());
+            loopbackSslFactory = sc.getSocketFactory();
+            return loopbackSslFactory;
+        }
+    }
+}

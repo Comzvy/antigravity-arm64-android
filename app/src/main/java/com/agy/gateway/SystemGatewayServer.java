@@ -18,6 +18,8 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -127,8 +129,15 @@ public final class SystemGatewayServer {
 
             int contentLength = 0;
             boolean isChunked = false;
+            Map<String, String> headersMap = new LinkedHashMap<>();
             String line;
             while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
+                int colonIdx = line.indexOf(':');
+                if (colonIdx > 0) {
+                    String hName = line.substring(0, colonIdx).trim();
+                    String hVal = line.substring(colonIdx + 1).trim();
+                    headersMap.put(hName, hVal);
+                }
                 String lowerLine = line.toLowerCase();
                 if (lowerLine.startsWith("content-length:")) {
                     contentLength = Integer.parseInt(line.substring(15).trim());
@@ -142,6 +151,13 @@ public final class SystemGatewayServer {
             }
             if (contentLength > 16 * 1024 * 1024) {
                 throw new IOException("Payload too large: " + contentLength);
+            }
+
+            if ("/cloudcode".equals(path) || path.startsWith("/cloudcode/")) {
+                sock.setSoTimeout(180000);
+                byte[] bodyBytes = readRequestBodyBytes(in, contentLength, isChunked);
+                com.agy.ai.CloudCodeHybridProxy.handle(context, method, path, headersMap, bodyBytes, sock, out);
+                return;
             }
 
             if ("GET".equals(method) && (path.startsWith("/v1/models") || path.startsWith("/models"))) {
@@ -242,6 +258,10 @@ public final class SystemGatewayServer {
     private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
 
     private static String readRequestBody(InputStream in, int contentLength, boolean isChunked) throws IOException {
+        return new String(readRequestBodyBytes(in, contentLength, isChunked), StandardCharsets.UTF_8);
+    }
+
+    private static byte[] readRequestBodyBytes(InputStream in, int contentLength, boolean isChunked) throws IOException {
         if (isChunked) {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             while (true) {
@@ -282,10 +302,10 @@ public final class SystemGatewayServer {
                 // Read trailing CRLF after chunk data
                 readHeaderLine(in);
             }
-            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            return baos.toByteArray();
         }
         if (contentLength <= 0) {
-            return "";
+            return new byte[0];
         }
         byte[] payloadBytes = new byte[contentLength];
         int read = 0;
@@ -297,7 +317,7 @@ public final class SystemGatewayServer {
         if (read < contentLength) {
             throw new IOException("Unexpected EOF while reading LLM body: expected " + contentLength + ", got " + read);
         }
-        return new String(payloadBytes, StandardCharsets.UTF_8);
+        return payloadBytes;
     }
 
     private static String readHeaderLine(java.io.InputStream in) throws IOException {

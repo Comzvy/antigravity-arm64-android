@@ -413,7 +413,13 @@ function patchGoogleAccountsHooks(content) {
   let mod = false;
 
   const usTarget = 'var {userStatus:m}=l(await k(a.getUserStatus()));if(!f()){if(m){';
-  const usRepl = usTarget + '/*__agGoogleAccountsPatch*/try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a)}catch(_){}';
+  const usRepl =
+    usTarget +
+    '/*__agGoogleAccountsPatch*/' +
+    'try{window.__agGoogleAccounts?.patchUserStatus?.(m)}catch(_){}' +
+    'var _agRefreshUs=()=>{try{return $ic({agentService:a,store:b,geminiModelsOnly:c,onTelemetrySettingChanged:d,isDisposed:()=>!1,onStatusUnavailable:g,ifFetchFails:"keepStatus"})}catch(_){}};' +
+    'var _agHelpers={resetCaches:()=>{try{b.dispatch(MF.util.resetApiState());b.dispatch($D.util.resetApiState())}catch(_){}}};' +
+    'try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a,_agRefreshUs,_agHelpers)}catch(_){}';
   if (content.includes(usTarget)) {
     content = content.replace(usTarget, usRepl);
     mod = true;
@@ -430,6 +436,51 @@ function patchGoogleAccountsHooks(content) {
     console.log('[web-patch] Successfully patched Google Accounts quota hooks (__agGoogleAccountsPatch)');
   } else {
     console.error('[web-patch] WARNING: Google Accounts quota hooks did not match in main.js');
+  }
+  return [content, mod];
+}
+
+function patchHybridModels(content) {
+  if (content.includes('__agHybridModelsPatch')) return [content, false];
+  let mod = false;
+
+  const cmdTarget =
+    'var cmd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,customModels:d,onAddCustomModel:f,onEditCustomModel:g,showCustomModelHeader:h,bestOfNConfig:k,isModelListLoading:l}=aX(),' +
+    '{scrollRef:m,overflow:n,onScroll:p}=JL(),q=k?.isBestOfNEnabled??!1,r=a!==void 0&&!q,{available:t,locked:v}=F.useMemo(()=>r?$ld(b):{available:b,locked:[]},[r,b]);' +
+    'if(l)return F.createElement(Vld,{refreshModels:c});var w=b.some(x=>x.options.length>0);' +
+    'a=F.createElement(F.Fragment,null,F.createElement("div",{"data-testid":"model-selector-header",\n' +
+    'className:"text-sm px-2 pb-1 text-muted-foreground font-medium"},q?"Best of N Models":"Model"),' +
+    'w?t.map(x=>x.options.length>0&&F.createElement(Zld,{key:x.groupName,group:x})):' +
+    'F.createElement("div",{"data-testid":"model-selector-empty",className:"flex flex-col items-center gap-3 px-2 py-4"},F.createElement("span",{className:"text-sm opacity-50"},"No models available"),F.createElement(Uld,{refreshModels:c})),';
+  const cmdRepl =
+    'var cmd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,customModels:d,onAddCustomModel:f,onEditCustomModel:g,showCustomModelHeader:h,bestOfNConfig:k,isModelListLoading:l}=aX(),' +
+    '{scrollRef:m,overflow:n,onScroll:p}=JL(),q=k?.isBestOfNEnabled??!1,r=a!==void 0&&!q,{available:t,locked:v}=F.useMemo(()=>r?$ld(b):{available:b,locked:[]},[r,b]);' +
+    'if(l)return F.createElement(Vld,{refreshModels:c});' +
+    '/*__agHybridModelsPatch*/' +
+    'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2650)));' +
+    'var _gGroups=[],_byokOpts=[];' +
+    't.forEach(x=>{var _go=[];(x.options||[]).forEach(o=>{if(_isByok(o)){_byokOpts.push(o)}else{_go.push(o)}});if(_go.length>0)_gGroups.push({...x,options:_go})});' +
+    'var w=_gGroups.length>0||_byokOpts.length>0;' +
+    'a=F.createElement(F.Fragment,null,' +
+    'F.createElement("div",{"data-testid":"model-selector-header",className:"text-sm px-2 pb-1 text-muted-foreground font-medium"},q?"Best of N Models":(_byokOpts.length>0?"Google Account":"Model")),' +
+    'w?(_gGroups.length>0?_gGroups.map(x=>F.createElement(Zld,{key:x.groupName,group:x})):null):' +
+    'F.createElement("div",{"data-testid":"model-selector-empty",className:"flex flex-col items-center gap-3 px-2 py-4"},F.createElement("span",{className:"text-sm opacity-50"},"No models available"),F.createElement(Uld,{refreshModels:c})),' +
+    '!q&&(_byokOpts.length>0||window.__agAiModels)&&F.createElement(F.Fragment,null,' +
+    'F.createElement(BQ,{className:"shrink-0 !mx-0"}),' +
+    'F.createElement("div",{className:"flex items-center justify-between px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground"},' +
+    'F.createElement("span",null,"Custom API Key"),' +
+    'F.createElement("button",{type:"button",className:"text-xs text-primary hover:underline cursor-pointer bg-transparent border-0 p-0",onClick:ev=>{ev.stopPropagation();window.__agOpenAiModelsModal?.()}},"Manage")),' +
+    '_byokOpts.length>0?F.createElement(Zld,{key:"agy-byok-section",group:{groupName:"Custom API Key",options:_byokOpts}}):' +
+    'F.createElement(xQ,{onClick:()=>{window.__agOpenAiModelsModal?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Configure API Key models..."))),';
+  if (content.includes(cmdTarget)) {
+    content = content.replace(cmdTarget, cmdRepl);
+    mod = true;
+  }
+
+  if (mod && content.includes('__agHybridModelsPatch')) {
+    console.log('[web-patch] Successfully patched Hybrid Custom API Key section (__agHybridModelsPatch)');
+  } else {
+    console.error('[web-patch] WARNING: Hybrid Custom API Key pattern did not match in main.js');
   }
   return [content, mod];
 }
@@ -679,6 +730,7 @@ function patchMain(filePath) {
     patchCustomizationsStoreBridge,
     patchExternalFileOpen,
     patchTerminalNotFound,
+    patchHybridModels,
   ]) {
     const [next, mod] = fn(content);
     content = next;
@@ -706,6 +758,7 @@ function patchMain(filePath) {
     content.includes('__agOpenExternalFilePatch') &&
     content.includes('__agOpenLargeFilePatch') &&
     content.includes('__agTerminalNotFoundPatch') &&
+    content.includes('__agHybridModelsPatch') &&
     content.includes('_agPid=') &&
     !content.includes('__agDragFoldersPatch') &&
     content.includes('moveConversationToProject:{feature:{enabled:!1}');

@@ -259,8 +259,24 @@ function buildAccountCard(acct, idx, total, body, footer) {
     useBtn.className = 'agy-ga-btn agy-ga-btn-sm agy-ga-btn-primary';
     useBtn.textContent = 'Use Now';
     useBtn.addEventListener('click', function () {
-      callBridge('switchGoogleAccount', acct.id);
-      closeGoogleAccountsModal();
+      useBtn.disabled = true;
+      useBtn.textContent = 'Switching...';
+      setTimeout(function () {
+        var raw = callBridge('switchGoogleAccount', acct.id);
+        var res = parseJsonSafe(raw, {});
+        if (res && res.switched && res.seamless) {
+          modalState.statusMsg = 'Switched seamlessly to ' + (res.activeEmail || acct.email || acct.id);
+          modalState.statusKind = 'ok';
+          refreshAfterSwitch(res.activeEmail || acct.email || '', res.activeDisplayName || acct.displayName || '');
+          renderModalContent(body, footer);
+        } else if (res && res.switched) {
+          closeGoogleAccountsModal();
+        } else {
+          modalState.statusMsg = (res && res.error) ? res.error : 'Failed to switch Google account';
+          modalState.statusKind = 'err';
+          renderModalContent(body, footer);
+        }
+      }, 20);
     });
     actions.appendChild(useBtn);
   }

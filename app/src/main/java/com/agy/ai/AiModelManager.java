@@ -124,6 +124,49 @@ public final class AiModelManager {
     }
 
     /**
+     * Returns true when a Google OAuth token is present on disk, so language_server runs
+     * in Google OAuth mode through our local CloudCodeHybridProxy (allowing Google Account
+     * and Custom API Key models to coexist simultaneously).
+     */
+    public static synchronized boolean isHybridModeActive(Context context) {
+        return context != null && com.agy.oauth.OAuthTokenStore.hasToken(context.getApplicationContext());
+    }
+
+    /**
+     * Returns true when no Google OAuth token is present and Custom API Key (BYOK) mode
+     * is enabled as the sole standalone provider.
+     */
+    public static synchronized boolean isPureByokMode(Context context) {
+        return !isHybridModeActive(context) && getConfig(context).optBoolean("enabled", false);
+    }
+
+    /**
+     * Returns enabled, usable BYOK profiles for hybrid CloudCode model injection and routing.
+     */
+    public static List<AiProfileStore.ProfileSpec> getUsableProfilesForHybrid(Context context) {
+        JSONObject cfg = getConfig(context);
+        List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+        List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+        boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                || "multi".equals(cfg.optString("activeProvider", ""));
+        if (multiMode || usable.size() <= 1) {
+            return usable;
+        }
+        AiProfileStore.ProfileSpec active = resolveActiveSpec(
+                usable, allSpecs, cfg.optString("activeProfileId", ""));
+        List<AiProfileStore.ProfileSpec> out = new ArrayList<>();
+        if (active != null) {
+            out.add(active);
+        }
+        for (AiProfileStore.ProfileSpec s : usable) {
+            if (active == null || !active.id.equals(s.id)) {
+                out.add(s);
+            }
+        }
+        return out;
+    }
+
+    /**
      * Writes $HOME/.antigravity/settings.json and injects environment variables
      * before language_server starts.
      */
@@ -132,6 +175,21 @@ public final class AiModelManager {
             Context appContext = context.getApplicationContext();
             JSONObject cfg = getConfig(appContext);
             syncSettingsFile(appContext, cfg);
+
+            int gwPort = resolveGatewayPort(appContext);
+            env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
+
+            if (isHybridModeActive(appContext)) {
+                env.remove("AGY_LLM_GATEWAY_URL");
+                env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
+                env.remove("AGY_LLM_GATEWAY_API_KEY");
+                env.remove("AGY_LLM_GATEWAY_HEADERS");
+                env.remove("AGY_LLM_GATEWAY_MODELS");
+                env.remove("GEMINI_API_KEY");
+                Log.i(TAG, "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
+                        + "/cloudcode (BYOK coexistence=" + cfg.optBoolean("enabled", false) + ")");
+                return;
+            }
 
             boolean enabled = cfg.optBoolean("enabled", false);
             if (!enabled) {
@@ -151,8 +209,6 @@ public final class AiModelManager {
             boolean autoFailover = cfg.optBoolean("autoFailover", true);
             boolean multiMode = cfg.optBoolean("multiProviderMode", false)
                     || "multi".equals(cfg.optString("activeProvider", ""));
-
-            int gwPort = resolveGatewayPort(appContext);
 
             if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
                 String localGenAiUrl = "http://127.0.0.1:" + gwPort;
@@ -232,7 +288,7 @@ public final class AiModelManager {
             }
             File settingsFile = new File(agyDir, "settings.json");
 
-            boolean enabled = cfg.optBoolean("enabled", false);
+            boolean enabled = cfg.optBoolean("enabled", false) && !isHybridModeActive(context);
             if (!enabled) {
                 if (settingsFile.isFile()) {
                     JSONObject disabledRoot = new JSONObject();
@@ -356,7 +412,7 @@ public final class AiModelManager {
         return entry;
     }
 
-    private static int resolveGatewayPort(Context context) {
+    public static int resolveGatewayPort(Context context) {
         try {
             File pFile = new File(context.getFilesDir(), "logs/gateway.port");
             if (pFile.isFile()) {
@@ -1424,7 +1480,7 @@ public final class AiModelManager {
         }
     }
 
-    private static synchronized void promoteActiveProfileOnFailover(Context context,
+    static synchronized void promoteActiveProfileOnFailover(Context context,
                                                                       AiProfileStore.ProfileSpec from,
                                                                       AiProfileStore.ProfileSpec to,
                                                                       String reason,

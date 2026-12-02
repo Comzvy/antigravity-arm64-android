@@ -59,6 +59,9 @@ public final class RemoteAuthClient {
     private static final String PREF_PAIRS_JSON = "oauth_pairs_json";
     private static final String PREF_WINNING_ID = "winning_client_id";
     private static final String PREF_WINNING_SECRET = "winning_client_secret";
+    private static final Object OAUTH_SCAN_LOCK = new Object();
+    private static String cachedCoreFp = "";
+    private static List<OAuthClientPair> cachedCorePairs;
 
     private static final Pattern CLIENT_ID_PATTERN =
             Pattern.compile("(\\d{12,13}-[a-z0-9]{32}\\.apps\\.googleusercontent\\.com)");
@@ -147,17 +150,8 @@ public final class RemoteAuthClient {
             return cachedToken;
         }
 
-        // 1. Primary: query live in-memory token from local core (GetHubOAuthAccessToken).
-        TokenSnapshot hub = tryGetHubOAuthToken();
-        if (hub != null && !hub.accessToken.isEmpty()
-                && (!forceRefresh || !hub.accessToken.equals(lastRejectedToken)
-                        || (hub.expiryMs - REFRESH_MARGIN_MS) > now)) {
-            cachedToken = hub.accessToken;
-            cachedExpiryMs = hub.expiryMs;
-            return cachedToken;
-        }
-
-        // 2. Secondary: unexpired persisted token from OAuthTokenStore or SharedPreferences cache.
+        // 1. Secondary/disk check: when disk has an unexpired token or refreshed cache,
+        // prefer it if hub token might be stale after a seamless account switch.
         if (disk != null && !disk.accessToken.isEmpty()
                 && (disk.expiryMs - REFRESH_MARGIN_MS) > now
                 && (!forceRefresh || !disk.accessToken.equals(lastRejectedToken))) {
@@ -177,9 +171,9 @@ public final class RemoteAuthClient {
             }
         }
 
-        // 3. Direct OAuth2 refresh_token exchange using OAuth client credentials from local core binary.
+        // 2. Direct OAuth2 refresh_token exchange using OAuth client credentials from local core binary.
         if (disk != null && !disk.refreshToken.isEmpty()) {
-            List<OAuthClientPair> pairs = loadOAuthClientPairs();
+            List<OAuthClientPair> pairs = loadOAuthClientPairs(appContext);
             if (!pairs.isEmpty()) {
                 try {
                     RefreshResult refreshed = refreshWithOAuthEndpoint(
@@ -201,6 +195,16 @@ public final class RemoteAuthClient {
                     Log.w(TAG, "Direct OAuth2 token refresh failed: " + e.getMessage());
                 }
             }
+        }
+
+        // 3. Fallback: query live in-memory token from local core (GetHubOAuthAccessToken).
+        TokenSnapshot hub = tryGetHubOAuthToken();
+        if (hub != null && !hub.accessToken.isEmpty()
+                && (!forceRefresh || !hub.accessToken.equals(lastRejectedToken)
+                        || (hub.expiryMs - REFRESH_MARGIN_MS) > now)) {
+            cachedToken = hub.accessToken;
+            cachedExpiryMs = hub.expiryMs;
+            return cachedToken;
         }
 
         // 4. Tertiary: nudge local core auth endpoints, then re-query Hub RPC and disk store.
@@ -323,39 +327,150 @@ public final class RemoteAuthClient {
         }
     }
 
-    private List<OAuthClientPair> loadOAuthClientPairs() {
+    public static final class TokenRefreshOutcome {
+        public final String accessToken;
+        public final long expiryMs;
+        public final String updatedTokenJson;
+
+        public TokenRefreshOutcome(String accessToken, long expiryMs, String updatedTokenJson) {
+            this.accessToken = accessToken != null ? accessToken : "";
+            this.expiryMs = expiryMs;
+            this.updatedTokenJson = updatedTokenJson != null ? updatedTokenJson : "";
+        }
+    }
+
+    /**
+     * Parses a persisted {@code jetski-standalone-oauth-token} JSON string and returns a valid
+     * access token, refreshing it via {@code oauth2.googleapis.com/token} if expired or forced.
+     */
+    public static TokenRefreshOutcome refreshTokenFromStoreJson(Context appContext,
+                                                                   String rawTokenJson,
+                                                                   boolean forceRefresh)
+            throws AuthRequiredException, IOException {
+        if (rawTokenJson == null || rawTokenJson.trim().isEmpty()) {
+            throw new AuthRequiredException("Missing Google OAuth token JSON");
+        }
+        try {
+            JSONObject root = new JSONObject(rawTokenJson);
+            JSONObject tokObj = root.optJSONObject("token");
+            if (tokObj == null) {
+                throw new AuthRequiredException("Invalid OAuth token JSON");
+            }
+            String access = tokObj.optString("access_token", "").trim();
+            if (access.isEmpty()) {
+                access = tokObj.optString("accessToken", "").trim();
+            }
+            String refresh = tokObj.optString("refresh_token", "").trim();
+            if (refresh.isEmpty()) {
+                refresh = tokObj.optString("refreshToken", "").trim();
+            }
+            long now = System.currentTimeMillis();
+            long expiryMs = parseExpiryMillis(tokObj.opt("expiry"), 0L);
+            if (!forceRefresh && !access.isEmpty() && (expiryMs - REFRESH_MARGIN_MS) > now) {
+                return new TokenRefreshOutcome(access, expiryMs, rawTokenJson);
+            }
+            if (refresh.isEmpty()) {
+                if (!access.isEmpty() && !forceRefresh) {
+                    return new TokenRefreshOutcome(access, now + DEFAULT_TTL_MS, rawTokenJson);
+                }
+                throw new AuthRequiredException("Google OAuth refresh_token is missing");
+            }
+            List<OAuthClientPair> pairs = loadOAuthClientPairs(appContext);
+            if (pairs.isEmpty()) {
+                throw new IOException("No OAuth client credentials available in language_server");
+            }
+            RefreshResult refreshed = refreshWithOAuthEndpoint(GOOGLE_TOKEN_ENDPOINT, refresh, pairs);
+            if (refreshed == null || refreshed.token == null || refreshed.token.accessToken.isEmpty()) {
+                throw new IOException("OAuth token refresh returned empty access_token");
+            }
+            String newAccess = refreshed.token.accessToken;
+            long newExpiryMs = refreshed.token.expiryMs;
+            SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+            iso.setTimeZone(TimeZone.getTimeZone("UTC"));
+            tokObj.put("access_token", newAccess);
+            tokObj.put("expiry", iso.format(new java.util.Date(newExpiryMs)));
+            root.put("token", tokObj);
+
+            Context ctx = appContext != null ? appContext.getApplicationContext() : null;
+            if (ctx != null && refreshed.winningPair != null) {
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit()
+                        .putString(PREF_WINNING_ID, refreshed.winningPair.clientId)
+                        .putString(PREF_WINNING_SECRET, refreshed.winningPair.clientSecret)
+                        .apply();
+            }
+            return new TokenRefreshOutcome(newAccess, newExpiryMs, root.toString());
+        } catch (AuthRequiredException | IOException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IOException("Failed to parse or refresh OAuth token: " + t.getMessage(), t);
+        }
+    }
+
+    static File resolveCoreBinary(Context appContext) {
+        if (appContext == null) {
+            return null;
+        }
+        Context app = appContext.getApplicationContext();
+        if (app == null) {
+            return null;
+        }
+        com.agy.runtime.RuntimePaths paths = new com.agy.runtime.RuntimePaths(app);
+        File primary = new File(paths.getBinDir(), com.agy.runtime.RuntimePaths.CORE_NAME);
+        if (primary.isFile() && primary.canRead()) {
+            return primary;
+        }
+        File legacy = new File(app.getFilesDir(), "runtime/bin/language_server");
+        if (legacy.isFile() && legacy.canRead()) {
+            return legacy;
+        }
+        return null;
+    }
+
+    private static List<OAuthClientPair> loadOAuthClientPairs(Context appContext) {
         List<OAuthClientPair> ordered = new ArrayList<>();
-        SharedPreferences prefs = getPrefs();
+        Context app = appContext != null ? appContext.getApplicationContext() : null;
+        SharedPreferences prefs = app != null
+                ? app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                : null;
         String winId = prefs != null ? prefs.getString(PREF_WINNING_ID, "") : "";
         String winSec = prefs != null ? prefs.getString(PREF_WINNING_SECRET, "") : "";
         if (winId != null && !winId.isEmpty() && winSec != null && !winSec.isEmpty()) {
             ordered.add(new OAuthClientPair(winId, winSec));
         }
 
-        if (appContext == null) {
+        File coreBin = resolveCoreBinary(app);
+        if (coreBin == null) {
             return ordered;
         }
-        File coreBin = new File(appContext.getFilesDir(), "runtime/bin/language_server");
-        if (!coreBin.isFile() || !coreBin.canRead()) {
-            return ordered;
-        }
-        String fp = coreBin.length() + ":" + coreBin.lastModified();
-        List<OAuthClientPair> extracted = null;
-        if (prefs != null && fp.equals(prefs.getString(PREF_CORE_FP, ""))) {
-            extracted = deserializePairs(prefs.getString(PREF_PAIRS_JSON, ""));
-        }
-        if (extracted == null || extracted.isEmpty()) {
-            try (FileInputStream fis = new FileInputStream(coreBin)) {
-                extracted = extractOAuthClientPairs(fis);
-            } catch (IOException e) {
-                Log.w(TAG, "Failed scanning language_server for OAuth client pairs: " + e.getMessage());
-                extracted = new ArrayList<>();
-            }
-            if (prefs != null && !extracted.isEmpty()) {
-                prefs.edit()
-                        .putString(PREF_CORE_FP, fp)
-                        .putString(PREF_PAIRS_JSON, serializePairs(extracted))
-                        .apply();
+        String fp = coreBin.getName() + ":" + coreBin.length() + ":" + coreBin.lastModified();
+        List<OAuthClientPair> extracted;
+        synchronized (OAUTH_SCAN_LOCK) {
+            if (fp.equals(cachedCoreFp) && cachedCorePairs != null && !cachedCorePairs.isEmpty()) {
+                extracted = cachedCorePairs;
+            } else {
+                extracted = null;
+                if (prefs != null && fp.equals(prefs.getString(PREF_CORE_FP, ""))) {
+                    extracted = deserializePairs(prefs.getString(PREF_PAIRS_JSON, ""));
+                }
+                if (extracted == null || extracted.isEmpty()) {
+                    try (FileInputStream fis = new FileInputStream(coreBin)) {
+                        extracted = extractOAuthClientPairs(fis);
+                    } catch (IOException e) {
+                        Log.w(TAG, "Failed scanning " + coreBin.getName() + " for OAuth client pairs: " + e.getMessage());
+                        extracted = new ArrayList<>();
+                    }
+                    if (prefs != null && !extracted.isEmpty()) {
+                        prefs.edit()
+                                .putString(PREF_CORE_FP, fp)
+                                .putString(PREF_PAIRS_JSON, serializePairs(extracted))
+                                .apply();
+                    }
+                }
+                if (!extracted.isEmpty()) {
+                    cachedCoreFp = fp;
+                    cachedCorePairs = extracted;
+                }
             }
         }
         for (OAuthClientPair p : extracted) {

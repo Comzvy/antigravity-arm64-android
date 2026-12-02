@@ -8,6 +8,8 @@ import android.util.Log;
 import android.widget.Toast;
 
 import com.agy.ai.AiModelManager;
+import com.agy.ai.CloudCodeHybridProxy;
+import com.agy.core.CoreRuntimeState;
 import com.agy.core.CoreServerService;
 import com.agy.util.AtomicFileWriter;
 import com.agy.util.IoUtil;
@@ -130,8 +132,11 @@ public final class GoogleAccountManager {
         synchronized (LOCK) {
             long now = System.currentTimeMillis();
             GoogleAccountPool.PoolState state = loadStateLocked(app);
-            GoogleAccountPool.AccountEntry target = findTargetForMetadata(state, email);
+            GoogleAccountPool.AccountEntry target = GoogleAccountPool.resolveActiveMetadataTarget(state, email);
             if (target == null) {
+                if (email != null && !email.trim().isEmpty()) {
+                    Log.w(TAG, "Ignoring stale metadata/quota sync for non-active email: " + email);
+                }
                 return;
             }
             boolean changed = false;
@@ -233,6 +238,7 @@ public final class GoogleAccountManager {
             }
             Log.i(TAG, "Starting add-account flow (previous=" + state.previousAccountId + ")");
         }
+        CloudCodeHybridProxy.clearSwitchedAccountOverride();
         CoreServerService.restartCore(app);
         return getAccountsStatusJson(app);
     }
@@ -272,9 +278,49 @@ public final class GoogleAccountManager {
             saveStateLocked(app, state);
         }
         if (restored) {
+            CloudCodeHybridProxy.clearSwitchedAccountOverride();
             CoreServerService.restartCore(app);
         }
         return getAccountsStatusJson(app);
+    }
+
+    /** Returns a defensive copy of the currently active Google account entry, or null. */
+    public static GoogleAccountPool.AccountEntry getActiveAccountCopy(Context context) {
+        if (context == null) {
+            return null;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            GoogleAccountPool.PoolState state = loadStateLocked(app);
+            syncActiveTokenLocked(app, state, System.currentTimeMillis());
+            GoogleAccountPool.AccountEntry active = GoogleAccountPool.findById(state, state.activeAccountId);
+            if (active != null) {
+                return active.copy();
+            }
+            if (!state.accounts.isEmpty()) {
+                return state.accounts.get(0).copy();
+            }
+            return null;
+        }
+    }
+
+    /** Persists a refreshed OAuth token JSON back to the vault and disk file if still active. */
+    public static void updateAccountTokenJson(Context context, String accountId, String updatedTokenJson) {
+        if (context == null || accountId == null || !GoogleAccountPool.isValidTokenJson(updatedTokenJson)) {
+            return;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            GoogleAccountPool.PoolState state = loadStateLocked(app);
+            GoogleAccountPool.AccountEntry entry = GoogleAccountPool.findById(state, accountId.trim());
+            if (entry != null) {
+                entry.tokenJson = updatedTokenJson;
+                if (accountId.trim().equals(state.activeAccountId)) {
+                    writeDiskTokenLocked(app, updatedTokenJson);
+                }
+                saveStateLocked(app, state);
+            }
+        }
     }
 
     public static String switchToAccount(Context context, String accountId,
@@ -285,7 +331,9 @@ public final class GoogleAccountManager {
         Context app = context.getApplicationContext();
         String toastMsg = null;
         boolean switched = false;
+        boolean seamless = false;
         String errorMsg = null;
+        GoogleAccountPool.AccountEntry switchedTargetCopy = null;
 
         synchronized (LOCK) {
             long now = System.currentTimeMillis();
@@ -314,6 +362,7 @@ public final class GoogleAccountManager {
                     ));
                     saveStateLocked(app, state);
                     switched = true;
+                    switchedTargetCopy = target.copy();
                     String label = !target.email.isEmpty() ? target.email : target.id;
                     toastMsg = automatic
                             ? ("Quota limit reached — switched to " + label)
@@ -327,18 +376,29 @@ public final class GoogleAccountManager {
 
         if (switched) {
             showToast(app, toastMsg);
-            CoreServerService.restartCore(app);
+            boolean canSeamless = (CoreRuntimeState.serverUrl != null) && !AiModelManager.isPureByokMode(app);
+            if (canSeamless && switchedTargetCopy != null) {
+                CloudCodeHybridProxy.onActiveAccountSwitched(app, switchedTargetCopy);
+                seamless = true;
+            } else {
+                CoreServerService.restartCore(app);
+            }
         }
         try {
             JSONObject res = new JSONObject(getAccountsStatusJson(app));
             res.put("switched", switched);
+            res.put("seamless", seamless);
+            if (switchedTargetCopy != null) {
+                res.put("activeEmail", switchedTargetCopy.email);
+                res.put("activeDisplayName", switchedTargetCopy.displayName);
+            }
             if (errorMsg != null) {
                 res.put("error", errorMsg);
                 res.put("ok", false);
             }
             return res.toString();
         } catch (Exception e) {
-            return "{\"ok\":" + switched + ",\"switched\":" + switched + "}";
+            return "{\"ok\":" + switched + ",\"switched\":" + switched + ",\"seamless\":" + seamless + "}";
         }
     }
 
@@ -482,6 +542,7 @@ public final class GoogleAccountManager {
             }
         }
         if (needRestart) {
+            CloudCodeHybridProxy.clearSwitchedAccountOverride();
             CoreServerService.restartCore(app);
         }
         return getAccountsStatusJson(app);
@@ -598,19 +659,6 @@ public final class GoogleAccountManager {
             f.setWritable(true, true);
         } catch (Throwable ignored) {
         }
-    }
-
-    private static GoogleAccountPool.AccountEntry findTargetForMetadata(
-            GoogleAccountPool.PoolState state, String email) {
-        if (email != null && !email.trim().isEmpty()) {
-            String trimmed = email.trim();
-            for (GoogleAccountPool.AccountEntry entry : state.accounts) {
-                if (entry != null && trimmed.equalsIgnoreCase(entry.email)) {
-                    return entry;
-                }
-            }
-        }
-        return GoogleAccountPool.findById(state, state.activeAccountId);
     }
 
     private static boolean isByokEnabled(Context app) {

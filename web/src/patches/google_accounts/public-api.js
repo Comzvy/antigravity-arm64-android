@@ -7,6 +7,9 @@ window.__agGoogleAccounts = {
   closeModal: closeGoogleAccountsModal,
   refresh: refreshGoogleAccountsUi,
   refreshLiveQuota: refreshLiveQuota,
+  refreshAfterSwitch: refreshAfterSwitch,
+  refreshCatalog: refreshCatalog,
+  patchUserStatus: patchUserStatus,
   onUserStatus: onUserStatus,
   onQuotaSummary: onQuotaSummary
 };

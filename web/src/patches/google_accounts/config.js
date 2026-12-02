@@ -17,8 +17,13 @@ var LIVE_QUOTA_INTERVAL_MS = 60000;
 
 var lastMetaKey = '';
 var latestAgentService = null;
+var latestRefreshUserStatus = null;
+var latestHelpers = null;
+var quotaGeneration = 0;
 var liveQuotaInFlight = false;
+var liveQuotaInFlightGen = -1;
 var lastLiveQuotaFetchAt = 0;
+var suppressPassiveQuotaUntilMs = 0;
 var liveQuotaListenersInstalled = false;
 var latestClientModels = [];
 var latestQuotaBuckets = [];
@@ -132,12 +137,15 @@ function extractClientModels(userStatus) {
     for (var i = 0; i < configs.length; i++) {
       var c = configs[i];
       if (!c || !c.label) continue;
+      var choice = c.modelOrAlias && c.modelOrAlias.choice;
+      var modelVal = (choice && choice.case === 'model') ? choice.value : undefined;
+      if ((typeof modelVal === 'number' && modelVal >= 2500 && modelVal <= 2650) || c.tagTitle === 'API Key') {
+        continue;
+      }
       var q = c.quotaInfo || {};
       var frac = typeof q.remainingFraction === 'number' ? q.remainingFraction : -1;
       var pct = frac >= 0 ? Math.max(0, Math.min(100, Math.round(frac * 100))) : -1;
       var resetMs = parseProtoTimestampMs(q.resetTime);
-      var choice = c.modelOrAlias && c.modelOrAlias.choice;
-      var modelVal = (choice && choice.case === 'model') ? choice.value : undefined;
       out.push({
         label: String(c.label).trim(),
         modelValue: modelVal,
@@ -320,21 +328,64 @@ function summarizeUserQuota(displayModels) {
   }
 }
 
+function isBucketedQuotaList(models) {
+  if (!Array.isArray(models) || models.length === 0) return false;
+  for (var i = 0; i < models.length; i++) {
+    var lbl = String((models[i] && models[i].label) || '');
+    if (lbl.indexOf(' • ') !== -1 || /\b(?:weekly|5-hour|5h)\b/i.test(lbl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getActiveAccountFromBridge() {
+  try {
+    var data = fetchAccountsState();
+    var accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    for (var i = 0; i < accounts.length; i++) {
+      if (accounts[i] && accounts[i].active) {
+        return accounts[i];
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
 function syncDetailsToBridge() {
-  var displayModels = latestQuotaBuckets.length > 0
-    ? latestQuotaBuckets.slice()
-    : collapseModelsForDisplay(latestClientModels);
-  if (latestQuotaBuckets.length > 0 && latestClientModels.length > 0) {
-    var hasCg = displayModels.some(isClaudeOrGptModel);
-    if (!hasCg) {
+  var active = getActiveAccountFromBridge();
+  var activeEmail = (active && active.email) ? String(active.email).trim() : '';
+  var metaEmail = (latestUserMeta.email || '').trim();
+  if (activeEmail && metaEmail && activeEmail.toLowerCase() !== metaEmail.toLowerCase()) {
+    return;
+  }
+  var syncEmail = metaEmail || activeEmail;
+
+  var displayModels = [];
+  var sendModels = true;
+  if (latestQuotaBuckets.length > 0) {
+    displayModels = latestQuotaBuckets.slice();
+    if (latestClientModels.length > 0 && !displayModels.some(isClaudeOrGptModel)) {
       var cgRow = buildClaudeGptRow(latestClientModels);
       if (cgRow) displayModels.push(cgRow);
     }
+  } else {
+    var keepExistingBuckets = Boolean(
+      (active && isBucketedQuotaList(active.quotaModels))
+      || liveQuotaInFlight
+      || Date.now() < suppressPassiveQuotaUntilMs
+    );
+    if (keepExistingBuckets) {
+      if (!syncEmail) return;
+      sendModels = false;
+    } else {
+      displayModels = collapseModelsForDisplay(latestClientModels);
+    }
   }
-  if (displayModels.length === 0 && !latestUserMeta.email) return;
+  if (displayModels.length === 0 && !syncEmail) return;
 
-  var quotaSummary = summarizeUserQuota(displayModels);
-  var modelsJson = JSON.stringify(displayModels.map(function (m) {
+  var quotaSummary = sendModels ? summarizeUserQuota(displayModels) : '';
+  var modelsJson = sendModels ? JSON.stringify(displayModels.map(function (m) {
     return {
       label: m.label,
       family: m.family,
@@ -342,62 +393,94 @@ function syncDetailsToBridge() {
       resetTimeMs: m.resetTimeMs || 0,
       disabled: !!m.disabled
     };
-  }));
-  var key = [latestUserMeta.email, latestUserMeta.name, latestUserMeta.plan, quotaSummary, modelsJson].join('|');
+  })) : '';
+  var key = [syncEmail, latestUserMeta.name, latestUserMeta.plan, quotaSummary, modelsJson].join('|');
   if (!key || key === lastMetaKey) return;
   lastMetaKey = key;
 
   if (window.Android && typeof window.Android.syncGoogleAccountQuotaDetails === 'function') {
     callBridge('syncGoogleAccountQuotaDetails',
-      latestUserMeta.email, latestUserMeta.name, latestUserMeta.plan, quotaSummary, modelsJson);
+      syncEmail, latestUserMeta.name, latestUserMeta.plan, quotaSummary, modelsJson);
   } else {
     callBridge('syncGoogleAccountMetadata',
-      latestUserMeta.email, latestUserMeta.name, latestUserMeta.plan, quotaSummary);
+      syncEmail, latestUserMeta.name, latestUserMeta.plan, quotaSummary);
   }
+}
+
+function applyQuotaSummary(resp, reqGen) {
+  if (reqGen !== quotaGeneration) return;
+  if (!resp || !Array.isArray(resp.groups)) return;
+  var buckets = extractQuotaBuckets(resp.groups);
+  if (buckets.length === 0) return;
+
+  var active = getActiveAccountFromBridge();
+  if (active && active.email) {
+    latestUserMeta.email = String(active.email).trim();
+  }
+  latestQuotaBuckets = buckets;
+  setTimeout(function () {
+    try {
+      if (reqGen !== quotaGeneration) return;
+      syncDetailsToBridge();
+      if (typeof refreshGoogleAccountsUi === 'function') {
+        refreshGoogleAccountsUi();
+      }
+    } catch (_) {}
+  }, 0);
 }
 
 function onQuotaSummary(resp) {
-  if (!resp || !Array.isArray(resp.groups)) return;
-  var buckets = extractQuotaBuckets(resp.groups);
-  if (buckets.length > 0) {
-    latestQuotaBuckets = buckets;
-    setTimeout(function () {
-      try {
-        syncDetailsToBridge();
-        if (typeof refreshGoogleAccountsUi === 'function') {
-          refreshGoogleAccountsUi();
-        }
-      } catch (_) {}
-    }, 0);
-  }
+  if (Date.now() < suppressPassiveQuotaUntilMs) return;
+  applyQuotaSummary(resp, quotaGeneration);
 }
 
-function refreshLiveQuota(forceRefresh) {
+function refreshLiveQuota(forceRefresh, expectedGen) {
+  var reqGen = (typeof expectedGen === 'number') ? expectedGen : quotaGeneration;
   if (!latestAgentService || typeof latestAgentService.retrieveUserQuotaSummary !== 'function') {
     return;
   }
-  if (liveQuotaInFlight) {
+  if (liveQuotaInFlight && liveQuotaInFlightGen === reqGen) {
     return;
   }
   var now = Date.now();
-  if (!forceRefresh && (now - lastLiveQuotaFetchAt) < LIVE_QUOTA_THROTTLE_MS) {
+  if (typeof expectedGen !== 'number' && !forceRefresh && (now - lastLiveQuotaFetchAt) < LIVE_QUOTA_THROTTLE_MS) {
     return;
   }
+  var activeAtStart = getActiveAccountFromBridge();
+  var reqEmail = (activeAtStart && activeAtStart.email) ? String(activeAtStart.email).trim().toLowerCase() : '';
   liveQuotaInFlight = true;
+  liveQuotaInFlightGen = reqGen;
   lastLiveQuotaFetchAt = now;
   try {
     Promise.resolve(latestAgentService.retrieveUserQuotaSummary({ forceRefresh: !!forceRefresh }))
       .then(function (res) {
-        liveQuotaInFlight = false;
+        if (liveQuotaInFlightGen === reqGen) {
+          liveQuotaInFlight = false;
+          liveQuotaInFlightGen = -1;
+        }
+        if (reqGen !== quotaGeneration) return;
+        var activeNow = getActiveAccountFromBridge();
+        var nowEmail = (activeNow && activeNow.email) ? String(activeNow.email).trim().toLowerCase() : '';
+        if (reqEmail && nowEmail && reqEmail !== nowEmail) return;
+        suppressPassiveQuotaUntilMs = 0;
+        if (nowEmail) {
+          latestUserMeta.email = String(activeNow.email).trim();
+        }
         if (res && res.response) {
-          onQuotaSummary(res.response);
+          applyQuotaSummary(res.response, reqGen);
         }
       })
       .catch(function () {
-        liveQuotaInFlight = false;
+        if (liveQuotaInFlightGen === reqGen) {
+          liveQuotaInFlight = false;
+          liveQuotaInFlightGen = -1;
+        }
       });
   } catch (_) {
-    liveQuotaInFlight = false;
+    if (liveQuotaInFlightGen === reqGen) {
+      liveQuotaInFlight = false;
+      liveQuotaInFlightGen = -1;
+    }
   }
 }
 
@@ -425,23 +508,101 @@ function ensureLiveQuotaListeners() {
   } catch (_) {}
 }
 
-function onUserStatus(userStatus, _store, agentService) {
+function patchUserStatus(userStatus) {
+  try {
+    if (!userStatus || typeof userStatus !== 'object') return;
+    var active = getActiveAccountFromBridge();
+    if (active && active.email && userStatus.email && active.email.toLowerCase() !== userStatus.email.toLowerCase()) {
+      userStatus.email = active.email;
+      if (active.displayName) {
+        userStatus.name = active.displayName;
+      }
+    }
+  } catch (_) {}
+}
+
+function refreshCatalog() {
+  try {
+    if (latestHelpers && typeof latestHelpers.resetCaches === 'function') {
+      latestHelpers.resetCaches();
+    }
+    if (typeof latestRefreshUserStatus === 'function') {
+      Promise.resolve(latestRefreshUserStatus()).catch(function () {});
+    }
+  } catch (_) {}
+}
+
+function refreshAfterSwitch(targetEmail, targetName) {
+  try {
+    quotaGeneration += 1;
+    var myGen = quotaGeneration;
+    liveQuotaInFlight = false;
+    liveQuotaInFlightGen = -1;
+    lastMetaKey = '';
+    latestQuotaBuckets = [];
+    latestClientModels = [];
+    suppressPassiveQuotaUntilMs = Date.now() + 8000;
+
+    var active = getActiveAccountFromBridge();
+    latestUserMeta = {
+      email: String(targetEmail || (active && active.email) || '').trim(),
+      name: String(targetName || (active && active.displayName) || '').trim(),
+      plan: ''
+    };
+    if (latestHelpers && typeof latestHelpers.resetCaches === 'function') {
+      latestHelpers.resetCaches();
+    }
+    if (typeof latestRefreshUserStatus === 'function') {
+      Promise.resolve(latestRefreshUserStatus()).catch(function () {});
+    }
+    refreshLiveQuota(true, myGen);
+    setTimeout(function () {
+      if (myGen === quotaGeneration && latestQuotaBuckets.length === 0 && !liveQuotaInFlight) {
+        refreshLiveQuota(true, myGen);
+      }
+    }, 1500);
+    if (typeof refreshGoogleAccountsUi === 'function') {
+      refreshGoogleAccountsUi();
+    }
+  } catch (_) {}
+}
+
+function onUserStatus(userStatus, _store, agentService, refreshFn, helpers) {
+  if (helpers && typeof helpers === 'object') {
+    latestHelpers = helpers;
+  }
   if (agentService && typeof agentService.retrieveUserQuotaSummary === 'function') {
     latestAgentService = agentService;
     ensureLiveQuotaListeners();
   }
+  if (typeof refreshFn === 'function') {
+    latestRefreshUserStatus = refreshFn;
+  }
   if (!userStatus || typeof userStatus !== 'object') return;
+  var myGen = quotaGeneration;
   setTimeout(function () {
     try {
+      if (myGen !== quotaGeneration) return;
+      var active = getActiveAccountFromBridge();
+      var incomingEmail = (userStatus.email || '').trim();
+      if (active && active.email && incomingEmail && incomingEmail.toLowerCase() !== active.email.toLowerCase()) {
+        return;
+      }
       var models = extractClientModels(userStatus);
       if (models.length > 0) {
         latestClientModels = models;
       }
       latestUserMeta = {
-        email: (userStatus.email || '').trim(),
+        email: incomingEmail || (active && active.email ? String(active.email).trim() : ''),
         name: (userStatus.name || userStatus.displayName || '').trim(),
         plan: (userStatus.userTier && (userStatus.userTier.description || userStatus.userTier.name)) || ''
       };
+      if (Date.now() < suppressPassiveQuotaUntilMs && latestQuotaBuckets.length === 0) {
+        if (typeof refreshGoogleAccountsUi === 'function') {
+          refreshGoogleAccountsUi();
+        }
+        return;
+      }
       syncDetailsToBridge();
       refreshLiveQuota(false);
 
