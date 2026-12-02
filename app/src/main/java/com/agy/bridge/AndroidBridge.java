@@ -62,6 +62,69 @@ public final class AndroidBridge {
         }
     }
 
+    /** Opens a local file (e.g. .apk installer or any file with a supporting Android app). */
+    @JavascriptInterface
+    public boolean openLocalFile(String token, String fileUriOrPath) {
+        if (!matchesNativeBridgeToken(token) || fileUriOrPath == null || fileUriOrPath.trim().isEmpty()) {
+            return false;
+        }
+        String raw = fileUriOrPath.trim();
+        String path;
+        if (raw.startsWith("file://")) {
+            path = android.net.Uri.parse(raw).getPath();
+        } else if (raw.startsWith("/")) {
+            path = raw;
+        } else {
+            return false;
+        }
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        try {
+            final java.io.File target = new java.io.File(path).getCanonicalFile();
+            if (!target.isFile() || !target.canRead()) {
+                return false;
+            }
+            String name = target.getName();
+            if ("jetski-standalone-oauth-token".equals(name)
+                    || "agy-google-accounts.json".equals(name)) {
+                return false;
+            }
+            java.io.File[] allowedRoots = new java.io.File[] {
+                appContext.getFilesDir(),
+                appContext.getCacheDir(),
+                android.os.Environment.getExternalStorageDirectory(),
+                appContext.getExternalFilesDir(null),
+                appContext.getExternalCacheDir()
+            };
+            boolean insideAllowed = false;
+            for (java.io.File root : allowedRoots) {
+                if (root != null && com.agy.util.PathSafety.isInside(root.getCanonicalFile(), target)) {
+                    insideAllowed = true;
+                    break;
+                }
+            }
+            if (!insideAllowed) {
+                return false;
+            }
+            final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+            final Context ctx = act != null ? act : appContext;
+            if (act != null) {
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        com.agy.util.UriDispatcher.openFile(ctx, target);
+                    }
+                });
+            } else {
+                com.agy.util.UriDispatcher.openFile(ctx, target);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     @JavascriptInterface
     public void onUiError(String token, final String errorMessage) {
         if (matchesNativeBridgeToken(token)) {

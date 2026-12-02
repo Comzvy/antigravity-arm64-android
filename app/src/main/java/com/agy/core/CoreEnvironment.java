@@ -41,13 +41,12 @@ public final class CoreEnvironment {
         env.put("npm_config_update_notifier", "false");
         env.put("npm_config_loglevel", "error");
         // The core's PTY spawner uses $SHELL (or falls back to /bin/bash, which
-        // does not exist on Android). Prefer the prefix bash, then the bridge in
-        // runtime/bin, then Android's own sh.
-        File prefixBash = new File(prefix, com.agy.install.EnvPaths.BASH_REL);
+        // does not exist on Android). Always use the runtime/bin/bash bridge
+        // wrapper (which sets LD_LIBRARY_PATH=$PREFIX/lib and execs $PREFIX/bin/bash)
+        // because LD_LIBRARY_PATH is unset in the glibc core process, so exec'ing
+        // $PREFIX/bin/bash directly fails dynamic linking (libandroid-support.so).
         File runtimeBash = new File(bin, "bash");
-        if (prefixBash.isFile() && prefixBash.canExecute()) {
-            env.put("SHELL", prefixBash.getAbsolutePath());
-        } else if (runtimeBash.isFile() && runtimeBash.canExecute()) {
+        if (runtimeBash.isFile() && runtimeBash.canExecute()) {
             env.put("SHELL", runtimeBash.getAbsolutePath());
         } else {
             env.put("SHELL", "/system/bin/sh");

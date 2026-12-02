@@ -1,7 +1,6 @@
 (function(){
 /**
- * patches/google_accounts/config.js - Bridge I/O, View-Usage-style quota sync,
- * Claude/Third-party shared-bucket exhaustion, step-error detection, and model fallback.
+ * patches/google_accounts/config.js - Bridge I/O and View-Usage-style quota sync.
  *
  * First fragment of patches/google_accounts.js: owns the guard and shared scope.
  */
@@ -14,23 +13,10 @@ if (window.__agGoogleAccounts && window.__agGoogleAccounts.__installed) {
   return;
 }
 
-var BRIDGE_LOAD_TS = Date.now();
-var MODEL_QUOTA_SETTLE_MS = 2500;
-var STEP_QUOTA_SETTLE_MS = 3000;
-var QUOTA_DEBOUNCE_MS = 3000;
-var LOCAL_RETRY_COOLDOWN_MS = 20000;
 var LIVE_QUOTA_THROTTLE_MS = 10000;
 var LIVE_QUOTA_INTERVAL_MS = 60000;
-var PENDING_RESUME_KEY = 'agy_ga_pending_resume_v1';
-var POST_SWITCH_RETRY_KEY = 'agy_ga_post_switch_retry_v1';
-var SEEN_ERRORS_KEY = 'agy_ga_seen_errors_v1';
 
-var lastQuotaReportAt = 0;
-var lastQuotaKey = '';
 var lastMetaKey = '';
-var handledTaskErrorKeys = {};
-var lastLocalRetryByCascade = {};
-var latestStore = null;
 var latestAgentService = null;
 var liveQuotaInFlight = false;
 var lastLiveQuotaFetchAt = 0;
@@ -71,42 +57,6 @@ function parseJsonSafe(raw, fallback) {
   }
 }
 
-function readStorageJson(key) {
-  try {
-    var raw = window.localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function writeStorageJson(key, obj) {
-  try {
-    if (obj === null || obj === undefined) {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify(obj));
-    }
-  } catch (_) {}
-}
-
-function hasSeenErrorId(errorId) {
-  if (!errorId) return false;
-  var arr = readStorageJson(SEEN_ERRORS_KEY);
-  return Array.isArray(arr) && arr.indexOf(errorId) !== -1;
-}
-
-function markErrorIdSeen(errorId) {
-  if (!errorId) return;
-  var arr = readStorageJson(SEEN_ERRORS_KEY);
-  if (!Array.isArray(arr)) arr = [];
-  if (arr.indexOf(errorId) === -1) {
-    arr.push(errorId);
-    if (arr.length > 50) arr = arr.slice(arr.length - 50);
-    writeStorageJson(SEEN_ERRORS_KEY, arr);
-  }
-}
-
 function fetchAccountsState() {
   var raw = callBridge('getGoogleAccounts');
   var parsed = parseJsonSafe(raw, null);
@@ -115,7 +65,7 @@ function fetchAccountsState() {
       ok: false,
       hasDiskToken: false,
       byokEnabled: false,
-      autoSwitchEnabled: true,
+      autoSwitchEnabled: false,
       defaultCooldownSeconds: 1800,
       activeAccountId: '',
       pendingAddAccount: false,
@@ -151,19 +101,6 @@ function stripThinkingEffort(label) {
   return s.replace(/\s*\((?:xhigh|high|medium|low|thinking|minimal|fast|default)\)\s*$/i, '').trim();
 }
 
-function isThirdPartyOrClaude(label, text) {
-  var s = (String(label || '') + ' ' + String(text || '')).toLowerCase();
-  return s.indexOf('claude') !== -1
-    || s.indexOf('third-party') !== -1
-    || s.indexOf('third_party') !== -1;
-}
-
-function isQuotaErrorText(text, errorCode) {
-  if (errorCode === 429 || errorCode === 8) return true;
-  var s = String(text || '');
-  return /third[- ]?party\s+quota|quota\s+(?:reached|exceeded|exhausted|limit)|resource_exhausted|quota_exhausted|rate_limit_exceeded/i.test(s);
-}
-
 function parseProtoTimestampMs(ts) {
   if (!ts) return 0;
   if (typeof ts === 'number') {
@@ -186,13 +123,6 @@ function parseProtoTimestampMs(ts) {
     }
   }
   return 0;
-}
-
-function formatProtoTimestampStr(ts) {
-  if (!ts) return '';
-  if (typeof ts === 'string') return ts;
-  var ms = parseProtoTimestampMs(ts);
-  return ms > 0 ? String(Math.floor(ms / 1000)) : '';
 }
 
 function extractClientModels(userStatus) {
@@ -368,118 +298,6 @@ function extractQuotaBuckets(groups) {
   return out;
 }
 
-function isClientModelAvailable(m, nowMs) {
-  if (!m || m.disabled) return false;
-  if (m.remainingPercent > 0) return true;
-  if (m.remainingPercent === 0 && m.resetTimeMs > 0 && m.resetTimeMs <= nowMs) return true;
-  return m.remainingPercent < 0;
-}
-
-function hasRemainingClaudeModel(models, nowMs) {
-  if (!Array.isArray(models) || models.length === 0) return false;
-  for (var i = 0; i < models.length; i++) {
-    var m = models[i];
-    if (m && m.family === 'claude' && isClientModelAvailable(m, nowMs) && m.remainingPercent > 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function markLocalModelExhausted(modelLabel, reason, nowMs) {
-  var zeroClaude = isThirdPartyOrClaude(modelLabel, reason);
-  var baseTarget = stripThinkingEffort(modelLabel).toLowerCase();
-
-  function applyTo(list) {
-    if (!Array.isArray(list)) return;
-    for (var i = 0; i < list.length; i++) {
-      var m = list[i];
-      if (!m || !m.label) continue;
-      if (zeroClaude) {
-        if (m.family === 'claude') {
-          m.remainingFraction = 0;
-          m.remainingPercent = 0;
-          if (!m.resetTimeMs || m.resetTimeMs <= nowMs) m.resetTimeMs = nowMs + 1800000;
-        }
-      } else if (baseTarget) {
-        var baseLbl = stripThinkingEffort(m.label).toLowerCase();
-        if (baseLbl === baseTarget || baseLbl.indexOf(baseTarget) !== -1 || baseTarget.indexOf(baseLbl) !== -1) {
-          m.remainingFraction = 0;
-          m.remainingPercent = 0;
-          if (!m.resetTimeMs || m.resetTimeMs <= nowMs) m.resetTimeMs = nowMs + 1800000;
-        }
-      }
-    }
-  }
-  applyTo(latestClientModels);
-  applyTo(latestQuotaBuckets);
-}
-
-function pickBestModel(models, preferredLabel, preferredValue, excludeLabel, reason, nowMs) {
-  if (!Array.isArray(models) || models.length === 0) return null;
-  var prefLbl = String(preferredLabel || '').trim().toLowerCase();
-  var exclBase = stripThinkingEffort(excludeLabel).toLowerCase();
-  var exclClaude = !!excludeLabel && isThirdPartyOrClaude(excludeLabel, reason);
-
-  var candidates = [];
-  for (var i = 0; i < models.length; i++) {
-    var m = models[i];
-    if (!m || m.modelValue === undefined || !isClientModelAvailable(m, nowMs)) continue;
-    if (exclClaude && m.family === 'claude') continue;
-    var mBase = stripThinkingEffort(m.label).toLowerCase();
-    if (exclBase && (mBase === exclBase || mBase.indexOf(exclBase) !== -1)) continue;
-    candidates.push(m);
-  }
-  if (candidates.length === 0) return null;
-
-  // 1. Exact same model (preferredValue or preferredLabel)
-  for (var j = 0; j < candidates.length; j++) {
-    var c = candidates[j];
-    if (preferredValue !== undefined && c.modelValue === preferredValue) return c;
-    if (prefLbl && c.label.toLowerCase() === prefLbl) return c;
-  }
-
-  // 2. Same family, highest remaining quota
-  var prefFamily = detectModelFamily(preferredLabel);
-  var bestSameFam = null;
-  for (var k = 0; k < candidates.length; k++) {
-    var s = candidates[k];
-    if (s.family === prefFamily) {
-      if (!bestSameFam || s.remainingPercent > bestSameFam.remainingPercent) {
-        bestSameFam = s;
-      }
-    }
-  }
-  if (bestSameFam) return bestSameFam;
-
-  // 3. Any available model (prefer Claude if available, else highest remaining %)
-  var bestAny = null;
-  for (var n = 0; n < candidates.length; n++) {
-    var a = candidates[n];
-    var scoreA = (a.family === 'claude' ? 1000 : 0) + (a.remainingPercent >= 0 ? a.remainingPercent : 50);
-    var scoreB = bestAny ? ((bestAny.family === 'claude' ? 1000 : 0) + (bestAny.remainingPercent >= 0 ? bestAny.remainingPercent : 50)) : -1;
-    if (!bestAny || scoreA > scoreB) {
-      bestAny = a;
-    }
-  }
-  return bestAny;
-}
-
-function selectModelInStore(store, cascadeId, modelValue) {
-  if (!store || typeof store.dispatch !== 'function' || modelValue === undefined) {
-    return false;
-  }
-  try {
-    var payload = cascadeId
-      ? { conversationId: cascadeId, model: modelValue }
-      : { model: modelValue };
-    store.dispatch({ type: 'modelSelection/modelPicked', payload: payload });
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 function summarizeUserQuota(displayModels) {
   try {
     if (!Array.isArray(displayModels) || displayModels.length === 0) return '';
@@ -608,10 +426,7 @@ function ensureLiveQuotaListeners() {
   } catch (_) {}
 }
 
-function onUserStatus(userStatus, store, agentService) {
-  if (store && typeof store.dispatch === 'function') {
-    latestStore = store;
-  }
+function onUserStatus(userStatus, _store, agentService) {
   if (agentService && typeof agentService.retrieveUserQuotaSummary === 'function') {
     latestAgentService = agentService;
     ensureLiveQuotaListeners();
@@ -619,7 +434,6 @@ function onUserStatus(userStatus, store, agentService) {
   if (!userStatus || typeof userStatus !== 'object') return;
   setTimeout(function () {
     try {
-      var now = Date.now();
       var models = extractClientModels(userStatus);
       if (models.length > 0) {
         latestClientModels = models;
@@ -632,236 +446,6 @@ function onUserStatus(userStatus, store, agentService) {
       syncDetailsToBridge();
       refreshLiveQuota(false);
 
-      // If we just auto-switched accounts during an active task, pick same model (or any available)
-      var pendingResume = readStorageJson(PENDING_RESUME_KEY);
-      if (pendingResume && (now - (pendingResume.createdAt || 0)) < 120000 && models.length > 0) {
-        writeStorageJson(PENDING_RESUME_KEY, null);
-        var picked = pickBestModel(
-          models,
-          pendingResume.modelLabel || '',
-          pendingResume.modelValue,
-          '',
-          '',
-          now
-        );
-        if (picked && latestStore) {
-          selectModelInStore(latestStore, pendingResume.cascadeId || '', picked.modelValue);
-          if (pendingResume.cascadeId) {
-            writeStorageJson(POST_SWITCH_RETRY_KEY, {
-              cascadeId: pendingResume.cascadeId,
-              createdAt: now
-            });
-          }
-          if (typeof showSwitchingBanner === 'function') {
-            showSwitchingBanner('Switched account • Model: ' + picked.label);
-          }
-        }
-      }
-
-      if (typeof refreshGoogleAccountsUi === 'function') {
-        refreshGoogleAccountsUi();
-      }
-    } catch (_) {}
-  }, 0);
-}
-
-function handleQuotaTrigger(opts) {
-  var now = Date.now();
-  var cascadeId = opts.cascadeId || '';
-  var modelLabel = opts.modelLabel || '';
-  var modelValue = opts.modelValue;
-  var resetTs = formatProtoTimestampStr(opts.resetTimestamp || '');
-  var reasonText = opts.reason || 'Quota exhausted';
-
-  if (opts.userStatus) {
-    var parsedModels = extractClientModels(opts.userStatus);
-    if (parsedModels.length > 0) {
-      latestClientModels = parsedModels;
-    }
-  }
-
-  // Single-shot retry right after account switch + model selection
-  var postRetry = readStorageJson(POST_SWITCH_RETRY_KEY);
-  if (postRetry && (!cascadeId || postRetry.cascadeId === cascadeId) && (now - (postRetry.createdAt || 0)) < 30000) {
-    writeStorageJson(POST_SWITCH_RETRY_KEY, null);
-    if (typeof opts.retry === 'function') {
-      opts.retry();
-      return;
-    }
-  }
-
-  markLocalModelExhausted(modelLabel, reasonText, now);
-  syncDetailsToBridge();
-
-  var claudeStillHas = hasRemainingClaudeModel(latestClientModels, now)
-    && !isThirdPartyOrClaude(modelLabel, reasonText);
-
-  // 1. If Claude quota is still available on this account, stay on account and switch model
-  if (claudeStillHas) {
-    var sameAcctPick = pickBestModel(latestClientModels, modelLabel, modelValue, modelLabel, reasonText, now);
-    if (sameAcctPick && latestStore) {
-      selectModelInStore(latestStore, cascadeId, sameAcctPick.modelValue);
-      if (typeof showSwitchingBanner === 'function') {
-        showSwitchingBanner('Limit reached — switched to ' + sameAcctPick.label);
-      }
-      var lastR = lastLocalRetryByCascade[cascadeId || '_'] || 0;
-      if (typeof opts.retry === 'function' && (now - lastR) >= LOCAL_RETRY_COOLDOWN_MS) {
-        lastLocalRetryByCascade[cascadeId || '_'] = now;
-        setTimeout(function () {
-          try { opts.retry(); } catch (_) {}
-        }, 150);
-      }
-    }
-    refreshLiveQuota(true);
-    return;
-  }
-
-  // 2. Claude / third-party quota exhausted: attempt account auto-switch
-  if (cascadeId) {
-    writeStorageJson(PENDING_RESUME_KEY, {
-      cascadeId: cascadeId,
-      modelLabel: modelLabel,
-      modelValue: modelValue,
-      createdAt: now
-    });
-  }
-
-  var reportLabel = isThirdPartyOrClaude(modelLabel, reasonText) && !modelLabel ? 'Claude' : modelLabel;
-  var raw = callBridge('reportGoogleQuotaExhausted',
-    String(reportLabel || ''),
-    String(resetTs || ''),
-    String(reasonText));
-  var res = parseJsonSafe(raw, null);
-  if (res && res.switched) {
-    if (typeof showSwitchingBanner === 'function') {
-      showSwitchingBanner('Quota exhausted — switching account...');
-    }
-    return;
-  }
-
-  // 3. No backup account switched: clear pending resume and fall back to any available model on current account
-  writeStorageJson(PENDING_RESUME_KEY, null);
-  var fallbackPick = pickBestModel(latestClientModels, modelLabel, modelValue, modelLabel, reasonText, now);
-  if (fallbackPick && latestStore) {
-    selectModelInStore(latestStore, cascadeId, fallbackPick.modelValue);
-    if (typeof showSwitchingBanner === 'function') {
-      showSwitchingBanner('Switched model to ' + fallbackPick.label);
-    }
-    var lastR2 = lastLocalRetryByCascade[cascadeId || '_'] || 0;
-    if (typeof opts.retry === 'function' && (now - lastR2) >= LOCAL_RETRY_COOLDOWN_MS) {
-      lastLocalRetryByCascade[cascadeId || '_'] = now;
-      setTimeout(function () {
-        try { opts.retry(); } catch (_) {}
-      }, 150);
-    }
-  }
-    if (typeof refreshGoogleAccountsUi === 'function') {
-    refreshGoogleAccountsUi();
-  }
-  refreshLiveQuota(true);
-}
-
-function onTaskQuotaError(info) {
-  if (!info || typeof info !== 'object') return;
-  var taskKey = String(info.cascadeId || '') + ':' + String(info.stepIndex !== undefined ? info.stepIndex : '');
-  if (taskKey !== ':' && handledTaskErrorKeys[taskKey]) {
-    return;
-  }
-  handledTaskErrorKeys[taskKey] = true;
-
-  setTimeout(function () {
-    try {
-      handleQuotaTrigger({
-        cascadeId: info.cascadeId || '',
-        modelLabel: info.modelLabel || '',
-        modelValue: info.modelValue,
-        resetTimestamp: info.resetTimestamp || '',
-        userStatus: info.userStatus,
-        reason: (info.kind || 'quota_exhausted') + ' ' + (info.errorText || ''),
-        retry: info.retry
-      });
-    } catch (_) {}
-  }, 0);
-}
-
-function onStepQuotaError(info) {
-  if (!info || typeof info !== 'object') return;
-  var combined = String(info.message || '') + ' ' + String(info.details || '');
-  if (!isQuotaErrorText(combined, info.errorCode)) {
-    return;
-  }
-  var errId = String(info.errorId || '').trim();
-  if (errId && hasSeenErrorId(errId)) {
-    return;
-  }
-
-  var now = Date.now();
-  var stepMs = parseProtoTimestampMs(info.stepTime);
-  if (stepMs > 0) {
-    if ((now - stepMs) > 30000) {
-      if (errId) markErrorIdSeen(errId);
-      return;
-    }
-  } else if ((now - BRIDGE_LOAD_TS) < STEP_QUOTA_SETTLE_MS) {
-    if (errId) markErrorIdSeen(errId);
-    return;
-  }
-
-  if (errId) markErrorIdSeen(errId);
-
-  setTimeout(function () {
-    try {
-      var key = 'step|' + combined.slice(0, 60);
-      var tNow = Date.now();
-      if ((tNow - lastQuotaReportAt) < QUOTA_DEBOUNCE_MS && key === lastQuotaKey) {
-        return;
-      }
-      lastQuotaReportAt = tNow;
-      lastQuotaKey = key;
-      handleQuotaTrigger({
-        cascadeId: '',
-        modelLabel: isThirdPartyOrClaude('', combined) ? 'Claude' : '',
-        resetTimestamp: '',
-        userStatus: info.userStatus,
-        reason: combined.slice(0, 140)
-      });
-    } catch (_) {}
-  }, 0);
-}
-
-function onModelQuotaBlocked(info) {
-  if (!info || typeof info !== 'object') return;
-  if (Date.now() - BRIDGE_LOAD_TS < MODEL_QUOTA_SETTLE_MS) {
-    return;
-  }
-  var now = Date.now();
-  if (hasRemainingClaudeModel(latestClientModels, now)) {
-    return;
-  }
-
-  var modelLabel = info.modelLabel || '';
-  var code = info.code || 'MODEL_QUOTA_LIMIT_EXCEEDED';
-  var key = String(modelLabel) + '|' + String(code);
-  if (now - lastQuotaReportAt < QUOTA_DEBOUNCE_MS && key === lastQuotaKey) {
-    return;
-  }
-  lastQuotaReportAt = now;
-  lastQuotaKey = key;
-
-  var resetTs = formatProtoTimestampStr(info.resetTime || '');
-  setTimeout(function () {
-    try {
-      if (hasRemainingClaudeModel(latestClientModels, Date.now())) {
-        return;
-      }
-      var raw = callBridge('reportGoogleQuotaExhausted',
-        String(modelLabel),
-        String(resetTs),
-        'Model blocked: ' + String(code));
-      var res = parseJsonSafe(raw, null);
-      if (res && res.switched && typeof showSwitchingBanner === 'function') {
-        showSwitchingBanner('Quota exhausted — switching account...');
-      }
       if (typeof refreshGoogleAccountsUi === 'function') {
         refreshGoogleAccountsUi();
       }
@@ -1083,10 +667,10 @@ function openGoogleAccountsModal() {
   var titleWrap = document.createElement('div');
   var title = document.createElement('div');
   title.className = 'agy-ga-title';
-  title.textContent = 'Google Accounts & Auto-Switch';
+  title.textContent = 'Google Accounts';
   var sub = document.createElement('div');
   sub.className = 'agy-ga-subtitle';
-  sub.textContent = 'Automatically switches account when quota is exhausted.';
+  sub.textContent = 'Manage saved Google accounts and view per-model quota.';
   titleWrap.appendChild(title);
   titleWrap.appendChild(sub);
 
@@ -1130,13 +714,6 @@ function renderModalContent(body, footer) {
     body.appendChild(st);
   }
 
-  if (data.byokEnabled) {
-    var byokNote = document.createElement('div');
-    byokNote.className = 'agy-ga-notice';
-    byokNote.textContent = 'BYOK API Key mode is currently enabled. Google account auto-switch is paused while using custom API keys.';
-    body.appendChild(byokNote);
-  }
-
   if (data.pendingAddAccount) {
     var pend = document.createElement('div');
     pend.className = 'agy-ga-notice';
@@ -1159,34 +736,6 @@ function renderModalContent(body, footer) {
     body.appendChild(pend);
   }
 
-  // Settings bar
-  var settingsSec = document.createElement('div');
-  settingsSec.className = 'agy-ga-section';
-
-  var settingsRow = document.createElement('div');
-  settingsRow.className = 'agy-ga-row';
-
-  var checkLbl = document.createElement('label');
-  checkLbl.className = 'agy-ga-check';
-  var check = document.createElement('input');
-  check.type = 'checkbox';
-  check.checked = data.autoSwitchEnabled !== false;
-  var checkTxt = document.createElement('span');
-  checkTxt.textContent = 'Auto-switch on quota limit';
-  checkLbl.appendChild(check);
-  checkLbl.appendChild(checkTxt);
-
-  check.addEventListener('change', function () {
-    callBridge('saveGoogleAccountSettings', !!check.checked, Number(data.defaultCooldownSeconds || 1800));
-    modalState.statusMsg = 'Auto-switch settings saved.';
-    modalState.statusKind = 'ok';
-    renderModalContent(body, footer);
-  });
-
-  settingsRow.appendChild(checkLbl);
-  settingsSec.appendChild(settingsRow);
-  body.appendChild(settingsSec);
-
   // Accounts list
   var list = document.createElement('div');
   list.className = 'agy-ga-list';
@@ -1194,7 +743,7 @@ function renderModalContent(body, footer) {
   if (accounts.length === 0) {
     var empty = document.createElement('div');
     empty.className = 'agy-ga-section agy-ga-hint';
-    empty.textContent = 'No Google accounts saved yet. Sign in with a Google account or click "+ Add Google Account" below.';
+    empty.textContent = 'No Google accounts saved yet. Sign in with a Google account or click "+ Add Account" below.';
     list.appendChild(empty);
   } else {
     for (var i = 0; i < accounts.length; i++) {
@@ -1281,9 +830,7 @@ function buildQuotaBreakdown(acct) {
 
 function buildAccountCard(acct, idx, total, body, footer) {
   var card = document.createElement('div');
-  card.className = 'agy-ga-card'
-    + (acct.active ? ' active-acct' : '')
-    + (acct.enabled === false ? ' disabled-acct' : '');
+  card.className = 'agy-ga-card' + (acct.active ? ' active-acct' : '');
 
   var top = document.createElement('div');
   top.className = 'agy-ga-row';
@@ -1294,10 +841,6 @@ function buildAccountCard(acct, idx, total, body, footer) {
   left.style.gap = '7px';
   left.style.minWidth = '0';
   left.style.flex = '1 1 200px';
-
-  var prio = document.createElement('span');
-  prio.className = 'agy-ga-prio';
-  prio.textContent = '#' + (idx + 1);
 
   var info = document.createElement('div');
   info.style.minWidth = '0';
@@ -1313,25 +856,18 @@ function buildAccountCard(acct, idx, total, body, footer) {
 
   info.appendChild(emailEl);
   info.appendChild(metaEl);
-  left.appendChild(prio);
   left.appendChild(info);
 
   var pills = document.createElement('div');
   pills.className = 'agy-ga-pills';
 
   var pill = document.createElement('span');
-  if (acct.enabled === false) {
-    pill.className = 'agy-ga-pill off';
-    pill.textContent = 'Disabled';
-  } else if (acct.allModelsExhausted || acct.inCooldown) {
-    pill.className = 'agy-ga-pill err';
-    pill.textContent = 'Exhausted';
-  } else if (acct.active) {
+  if (acct.active) {
     pill.className = 'agy-ga-pill active';
     pill.textContent = 'Active';
   } else {
     pill.className = 'agy-ga-pill ok';
-    pill.textContent = 'Ready';
+    pill.textContent = 'Saved';
   }
   pills.appendChild(pill);
 
@@ -1355,40 +891,6 @@ function buildAccountCard(acct, idx, total, body, footer) {
     });
     actions.appendChild(useBtn);
   }
-
-  if (idx > 0) {
-    var upBtn = document.createElement('button');
-    upBtn.type = 'button';
-    upBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-    upBtn.textContent = 'Up';
-    upBtn.addEventListener('click', function () {
-      callBridge('moveGoogleAccountPriority', acct.id, -1);
-      renderModalContent(body, footer);
-    });
-    actions.appendChild(upBtn);
-  }
-
-  if (idx < total - 1) {
-    var dnBtn = document.createElement('button');
-    dnBtn.type = 'button';
-    dnBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-    dnBtn.textContent = 'Down';
-    dnBtn.addEventListener('click', function () {
-      callBridge('moveGoogleAccountPriority', acct.id, 1);
-      renderModalContent(body, footer);
-    });
-    actions.appendChild(dnBtn);
-  }
-
-  var toggleBtn = document.createElement('button');
-  toggleBtn.type = 'button';
-  toggleBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-  toggleBtn.textContent = acct.enabled === false ? 'Enable' : 'Disable';
-  toggleBtn.addEventListener('click', function () {
-    callBridge('setGoogleAccountEnabled', acct.id, acct.enabled === false);
-    renderModalContent(body, footer);
-  });
-  actions.appendChild(toggleBtn);
 
   var rmBtn = document.createElement('button');
   rmBtn.type = 'button';
@@ -1414,22 +916,18 @@ function buildAccountCard(acct, idx, total, body, footer) {
 var GA_CARD_MARKER = 'data-agy-google-accounts-card';
 var GA_LOGIN_BTN_MARKER = 'data-agy-google-accounts-login-btn';
 var GA_BANNER_ID = 'agy-google-accounts-banner';
-var switchingToastText = '';
 
 function getSummaryText(data) {
   var accounts = Array.isArray(data.accounts) ? data.accounts : [];
   if (accounts.length === 0) {
-    return 'Sign in with multiple Google accounts to auto-switch when Claude quota runs out.';
+    return 'Save and switch between multiple Google accounts.';
   }
   var active = null;
-  var readyCount = 0;
   for (var i = 0; i < accounts.length; i++) {
     if (accounts[i].active) active = accounts[i];
-    if (accounts[i].enabled !== false && !accounts[i].inCooldown && !accounts[i].allModelsExhausted) readyCount++;
   }
   var activeLabel = active ? (active.email || active.id) : 'None';
-  var autoLabel = data.autoSwitchEnabled !== false ? 'Auto-Switch ON' : 'Auto-Switch OFF';
-  return 'Active: ' + activeLabel + ' (' + readyCount + '/' + accounts.length + ' ready) • ' + autoLabel;
+  return 'Active: ' + activeLabel + ' (' + accounts.length + (accounts.length === 1 ? ' account)' : ' accounts)');
 }
 
 function createInlineGoogleAccountsCard() {
@@ -1450,7 +948,7 @@ function createInlineGoogleAccountsCard() {
   var title = document.createElement('div');
   title.style.fontSize = 'var(--text-sm, 12px)';
   title.style.fontWeight = '600';
-  title.textContent = 'Google Accounts (Auto-Switch)';
+  title.textContent = 'Google Accounts';
 
   var desc = document.createElement('div');
   desc.className = 'agy-ga-hint';
@@ -1464,23 +962,14 @@ function createInlineGoogleAccountsCard() {
   var btnWrap = document.createElement('div');
   btnWrap.className = 'agy-ga-actions';
 
-  var addBtn = document.createElement('button');
-  addBtn.type = 'button';
-  addBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-  addBtn.textContent = '+ Add Account';
-  addBtn.addEventListener('click', function () {
-    callBridge('beginAddGoogleAccount');
-  });
-
   var manageBtn = document.createElement('button');
   manageBtn.type = 'button';
   manageBtn.className = 'agy-ga-btn agy-ga-btn-primary agy-ga-btn-sm';
-  manageBtn.textContent = 'Manage';
+  manageBtn.textContent = 'Manage Account';
   manageBtn.addEventListener('click', function () {
     openGoogleAccountsModal();
   });
 
-  btnWrap.appendChild(addBtn);
   btnWrap.appendChild(manageBtn);
 
   top.appendChild(info);
@@ -1504,9 +993,8 @@ function findSettingsStack(el) {
 function updateFloatingBanner(data) {
   var existing = document.getElementById(GA_BANNER_ID);
   var showPending = !!(data && data.pendingAddAccount);
-  var showSwitching = !!switchingToastText;
 
-  if (!showPending && !showSwitching) {
+  if (!showPending) {
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
     return;
   }
@@ -1528,31 +1016,20 @@ function updateFloatingBanner(data) {
 
   var txt = document.createElement('span');
   txt.className = 'agy-ga-banner-text';
-  txt.textContent = showSwitching ? switchingToastText : 'Adding account';
+  txt.textContent = 'Adding account';
 
   left.appendChild(dot);
   left.appendChild(txt);
   existing.appendChild(left);
 
-  if (showPending && !showSwitching) {
-    var cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-    cancelBtn.textContent = 'Cancel & Restore';
-    cancelBtn.addEventListener('click', function () {
-      callBridge('cancelAddGoogleAccount');
-    });
-    existing.appendChild(cancelBtn);
-  }
-}
-
-function showSwitchingBanner(msg) {
-  switchingToastText = msg || 'Switching Google account...';
-  updateFloatingBanner(fetchAccountsState());
-  setTimeout(function () {
-    switchingToastText = '';
-    updateFloatingBanner(fetchAccountsState());
-  }, 4500);
+  var cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
+  cancelBtn.textContent = 'Cancel & Restore';
+  cancelBtn.addEventListener('click', function () {
+    callBridge('cancelAddGoogleAccount');
+  });
+  existing.appendChild(cancelBtn);
 }
 
 function refreshGoogleAccountsUi() {
@@ -1671,10 +1148,7 @@ window.__agGoogleAccounts = {
   refresh: refreshGoogleAccountsUi,
   refreshLiveQuota: refreshLiveQuota,
   onUserStatus: onUserStatus,
-  onQuotaSummary: onQuotaSummary,
-  onTaskQuotaError: onTaskQuotaError,
-  onStepQuotaError: onStepQuotaError,
-  onModelQuotaBlocked: onModelQuotaBlocked
+  onQuotaSummary: onQuotaSummary
 };
 
 

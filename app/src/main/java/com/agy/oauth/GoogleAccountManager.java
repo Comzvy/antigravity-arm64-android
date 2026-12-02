@@ -199,7 +199,7 @@ public final class GoogleAccountManager {
         Context app = context.getApplicationContext();
         synchronized (LOCK) {
             GoogleAccountPool.PoolState state = loadStateLocked(app);
-            state.autoSwitchEnabled = autoSwitchEnabled;
+            state.autoSwitchEnabled = false;
             state.defaultCooldownSeconds = GoogleAccountPool.clampCooldownSeconds(defaultCooldownSeconds);
             saveStateLocked(app, state);
             return GoogleAccountPool.toSafePublicJson(
@@ -343,8 +343,7 @@ public final class GoogleAccountManager {
     }
 
     /**
-     * Marks the active Google account as quota-exhausted and automatically switches
-     * to the next healthy enabled account when auto-switch is enabled and safe.
+     * Auto-switch is disabled; returns status without switching accounts.
      */
     public static String reportQuotaExhausted(Context context, String modelLabel,
                                               String resetTimestamp, String reason) {
@@ -352,92 +351,14 @@ public final class GoogleAccountManager {
             return "{\"ok\":false,\"switched\":false}";
         }
         Context app = context.getApplicationContext();
-        String nextAccountId = null;
-        String switchReason = reason != null && !reason.trim().isEmpty()
-                ? reason.trim() : "Quota exhausted";
-        String allExhaustedToast = null;
-
-        synchronized (LOCK) {
-            long now = System.currentTimeMillis();
-            if (isByokEnabled(app)) {
-                return buildExhaustedResponse(app, loadStateLocked(app), now, false, "BYOK mode active");
-            }
-
-            GoogleAccountPool.PoolState state = loadStateLocked(app);
-            syncActiveTokenLocked(app, state, now);
-
-            if (state.pendingAddAccount) {
-                return buildExhaustedResponse(app, state, now, false, "Add account in progress");
-            }
-
-            GoogleAccountPool.AccountEntry active = GoogleAccountPool.findById(state, state.activeAccountId);
-            long errUntil = GoogleAccountPool.computeCooldownUntilMs(
-                    resetTimestamp, state.defaultCooldownSeconds, now);
-            if (active != null) {
-                GoogleAccountPool.markModelExhausted(active, modelLabel, switchReason, errUntil);
-                saveStateLocked(app, state);
-            }
-
-            if (active != null
-                    && GoogleAccountPool.hasRemainingClaudeQuota(active, now)
-                    && !GoogleAccountPool.isThirdPartyOrClaude(modelLabel, switchReason)) {
-                return buildExhaustedResponse(app, state, now, false, "claude_quota_available", true);
-            }
-
-            if (active != null) {
-                long cdUntil = GoogleAccountPool.computeNearestModelResetMs(
-                        active, resetTimestamp, state.defaultCooldownSeconds, now);
-                active.status = GoogleAccountPool.STATUS_EXHAUSTED;
-                active.cooldownUntilMs = cdUntil;
-                active.exhaustedModel = modelLabel != null ? modelLabel.trim() : "";
-                active.lastError = switchReason;
-                saveStateLocked(app, state);
-            }
-
-            if (!state.autoSwitchEnabled) {
-                return buildExhaustedResponse(app, state, now, false, "Auto-switch disabled");
-            }
-
-            if (state.lastAutoSwitchAtMs > 0L
-                    && (now - state.lastAutoSwitchAtMs) < GoogleAccountPool.MIN_SWITCH_INTERVAL_MS) {
-                return buildExhaustedResponse(app, state, now, false, "Switch debounce active");
-            }
-
-            String excludeId = active != null ? active.id : "";
-            GoogleAccountPool.AccountEntry next = GoogleAccountPool.selectBestAccountForModel(
-                    state, excludeId, modelLabel, now);
-            if (next != null) {
-                nextAccountId = next.id;
-            } else if (state.accounts.size() > 1
-                    && (now - lastExhaustedToastMs) >= EXHAUSTED_TOAST_THROTTLE_MS) {
-                lastExhaustedToastMs = now;
-                GoogleAccountPool.AccountEntry earliest =
-                        GoogleAccountPool.findEarliestCooldownAccount(state, now);
-                if (earliest != null) {
-                    long rem = Math.max(0L, earliest.cooldownUntilMs - now);
-                    allExhaustedToast = "All Google accounts exhausted (next reset in "
-                            + GoogleAccountPool.formatCooldownRemaining(rem) + ")";
-                } else {
-                    allExhaustedToast = "All Google accounts are currently exhausted";
-                }
-            }
-        }
-
-        if (nextAccountId != null) {
-            return switchToAccount(app, nextAccountId, switchReason, true);
-        }
-        if (allExhaustedToast != null) {
-            showToast(app, allExhaustedToast);
-        }
         synchronized (LOCK) {
             return buildExhaustedResponse(app, loadStateLocked(app),
-                    System.currentTimeMillis(), false, "No healthy backup Google account available");
+                    System.currentTimeMillis(), false, "Auto-switch disabled");
         }
     }
 
     /**
-     * Observes {@code language_server} stdout/stderr lines to detect login
-     * completion or quota exhaustion even when the WebView is backgrounded.
+     * Observes {@code language_server} stdout/stderr lines to detect login completion.
      */
     public static void observeCoreLogLine(Context context, String line) {
         if (context == null || line == null || line.isEmpty()) {
@@ -445,12 +366,6 @@ public final class GoogleAccountManager {
         }
         if (line.contains("Auth succeeded")) {
             syncActiveTokenFromDisk(context);
-            return;
-        }
-        if (GoogleAccountPool.isCoreLogQuotaExhaustedLine(line)) {
-            String resetTs = GoogleAccountPool.extractResetTimestampFromLogLine(line);
-            String modelHint = GoogleAccountPool.extractModelHintFromLogLine(line);
-            reportQuotaExhausted(context, modelHint, resetTs, "Core quota exhaustion: " + modelHint);
         }
     }
 
@@ -586,6 +501,7 @@ public final class GoogleAccountManager {
                 String raw = IoUtil.readAll(in, "UTF-8");
                 if (raw != null && !raw.trim().isEmpty()) {
                     cachedState = GoogleAccountPool.fromVaultJson(new JSONObject(raw));
+                    cachedState.autoSwitchEnabled = false;
                     return cachedState;
                 }
             } catch (Exception e) {
@@ -593,6 +509,7 @@ public final class GoogleAccountManager {
             }
         }
         cachedState = new GoogleAccountPool.PoolState();
+        cachedState.autoSwitchEnabled = false;
         return cachedState;
     }
 

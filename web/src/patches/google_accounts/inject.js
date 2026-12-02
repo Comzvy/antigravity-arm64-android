@@ -6,22 +6,18 @@
 var GA_CARD_MARKER = 'data-agy-google-accounts-card';
 var GA_LOGIN_BTN_MARKER = 'data-agy-google-accounts-login-btn';
 var GA_BANNER_ID = 'agy-google-accounts-banner';
-var switchingToastText = '';
 
 function getSummaryText(data) {
   var accounts = Array.isArray(data.accounts) ? data.accounts : [];
   if (accounts.length === 0) {
-    return 'Sign in with multiple Google accounts to auto-switch when Claude quota runs out.';
+    return 'Save and switch between multiple Google accounts.';
   }
   var active = null;
-  var readyCount = 0;
   for (var i = 0; i < accounts.length; i++) {
     if (accounts[i].active) active = accounts[i];
-    if (accounts[i].enabled !== false && !accounts[i].inCooldown && !accounts[i].allModelsExhausted) readyCount++;
   }
   var activeLabel = active ? (active.email || active.id) : 'None';
-  var autoLabel = data.autoSwitchEnabled !== false ? 'Auto-Switch ON' : 'Auto-Switch OFF';
-  return 'Active: ' + activeLabel + ' (' + readyCount + '/' + accounts.length + ' ready) • ' + autoLabel;
+  return 'Active: ' + activeLabel + ' (' + accounts.length + (accounts.length === 1 ? ' account)' : ' accounts)');
 }
 
 function createInlineGoogleAccountsCard() {
@@ -42,7 +38,7 @@ function createInlineGoogleAccountsCard() {
   var title = document.createElement('div');
   title.style.fontSize = 'var(--text-sm, 12px)';
   title.style.fontWeight = '600';
-  title.textContent = 'Google Accounts (Auto-Switch)';
+  title.textContent = 'Google Accounts';
 
   var desc = document.createElement('div');
   desc.className = 'agy-ga-hint';
@@ -56,23 +52,14 @@ function createInlineGoogleAccountsCard() {
   var btnWrap = document.createElement('div');
   btnWrap.className = 'agy-ga-actions';
 
-  var addBtn = document.createElement('button');
-  addBtn.type = 'button';
-  addBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-  addBtn.textContent = '+ Add Account';
-  addBtn.addEventListener('click', function () {
-    callBridge('beginAddGoogleAccount');
-  });
-
   var manageBtn = document.createElement('button');
   manageBtn.type = 'button';
   manageBtn.className = 'agy-ga-btn agy-ga-btn-primary agy-ga-btn-sm';
-  manageBtn.textContent = 'Manage';
+  manageBtn.textContent = 'Manage Account';
   manageBtn.addEventListener('click', function () {
     openGoogleAccountsModal();
   });
 
-  btnWrap.appendChild(addBtn);
   btnWrap.appendChild(manageBtn);
 
   top.appendChild(info);
@@ -96,9 +83,8 @@ function findSettingsStack(el) {
 function updateFloatingBanner(data) {
   var existing = document.getElementById(GA_BANNER_ID);
   var showPending = !!(data && data.pendingAddAccount);
-  var showSwitching = !!switchingToastText;
 
-  if (!showPending && !showSwitching) {
+  if (!showPending) {
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
     return;
   }
@@ -120,31 +106,20 @@ function updateFloatingBanner(data) {
 
   var txt = document.createElement('span');
   txt.className = 'agy-ga-banner-text';
-  txt.textContent = showSwitching ? switchingToastText : 'Adding account';
+  txt.textContent = 'Adding account';
 
   left.appendChild(dot);
   left.appendChild(txt);
   existing.appendChild(left);
 
-  if (showPending && !showSwitching) {
-    var cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-    cancelBtn.textContent = 'Cancel & Restore';
-    cancelBtn.addEventListener('click', function () {
-      callBridge('cancelAddGoogleAccount');
-    });
-    existing.appendChild(cancelBtn);
-  }
-}
-
-function showSwitchingBanner(msg) {
-  switchingToastText = msg || 'Switching Google account...';
-  updateFloatingBanner(fetchAccountsState());
-  setTimeout(function () {
-    switchingToastText = '';
-    updateFloatingBanner(fetchAccountsState());
-  }, 4500);
+  var cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'agy-ga-btn agy-ga-btn-sm';
+  cancelBtn.textContent = 'Cancel & Restore';
+  cancelBtn.addEventListener('click', function () {
+    callBridge('cancelAddGoogleAccount');
+  });
+  existing.appendChild(cancelBtn);
 }
 
 function refreshGoogleAccountsUi() {

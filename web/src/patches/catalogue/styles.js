@@ -158,6 +158,23 @@ function ensureCatalogueStyles() {
     '  border-radius: var(--radius-lg, 10px); padding: 12px 14px;',
     '  background: var(--card, rgba(128,128,128,0.06));',
     '  display: flex; flex-direction: column; gap: 8px;',
+    '}',
+    '.agy-cat-inline-actions {',
+    '  display: grid;',
+    '  grid-template-columns: repeat(3, minmax(0, 1fr));',
+    '  gap: 6px;',
+    '  width: 100%;',
+    '  min-width: 0;',
+    '}',
+    '.agy-cat-inline-actions .agy-cat-btn {',
+    '  width: 100%;',
+    '  min-width: 0;',
+    '  padding: 0 6px;',
+    '  font-size: var(--text-xs, 11px);',
+    '  text-align: center;',
+    '  white-space: nowrap;',
+    '  overflow: hidden;',
+    '  text-overflow: ellipsis;',
     '}'
   ].join('\n');
   (document.head || document.documentElement).appendChild(style);

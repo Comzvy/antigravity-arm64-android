@@ -849,6 +849,23 @@ function ensureCatalogueStyles() {
     '  border-radius: var(--radius-lg, 10px); padding: 12px 14px;',
     '  background: var(--card, rgba(128,128,128,0.06));',
     '  display: flex; flex-direction: column; gap: 8px;',
+    '}',
+    '.agy-cat-inline-actions {',
+    '  display: grid;',
+    '  grid-template-columns: repeat(3, minmax(0, 1fr));',
+    '  gap: 6px;',
+    '  width: 100%;',
+    '  min-width: 0;',
+    '}',
+    '.agy-cat-inline-actions .agy-cat-btn {',
+    '  width: 100%;',
+    '  min-width: 0;',
+    '  padding: 0 6px;',
+    '  font-size: var(--text-xs, 11px);',
+    '  text-align: center;',
+    '  white-space: nowrap;',
+    '  overflow: hidden;',
+    '  text-overflow: ellipsis;',
     '}'
   ].join('\n');
   (document.head || document.documentElement).appendChild(style);
@@ -1543,13 +1560,7 @@ function createCatalogueInlineCard() {
   card.className = 'agy-cat-inline-card';
   card.setAttribute(CATALOGUE_CARD_MARKER, '1');
 
-  var top = document.createElement('div');
-  top.className = 'agy-cat-row';
-  top.style.justifyContent = 'space-between';
-  top.style.gap = '10px';
-
   var info = document.createElement('div');
-  info.style.flex = '1 1 220px';
   info.style.minWidth = '0';
 
   var title = document.createElement('div');
@@ -1565,11 +1576,12 @@ function createCatalogueInlineCard() {
   info.appendChild(desc);
 
   var btns = document.createElement('div');
-  btns.className = 'agy-cat-row';
+  btns.className = 'agy-cat-inline-actions';
 
   var instBtn = document.createElement('button');
   instBtn.type = 'button';
   instBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+  instBtn.textContent = 'Installed';
   instBtn.addEventListener('click', function () {
     openCatalogueModal('installed');
   });
@@ -1594,8 +1606,8 @@ function createCatalogueInlineCard() {
   btns.appendChild(plugBtn);
   btns.appendChild(skillBtn);
 
-  function updateCounts() {
-    if (!card.isConnected && card.parentNode === null) return;
+  function updateCounts(force) {
+    if (!force && !card.isConnected && card.parentNode === null) return;
     try {
       var s = buildSyncedCatalogueState();
       desc.textContent = s.counts.installedPlugins + ' plugins · ' + s.counts.installedSkills + ' skills installed — synced with Installed tab.';
@@ -1605,12 +1617,11 @@ function createCatalogueInlineCard() {
       instBtn.textContent = 'Installed';
     }
   }
-  updateCounts();
+  updateCounts(true);
   card.__agyUpdateCounts = updateCounts;
 
-  top.appendChild(info);
-  top.appendChild(btns);
-  card.appendChild(top);
+  card.appendChild(info);
+  card.appendChild(btns);
   return card;
 }
 

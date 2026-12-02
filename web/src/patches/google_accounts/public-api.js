@@ -8,8 +8,5 @@ window.__agGoogleAccounts = {
   refresh: refreshGoogleAccountsUi,
   refreshLiveQuota: refreshLiveQuota,
   onUserStatus: onUserStatus,
-  onQuotaSummary: onQuotaSummary,
-  onTaskQuotaError: onTaskQuotaError,
-  onStepQuotaError: onStepQuotaError,
-  onModelQuotaBlocked: onModelQuotaBlocked
+  onQuotaSummary: onQuotaSummary
 };

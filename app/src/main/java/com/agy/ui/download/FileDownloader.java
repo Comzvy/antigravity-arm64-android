@@ -274,6 +274,7 @@ public final class FileDownloader {
                         @Override
                         public void run() {
                             Toast.makeText(context, "Saved to Downloads: " + savedFile.getName(), Toast.LENGTH_LONG).show();
+                            com.agy.util.UriDispatcher.openFile(context, savedFile);
                         }
                     });
                     Log.i(TAG, "Blob saved to: " + savedFile.getAbsolutePath());
@@ -344,6 +345,7 @@ public final class FileDownloader {
                         @Override
                         public void run() {
                             Toast.makeText(activity, "Saved to Downloads: " + savedFile.getName(), Toast.LENGTH_LONG).show();
+                            com.agy.util.UriDispatcher.openFile(activity, savedFile);
                         }
                     });
                     Log.i(TAG, "Direct download saved: " + savedFile.getAbsolutePath());

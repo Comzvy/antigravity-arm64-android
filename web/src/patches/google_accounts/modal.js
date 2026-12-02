@@ -40,10 +40,10 @@ function openGoogleAccountsModal() {
   var titleWrap = document.createElement('div');
   var title = document.createElement('div');
   title.className = 'agy-ga-title';
-  title.textContent = 'Google Accounts & Auto-Switch';
+  title.textContent = 'Google Accounts';
   var sub = document.createElement('div');
   sub.className = 'agy-ga-subtitle';
-  sub.textContent = 'Automatically switches account when quota is exhausted.';
+  sub.textContent = 'Manage saved Google accounts and view per-model quota.';
   titleWrap.appendChild(title);
   titleWrap.appendChild(sub);
 
@@ -87,13 +87,6 @@ function renderModalContent(body, footer) {
     body.appendChild(st);
   }
 
-  if (data.byokEnabled) {
-    var byokNote = document.createElement('div');
-    byokNote.className = 'agy-ga-notice';
-    byokNote.textContent = 'BYOK API Key mode is currently enabled. Google account auto-switch is paused while using custom API keys.';
-    body.appendChild(byokNote);
-  }
-
   if (data.pendingAddAccount) {
     var pend = document.createElement('div');
     pend.className = 'agy-ga-notice';
@@ -116,34 +109,6 @@ function renderModalContent(body, footer) {
     body.appendChild(pend);
   }
 
-  // Settings bar
-  var settingsSec = document.createElement('div');
-  settingsSec.className = 'agy-ga-section';
-
-  var settingsRow = document.createElement('div');
-  settingsRow.className = 'agy-ga-row';
-
-  var checkLbl = document.createElement('label');
-  checkLbl.className = 'agy-ga-check';
-  var check = document.createElement('input');
-  check.type = 'checkbox';
-  check.checked = data.autoSwitchEnabled !== false;
-  var checkTxt = document.createElement('span');
-  checkTxt.textContent = 'Auto-switch on quota limit';
-  checkLbl.appendChild(check);
-  checkLbl.appendChild(checkTxt);
-
-  check.addEventListener('change', function () {
-    callBridge('saveGoogleAccountSettings', !!check.checked, Number(data.defaultCooldownSeconds || 1800));
-    modalState.statusMsg = 'Auto-switch settings saved.';
-    modalState.statusKind = 'ok';
-    renderModalContent(body, footer);
-  });
-
-  settingsRow.appendChild(checkLbl);
-  settingsSec.appendChild(settingsRow);
-  body.appendChild(settingsSec);
-
   // Accounts list
   var list = document.createElement('div');
   list.className = 'agy-ga-list';
@@ -151,7 +116,7 @@ function renderModalContent(body, footer) {
   if (accounts.length === 0) {
     var empty = document.createElement('div');
     empty.className = 'agy-ga-section agy-ga-hint';
-    empty.textContent = 'No Google accounts saved yet. Sign in with a Google account or click "+ Add Google Account" below.';
+    empty.textContent = 'No Google accounts saved yet. Sign in with a Google account or click "+ Add Account" below.';
     list.appendChild(empty);
   } else {
     for (var i = 0; i < accounts.length; i++) {
@@ -238,9 +203,7 @@ function buildQuotaBreakdown(acct) {
 
 function buildAccountCard(acct, idx, total, body, footer) {
   var card = document.createElement('div');
-  card.className = 'agy-ga-card'
-    + (acct.active ? ' active-acct' : '')
-    + (acct.enabled === false ? ' disabled-acct' : '');
+  card.className = 'agy-ga-card' + (acct.active ? ' active-acct' : '');
 
   var top = document.createElement('div');
   top.className = 'agy-ga-row';
@@ -251,10 +214,6 @@ function buildAccountCard(acct, idx, total, body, footer) {
   left.style.gap = '7px';
   left.style.minWidth = '0';
   left.style.flex = '1 1 200px';
-
-  var prio = document.createElement('span');
-  prio.className = 'agy-ga-prio';
-  prio.textContent = '#' + (idx + 1);
 
   var info = document.createElement('div');
   info.style.minWidth = '0';
@@ -270,25 +229,18 @@ function buildAccountCard(acct, idx, total, body, footer) {
 
   info.appendChild(emailEl);
   info.appendChild(metaEl);
-  left.appendChild(prio);
   left.appendChild(info);
 
   var pills = document.createElement('div');
   pills.className = 'agy-ga-pills';
 
   var pill = document.createElement('span');
-  if (acct.enabled === false) {
-    pill.className = 'agy-ga-pill off';
-    pill.textContent = 'Disabled';
-  } else if (acct.allModelsExhausted || acct.inCooldown) {
-    pill.className = 'agy-ga-pill err';
-    pill.textContent = 'Exhausted';
-  } else if (acct.active) {
+  if (acct.active) {
     pill.className = 'agy-ga-pill active';
     pill.textContent = 'Active';
   } else {
     pill.className = 'agy-ga-pill ok';
-    pill.textContent = 'Ready';
+    pill.textContent = 'Saved';
   }
   pills.appendChild(pill);
 
@@ -312,40 +264,6 @@ function buildAccountCard(acct, idx, total, body, footer) {
     });
     actions.appendChild(useBtn);
   }
-
-  if (idx > 0) {
-    var upBtn = document.createElement('button');
-    upBtn.type = 'button';
-    upBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-    upBtn.textContent = 'Up';
-    upBtn.addEventListener('click', function () {
-      callBridge('moveGoogleAccountPriority', acct.id, -1);
-      renderModalContent(body, footer);
-    });
-    actions.appendChild(upBtn);
-  }
-
-  if (idx < total - 1) {
-    var dnBtn = document.createElement('button');
-    dnBtn.type = 'button';
-    dnBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-    dnBtn.textContent = 'Down';
-    dnBtn.addEventListener('click', function () {
-      callBridge('moveGoogleAccountPriority', acct.id, 1);
-      renderModalContent(body, footer);
-    });
-    actions.appendChild(dnBtn);
-  }
-
-  var toggleBtn = document.createElement('button');
-  toggleBtn.type = 'button';
-  toggleBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-  toggleBtn.textContent = acct.enabled === false ? 'Enable' : 'Disable';
-  toggleBtn.addEventListener('click', function () {
-    callBridge('setGoogleAccountEnabled', acct.id, acct.enabled === false);
-    renderModalContent(body, footer);
-  });
-  actions.appendChild(toggleBtn);
 
   var rmBtn = document.createElement('button');
   rmBtn.type = 'button';

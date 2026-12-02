@@ -745,7 +745,7 @@ def patch_remote_avatar_spacer(content):
 
 
 def patch_google_accounts_hooks(content):
-    """Hook userStatus sync, quota summary (H9a), active task errors (Axc), and model quota check (oJb)."""
+    """Hook userStatus sync and quota summary (H9a) for Google Accounts display."""
     if "__agGoogleAccountsPatch" in content:
         print("[web-patch] Google Accounts quota hooks already present in main.js")
         return content, False
@@ -753,7 +753,7 @@ def patch_google_accounts_hooks(content):
     modified = False
 
     us_target = "var {userStatus:m}=l(await k(a.getUserStatus()));if(!f()){if(m){"
-    us_repl = us_target + "try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a)}catch(_){}"
+    us_repl = us_target + "/*__agGoogleAccountsPatch*/try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a)}catch(_){}"
     if us_target in content:
         content = content.replace(us_target, us_repl, 1)
         modified = True
@@ -762,48 +762,6 @@ def patch_google_accounts_hooks(content):
     h9a_repl = "let {response:g}=f(await d(a(c)));try{window.__agGoogleAccounts?.onQuotaSummary?.(g)}catch(_){}return{groups:g?.groups??[],description:g?.description,isInitialized:!0}"
     if h9a_target in content:
         content = content.replace(h9a_target, h9a_repl, 1)
-        modified = True
-
-    axc_target = 'if(k&&h!==void 0&&y&&(y.kind!=="tosViolation"||!n))return Axc(y,{'
-    axc_repl = (
-        'if(k&&h!==void 0&&y&&(y.kind!=="tosViolation"||!n))return '
-        '(y.kind==="longTermQuotaExceeded"||y.kind==="insufficientCredits"||y.kind==="prepaidBalanceExhausted"'
-        '||k.errorCode===429||k.errorCode===8'
-        '||/third[- ]?party\\s+quota|quota\\s+(?:reached|exceeded|exhausted|limit)|resource_exhausted|quota_exhausted|rate_limit_exceeded/i.test((k.shortError||"")+" "+(k.fullError||"")+" "+(k.userErrorMessage||"")+" "+(k.details||"")))&&'
-        '(()=>{try{window.__agGoogleAccounts?.onTaskQuotaError?.({kind:y.kind,cascadeId:f,stepIndex:h,'
-        'modelLabel:t||a?.cascadeContext?.state?.selectedModel?.label||y?.quotaLimitMessage?.modelName||"",'
-        'modelValue:a?.cascadeContext?.state?.selectedModel?.value,'
-        'errorText:(k.shortError||"")+" "+(k.fullError||"")+" "+(k.userErrorMessage||""),'
-        'resetTimestamp:y?.quotaLimitMessage?.resetTimestamp||"",userStatus:p,'
-        'retry:()=>{d({type:7,cascadeId:f})}})}catch(_){}})(),Axc(y,{'
-    )
-    if axc_target in content:
-        content = content.replace(axc_target, axc_repl, 1)
-        modified = True
-
-    i0c_target = 'stepDisplayElement:b?.errorId?F.createElement("div",{className:"text-sm text-muted-foreground select-none pb-1 flex flex-col gap-y-0.5"},F.createElement("div",null,"Error ID: ",b.errorId)):void 0'
-    i0c_repl = (
-        'stepDisplayElement:((()=>{try{window.__agGoogleAccounts?.onStepQuotaError?.({'
-        'errorId:b?.errorId||"",message:f||b?.shortError||b?.fullError||b?.userErrorMessage||"",'
-        'details:b?.details||"",errorCode:b?.errorCode||0,'
-        'stepTime:a?.metadata?.completedAt||a?.metadata?.createdAt||null,userStatus:k})}catch(_){}})(),'
-        'b?.errorId?F.createElement("div",{className:"text-sm text-muted-foreground select-none pb-1 flex flex-col gap-y-0.5"},F.createElement("div",null,"Error ID: ",b.errorId)):void 0)'
-    )
-    if i0c_target in content:
-        content = content.replace(i0c_target, i0c_repl, 1)
-        modified = True
-
-    ojb_target = (
-        'var oJb=(a,b,c,d,f)=>(f=kJb(a,b,c,d,f))?b&&c!==void 0&&d!==void 0&&c>=d?{code:void 0}:'
-        '{message:f,code:b&&a?.quotaInfo?.remainingFraction===0&&c!==void 0&&d!==void 0&&c<d?"LOW_CREDITS":"MODEL_QUOTA_LIMIT_EXCEEDED"}:{code:void 0};'
-    )
-    ojb_repl = (
-        '/*__agGoogleAccountsPatch*/var oJb=(a,b,c,d,f)=>{var _r=(f=kJb(a,b,c,d,f))?b&&c!==void 0&&d!==void 0&&c>=d?{code:void 0}:'
-        '{message:f,code:b&&a?.quotaInfo?.remainingFraction===0&&c!==void 0&&d!==void 0&&c<d?"LOW_CREDITS":"MODEL_QUOTA_LIMIT_EXCEEDED"}:{code:void 0};'
-        'if(_r.code==="MODEL_QUOTA_LIMIT_EXCEEDED"||_r.code==="LOW_CREDITS"){try{window.__agGoogleAccounts?.onModelQuotaBlocked?.({code:_r.code,modelLabel:a?.label||"",resetTime:a?.quotaInfo?.resetTime||""})}catch(_){}}return _r};'
-    )
-    if ojb_target in content:
-        content = content.replace(ojb_target, ojb_repl, 1)
         modified = True
 
     if modified and "__agGoogleAccountsPatch" in content:
@@ -938,6 +896,66 @@ def patch_customizations_store_bridge(content):
     return content, True
 
 
+def patch_external_file_open(content):
+    """Add native Android 'Install .apk' / 'Open with App' button to unpreviewable file view (XXc)."""
+    if "__agOpenExternalFilePatch" in content:
+        print("[web-patch] External file open patch already present in main.js")
+        return content, False
+
+    target = (
+        'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{'
+        'd=d?.split("/").pop()??"file";'
+        'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2 opacity-80"},'
+        'F.createElement("span",null,a),'
+        'c?F.createElement(WXc,{onDownload:c,fileName:d}):'
+        'b?F.createElement("a",{href:b,download:d,className:"underline",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):'
+        'F.createElement("span",null,d))};'
+    )
+    repl = (
+        'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{'
+        '/*__agOpenExternalFilePatch*/'
+        'var _raw=d;d=d?.split("/").pop()??"file";try{d=decodeURIComponent(d)}catch(_){}'
+        'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _raw==="string"&&(_raw.startsWith("file://")||_raw.startsWith("/")),'
+        '_isApk=/\\.apk$/i.test(d);'
+        'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2"},'
+        'F.createElement("span",{className:"opacity-80"},a),'
+        '_canOpen?F.createElement("button",{type:"button",className:"px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_raw)}},_isApk?"Install "+d:"Open "+d+" with App"):null,'
+        'c?F.createElement(WXc,{onDownload:c,fileName:d}):'
+        'b?F.createElement("a",{href:b,download:d,className:"underline opacity-80",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):'
+        'F.createElement("span",{className:"opacity-80"},d))};'
+    )
+    if target not in content:
+        print("[web-patch] WARNING: External file open pattern (XXc) did not match in main.js", file=sys.stderr)
+        return content, False
+
+    content = content.replace(target, repl, 1)
+    print("[web-patch] Successfully patched External file open (__agOpenExternalFilePatch)")
+    return content, True
+
+
+def patch_terminal_not_found(content):
+    """Stop retrying StreamTerminalOutput when terminal no longer exists (gRPC NOT_FOUND=5)."""
+    if "__agTerminalNotFoundPatch" in content:
+        print("[web-patch] Terminal NOT_FOUND guard already present in main.js")
+        return content, False
+
+    target = (
+        'if(vwc(h)===9){a.onDataEmitter.fire("\\r\\n\\u001b[33mThis chat\'s environment is paused. Open a new terminal to resume it.\\u001b[0m\\r\\n");\n'
+        'a.vmStopped=!0;a.onVmStoppedEmitter.fire();a.dispose();break}'
+    )
+    repl = (
+        target
+        + 'if(vwc(h)===5&&f>=1){/*__agTerminalNotFoundPatch*/a.onDataEmitter.fire("\\r\\n\\u001b[33mTerminal session ended. Open a new terminal tab.\\u001b[0m\\r\\n");a.dispose();break}'
+    )
+    if target not in content:
+        print("[web-patch] WARNING: Terminal NOT_FOUND pattern did not match in main.js", file=sys.stderr)
+        return content, False
+
+    content = content.replace(target, repl, 1)
+    print("[web-patch] Successfully patched Terminal NOT_FOUND guard (__agTerminalNotFoundPatch)")
+    return content, True
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -960,8 +978,10 @@ def patch_main(file_path):
     content, mod12 = patch_google_accounts_hooks(content)
     content, mod13 = patch_desktop_portrait_ux(content)
     content, mod14 = patch_customizations_store_bridge(content)
+    content, mod15 = patch_external_file_open(content)
+    content, mod16 = patch_terminal_not_found(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -982,6 +1002,8 @@ def patch_main(file_path):
         and "__agDesktopPortraitPatch" in content
         and "__agComposerMenusPatch" in content
         and "__agCustomizationsStorePatch" in content
+        and "__agOpenExternalFilePatch" in content
+        and "__agTerminalNotFoundPatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

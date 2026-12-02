@@ -48,15 +48,20 @@ public class AppFileProvider extends ContentProvider {
             return "vnd.android.document/directory";
         }
         String name = file.getName();
+        String lower = name.toLowerCase(java.util.Locale.US);
+        if (lower.endsWith(".apk")) {
+            return "application/vnd.android.package-archive";
+        }
         int lastDot = name.lastIndexOf('.');
         if (lastDot >= 0) {
-            String extension = name.substring(lastDot + 1).toLowerCase();
+            String extension = name.substring(lastDot + 1).toLowerCase(java.util.Locale.US);
             String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
             if (mime != null) {
                 return mime;
             }
         }
-        return "application/octet-stream";
+        String fallback = MimeTypes.getMimeType(name);
+        return fallback != null ? fallback : "application/octet-stream";
     }
 
     @Override
