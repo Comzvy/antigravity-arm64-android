@@ -567,40 +567,73 @@ function patchCustomizationsStoreBridge(content) {
 }
 
 function patchExternalFileOpen(content) {
-  if (content.includes('__agOpenExternalFilePatch')) {
+  if (content.includes('__agOpenExternalFilePatch') && content.includes('__agOpenLargeFilePatch')) {
     console.log('[web-patch] External file open patch already present in main.js');
     return [content, false];
   }
 
-  const target =
-    'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{' +
-    'd=d?.split("/").pop()??"file";' +
-    'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2 opacity-80"},' +
-    'F.createElement("span",null,a),' +
-    'c?F.createElement(WXc,{onDownload:c,fileName:d}):' +
-    'b?F.createElement("a",{href:b,download:d,className:"underline",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):' +
-    'F.createElement("span",null,d))};';
-  const repl =
-    'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{' +
-    '/*__agOpenExternalFilePatch*/' +
-    'var _raw=d;d=d?.split("/").pop()??"file";try{d=decodeURIComponent(d)}catch(_){}' +
-    'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _raw==="string"&&(_raw.startsWith("file://")||_raw.startsWith("/")),' +
-    '_isApk=/\\.apk$/i.test(d);' +
-    'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2"},' +
-    'F.createElement("span",{className:"opacity-80"},a),' +
-    '_canOpen?F.createElement("button",{type:"button",className:"px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_raw)}},_isApk?"Install "+d:"Open "+d+" with App"):null,' +
-    'c?F.createElement(WXc,{onDownload:c,fileName:d}):' +
-    'b?F.createElement("a",{href:b,download:d,className:"underline opacity-80",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):' +
-    'F.createElement("span",{className:"opacity-80"},d))};';
+  let mod = false;
 
-  if (!content.includes(target)) {
-    console.error('[web-patch] WARNING: External file open pattern (XXc) did not match in main.js');
-    return [content, false];
+  if (!content.includes('__agOpenExternalFilePatch')) {
+    const target =
+      'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{' +
+      'd=d?.split("/").pop()??"file";' +
+      'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2 opacity-80"},' +
+      'F.createElement("span",null,a),' +
+      'c?F.createElement(WXc,{onDownload:c,fileName:d}):' +
+      'b?F.createElement("a",{href:b,download:d,className:"underline",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):' +
+      'F.createElement("span",null,d))};';
+    const repl =
+      'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{' +
+      '/*__agOpenExternalFilePatch*/' +
+      'var _raw=d;d=d?.split("/").pop()??"file";try{d=decodeURIComponent(d)}catch(_){}' +
+      'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _raw==="string"&&(_raw.startsWith("file://")||_raw.startsWith("/")),' +
+      '_isApk=/\\.apk$/i.test(d);' +
+      'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2"},' +
+      'F.createElement("span",{className:"opacity-80"},a),' +
+      '_canOpen?F.createElement("button",{type:"button",className:"px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_raw)}},_isApk?"Install "+d:"Open "+d+" with App"):null,' +
+      'c?F.createElement(WXc,{onDownload:c,fileName:d}):' +
+      'b?F.createElement("a",{href:b,download:d,className:"underline opacity-80",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):' +
+      'F.createElement("span",{className:"opacity-80"},d))};';
+    if (content.includes(target)) {
+      content = content.replace(target, repl);
+      mod = true;
+    } else {
+      console.error('[web-patch] WARNING: External file open pattern (XXc) did not match in main.js');
+    }
   }
 
-  content = content.replace(target, repl);
-  console.log('[web-patch] Successfully patched External file open (__agOpenExternalFilePatch)');
-  return [content, true];
+  if (!content.includes('__agOpenLargeFilePatch')) {
+    const c1Target = 'F.createElement(Z9c,\n{fileContents:q,customNotFoundView:d,onReveal:W?.reveal,revealLabel:W?.label,onResumeVm:()=>{z()},resumingVm:x})';
+    const c1Repl = 'F.createElement(Z9c,\n{fileContents:q,fileUri:a,customNotFoundView:d,onReveal:W?.reveal,revealLabel:W?.label,onResumeVm:()=>{z()},resumingVm:x})';
+    const c2Target = 'F.createElement(Z9c,{fileContents:{type:"error",error:m,vmNotRunning:n==="VmNotRunning"},onReveal:d,revealLabel:f,onResumeVm:p,resumingVm:l})';
+    const c2Repl = 'F.createElement(Z9c,{fileContents:{type:"error",error:m,vmNotRunning:n==="VmNotRunning"},fileUri:a,onReveal:d,revealLabel:f,onResumeVm:p,resumingVm:l})';
+    const zSigTarget = 'var Z9c=({fileContents:a,customNotFoundView:b,onReveal:c,revealLabel:d,onResumeVm:f,resumingVm:g=!1})=>{';
+    const zSigRepl =
+      'var Z9c=({fileContents:a,customNotFoundView:b,onReveal:c,revealLabel:d,onResumeVm:f,resumingVm:g=!1,fileUri:_u})=>{' +
+      '/*__agOpenLargeFilePatch*/' +
+      'var _fn=_u?.split("/").pop()??"file";try{_fn=decodeURIComponent(_fn)}catch(_){}' +
+      'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _u==="string"&&(_u.startsWith("file://")||_u.startsWith("/")),' +
+      '_isApk=/\\.apk$/i.test(_fn);';
+    const zBodyTarget = 'a.type==="error"&&a.error&&F.createElement("p",{className:" text-secondary-foreground mt-4 max-w-full px-16"},\na.error),c&&F.createElement(fL,{variant:"secondary",size:"sm",icon:F.createElement(X9c,{size:16}),onClick:c,className:"mt-4"},d)';
+    const zBodyRepl =
+      'a.type==="error"&&a.error&&F.createElement("p",{className:" text-secondary-foreground mt-4 max-w-full px-16"},\na.error),' +
+      '_canOpen&&F.createElement("button",{type:"button",className:"mt-4 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_u)}},_isApk?"Install "+_fn:"Open "+_fn+" with App"),' +
+      'c&&F.createElement(fL,{variant:"secondary",size:"sm",icon:F.createElement(X9c,{size:16}),onClick:c,className:"mt-4"},d)';
+    if (content.includes(zSigTarget) && content.includes(zBodyTarget)) {
+      content = content.replace(zSigTarget, zSigRepl).replace(zBodyTarget, zBodyRepl);
+      if (content.includes(c1Target)) content = content.replace(c1Target, c1Repl);
+      if (content.includes(c2Target)) content = content.replace(c2Target, c2Repl);
+      mod = true;
+    } else {
+      console.error('[web-patch] WARNING: Large file open pattern (Z9c) did not match in main.js');
+    }
+  }
+
+  if (mod) {
+    console.log('[web-patch] Successfully patched External/Large file open (__agOpenExternalFilePatch / __agOpenLargeFilePatch)');
+  }
+  return [content, mod];
 }
 
 function patchTerminalNotFound(content) {
@@ -671,6 +704,7 @@ function patchMain(filePath) {
     content.includes('__agComposerMenusPatch') &&
     content.includes('__agCustomizationsStorePatch') &&
     content.includes('__agOpenExternalFilePatch') &&
+    content.includes('__agOpenLargeFilePatch') &&
     content.includes('__agTerminalNotFoundPatch') &&
     content.includes('_agPid=') &&
     !content.includes('__agDragFoldersPatch') &&

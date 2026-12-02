@@ -897,40 +897,74 @@ def patch_customizations_store_bridge(content):
 
 
 def patch_external_file_open(content):
-    """Add native Android 'Install .apk' / 'Open with App' button to unpreviewable file view (XXc)."""
-    if "__agOpenExternalFilePatch" in content:
+    """Add native Android 'Install .apk' / 'Open with App' button to unpreviewable and >20MB file views (XXc, Z9c)."""
+    if "__agOpenExternalFilePatch" in content and "__agOpenLargeFilePatch" in content:
         print("[web-patch] External file open patch already present in main.js")
         return content, False
 
-    target = (
-        'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{'
-        'd=d?.split("/").pop()??"file";'
-        'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2 opacity-80"},'
-        'F.createElement("span",null,a),'
-        'c?F.createElement(WXc,{onDownload:c,fileName:d}):'
-        'b?F.createElement("a",{href:b,download:d,className:"underline",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):'
-        'F.createElement("span",null,d))};'
-    )
-    repl = (
-        'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{'
-        '/*__agOpenExternalFilePatch*/'
-        'var _raw=d;d=d?.split("/").pop()??"file";try{d=decodeURIComponent(d)}catch(_){}'
-        'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _raw==="string"&&(_raw.startsWith("file://")||_raw.startsWith("/")),'
-        '_isApk=/\\.apk$/i.test(d);'
-        'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2"},'
-        'F.createElement("span",{className:"opacity-80"},a),'
-        '_canOpen?F.createElement("button",{type:"button",className:"px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_raw)}},_isApk?"Install "+d:"Open "+d+" with App"):null,'
-        'c?F.createElement(WXc,{onDownload:c,fileName:d}):'
-        'b?F.createElement("a",{href:b,download:d,className:"underline opacity-80",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):'
-        'F.createElement("span",{className:"opacity-80"},d))};'
-    )
-    if target not in content:
-        print("[web-patch] WARNING: External file open pattern (XXc) did not match in main.js", file=sys.stderr)
-        return content, False
+    modified = False
 
-    content = content.replace(target, repl, 1)
-    print("[web-patch] Successfully patched External file open (__agOpenExternalFilePatch)")
-    return content, True
+    if "__agOpenExternalFilePatch" not in content:
+        target = (
+            'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{'
+            'd=d?.split("/").pop()??"file";'
+            'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2 opacity-80"},'
+            'F.createElement("span",null,a),'
+            'c?F.createElement(WXc,{onDownload:c,fileName:d}):'
+            'b?F.createElement("a",{href:b,download:d,className:"underline",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):'
+            'F.createElement("span",null,d))};'
+        )
+        repl = (
+            'var XXc=({message:a,url:b,onDownload:c,fileUri:d,testId:f})=>{'
+            '/*__agOpenExternalFilePatch*/'
+            'var _raw=d;d=d?.split("/").pop()??"file";try{d=decodeURIComponent(d)}catch(_){}'
+            'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _raw==="string"&&(_raw.startsWith("file://")||_raw.startsWith("/")),'
+            '_isApk=/\\.apk$/i.test(d);'
+            'return F.createElement("div",{"data-testid":f,className:"flex h-full w-full flex-col items-center justify-center gap-2"},'
+            'F.createElement("span",{className:"opacity-80"},a),'
+            '_canOpen?F.createElement("button",{type:"button",className:"px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_raw)}},_isApk?"Install "+d:"Open "+d+" with App"):null,'
+            'c?F.createElement(WXc,{onDownload:c,fileName:d}):'
+            'b?F.createElement("a",{href:b,download:d,className:"underline opacity-80",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):'
+            'F.createElement("span",{className:"opacity-80"},d))};'
+        )
+        if target in content:
+            content = content.replace(target, repl, 1)
+            modified = True
+        else:
+            print("[web-patch] WARNING: External file open pattern (XXc) did not match in main.js", file=sys.stderr)
+
+    if "__agOpenLargeFilePatch" not in content:
+        c1_target = 'F.createElement(Z9c,\n{fileContents:q,customNotFoundView:d,onReveal:W?.reveal,revealLabel:W?.label,onResumeVm:()=>{z()},resumingVm:x})'
+        c1_repl = 'F.createElement(Z9c,\n{fileContents:q,fileUri:a,customNotFoundView:d,onReveal:W?.reveal,revealLabel:W?.label,onResumeVm:()=>{z()},resumingVm:x})'
+        c2_target = 'F.createElement(Z9c,{fileContents:{type:"error",error:m,vmNotRunning:n==="VmNotRunning"},onReveal:d,revealLabel:f,onResumeVm:p,resumingVm:l})'
+        c2_repl = 'F.createElement(Z9c,{fileContents:{type:"error",error:m,vmNotRunning:n==="VmNotRunning"},fileUri:a,onReveal:d,revealLabel:f,onResumeVm:p,resumingVm:l})'
+        z_sig_target = 'var Z9c=({fileContents:a,customNotFoundView:b,onReveal:c,revealLabel:d,onResumeVm:f,resumingVm:g=!1})=>{'
+        z_sig_repl = (
+            'var Z9c=({fileContents:a,customNotFoundView:b,onReveal:c,revealLabel:d,onResumeVm:f,resumingVm:g=!1,fileUri:_u})=>{'
+            '/*__agOpenLargeFilePatch*/'
+            'var _fn=_u?.split("/").pop()??"file";try{_fn=decodeURIComponent(_fn)}catch(_){}'
+            'var _canOpen=typeof window!=="undefined"&&window.Android&&typeof window.Android.openLocalFile==="function"&&typeof _u==="string"&&(_u.startsWith("file://")||_u.startsWith("/")),'
+            '_isApk=/\\.apk$/i.test(_fn);'
+        )
+        z_body_target = 'a.type==="error"&&a.error&&F.createElement("p",{className:" text-secondary-foreground mt-4 max-w-full px-16"},\na.error),c&&F.createElement(fL,{variant:"secondary",size:"sm",icon:F.createElement(X9c,{size:16}),onClick:c,className:"mt-4"},d)'
+        z_body_repl = (
+            'a.type==="error"&&a.error&&F.createElement("p",{className:" text-secondary-foreground mt-4 max-w-full px-16"},\na.error),'
+            '_canOpen&&F.createElement("button",{type:"button",className:"mt-4 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_u)}},_isApk?"Install "+_fn:"Open "+_fn+" with App"),'
+            'c&&F.createElement(fL,{variant:"secondary",size:"sm",icon:F.createElement(X9c,{size:16}),onClick:c,className:"mt-4"},d)'
+        )
+        if z_sig_target in content and z_body_target in content:
+            content = content.replace(z_sig_target, z_sig_repl, 1).replace(z_body_target, z_body_repl, 1)
+            if c1_target in content:
+                content = content.replace(c1_target, c1_repl, 1)
+            if c2_target in content:
+                content = content.replace(c2_target, c2_repl, 1)
+            modified = True
+        else:
+            print("[web-patch] WARNING: Large file open pattern (Z9c) did not match in main.js", file=sys.stderr)
+
+    if modified:
+        print("[web-patch] Successfully patched External/Large file open (__agOpenExternalFilePatch / __agOpenLargeFilePatch)")
+    return content, modified
 
 
 def patch_terminal_not_found(content):
@@ -1003,6 +1037,7 @@ def patch_main(file_path):
         and "__agComposerMenusPatch" in content
         and "__agCustomizationsStorePatch" in content
         and "__agOpenExternalFilePatch" in content
+        and "__agOpenLargeFilePatch" in content
         and "__agTerminalNotFoundPatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
