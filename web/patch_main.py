@@ -801,7 +801,7 @@ def patch_hybrid_models(content):
         '{scrollRef:m,overflow:n,onScroll:p}=JL(),q=k?.isBestOfNEnabled??!1,r=a!==void 0&&!q,{available:t,locked:v}=F.useMemo(()=>r?$ld(b):{available:b,locked:[]},[r,b]);'
         'if(l)return F.createElement(Vld,{refreshModels:c});'
         '/*__agHybridModelsPatch*/'
-        'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2650)));'
+        'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649)));'
         'var _gGroups=[],_byokOpts=[];'
         't.forEach(x=>{var _go=[];(x.options||[]).forEach(o=>{if(_isByok(o)){_byokOpts.push(o)}else{_go.push(o)}});if(_go.length>0)_gGroups.push({...x,options:_go})});'
         'var w=_gGroups.length>0||_byokOpts.length>0;'
@@ -823,8 +823,177 @@ def patch_hybrid_models(content):
     else:
         print("[web-patch] WARNING: cmd pattern did not match in main.js", file=sys.stderr)
 
+    locked_target = 'function $ld(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||WW(d)?!0:(b.push(d),!1))})),locked:b}}'
+    locked_repl = 'function $ld(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||WW(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)||(typeof d.value==="number"&&d.value>=2500&&d.value<=2649)?!0:(b.push(d),!1))})),locked:b}}'
+    if locked_target in content:
+        content = content.replace(locked_target, locked_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: $ld pattern did not match in main.js", file=sys.stderr)
+
     if modified and "__agHybridModelsPatch" in content:
         print("[web-patch] Successfully patched Hybrid Custom API Key section (__agHybridModelsPatch)")
+    return content, modified
+
+
+def patch_hybrid_orchestrator(content):
+    """Enable Google <-> Custom API Key pairing in Orchestrator and expose __agOrchestratorBridge."""
+    if "__agHybridOrchestratorPatch" in content:
+        print("[web-patch] Hybrid orchestrator patch already present in main.js")
+        return content, False
+
+    modified = False
+
+    # 0. Group BYOK ::effort= variants cleanly inside r$b / s$b (matching Google effort submenus)
+    rb_target = 'for(let [r,t]of d)c.byOption.set(t,{groupKey:b,effort:r})}QW.set(a,c);return a}}'
+    rb_repl = (
+        'for(let [r,t]of d)c.byOption.set(t,{groupKey:b,effort:r})}'
+        'var _eo=["none","minimal","low","medium","high","xhigh","max"],'
+        '_el={none:"Off",minimal:"Minimal",low:"Low",medium:"Medium",high:"High",xhigh:"Extra High",max:"Max"},'
+        '_bm=new Map;'
+        'for(let [mid,opt]of f){var _m=/^(agy-byok::.+?)::effort=(none|minimal|low|medium|high|xhigh|max)$/.exec(mid);if(!_m)continue;var _gk=_m[1],_ef=_m[2],_be=_bm.get(_gk);_be||(_be=new Map,_bm.set(_gk,_be));_be.has(_ef)||_be.set(_ef,[mid,opt])}'
+        'for(let [_gk,_be]of _bm){if(_be.size<2)continue;var _d=new Map,_l=[],_q=new Map;'
+        'for(let _ef of _eo){var _hit=_be.get(_ef);if(!_hit)continue;_d.set(_ef,_hit[1]);_l.push(_ef);_q.set(_ef,_el[_ef]||_ef)}'
+        'if(_d.size<2)continue;var _f0=_d.get(_l[0]),'
+        '_dn=(_f0?.label||_gk).replace(/\\s*\\((Off|None|Minimal|Low|Medium|High|Extra\\s*High|XHigh|Max)\\)\\s*$/i,"").trim()||_gk,'
+        '_de=_d.has("medium")?"medium":_d.has("high")?"high":(_l.find(e=>e!=="none")??_l[0]);'
+        'a.set(_gk,_d);p$b.set(_d,_l);c.groupsByKey.set(_gk,{displayName:_dn,byEffort:_d,labels:_q,defaultEffort:_de});'
+        'c.groupsByDisplayName.set(_dn,c.groupsByDisplayName.has(_dn)?null:_gk);'
+        'for(let [_ef,_hit]of _be){c.byModelId.has(_hit[0])||c.byModelId.set(_hit[0],{groupKey:_gk,effort:_ef});c.byOption.set(_hit[1],{groupKey:_gk,effort:_ef})}}'
+        'QW.set(a,c);return a}}'
+    )
+    sb_target = 'var s$b=(a,b)=>{if(a.length===0)return new Map;if(b&&Object.keys(b).length>0&&(b=r$b(a,b)))return b;'
+    sb_repl = 'var s$b=(a,b)=>{if(a.length===0)return new Map;if(((b&&Object.keys(b).length>0)||a.some(o=>o?.modelId?.includes("::effort=")))&&(b=r$b(a,b||{})))return b;'
+    if rb_target in content and sb_target in content:
+        content = content.replace(rb_target, rb_repl, 1).replace(sb_target, sb_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: r$b/s$b pattern did not match in main.js", file=sys.stderr)
+
+    # 1. Unlock orchestrator visibility + include all unlocked Google & BYOK models in ZW/XW
+    vis_target = 'isVisible(a){var b=this.config[a];return b?Rj(b,this.variantSettings.map(c=>c[a]).filter(c=>c!==void 0),this.env)?.visible===!0:!1}'
+    vis_repl = 'isVisible(a){if(a==="orchestratorModel"||a==="orchestratorExecutorModel")return!0;var b=this.config[a];return b?Rj(b,this.variantSettings.map(c=>c[a]).filter(c=>c!==void 0),this.env)?.visible===!0:!1}'
+    if vis_target in content:
+        content = content.replace(vis_target, vis_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: isVisible pattern did not match in main.js", file=sys.stderr)
+
+    xw_target = (
+        'function XW(a,b,c=YW){var d=f=>(f.modelId?C$b.exec(f.modelId)?.[1]:void 0)??PW(f)?.effort??"";for(let f of b==="orchestrator"?c.orchestrators:c.executors)if(b=a.filter(g=>g.modelId!==void 0&&g.modelId.replace(C$b,"")===f),b.length>0)return b.find(g=>d(g)==="high")??b.reduce((g,h)=>F$b.indexOf(d(h))>F$b.indexOf(d(g))?h:g)}'
+    )
+    xw_repl = (
+        'function XW(a,b,c=YW){var d=f=>(f.modelId?C$b.exec(f.modelId)?.[1]:void 0)??PW(f)?.effort??"",_pb=l=>l.find(g=>d(g)==="high")??l.find(g=>d(g)==="medium")??l.reduce((g,h)=>F$b.indexOf(d(h))>F$b.indexOf(d(g))?h:g);for(let f of b==="orchestrator"?c.orchestrators:c.executors)if(b=a.filter(g=>g.modelId!==void 0&&g.modelId.replace(C$b,"")===f),b.length>0)return b.find(g=>d(g)==="high")??b.reduce((g,h)=>F$b.indexOf(d(h))>F$b.indexOf(d(g))?h:g);var _go=a.filter(g=>g&&g.modelId&&g.modelId.indexOf("agy-byok::")!==0);return _go.length>0?_pb(_go):(a.length>0?_pb(a):void 0)}'
+    )
+    zw_target = (
+        'function ZW(a,b,c=YW){var d=new Set(b==="orchestrator"?c.orchestrators:c.executors);return a.filter(f=>!f.disabled&&!f.isCustom&&f.value!==G.Model.UNSPECIFIED&&!WW(f)&&f.modelId!==void 0&&d.has(f.modelId.replace(C$b,"")))}'
+    )
+    zw_repl = (
+        'function ZW(a,b,c=YW){/*__agHybridOrchestratorPatch*/var d=new Set(b==="orchestrator"?c.orchestrators:c.executors),_isB=f=>f.modelId.indexOf("agy-byok::")===0,_ok=a.filter(f=>!f.disabled&&f.value!==G.Model.UNSPECIFIED&&!WW(f)&&f.modelId!==void 0&&(_isB(f)||!f.isCustom)),_gm=[],_ge=[],_bm=[];for(let f of _ok){if(_isB(f))_bm.push(f);else if(d.size===0||d.has(f.modelId.replace(C$b,"")))_gm.push(f);else _ge.push(f)}return[..._gm,..._ge,..._bm]}'
+    )
+    if xw_target in content and zw_target in content:
+        content = content.replace(xw_target, xw_repl, 1).replace(zw_target, zw_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: XW/ZW pattern did not match in main.js", file=sys.stderr)
+
+    # 2. Separate Google Account vs Custom API Key rows in X$b (Orchestrator submenus + Settings)
+    xb_target = (
+        'var X$b=({rows:a,index:b,selected:c,defaultModelOption:d,onPick:f,defaultOption:g,submenuCollisionBoundary:h,hideThinkingEffort:k=!1,veKey:l})=>{var m=mHb();(0,F.useContext)(U$b);var n=t=>{if(l!==void 0)a:switch(t){case "default":break a;case "model":break a;case "effort_level":break a;default:throw Error(`Unhandled orchestrator option kind: ${t}`);}},p=t=>t?SW(t,b)??TW(t,b)?.base:void 0,q=p(c),r=p(d);return F.createElement(F.Fragment,null,g&&F.createElement(F.Fragment,null,F.createElement(xQ,{"data-testid":"orchestrator-picker-default",\n'
+        'selected:g.selected,onClick:t=>{n("default",t.currentTarget);g.onPick();m()}},F.createElement("span",{className:"truncate"},"Default (Gemini Pro)")),a.length>0&&F.createElement(BQ,null)),a.map(t=>{if(t.kind==="model"||k){var v=t.kind==="family"&&d!==void 0&&r===t.groupKey;let z=t.kind==="family"?v?d:t.group.byEffort.get(u$b(b,k?void 0:c,t.groupKey)??t.group.efforts[0])??t.group.byEffort.get(t.group.efforts[0]):t.option;if(!z)return null;v=t.kind==="family"?t.groupKey:t.option.value;let A=t.kind===\n'
+        '"family"?t.group.base:k?D$b(t.option,b,!0):t.option.label;return F.createElement(xQ,{key:v,"data-testid":"orchestrator-picker-row","data-model-label":A,selected:t.kind==="family"?q===t.groupKey:t.option.value===c?.value,onClick:B=>{n("model",B.currentTarget);f(z);m()}},F.createElement("span",{className:"truncate"},A))}var w=t.group;t=t.groupKey;v=q===t;var x=u$b(b,c,t)??w.efforts[0],y=z=>{var A=w.byEffort.get(z);return A?UW(z,b,A):z};return F.createElement(EQ,{key:t,title:w.base},F.createElement(FQ,\n'
+        '{selected:v,"data-testid":"orchestrator-picker-row","data-model-base":w.base,onDesktopClick:()=>{var z=w.byEffort.get(x);z&&(n("model"),f(z),m())}},F.createElement("span",{className:"truncate text-left"},w.base),F.createElement("span",{className:"shrink-0 opacity-70"},y(x))),F.createElement(wQ,{side:"right",align:"start",collisionBoundary:h,className:"min-w-40"},F.createElement(zQ,{value:v?x:"",onValueChange:z=>{if(z=w.byEffort.get(z))n("effort_level"),f(z),m()}},w.efforts.map(z=>F.createElement(AQ,\n'
+        '{key:z,value:z},F.createElement("span",{"data-testid":"orchestrator-picker-effort","data-effort":z},y(z)))))))}))};'
+    )
+    xb_repl = (
+        'var X$b=({rows:a,index:b,selected:c,defaultModelOption:d,onPick:f,defaultOption:g,submenuCollisionBoundary:h,hideThinkingEffort:k=!1,veKey:l,hybridMeta:_hm})=>{var m=mHb();(0,F.useContext)(U$b);var n=t=>{if(l!==void 0)a:switch(t){case "default":break a;case "model":break a;case "effort_level":break a;default:throw Error(`Unhandled orchestrator option kind: ${t}`);}},p=t=>t?SW(t,b)??TW(t,b)?.base:void 0,q=p(c),r=p(d),'
+        '_hideByok=!!(_hm&&!_hm.enabled),_showHyb=!!(_hm&&_hm.enabled),'
+        '_hp=_showHyb?p(_hm.plannerOpt):void 0,_hpVal=_showHyb?_hm.plannerOpt?.value:void 0,'
+        '_he=_showHyb?(_hm.executorGroupKey??p(_hm.executorOpt)):void 0,_heVal=_showHyb?_hm.executorOpt?.value:void 0,'
+        '_roleTag=(isP,isE)=>isP||isE?F.createElement("span",{className:"shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded-full "+(isP?"bg-blue-500/15 text-blue-600 dark:text-blue-400":"bg-emerald-500/15 text-emerald-600 dark:text-emerald-400")},isP&&isE?"Plan+Exec":(isP?"Planner":"Executor")):null,'
+        '_isB=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649))),'
+        '_isBR=t=>t.kind==="model"?_isB(t.option):[...t.group.byEffort.values()].some(_isB),'
+        '_gR=[],_bR=[];a.forEach(t=>{(_isBR(t)?_bR:_gR).push(t)});'
+        'var _rr=t=>{if(t.kind==="model"||k){var v=t.kind==="family"&&d!==void 0&&r===t.groupKey;let z=t.kind==="family"?v?d:t.group.byEffort.get(u$b(b,k?void 0:c,t.groupKey)??t.group.efforts[0])??t.group.byEffort.get(t.group.efforts[0]):t.option;if(!z)return null;v=t.kind==="family"?t.groupKey:t.option.value;let A=t.kind==="family"?t.group.base:k?D$b(t.option,b,!0):t.option.label;let _ib=_isB(z),_isP=_showHyb&&(t.kind==="family"?_hp===t.groupKey:t.option.value===_hpVal),_isE=_showHyb&&(t.kind==="family"?_he===t.groupKey:t.option.value===_heVal),_rt=_roleTag(_isP,_isE);return F.createElement(xQ,{key:v,"data-testid":"orchestrator-picker-row","data-model-label":A,className:(_ib||_rt)?"justify-between gap-2":void 0,selected:t.kind==="family"?q===t.groupKey:t.option.value===c?.value,onClick:B=>{n("model",B.currentTarget);f(z);m()}},F.createElement("span",{className:"truncate"},A),(_ib||_rt)&&F.createElement("span",{className:"shrink-0 inline-flex items-center gap-1"},_rt,_ib&&F.createElement("span",{className:"text-[10px] px-1 rounded border opacity-65"},"API Key")))}var w=t.group;t=t.groupKey;v=q===t;var x=u$b(b,c,t)??w.efforts[0],y=z=>{var A=w.byEffort.get(z);return A?UW(z,b,A):z},_isP=_showHyb&&_hp===t,_isE=_showHyb&&_he===t,_rt=_roleTag(_isP,_isE);return F.createElement(EQ,{key:t,title:w.base},F.createElement(FQ,{selected:v,"data-testid":"orchestrator-picker-row","data-model-base":w.base,onDesktopClick:()=>{var z=w.byEffort.get(x);z&&(n("model"),f(z),m())}},F.createElement("span",{className:"truncate text-left"},w.base),F.createElement("span",{className:"shrink-0 opacity-70"},y(x)),_rt),F.createElement(wQ,{side:"right",align:"start",collisionBoundary:h,className:"min-w-40"},F.createElement(zQ,{value:v?x:"",onValueChange:z=>{if(z=w.byEffort.get(z))n("effort_level"),f(z),m()}},w.efforts.map(z=>F.createElement(AQ,{key:z,value:z},F.createElement("span",{"data-testid":"orchestrator-picker-effort","data-effort":z},y(z)))))))};'
+        'return F.createElement(F.Fragment,null,'
+        '_showHyb&&F.createElement("div",{className:"mx-1.5 my-1 px-2 py-1.5 rounded-md border text-[11px] leading-tight bg-emerald-500/10 border-emerald-500/30"},F.createElement("div",{className:"flex items-center justify-between gap-2 font-semibold"},F.createElement("span",null,"Hybrid Orchestrator"),F.createElement("span",{className:"text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"},"ON")),F.createElement("div",{className:"opacity-80 truncate mt-0.5"},"Planner: ",_hm.plannerLabel),F.createElement("div",{className:"opacity-80 truncate"},"Executor: ",_hm.executorLabel)),'
+        'g&&F.createElement(F.Fragment,null,F.createElement(xQ,{"data-testid":"orchestrator-picker-default",selected:g.selected,onClick:t=>{n("default",t.currentTarget);g.onPick();m()}},F.createElement("span",{className:"truncate"},"Default (Gemini Pro)")),(_gR.length>0||(!_hideByok&&_bR.length>0))&&F.createElement(BQ,null)),'
+        '(!_hideByok&&_bR.length>0)?F.createElement(F.Fragment,null,_gR.length>0&&F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Google Account"),_gR.map(_rr),_gR.length>0&&F.createElement(BQ,null),F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Custom API Key"),_bR.map(_rr)):_gR.map(_rr))};'
+    )
+    if xb_target in content:
+        content = content.replace(xb_target, xb_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: X$b pattern did not match in main.js", file=sys.stderr)
+
+    # 3. Expose live window.__agOrchestratorBridge from W$b + forward orchestratorExecutorValue & hybridOrchEnabled
+    wb_target = (
+        'W$b=a=>{var b=a.setSelectedModel,c=rk(),d=c.get("inputComponent")?.showModelUsage===!0,f=c.get("models")?.hideThinkingEffort===!0;c=a.bestOfNConfig??{isBestOfNEnabled:!1,setIsBestOfNEnabled:()=>{},selectedBestOfNModels:[],setSelectedBestOfNModels:()=>{}};var g=c.isBestOfNEnabled,h=L$b(a.modelSorts),k=a.userStatus?.cascadeModelConfigData?.groupedModels,l=(0,F.useMemo)(()=>s$b(a.modelOptions,k),[a.modelOptions,\n'
+        'k]),m=N$b(a.orchestratorPick),n=J$b(m),p=(0,F.useMemo)(()=>m?ZW(a.modelOptions,"orchestrator",n):R$b,[m,a.modelOptions,n]),q=(0,F.useMemo)(()=>m?ZW(a.modelOptions,"executor",n):R$b,[m,a.modelOptions,n]),r=p.length>0,t=(0,F.useMemo)(()=>XW(p,"orchestrator",n),[p,n]),v=(0,F.useMemo)(()=>p.length>0?s$b(p,k):Q$b,[p,k]),w=(0,F.useMemo)(()=>g?h:h.map(x=>{if(f)var y=z$b(x.options,l);else{var z=x.options;y=QW.has(l);let A=new Set,B=[];for(let C of z){z=SW(C,l);let D=z!==void 0?l.get(z):void 0;z===void 0||\n'
+        '!D||D.size<2?B.push(C):A.has(z)||(A.add(z),B.push(y&&C.disabled?D.values().next().value??C:C))}y=B}return{...x,options:r?I$b(y):y}}),[h,l,f,r,g]);return F.createElement(T$b.Provider,{value:{...a,setSelectedModel:b,customModels:a.customModels??[],supportsCustomModels:a.supportsCustomModels??!1,showCustomModelHeader:a.showCustomModelHeader??!1,isModelListLoading:a.isModelListLoading??!1,groups:w,effortIndex:l,hideThinkingEffort:f,orchestratorPlanners:p,orchestratorExecutors:q,orchestratorPlannerIndex:v,\n'
+        'orchestratorDefaultPlanner:t,bestOfNConfig:c}},d&&F.createElement(S$b,{open:a.open}),a.children)};'
+    )
+    wb_repl = (
+        'W$b=a=>{var b=a.setSelectedModel,c=rk(),d=c.get("inputComponent")?.showModelUsage===!0,f=c.get("models")?.hideThinkingEffort===!0;c=a.bestOfNConfig??{isBestOfNEnabled:!1,setIsBestOfNEnabled:()=>{},selectedBestOfNModels:[],setSelectedBestOfNModels:()=>{}};var g=c.isBestOfNEnabled,h=L$b(a.modelSorts),k=a.userStatus?.cascadeModelConfigData?.groupedModels,l=(0,F.useMemo)(()=>s$b(a.modelOptions,k),[a.modelOptions,\n'
+        'k]),m=N$b(a.orchestratorPick),n=J$b(m),p=(0,F.useMemo)(()=>m?ZW(a.modelOptions,"orchestrator",n):R$b,[m,a.modelOptions,n]),q=(0,F.useMemo)(()=>m?ZW(a.modelOptions,"executor",n):R$b,[m,a.modelOptions,n]),r=p.length>0,t=(0,F.useMemo)(()=>XW(p,"orchestrator",n),[p,n]),v=(0,F.useMemo)(()=>p.length>0?s$b(p,k):Q$b,[p,k]),'
+        '[_agHybTick,_setAgHybTick]=(0,F.useState)(0),'
+        '_agMl=(0,F.useContext)(Ml),_agPVal=Ul("orchestratorModel",!0)??G.Model.UNSPECIFIED,_agEVal=Ul("orchestratorExecutorModel",!0)??G.Model.UNSPECIFIED,'
+        '_agPlanners=(p&&p.length>0)?p:(a.modelOptions||[]).filter(o=>!o.disabled&&o.value!==G.Model.UNSPECIFIED&&!WW(o)&&o.modelId),'
+        '_agExecutors=(q&&q.length>0)?q:_agPlanners,_agOrchOpt=E$b(a.modelOptions||[]),'
+        '_agEffP=(_agPVal!==G.Model.UNSPECIFIED?_agPlanners.find(o=>o.value===_agPVal):void 0)||t||_agPlanners[0],'
+        '_agEffE=(_agEVal!==G.Model.UNSPECIFIED?_agExecutors.find(o=>o.value===_agEVal):void 0)||XW(_agExecutors,"executor",n)||_agExecutors[0],'
+        '_agHybCfg=(()=>{try{var _r=localStorage.getItem("agy_hybrid_orchestrator_v1");return _r?JSON.parse(_r):null}catch(_){return null}})(),'
+        '_agIsBOpt=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649))),'
+        '_agHybOn=(_agHybCfg&&typeof _agHybCfg.enabled==="boolean")?_agHybCfg.enabled:((_agPVal!==G.Model.UNSPECIFIED&&_agIsBOpt(_agEffP))||(_agEVal!==G.Model.UNSPECIFIED&&_agIsBOpt(_agEffE))),'
+        'w=(0,F.useMemo)(()=>g?h:h.map(x=>{if(f)var y=z$b(x.options,l);else{var z=x.options;y=QW.has(l);let A=new Set,B=[];for(let C of z){z=SW(C,l);let D=z!==void 0?l.get(z):void 0;z===void 0||\n'
+        '!D||D.size<2?B.push(C):A.has(z)||(A.add(z),B.push(y&&C.disabled?D.values().next().value??C:C))}y=B}return{...x,options:r?I$b(y):y}}),[h,l,f,r,g]);'
+        '(0,F.useEffect)(()=>{var _h=()=>_setAgHybTick(x=>x+1);window.addEventListener("agy:hybrid-orch-changed",_h);return()=>window.removeEventListener("agy:hybrid-orch-changed",_h)},[]);'
+        '(0,F.useEffect)(()=>{var _br={getState:()=>{var fmt=o=>{var _gk=SW(o,l)||"",_tw=TW(o,l),_vb=v$b(o,l),_ef=_vb&&_vb.effort?_vb.effort:"",_efL=_ef?UW(_ef,l,o):"",_def=_gk?(u$b(l,void 0,_gk)||""):"";return{value:o.value,modelId:o.modelId||"",label:o.label||o.modelId||String(o.value),isByok:!!(o.modelId&&o.modelId.indexOf("agy-byok::")===0),tagTitle:o.tagTitle||"",disabled:!!o.disabled,groupKey:_gk,baseName:_tw?_tw.base:(_vb?_vb.name:(o.label||o.modelId||String(o.value))),effort:_ef,effortLabel:_efL,defaultEffort:_def}};return{available:!!_agOrchOpt,isOrchestratorSelected:!!WW(a.selectedModel),hybridEnabled:!!_agHybOn,savedHybrid:_agHybCfg,selectedModelLabel:a.selectedModel?.label||"",orchestratorOption:_agOrchOpt?fmt(_agOrchOpt):null,plannerValue:_agPVal,executorValue:_agEVal,effectivePlanner:_agEffP?fmt(_agEffP):null,effectiveExecutor:_agEffE?fmt(_agEffE):null,planners:_agPlanners.map(fmt),executors:_agExecutors.map(fmt)}},'
+        'setModels:async(pv,ev)=>{var st=_agMl?.getState?.();if(!st)return!1;pv=typeof pv==="number"?pv:G.Model.UNSPECIFIED;ev=typeof ev==="number"?ev:G.Model.UNSPECIFIED;if(typeof st.setPrefValues==="function"){await st.setPrefValues({orchestratorModel:pv,orchestratorExecutorModel:ev});return!0}if(typeof st.setPrefValue==="function"){await st.setPrefValue("orchestratorModel",pv);await st.setPrefValue("orchestratorExecutorModel",ev);return!0}return!1},'
+        'setDefault:async()=>{var st=_agMl?.getState?.();if(!st)return!1;if(typeof st.setPrefValues==="function"){await st.setPrefValues({orchestratorModel:G.Model.UNSPECIFIED,orchestratorExecutorModel:G.Model.UNSPECIFIED});return!0}if(typeof st.setPrefValue==="function"){await st.setPrefValue("orchestratorModel",G.Model.UNSPECIFIED);await st.setPrefValue("orchestratorExecutorModel",G.Model.UNSPECIFIED);return!0}return!1},'
+        'selectOrchestrator:()=>{if(_agOrchOpt&&typeof b==="function"){b(_agOrchOpt);try{a.orchestratorPick?.select?.(G.Model.UNSPECIFIED)}catch(_){}return!0}return!1},'
+        'setHybridEnabled:async(en,pv,ev)=>{var cur=null;try{var r0=localStorage.getItem("agy_hybrid_orchestrator_v1");cur=r0?JSON.parse(r0):null}catch(_){}var ok=!1;if(en){var np=typeof pv==="number"?pv:(_agPVal!==G.Model.UNSPECIFIED?_agPVal:(cur&&typeof cur.plannerValue==="number"?cur.plannerValue:0));var ne=typeof ev==="number"?ev:(_agEVal!==G.Model.UNSPECIFIED?_agEVal:(cur&&typeof cur.executorValue==="number"?cur.executorValue:0));try{localStorage.setItem("agy_hybrid_orchestrator_v1",JSON.stringify({enabled:!0,plannerValue:np,executorValue:ne}))}catch(_){}ok=await _br.setModels(np,ne);_br.selectOrchestrator()}else{var sp=_agPVal!==G.Model.UNSPECIFIED?_agPVal:(cur&&typeof cur.plannerValue==="number"?cur.plannerValue:0);var se=_agEVal!==G.Model.UNSPECIFIED?_agEVal:(cur&&typeof cur.executorValue==="number"?cur.executorValue:0);try{localStorage.setItem("agy_hybrid_orchestrator_v1",JSON.stringify({enabled:!1,plannerValue:sp,executorValue:se}))}catch(_){}ok=await _br.setDefault();if(WW(a.selectedModel)&&(a.selectedModel.modelId==="gemini-pro-orchestrator-hybrid"||a.selectedModel.tagTitle==="Hybrid")&&typeof b==="function"){var _gf=_agPlanners.find(o=>!_agIsBOpt(o))||_agPlanners[0];if(_gf)b(_gf)}}try{window.dispatchEvent(new CustomEvent("agy:hybrid-orch-changed"))}catch(_){}return ok}};window.__agOrchestratorBridge=_br;try{window.dispatchEvent(new CustomEvent("agy:orchestrator-bridge-ready"))}catch(_){}return()=>{if(window.__agOrchestratorBridge===_br)delete window.__agOrchestratorBridge}},[a.selectedModel,_agOrchOpt,_agPVal,_agEVal,_agPlanners,_agExecutors,_agEffP,_agEffE,_agHybOn,t,n,_agMl,b,l,_agHybTick]);'
+        'return F.createElement(T$b.Provider,{value:{...a,setSelectedModel:b,customModels:a.customModels??[],supportsCustomModels:a.supportsCustomModels??!1,showCustomModelHeader:a.showCustomModelHeader??!1,isModelListLoading:a.isModelListLoading??!1,groups:w,effortIndex:l,hideThinkingEffort:f,orchestratorPlanners:p,orchestratorExecutors:q,orchestratorPlannerIndex:v,\n'
+        'orchestratorDefaultPlanner:t,orchestratorExecutorValue:_agEVal,orchestratorExecutorOpt:_agEffE,hybridOrchEnabled:!!_agHybOn,bestOfNConfig:c}},d&&F.createElement(S$b,{open:a.open}),a.children)};'
+    )
+    if wb_target in content:
+        content = content.replace(wb_target, wb_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: W$b pattern did not match in main.js", file=sys.stderr)
+
+    # 3b. Patch Rld composer model pill to show Hybrid Planner -> Executor when active
+    rld_ctx_target = 'var Rld=F.forwardRef(({suppressShortcutTooltip:a,tooltipNote:b,locked:c,...d},f)=>{var {selectedModel:g,bestOfNConfig:h,effortIndex:k,hideThinkingEffort:l,orchestratorPlanners:m,orchestratorExecutors:n,orchestratorPlannerIndex:p,orchestratorDefaultPlanner:q,orchestratorPick:r,contextWindow:t}=aX()'
+    rld_ctx_repl = 'var Rld=F.forwardRef(({suppressShortcutTooltip:a,tooltipNote:b,locked:c,...d},f)=>{var {selectedModel:g,bestOfNConfig:h,effortIndex:k,hideThinkingEffort:l,orchestratorPlanners:m,orchestratorExecutors:n,orchestratorPlannerIndex:p,orchestratorDefaultPlanner:q,orchestratorExecutorOpt:_agExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:r,contextWindow:t}=aX()'
+    rld_memo_target = 'g&&(v?(V="Orchestrator",aa=w?"Default (Gemini Pro)":(aa=m.find(T=>T.value===x)??q)?D$b(aa,p,l):""):(X=v$b(g,k),V=l?y$b(g,k):X.name,X.effort&&(Y=!0,l||(Z=UW(X.effort,k,g)))));return{label:V,tooltipContent:W,effortLabel:Z,hasEffort:Y,plannerLabel:aa}},[g,h,k,l,v,m,p,q,w,x])'
+    rld_memo_repl = 'g&&(v?(V=_agHybOn?"Hybrid":"Orchestrator",aa=_agHybOn?(w?q:(m.find(T=>T.value===x)??q)):void 0,aa=_agHybOn?((aa?D$b(aa,p,l):"Default")+(_agExecOpt?(" \u2192 "+D$b(_agExecOpt,k,l)):"")):(w?"Default (Gemini Pro)":(aa=m.find(T=>T.value===x)??q)?D$b(aa,p,l):"")):(X=v$b(g,k),V=l?y$b(g,k):X.name,X.effort&&(Y=!0,l||(Z=UW(X.effort,k,g)))));return{label:V,tooltipContent:W,effortLabel:Z,hasEffort:Y,plannerLabel:aa}},[g,h,k,l,v,m,p,q,w,x,_agExecOpt,_agHybOn])'
+    if rld_ctx_target in content and rld_memo_target in content:
+        content = content.replace(rld_ctx_target, rld_ctx_repl, 1).replace(rld_memo_target, rld_memo_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: Rld pattern did not match in main.js", file=sys.stderr)
+
+    # 4. Update Yld Orchestrator row to reflect Hybrid ON/OFF and pass hybridMeta to X$b
+    yld_ctx_target = 'var Yld=({model:a})=>{var {setSelectedModel:b,selectedModel:c,bestOfNConfig:d,effortIndex:f,hideThinkingEffort:g,orchestratorPlanners:h,orchestratorExecutors:k,orchestratorPlannerIndex:l,orchestratorDefaultPlanner:m,orchestratorPick:n,contextWindow:p}=aX()'
+    yld_ctx_repl = 'var Yld=({model:a})=>{var {setSelectedModel:b,selectedModel:c,bestOfNConfig:d,effortIndex:f,hideThinkingEffort:g,orchestratorPlanners:h,orchestratorExecutors:k,orchestratorPlannerIndex:l,orchestratorDefaultPlanner:m,orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:n,contextWindow:p}=aX()'
+    yld_row_target = (
+        'if(q&&A){let da=h.find(ia=>ia.value===w)??m;J=y?void 0:h.find(ia=>ia.value===z)??da;I=y?"Default (Gemini Pro)":J?D$b(J,l,g):"The Orchestrator\'s own planner";K=()=>{A(x?"default":G.Model.UNSPECIFIED);b(t)};return F.createElement(EQ,{title:"Orchestrator"},F.createElement(FQ,{selected:r,\n'
+        'disabled:Q,"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator",onDesktopClick:()=>{b(t)}},F.createElement("span",{ref:R,className:"shrink-0 text-sm text-left"},"Orchestrator"),F.createElement("span",{"data-testid":"model-selector-orchestrator-model",className:"min-w-0 truncate opacity-70 text-sm"},I),E&&F.createElement(Wld,{modelWarning:E}),F.createElement(C5,{option:Q?a:Xld})),F.createElement(wQ,{side:"right",align:"start",className:"min-w-56"},F.createElement(X$b,{rows:B,\n'
+        'index:l,selected:r?J:void 0,defaultOption:v?{selected:r&&y,onPick:K}:void 0,defaultModelOption:da,onPick:ia=>{ia=ia.value;A((v?x&&ia===da?.value:ia===da?.value)?G.Model.UNSPECIFIED:ia);b(t)},submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"})))}'
+    )
+    yld_row_repl = (
+        'if(q&&A){let da=h.find(ia=>ia.value===w)??m;let _agSynth=t.modelId==="gemini-pro-orchestrator-hybrid"||t.tagTitle==="Hybrid";if(_agSynth&&!_agHybOn)return F.createElement(xQ,{"data-testid":"model-selector-orchestrator","data-model-label":"Hybrid Orchestrator",className:"justify-between gap-2",onClick:()=>{window.__agOpenAiModelsModal?.(null,"orchestrator")}},F.createElement("span",{className:"shrink-0 text-sm text-left"},"Hybrid Orchestrator"),F.createElement("span",{className:"min-w-0 truncate opacity-60 text-xs"},"Off \u2014 tap to enable"),F.createElement(C5,{option:{tagTitle:"Off",tagDescription:"Enable Hybrid Orchestrator to pair Google Account & Custom API Key models"}}));J=y?void 0:h.find(ia=>ia.value===z)??da;let _agPlanOpt=J??da;let _agExecShown=_agHybOn?((_agExecVal&&_agExecVal!==G.Model.UNSPECIFIED?k.find(ia=>ia.value===_agExecVal):void 0)||_agDefExecOpt):void 0;I=_agHybOn&&_agExecShown?((_agPlanOpt?D$b(_agPlanOpt,l,g):"Default")+" \u2192 "+D$b(_agExecShown,f,g)):(y?"Default (Gemini Pro)":J?D$b(J,l,g):"The Orchestrator\'s own planner");let _agOrchBadge=Q?a:(_agHybOn?{tagTitle:"Hybrid",tagDescription:"Hybrid Orchestrator pairing Google Account & Custom API Key"}:Xld);let _agHybMeta={enabled:!!_agHybOn,plannerOpt:_agPlanOpt,executorOpt:_agExecShown,plannerLabel:_agPlanOpt?D$b(_agPlanOpt,l,g):"Default (Gemini Pro)",executorLabel:_agExecShown?D$b(_agExecShown,f,g):"Auto",executorGroupKey:_agExecShown?(SW(_agExecShown,f)??TW(_agExecShown,f)?.base):void 0};K=()=>{A(x?"default":G.Model.UNSPECIFIED);b(t)};return F.createElement(EQ,{title:_agHybOn?"Hybrid Orchestrator":"Orchestrator"},F.createElement(FQ,{selected:r,\n'
+        'disabled:Q,"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator",onDesktopClick:()=>{b(t)}},F.createElement("span",{ref:R,className:"shrink-0 text-sm text-left"},_agHybOn?"Hybrid":"Orchestrator"),F.createElement("span",{"data-testid":"model-selector-orchestrator-model",className:"min-w-0 truncate opacity-70 text-sm"},I),E&&F.createElement(Wld,{modelWarning:E}),F.createElement(C5,{option:_agOrchBadge})),F.createElement(wQ,{side:"right",align:"start",className:"min-w-56"},F.createElement(X$b,{rows:B,\n'
+        'index:l,selected:r?J:void 0,defaultOption:v?{selected:r&&y,onPick:K}:void 0,defaultModelOption:da,hybridMeta:_agHybMeta,onPick:ia=>{ia=ia.value;A((v?x&&ia===da?.value:ia===da?.value)?G.Model.UNSPECIFIED:ia);b(t)},submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"}),F.createElement(BQ,null),F.createElement(xQ,{onClick:()=>{window.__agOpenAiModelsModal?.(null,"orchestrator")}},F.createElement("span",{className:"text-xs text-primary"},_agHybOn?"Configure / Disable Hybrid Orchestrator\u2026":"Enable Hybrid Orchestrator\u2026"))))}'
+    )
+    if yld_ctx_target in content and yld_row_target in content:
+        content = content.replace(yld_ctx_target, yld_ctx_repl, 1).replace(yld_row_target, yld_row_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: Yld pattern did not match in main.js", file=sys.stderr)
+
+    if modified and "__agHybridOrchestratorPatch" in content:
+        print("[web-patch] Successfully patched Hybrid Orchestrator (__agHybridOrchestratorPatch)")
     return content, modified
 
 
@@ -1072,8 +1241,9 @@ def patch_main(file_path):
     content, mod15 = patch_external_file_open(content)
     content, mod16 = patch_terminal_not_found(content)
     content, mod17 = patch_hybrid_models(content)
+    content, mod18 = patch_hybrid_orchestrator(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -1098,6 +1268,7 @@ def patch_main(file_path):
         and "__agOpenLargeFilePatch" in content
         and "__agTerminalNotFoundPatch" in content
         and "__agHybridModelsPatch" in content
+        and "__agHybridOrchestratorPatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

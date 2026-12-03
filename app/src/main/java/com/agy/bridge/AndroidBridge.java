@@ -218,6 +218,60 @@ public final class AndroidBridge {
                 providerId, baseUrl, apiKey, wireProtocol);
     }
 
+    /** Live-tests a specific profile synchronously and updates profile health without wiping exhaustion. */
+    @JavascriptInterface
+    public String testAiProfile(String token, String profileId, String providerId,
+                                String baseUrl, String apiKey, String wireProtocol) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.ai.AiModelManager.testProfileAndFetchModels(
+                appContext, profileId, providerId, baseUrl, apiKey, wireProtocol);
+    }
+
+    /** Tests a profile on a background thread and posts {@code window.__onAgAiProfileTestResult(requestId, result)}. */
+    @JavascriptInterface
+    public void testAiProfileAsync(String token, final String requestId, final String profileId,
+                                   final String providerId, final String baseUrl,
+                                   final String apiKey, final String wireProtocol) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String resJson = com.agy.ai.AiModelManager.testProfileAndFetchModels(
+                        appContext, profileId, providerId, baseUrl, apiKey, wireProtocol);
+                final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+                if (act == null) {
+                    return;
+                }
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        android.webkit.WebView wv = act.getWebView();
+                        if (wv == null) {
+                            return;
+                        }
+                        try {
+                            String safeJson = (resJson != null && !resJson.trim().isEmpty())
+                                    ? resJson
+                                    : "{\"ok\":false,\"error\":\"Empty response\"}";
+                            wv.evaluateJavascript(
+                                    "window.__onAgAiProfileTestResult && window.__onAgAiProfileTestResult("
+                                            + org.json.JSONObject.quote(requestId != null ? requestId : "")
+                                            + ", " + safeJson + ");",
+                                    null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+        }, "AgyProfileTest");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** Returns live BYOK profile health, cooldowns, and recent auto-failover switch history. */
     @JavascriptInterface
     public String getAiProfileHealth(String token) {

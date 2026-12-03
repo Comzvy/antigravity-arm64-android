@@ -25,6 +25,7 @@ public final class AgyWebViewClient extends WebViewClient {
     private final Context context;
     private final OAuthManager oauth;
     private final LocalAssetServer assetServer;
+    private final SidecarAuthProxy sidecarProxy = new SidecarAuthProxy();
     private final AndroidBridge bridge;
     private final WebViewHost.Listener listener;
 
@@ -164,8 +165,14 @@ public final class AgyWebViewClient extends WebViewClient {
         if (request == null || request.getUrl() == null) {
             return null;
         }
-        return assetServer.intercept(context, request.getUrl(), request.getMethod(),
-                bridge.getEnginePort());
+        int enginePort = bridge.getEnginePort();
+        WebResourceResponse localAsset = assetServer.intercept(
+                context, request.getUrl(), request.getMethod(), enginePort);
+        if (localAsset != null) {
+            return localAsset;
+        }
+        return sidecarProxy.intercept(
+                request, enginePort, com.agy.ai.AiModelManager.resolveGatewayPort(context));
     }
 
     @Override

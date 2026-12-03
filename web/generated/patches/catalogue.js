@@ -715,9 +715,8 @@ function ensureCatalogueStyles() {
     '  border-radius: var(--radius-xl, 12px); box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);',
     '  display: flex; flex-direction: column; overflow: hidden; font-family: inherit;',
     '}',
-    '.agy-cat-drag-pill {',
-    '  width: 36px; height: 4px; border-radius: 999px;',
-    '  background: var(--border, rgba(128,128,128,0.35)); margin: 7px auto 0 auto; display: none; flex-shrink: 0;',
+    '.agy-cat-shell {',
+    '  display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden;',
     '}',
     '@media (max-width: 640px) {',
     '  .agy-cat-backdrop { align-items: flex-end; padding: 0; }',
@@ -725,7 +724,6 @@ function ensureCatalogueStyles() {
     '    max-width: 100%; max-height: calc(var(--agy-vvh, 100vh) - 10px);',
     '    border-radius: var(--radius-2xl, 16px) var(--radius-2xl, 16px) 0 0; border-bottom: none;',
     '  }',
-    '  .agy-cat-drag-pill { display: block; }',
     '}',
     '.agy-cat-header {',
     '  padding: 10px 14px; border-bottom: 1px solid var(--border, rgba(128,128,128,0.18));',
@@ -933,11 +931,13 @@ function openCatalogueModal(initialTab) {
   var searchQuery = '';
   var customRepoUrl = '';
 
+  var swipeCtrl = null;
   var backdrop = document.createElement('div');
   backdrop.className = 'agy-cat-backdrop';
   backdrop.addEventListener('click', function (ev) {
     if (ev.target === backdrop) {
-      closeCatalogueModal();
+      if (swipeCtrl) swipeCtrl.dismissAnimated();
+      else closeCatalogueModal();
     }
   });
 
@@ -945,8 +945,29 @@ function openCatalogueModal(initialTab) {
   modal.className = 'agy-cat-modal';
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-label', 'Skills & Plugins Catalogue');
+
+  var handle = document.createElement('div');
+  handle.className = 'agy-sheet-handle';
+  handle.title = 'Swipe down to dismiss';
+  var handlePill = document.createElement('div');
+  handlePill.className = 'agy-sheet-handle-pill';
+  handle.appendChild(handlePill);
+  modal.appendChild(handle);
+
+  var shell = document.createElement('div');
+  shell.className = 'agy-cat-shell';
+  modal.appendChild(shell);
+
   backdrop.appendChild(modal);
   activeCatalogueBackdrop = backdrop;
+
+  if (typeof window.__agAttachSwipeDismiss === 'function') {
+    swipeCtrl = window.__agAttachSwipeDismiss(backdrop, modal, closeCatalogueModal, {
+      scrollSelector: '.agy-cat-body',
+      headerSelector: '.agy-cat-header',
+      handleEl: handle
+    });
+  }
 
   var storeUnsub = null;
   function attachStoreSubscription() {
@@ -972,6 +993,10 @@ function openCatalogueModal(initialTab) {
   window.addEventListener('agy:customizations-store-ready', onStoreReady);
   attachStoreSubscription();
   activeCatalogueCleanup = function () {
+    if (swipeCtrl) {
+      try { swipeCtrl.destroy(); } catch (_) {}
+      swipeCtrl = null;
+    }
     window.removeEventListener('agy:customizations-store-ready', onStoreReady);
     if (storeUnsub) {
       try { storeUnsub(); } catch (_) {}
@@ -1270,11 +1295,7 @@ function openCatalogueModal(initialTab) {
       return true;
     });
 
-    modal.innerHTML = '';
-
-    var pill = document.createElement('div');
-    pill.className = 'agy-cat-drag-pill';
-    modal.appendChild(pill);
+    shell.innerHTML = '';
 
     // Header
     var header = document.createElement('div');
@@ -1293,15 +1314,8 @@ function openCatalogueModal(initialTab) {
     titleWrap.appendChild(h2);
     titleWrap.appendChild(sub);
 
-    var closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'agy-cat-btn';
-    closeBtn.textContent = '✕';
-    closeBtn.addEventListener('click', closeCatalogueModal);
-
     header.appendChild(titleWrap);
-    header.appendChild(closeBtn);
-    modal.appendChild(header);
+    shell.appendChild(header);
 
     // Body
     var body = document.createElement('div');
@@ -1475,7 +1489,7 @@ function openCatalogueModal(initialTab) {
       });
     }
     body.appendChild(list);
-    modal.appendChild(body);
+    shell.appendChild(body);
     if (prevScroll > 0) {
       body.scrollTop = prevScroll;
     }
@@ -1518,16 +1532,9 @@ function openCatalogueModal(initialTab) {
       footerBtns.appendChild(reloadBtn);
     }
 
-    var doneBtn = document.createElement('button');
-    doneBtn.type = 'button';
-    doneBtn.className = 'agy-cat-btn';
-    doneBtn.textContent = 'Close';
-    doneBtn.addEventListener('click', closeCatalogueModal);
-    footerBtns.appendChild(doneBtn);
-
     footer.appendChild(countHint);
     footer.appendChild(footerBtns);
-    modal.appendChild(footer);
+    shell.appendChild(footer);
   }
 
   activeCatalogueRender = render;

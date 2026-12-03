@@ -558,6 +558,87 @@ function fetchProviderModelsFromBridge(providerId, baseUrl, apiKey, wireProtocol
   });
 }
 
+function formatDurationHuman(ms) {
+  var totalSec = Math.max(1, Math.ceil(Number(ms || 0) / 1000));
+  if (totalSec >= 3600) {
+    var hours = Math.floor(totalSec / 3600);
+    var mins = Math.floor((totalSec % 3600) / 60);
+    return mins > 0 ? (hours + 'h ' + mins + 'm') : (hours + 'h');
+  }
+  if (totalSec >= 60) {
+    var m = Math.floor(totalSec / 60);
+    var s = totalSec % 60;
+    return s > 0 ? (m + 'm ' + s + 's') : (m + 'm');
+  }
+  return totalSec + 's';
+}
+
+var pendingProfileTests = {};
+var profileTestSeq = 0;
+
+window.__onAgAiProfileTestResult = function (requestId, res) {
+  var key = String(requestId || '');
+  var entry = pendingProfileTests[key];
+  if (!entry) return;
+  delete pendingProfileTests[key];
+  if (entry.timer) clearTimeout(entry.timer);
+  try {
+    var parsed = (typeof res === 'string') ? JSON.parse(res) : (res || { ok: false, error: 'Empty response' });
+    entry.resolve(parsed);
+  } catch (e) {
+    entry.resolve({ ok: false, error: String(e && e.message ? e.message : e) });
+  }
+};
+
+function testAiProfileAsyncViaBridge(profileId, providerId, baseUrl, apiKey, wireProtocol) {
+  return new Promise(function (resolve) {
+    try {
+      if (window.Android && typeof window.Android.testAiProfileAsync === 'function') {
+        var reqId = 'pt_' + (++profileTestSeq) + '_' + Date.now();
+        var timer = setTimeout(function () {
+          if (pendingProfileTests[reqId]) {
+            delete pendingProfileTests[reqId];
+            resolve({ ok: false, error: 'Profile test timed out after 30s.' });
+          }
+        }, 30000);
+        pendingProfileTests[reqId] = { resolve: resolve, timer: timer };
+        window.Android.testAiProfileAsync(
+          getBridgeToken(),
+          reqId,
+          String(profileId || ''),
+          String(providerId || ''),
+          String(baseUrl || ''),
+          String(apiKey || ''),
+          String(wireProtocol || 'openai')
+        );
+        return;
+      }
+      if (window.Android && typeof window.Android.testAiProfile === 'function') {
+        setTimeout(function () {
+          try {
+            var syncRes = window.Android.testAiProfile(
+              getBridgeToken(),
+              String(profileId || ''),
+              String(providerId || ''),
+              String(baseUrl || ''),
+              String(apiKey || ''),
+              String(wireProtocol || 'openai')
+            );
+            resolve(JSON.parse(syncRes || '{"ok":false,"error":"Empty response"}'));
+          } catch (e) {
+            resolve({ ok: false, error: String(e && e.message ? e.message : e) });
+          }
+        }, 20);
+        return;
+      }
+    } catch (e) {
+      resolve({ ok: false, error: String(e && e.message ? e.message : e) });
+      return;
+    }
+    fetchProviderModelsFromBridge(providerId, baseUrl, apiKey, wireProtocol).then(resolve);
+  });
+}
+
 function getAiProfileHealthFromBridge() {
   try {
     if (window.Android && typeof window.Android.getAiProfileHealth === 'function') {

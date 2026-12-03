@@ -300,8 +300,8 @@ function installGpu(doc) {
 
 /**
  * patches/web_optimizations/mobile-ux.js - Android mobile UX enhancements:
- * Smart Android Hardware Back Handler (`window.__agHandleAndroidBack`) to close
- * open modals/dialogs cleanly before exiting or minimizing the app.
+ * 1. Smart Android Hardware Back Handler (`window.__agHandleAndroidBack`).
+ * 2. Shared native swipe-down dismiss sheet controller (`window.__agAttachSwipeDismiss`).
  */
 
 function isEditableInputTarget(el) {
@@ -316,10 +316,312 @@ function isEditableInputTarget(el) {
   return false;
 }
 
+function installSwipeSheetStyles(doc) {
+  if (!doc || doc.querySelector('style[data-agy="swipe-sheet-styles"]')) return;
+  var style = doc.createElement('style');
+  style.setAttribute('data-agy', 'swipe-sheet-styles');
+  style.textContent = [
+    '@keyframes agySheetSlideUp {',
+    '  from { opacity: 0; transform: translateY(24px); }',
+    '  to { opacity: 1; transform: translateY(0); }',
+    '}',
+    '@keyframes agyBackdropFadeIn {',
+    '  from { opacity: 0; }',
+    '  to { opacity: 1; }',
+    '}',
+    '.agy-sheet-handle {',
+    '  display: flex; align-items: center; justify-content: center;',
+    '  width: 100%; height: 28px; padding: 6px 0 4px 0;',
+    '  flex-shrink: 0; cursor: grab; touch-action: none;',
+    '  user-select: none; -webkit-user-select: none;',
+    '}',
+    '.agy-sheet-handle:active { cursor: grabbing; }',
+    '.agy-sheet-handle-pill {',
+    '  width: 40px; height: 4px; border-radius: 999px;',
+    '  background: var(--border, rgba(128,128,128,0.45));',
+    '  transition: background 0.15s ease, width 0.15s ease;',
+    '}',
+    '.agy-sheet-handle:hover .agy-sheet-handle-pill,',
+    '.agy-sheet-handle:active .agy-sheet-handle-pill {',
+    '  width: 48px;',
+    '  background: var(--muted-foreground, rgba(128,128,128,0.72));',
+    '}'
+  ].join('\n');
+  (doc.head || doc.documentElement).appendChild(style);
+}
+
+function installSwipeDismissHelper(global, doc) {
+  global.__agAttachSwipeDismiss = function (backdrop, sheet, onClose, opts) {
+    if (!backdrop || !sheet || typeof onClose !== 'function') {
+      return { destroy: function () {}, dismissAnimated: function () { if (typeof onClose === 'function') onClose(); } };
+    }
+    installSwipeSheetStyles(doc);
+    var options = opts || {};
+    var canDismissFn = typeof options.canDismiss === 'function' ? options.canDismiss : function () { return true; };
+    var scrollSelector = options.scrollSelector || '';
+    var headerSelector = options.headerSelector || '';
+
+    var destroyed = false;
+    var closed = false;
+    var tracking = false;
+    var activeDrag = false;
+    var fromHandle = false;
+    var startX = 0;
+    var startY = 0;
+    var lastY = 0;
+    var lastTime = 0;
+    var velocityY = 0;
+    var currentDy = 0;
+
+    backdrop.style.animation = 'agyBackdropFadeIn 160ms ease-out';
+    sheet.style.animation = 'agySheetSlideUp 200ms cubic-bezier(0.22, 1, 0.36, 1)';
+    sheet.style.willChange = 'transform';
+
+    function canDismiss() {
+      try {
+        return Boolean(canDismissFn());
+      } catch (_) {
+        return true;
+      }
+    }
+
+    function isInteractiveTarget(target) {
+      if (!target || typeof target.closest !== 'function') return false;
+      return Boolean(target.closest('button, input, select, textarea, a, label, [role="button"], [contenteditable="true"]'));
+    }
+
+    function getScrollEl() {
+      if (options.scrollEl && sheet.contains(options.scrollEl)) return options.scrollEl;
+      return scrollSelector ? sheet.querySelector(scrollSelector) : null;
+    }
+
+    function getHeaderEl() {
+      if (options.headerEl && sheet.contains(options.headerEl)) return options.headerEl;
+      return headerSelector ? sheet.querySelector(headerSelector) : null;
+    }
+
+    function getHandleEl() {
+      if (options.handleEl && sheet.contains(options.handleEl)) return options.handleEl;
+      return sheet.querySelector('.agy-sheet-handle');
+    }
+
+    function hasScrolledAncestor(target) {
+      var el = target;
+      while (el && el !== sheet) {
+        if (el.scrollTop > 1 && el.scrollHeight > el.clientHeight + 1) {
+          return true;
+        }
+        el = el.parentElement;
+      }
+      return false;
+    }
+
+    function cleanup() {
+      if (destroyed) return;
+      destroyed = true;
+      sheet.removeEventListener('touchstart', onTouchStart);
+      sheet.removeEventListener('touchmove', onTouchMove);
+      sheet.removeEventListener('touchend', onTouchEnd);
+      sheet.removeEventListener('touchcancel', onTouchEnd);
+      sheet.removeEventListener('mousedown', onMouseDown);
+      doc.removeEventListener('mousemove', onMouseMove);
+      doc.removeEventListener('mouseup', onMouseUp);
+      doc.removeEventListener('keydown', onKeyDown);
+    }
+
+    function dismissAnimated() {
+      if (closed) return;
+      closed = true;
+      cleanup();
+      sheet.style.animation = 'none';
+      sheet.style.transition = 'transform 185ms cubic-bezier(0.32, 0.72, 0, 1), opacity 185ms ease';
+      sheet.style.transform = 'translateY(100%)';
+      sheet.style.opacity = '0.6';
+      backdrop.style.transition = 'background 185ms ease, opacity 185ms ease';
+      backdrop.style.background = 'rgba(0, 0, 0, 0)';
+      setTimeout(function () {
+        try { onClose(); } catch (_) {}
+      }, 185);
+    }
+
+    function springBack() {
+      sheet.style.animation = 'none';
+      sheet.style.transition = 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)';
+      sheet.style.transform = 'translateY(0px)';
+      backdrop.style.transition = 'background 200ms ease';
+      backdrop.style.background = '';
+      currentDy = 0;
+    }
+
+    function beginTracking(clientX, clientY, target, isMouse) {
+      if (destroyed || closed) return false;
+      var handleEl = getHandleEl();
+      var headerEl = getHeaderEl();
+      var scrollEl = getScrollEl();
+
+      var onHandle = Boolean(handleEl && (target === handleEl || handleEl.contains(target)));
+      var onHeader = Boolean(headerEl && (target === headerEl || headerEl.contains(target)));
+
+      if (onHandle) {
+        fromHandle = true;
+      } else if (onHeader) {
+        if (isInteractiveTarget(target)) return false;
+        fromHandle = true;
+      } else {
+        if (isMouse || isInteractiveTarget(target)) return false;
+        if (hasScrolledAncestor(target)) return false;
+        if (scrollEl && scrollEl.scrollTop > 1) return false;
+        fromHandle = false;
+      }
+
+      tracking = true;
+      activeDrag = fromHandle;
+      startX = clientX;
+      startY = clientY;
+      lastY = clientY;
+      lastTime = Date.now();
+      velocityY = 0;
+      currentDy = 0;
+      if (activeDrag) {
+        sheet.style.animation = 'none';
+        sheet.style.transition = 'none';
+      }
+      return true;
+    }
+
+    function updateTracking(clientX, clientY, ev) {
+      if (!tracking || destroyed || closed) return;
+      var dx = clientX - startX;
+      var dy = clientY - startY;
+
+      if (!activeDrag) {
+        var scrollEl = getScrollEl();
+        if (hasScrolledAncestor(ev && ev.target) || (scrollEl && scrollEl.scrollTop > 1)) {
+          tracking = false;
+          return;
+        }
+        if (dy > 6 && dy > Math.abs(dx) * 1.2) {
+          activeDrag = true;
+          sheet.style.animation = 'none';
+          sheet.style.transition = 'none';
+        } else if (dy < -4 || Math.abs(dx) > 10) {
+          tracking = false;
+          return;
+        } else {
+          return;
+        }
+      }
+
+      if (ev && ev.cancelable) {
+        ev.preventDefault();
+      }
+      var now = Date.now();
+      var dt = Math.max(1, now - lastTime);
+      velocityY = (clientY - lastY) / dt;
+      lastY = clientY;
+      lastTime = now;
+
+      var rawDy = Math.max(0, dy);
+      var effectiveDy = canDismiss() ? rawDy : (rawDy * 0.25);
+      currentDy = effectiveDy;
+      sheet.style.transform = 'translateY(' + effectiveDy.toFixed(1) + 'px)';
+
+      var h = Math.max(200, sheet.offsetHeight || 420);
+      var progress = Math.min(1, effectiveDy / h);
+      var alpha = Math.max(0, 0.56 * (1 - progress * 0.85));
+      backdrop.style.transition = 'none';
+      backdrop.style.background = 'rgba(0, 0, 0, ' + alpha.toFixed(3) + ')';
+    }
+
+    function finishTracking() {
+      if (!tracking) return;
+      tracking = false;
+      if (!activeDrag) return;
+      activeDrag = false;
+
+      var h = Math.max(200, sheet.offsetHeight || 420);
+      var threshold = Math.min(100, h * 0.24);
+      if (canDismiss() && (currentDy > threshold || (velocityY > 0.5 && currentDy > 28))) {
+        dismissAnimated();
+      } else {
+        springBack();
+      }
+    }
+
+    function onTouchStart(ev) {
+      if (!ev.touches || ev.touches.length !== 1) return;
+      beginTracking(ev.touches[0].clientX, ev.touches[0].clientY, ev.target, false);
+    }
+
+    function onTouchMove(ev) {
+      if (!tracking || !ev.touches || ev.touches.length !== 1) return;
+      updateTracking(ev.touches[0].clientX, ev.touches[0].clientY, ev);
+    }
+
+    function onTouchEnd() {
+      finishTracking();
+    }
+
+    function onMouseDown(ev) {
+      if (ev.button !== 0) return;
+      if (beginTracking(ev.clientX, ev.clientY, ev.target, true)) {
+        ev.preventDefault();
+      }
+    }
+
+    function onMouseMove(ev) {
+      if (!tracking) return;
+      updateTracking(ev.clientX, ev.clientY, ev);
+    }
+
+    function onMouseUp() {
+      finishTracking();
+    }
+
+    function onKeyDown(ev) {
+      if (ev.key === 'Escape' && !destroyed && !closed) {
+        if (!doc.body.contains(backdrop)) {
+          cleanup();
+          return;
+        }
+        if (canDismiss()) {
+          ev.stopPropagation();
+          dismissAnimated();
+        }
+      }
+    }
+
+    sheet.addEventListener('touchstart', onTouchStart, { passive: true });
+    sheet.addEventListener('touchmove', onTouchMove, { passive: false });
+    sheet.addEventListener('touchend', onTouchEnd, { passive: true });
+    sheet.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    sheet.addEventListener('mousedown', onMouseDown);
+    doc.addEventListener('mousemove', onMouseMove);
+    doc.addEventListener('mouseup', onMouseUp);
+    doc.addEventListener('keydown', onKeyDown);
+
+    return {
+      destroy: cleanup,
+      dismissAnimated: dismissAnimated
+    };
+  };
+}
+
 function installAndroidBackHandler(global, doc) {
   global.__agHandleAndroidBack = function () {
     try {
-      // 1. Close Remote Desktop, Skills & Plugins Catalogue, or AI Models modal if open
+      // 0. Close any open custom option picker bottom sheet first
+      var pickerBackdrop = doc.querySelector('.agy-picker-backdrop');
+      if (pickerBackdrop) {
+        if (typeof global.__agCloseOptionPicker === 'function') {
+          global.__agCloseOptionPicker();
+          return true;
+        }
+        pickerBackdrop.remove();
+        return true;
+      }
+
+      // 1. Close Remote Desktop, Google Accounts, Skills & Plugins Catalogue, or AI Models modal if open
       var remoteBackdrop = doc.querySelector('.agy-remote-backdrop');
       if (remoteBackdrop) {
         if (global.__agRemoteDesktop && typeof global.__agRemoteDesktop.closeModal === 'function') {
@@ -327,6 +629,16 @@ function installAndroidBackHandler(global, doc) {
           return true;
         }
         remoteBackdrop.remove();
+        return true;
+      }
+
+      var gaBackdrop = doc.querySelector('.agy-ga-backdrop');
+      if (gaBackdrop) {
+        if (global.__agGoogleAccounts && typeof global.__agGoogleAccounts.closeModal === 'function') {
+          global.__agGoogleAccounts.closeModal();
+          return true;
+        }
+        gaBackdrop.remove();
         return true;
       }
 
@@ -380,7 +692,7 @@ function installAndroidBackHandler(global, doc) {
         return true;
       }
 
-      // 3. Blur active input if focused
+      // 4. Blur active input if focused
       if (doc.activeElement && isEditableInputTarget(doc.activeElement)) {
         doc.activeElement.blur();
         return true;
@@ -477,10 +789,10 @@ function installMobileLayoutStyles(doc) {
 function installMobileUx(global, doc) {
   try {
     installMobileLayoutStyles(doc);
+    installSwipeDismissHelper(global, doc);
     installAndroidBackHandler(global, doc);
   } catch (e) {}
 }
-
 
 /**
  * patches/web_optimizations/public-api.js - install and expose.

@@ -105,6 +105,37 @@ public final class GeminiWireTranslator {
         return cleaned.isEmpty() ? (fallbackPrefix + "_" + seq) : cleaned;
     }
 
+    public static int mapEffortToAnthropicBudget(String effort, int maxTokens) {
+        String norm = AiProfileStore.normalizeEffortValue(effort);
+        if (norm.isEmpty() || "none".equals(norm)) {
+            return 0;
+        }
+        int budget;
+        if ("minimal".equals(norm)) budget = 1024;
+        else if ("low".equals(norm)) budget = 2048;
+        else if ("medium".equals(norm)) budget = 8192;
+        else if ("high".equals(norm)) budget = 16384;
+        else if ("xhigh".equals(norm)) budget = 24576;
+        else if ("max".equals(norm)) budget = 32768;
+        else return 0;
+
+        if (maxTokens > 0) {
+            int cap = Math.max(1024, maxTokens - 1024);
+            if (budget > cap) {
+                budget = cap;
+            }
+        }
+        return budget;
+    }
+
+    public static String mapEffortToGeminiLevel(String effort) {
+        String norm = AiProfileStore.normalizeEffortValue(effort);
+        if ("minimal".equals(norm) || "low".equals(norm)) return "LOW";
+        if ("medium".equals(norm)) return "MEDIUM";
+        if ("high".equals(norm) || "xhigh".equals(norm) || "max".equals(norm)) return "HIGH";
+        return "";
+    }
+
     // -------------------------------------------------------------------------
     // Gemini -> OpenAI
     // -------------------------------------------------------------------------
@@ -112,6 +143,14 @@ public final class GeminiWireTranslator {
     public static JSONObject geminiToOpenAiRequest(JSONObject geminiReq,
                                                    String actualModelId,
                                                    boolean stream) throws Exception {
+        return geminiToOpenAiRequest(geminiReq, actualModelId, stream, "", "");
+    }
+
+    public static JSONObject geminiToOpenAiRequest(JSONObject geminiReq,
+                                                   String actualModelId,
+                                                   boolean stream,
+                                                   String reasoningEffort,
+                                                   String providerId) throws Exception {
         JSONObject out = new JSONObject();
         out.put("model", actualModelId);
         out.put("stream", stream);
@@ -119,6 +158,14 @@ public final class GeminiWireTranslator {
             JSONObject streamOpts = new JSONObject();
             streamOpts.put("include_usage", true);
             out.put("stream_options", streamOpts);
+        }
+        String normEffort = AiProfileStore.normalizeEffortValue(reasoningEffort);
+        if (!normEffort.isEmpty()) {
+            if ("openrouter".equalsIgnoreCase(providerId)) {
+                out.put("reasoning", new JSONObject().put("effort", normEffort));
+            } else {
+                out.put("reasoning_effort", normEffort);
+            }
         }
 
         JSONArray messages = new JSONArray();
@@ -506,6 +553,14 @@ public final class GeminiWireTranslator {
                                                       String actualModelId,
                                                       JSONObject profileJson,
                                                       boolean stream) throws Exception {
+        return geminiToAnthropicRequest(geminiReq, actualModelId, profileJson, stream, "");
+    }
+
+    public static JSONObject geminiToAnthropicRequest(JSONObject geminiReq,
+                                                      String actualModelId,
+                                                      JSONObject profileJson,
+                                                      boolean stream,
+                                                      String reasoningEffort) throws Exception {
         JSONObject out = new JSONObject();
         out.put("model", actualModelId);
         out.put("stream", stream);
@@ -533,6 +588,20 @@ public final class GeminiWireTranslator {
             }
         }
         if (maxTokens <= 0) maxTokens = 16384;
+        String normEffort = AiProfileStore.normalizeEffortValue(reasoningEffort);
+        if (!normEffort.isEmpty() && !"none".equals(normEffort)) {
+            int budget = mapEffortToAnthropicBudget(normEffort, maxTokens);
+            if (budget > 0) {
+                if (maxTokens <= budget) {
+                    maxTokens = budget + 4096;
+                }
+                JSONObject thinking = new JSONObject();
+                thinking.put("type", "enabled");
+                thinking.put("budget_tokens", budget);
+                out.put("thinking", thinking);
+                out.remove("temperature");
+            }
+        }
         out.put("max_tokens", maxTokens);
 
         JSONObject sysInst = geminiReq.optJSONObject("systemInstruction");

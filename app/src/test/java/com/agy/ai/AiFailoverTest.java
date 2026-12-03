@@ -129,30 +129,114 @@ public final class AiFailoverTest {
         assertEq("chain[1] same provider", "g2", c1.get(1).id);
         assertEq("chain[2] cross provider", "or1", c1.get(2).id);
 
-        // Fail g1 with 1800s cooldown, fail g2 with 60s cooldown
-        health.recordFailure("g1", new AiProfileHealth.FailureDecision(true, AiProfileHealth.STATUS_EXHAUSTED, 1800_000L, "exhausted", 402), t0);
-        health.recordFailure("g2", new AiProfileHealth.FailureDecision(true, AiProfileHealth.STATUS_RATE_LIMITED, 60_000L, "429", 429), t0);
+        // Fail g1 permanently (402 exhausted), fail g2 with 60s transient rate-limit cooldown
+        health.recordFailure("g1", new AiProfileHealth.FailureDecision(true, AiProfileHealth.STATUS_EXHAUSTED, 1800_000L, "exhausted", 402, true), t0);
+        health.recordFailure("g2", new AiProfileHealth.FailureDecision(true, AiProfileHealth.STATUS_RATE_LIMITED, 60_000L, "429", 429, false), t0);
 
-        // At t0+10s: or1 is healthy first, then g2 (earlier expiry), then g1 (later expiry)
+        // At t0+10s: or1 is healthy first, then g2 (transient cooldown), while g1 (hard-blocked) is excluded
         List<AiProfileStore.ProfileSpec> c2 = AiProfileStore.buildCandidateChain(
                 all, "g1", null, null, true, health, t0 + 10_000L);
+        assertEq("cooldown chain excludes exhausted g1", 2, c2.size());
         assertEq("cooldown chain[0]", "or1", c2.get(0).id);
-        assertEq("cooldown chain[1] earliest expiry", "g2", c2.get(1).id);
-        assertEq("cooldown chain[2] latest expiry", "g1", c2.get(2).id);
+        assertEq("cooldown chain[1] transient g2", "g2", c2.get(1).id);
 
-        // At t0+70s: g2 cooldown expired -> healthy again!
+        // At t0+70s: g2 cooldown expired -> healthy again! g1 still hard-blocked
         assertFalse("g2 cooldown expired", health.isInCooldown("g2", t0 + 70_000L));
         assertTrue("g1 still in cooldown", health.isInCooldown("g1", t0 + 70_000L));
+        assertTrue("g1 still hard-blocked", health.isHardBlocked("g1", t0 + 70_000L));
 
         // Manual clearProfile recovers g1 immediately
         health.clearProfile("g1");
         assertFalse("g1 cleared", health.isInCooldown("g1", t0 + 70_000L));
+        assertFalse("g1 hard-block cleared", health.isHardBlocked("g1", t0 + 70_000L));
 
-        // autoFailover=false returns only 1 primary
+        // autoFailover=false returns only 1 primary when healthy, empty when hard-blocked
         List<AiProfileStore.ProfileSpec> cOff = AiProfileStore.buildCandidateChain(
                 all, "g1", null, null, false, health, t0);
         assertEq("autoFailover=false size", 1, cOff.size());
         assertEq("autoFailover=false item", "g1", cOff.get(0).id);
+
+        health.recordFailure("g1", new AiProfileHealth.FailureDecision(true, AiProfileHealth.STATUS_EXHAUSTED, 1800_000L, "exhausted", 402, true), t0);
+        List<AiProfileStore.ProfileSpec> cOffBlocked = AiProfileStore.buildCandidateChain(
+                all, "g1", null, null, false, health, t0 + 1_000L);
+        assertEq("autoFailover=false exhausted g1 excluded", 0, cOffBlocked.size());
+    }
+
+    private static void testExhaustionParsingAndAutoPool() {
+        long cd = 60_000L;
+        long t0 = 1_700_000_000_000L;
+
+        // 1. Real-world daily exhaustion message with UTC clock + relative hours/minutes
+        String coarenaMsg = "Today's free usage is used up. It resets at 00:00 UTC, in 7 h 23 min.";
+        AiProfileHealth.FailureDecision exTimed = AiProfileHealth.classifyHttpFailure(429, coarenaMsg, null, cd, t0);
+        assertTrue("timed 429 exhaustion fails over", exTimed.shouldFailover);
+        assertEq("timed 429 category", AiProfileHealth.STATUS_EXHAUSTED, exTimed.category);
+        assertFalse("timed 429 not permanent", exTimed.permanent);
+        assertEq("7 h 23 min -> 26580000ms", 26_580_000L, exTimed.cooldownMs);
+
+        // 2. UTC wall-clock reset only ("resets at 00:00 UTC")
+        long utcMs = AiProfileHealth.parseResetDurationMs(null, "Quota exhausted, resets at 00:00 UTC.", t0);
+        assertTrue("UTC wall-clock reset positive and <= 24h", utcMs > 0L && utcMs <= 86_400_000L);
+
+        // 3. Permanent exhaustion (402 / no reset hint) remains blocked 24h+ later
+        AiProfileHealth health = new AiProfileHealth();
+        AiProfileStore.ProfileSpec p1 = makeProfile("p1", "Key 1", "openrouter", "k1", "openai",
+                true, 0, Arrays.asList("deepseek-v4"), Collections.<String>emptyList());
+        AiProfileStore.ProfileSpec p2 = makeProfile("p2", "Key 2", "openrouter", "k2", "openai",
+                true, 1, Arrays.asList("deepseek-v4"), Collections.<String>emptyList());
+        AiProfileStore.ProfileSpec p3 = makeProfile("p3", "Key 3", "openrouter", "k3", "openai",
+                true, 2, Arrays.asList("deepseek-v4"), Collections.<String>emptyList());
+        List<AiProfileStore.ProfileSpec> pool = Arrays.asList(p1, p2, p3);
+
+        AiProfileHealth.FailureDecision perm402 = AiProfileHealth.classifyHttpFailure(
+                402, "{\"error\":{\"message\":\"out of credits\"}}", null, cd, t0);
+        assertTrue("402 out of credits permanent", perm402.permanent);
+        health.recordFailure("p1", perm402, t0);
+        assertTrue("p1 hard-blocked after 24h", health.isHardBlocked("p1", t0 + 86_400_000L));
+
+        // 4. Timed exhaustion excludes profile before expiry
+        health.recordFailure("p2", exTimed, t0);
+        assertTrue("p2 hard-blocked before 7h23m", health.isHardBlocked("p2", t0 + 26_000_000L));
+
+        // 5. 401 auth error is permanent & excluded
+        AiProfileHealth.FailureDecision d401Perm = AiProfileHealth.classifyHttpFailure(
+                401, "Invalid API key", null, cd, t0);
+        assertTrue("401 permanent", d401Perm.permanent);
+        assertEq("401 category", AiProfileHealth.STATUS_AUTH_ERROR, d401Perm.category);
+
+        // 6. Burst RPM 429 stays transient STATUS_RATE_LIMITED
+        AiProfileHealth.FailureDecision rpm = AiProfileHealth.classifyHttpFailure(
+                429, "{\"error\":{\"message\":\"RESOURCE_EXHAUSTED: too many requests per minute\"}}", null, cd, t0);
+        assertEq("RPM 429 category", AiProfileHealth.STATUS_RATE_LIMITED, rpm.category);
+        assertFalse("RPM 429 not permanent", rpm.permanent);
+        assertFalse("RPM 429 not hard-blocked", health.isHardBlocked("p3", t0));
+
+        // 7. clearTransientIfNotExhausted clears transient & auth probe recovery, preserves exhausted
+        health.recordFailure("p3", rpm, t0);
+        assertTrue("p3 initially in cooldown", health.isInCooldown("p3", t0 + 1_000L));
+        health.clearTransientIfNotExhausted("p3");
+        health.clearTransientIfNotExhausted("p1");
+        assertFalse("p3 transient cleared", health.isInCooldown("p3", t0 + 1_000L));
+        assertTrue("p1 exhausted preserved after /models 200", health.isHardBlocked("p1", t0 + 1_000L));
+
+        // 8. AUTO_PROFILE_ID skips exhausted p1/p2 and resolves healthy p3
+        List<AiProfileStore.ProfileSpec> autoChain = AiProfileStore.buildCandidateChain(
+                pool, "p1", AiProfileStore.AUTO_PROFILE_ID, null, true, health, t0 + 10_000L);
+        assertEq("auto chain skips exhausted keys", 1, autoChain.size());
+        assertEq("auto chain selects p3", "p3", autoChain.get(0).id);
+
+        // 9. All profiles exhausted -> empty candidate chain
+        health.recordFailure("p3", perm402, t0);
+        List<AiProfileStore.ProfileSpec> emptyChain = AiProfileStore.buildCandidateChain(
+                pool, "p1", null, null, true, health, t0 + 10_000L);
+        assertEq("all-exhausted chain empty", 0, emptyChain.size());
+
+        // 10. Timed exhaustion recovers monotonically after reset window (7h23m)
+        assertFalse("p2 unblocked after 7h23m", health.isHardBlocked("p2", t0 + 26_585_000L));
+        List<AiProfileStore.ProfileSpec> recoveredChain = AiProfileStore.buildCandidateChain(
+                pool, "p1", AiProfileStore.AUTO_PROFILE_ID, null, true, health, t0 + 26_585_000L);
+        assertEq("recovered chain contains only p2", 1, recoveredChain.size());
+        assertEq("recovered chain selects p2", "p2", recoveredChain.get(0).id);
     }
 
     private static void testModelResolutionAndGatewayRouting() {
@@ -200,10 +284,63 @@ public final class AiFailoverTest {
                         "gemini-2.5-flash"));
     }
 
+    private static void testEffortEncodingClampingAndTranslation() {
+        // 1. Key encoding/decoding with and without ::effort=
+        String plainKey = AiProfileStore.makeByokModelKey("p1", "gpt-6-luna");
+        assertEq("plain BYOK key", "agy-byok::p1::gpt-6-luna", plainKey);
+        assertEq("plain parseByokModelEffort empty", "", AiProfileStore.parseByokModelEffort(plainKey));
+        String[] plainParsed = AiProfileStore.parseByokModelKey(plainKey);
+        assertEq("plain parsed profile", "p1", plainParsed[0]);
+        assertEq("plain parsed model", "gpt-6-luna", plainParsed[1]);
+
+        String effKey = AiProfileStore.makeByokModelKey("auto", "deepseek-v4-1-flash-1017", "EXTRA_HIGH");
+        assertEq("effort BYOK key", "agy-byok::auto::deepseek-v4-1-flash-1017::effort=xhigh", effKey);
+        assertEq("parseByokModelEffort xhigh", "xhigh", AiProfileStore.parseByokModelEffort(effKey));
+        String[] effParsed = AiProfileStore.parseByokModelKey(effKey);
+        assertEq("effort parsed profile", "auto", effParsed[0]);
+        assertEq("effort parsed clean model", "deepseek-v4-1-flash-1017", effParsed[1]);
+
+        // 2. Canonicalization across Coarena & OpenRouter ordering
+        List<String> coarena = AiProfileStore.canonicalizeEfforts(Arrays.asList("max", "none", "high", "HIGH"));
+        assertEq("coarena canonicalized size", 3, coarena.size());
+        assertEq("coarena[0]", "none", coarena.get(0));
+        assertEq("coarena[1]", "high", coarena.get(1));
+        assertEq("coarena[2]", "max", coarena.get(2));
+
+        List<String> openrouter = AiProfileStore.canonicalizeEfforts(Arrays.asList("max", "high", "low"));
+        assertEq("openrouter canonicalized order[0]", "low", openrouter.get(0));
+        assertEq("openrouter canonicalized order[1]", "high", openrouter.get(1));
+        assertEq("openrouter canonicalized order[2]", "max", openrouter.get(2));
+
+        // 3. Default selection, formatting, and clamping
+        assertEq("pickDefault coarena (none,high,max) -> high", "high", AiProfileStore.pickDefaultEffort(coarena, ""));
+        assertEq("pickDefault api override -> max", "max", AiProfileStore.pickDefaultEffort(coarena, "max"));
+        assertEq("formatEffortDisplayName none", "Off", AiProfileStore.formatEffortDisplayName("none"));
+        assertEq("formatEffortDisplayName xhigh", "Extra High", AiProfileStore.formatEffortDisplayName("xhigh"));
+
+        assertEq("clamp medium to coarena (none,high,max) -> high",
+                "high", AiProfileStore.clampEffortForSupported("medium", coarena));
+        assertEq("clamp exact match max", "max", AiProfileStore.clampEffortForSupported("max", coarena));
+        assertEq("clamp to empty explicit list -> empty",
+                "", AiProfileStore.clampEffortForSupported("high", Collections.<String>emptyList()));
+        assertEq("clamp when metadata unknown (null) -> passthrough",
+                "high", AiProfileStore.clampEffortForSupported("high", null));
+
+        // 4. Upstream budget/level translation helpers
+        assertEq("Anthropic budget high", 16384, GeminiWireTranslator.mapEffortToAnthropicBudget("high", 64000));
+        assertEq("Anthropic budget clamped by maxTokens", 7168, GeminiWireTranslator.mapEffortToAnthropicBudget("max", 8192));
+        assertEq("Anthropic budget none", 0, GeminiWireTranslator.mapEffortToAnthropicBudget("none", 64000));
+        assertEq("Gemini level low", "LOW", GeminiWireTranslator.mapEffortToGeminiLevel("minimal"));
+        assertEq("Gemini level medium", "MEDIUM", GeminiWireTranslator.mapEffortToGeminiLevel("medium"));
+        assertEq("Gemini level high", "HIGH", GeminiWireTranslator.mapEffortToGeminiLevel("xhigh"));
+    }
+
     public static void main(String[] args) {
         testErrorClassification();
         testCandidateChainAndCooldown();
+        testExhaustionParsingAndAutoPool();
         testModelResolutionAndGatewayRouting();
+        testEffortEncodingClampingAndTranslation();
         System.out.println("AiFailoverTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

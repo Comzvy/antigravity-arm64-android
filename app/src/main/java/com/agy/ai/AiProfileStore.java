@@ -21,8 +21,15 @@ public final class AiProfileStore {
     public static final int CURRENT_SCHEMA_VERSION = 2;
     public static final int DEFAULT_COOLDOWN_SECONDS = 300;
     public static final String BYOK_MODEL_PREFIX = "agy-byok::";
+    public static final String AUTO_PROFILE_ID = "auto";
+    public static final String BYOK_EFFORT_MARKER = "::effort=";
     public static final int BYOK_PLACEHOLDER_START = 1500;
     public static final int BYOK_PLACEHOLDER_MAX = 1650;
+    public static final int BYOK_ORCHESTRATOR_SLOT = 1650;
+
+    private static final String[] CANONICAL_EFFORT_ORDER = new String[]{
+            "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    };
 
     private static final String[] PROVIDER_ORDER = new String[]{
             "gemini", "openrouter", "openai", "anthropic", "custom_anthropic",
@@ -149,7 +156,8 @@ public final class AiProfileStore {
             }
         });
 
-        ProfileSpec primary = findById(usable, preferredProfileId);
+        String effPreferredId = AUTO_PROFILE_ID.equals(preferredProfileId) ? null : preferredProfileId;
+        ProfileSpec primary = findById(usable, effPreferredId);
         if (primary == null && preferredProviderId != null && !preferredProviderId.isEmpty()) {
             primary = findFirstByProvider(usable, preferredProviderId);
         }
@@ -161,45 +169,51 @@ public final class AiProfileStore {
         }
 
         if (!autoFailover) {
+            if (health != null && health.isHardBlocked(primary.id, nowMs)) {
+                return Collections.emptyList();
+            }
             return Collections.singletonList(primary);
         }
 
         List<ProfileSpec> chain = new ArrayList<>();
         Set<String> addedIds = new LinkedHashSet<>();
 
+        boolean primaryHardBlocked = health != null && health.isHardBlocked(primary.id, nowMs);
         boolean primaryInCooldown = health != null && health.isInCooldown(primary.id, nowMs);
-        if (!primaryInCooldown) {
+        if (!primaryHardBlocked && !primaryInCooldown) {
             chain.add(primary);
             addedIds.add(primary.id);
         }
 
-        // Same-provider healthy backups first
+        // Same-provider healthy backups first (strictly excluding hard-blocked profiles)
         for (ProfileSpec p : usable) {
             if (addedIds.contains(p.id)) continue;
             if (p.providerId.equalsIgnoreCase(primary.providerId)
-                    && (health == null || !health.isInCooldown(p.id, nowMs))) {
+                    && (health == null || (!health.isHardBlocked(p.id, nowMs) && !health.isInCooldown(p.id, nowMs)))) {
                 chain.add(p);
                 addedIds.add(p.id);
             }
         }
 
-        // Cross-provider healthy backups next
+        // Cross-provider healthy backups next (strictly excluding hard-blocked profiles)
         for (ProfileSpec p : usable) {
             if (addedIds.contains(p.id)) continue;
-            if (health == null || !health.isInCooldown(p.id, nowMs)) {
+            if (health == null || (!health.isHardBlocked(p.id, nowMs) && !health.isInCooldown(p.id, nowMs))) {
                 chain.add(p);
                 addedIds.add(p.id);
             }
         }
 
-        // Last-resort recovery: cooled-down profiles sorted by earliest cooldown expiry
-        List<ProfileSpec> cooledDown = new ArrayList<>();
+        // Last-resort recovery: ONLY transient cooled-down profiles (NEVER hard-blocked exhausted/auth-error keys)
+        List<ProfileSpec> transientCooled = new ArrayList<>();
         for (ProfileSpec p : usable) {
-            if (!addedIds.contains(p.id)) {
-                cooledDown.add(p);
+            if (addedIds.contains(p.id)) continue;
+            if (health != null && health.isHardBlocked(p.id, nowMs)) {
+                continue;
             }
+            transientCooled.add(p);
         }
-        Collections.sort(cooledDown, new Comparator<ProfileSpec>() {
+        Collections.sort(transientCooled, new Comparator<ProfileSpec>() {
             @Override
             public int compare(ProfileSpec a, ProfileSpec b) {
                 long ca = health != null ? health.getCooldownUntilMs(a.id) : 0L;
@@ -208,12 +222,42 @@ public final class AiProfileStore {
                 return cmp != 0 ? cmp : Integer.compare(a.priority, b.priority);
             }
         });
-        for (ProfileSpec p : cooledDown) {
+        for (ProfileSpec p : transientCooled) {
             chain.add(p);
             addedIds.add(p.id);
         }
 
         return chain;
+    }
+
+    /**
+     * Picks the active profile if usable and not hard-blocked, otherwise the highest-priority
+     * healthy usable profile. Falls back to active/first usable only when all profiles are blocked.
+     */
+    public static ProfileSpec selectFirstHealthyProfile(List<ProfileSpec> usable,
+                                                      String activeProfileId,
+                                                      AiProfileHealth health,
+                                                      long nowMs) {
+        if (usable == null || usable.isEmpty()) {
+            return null;
+        }
+        List<ProfileSpec> sorted = new ArrayList<>(usable);
+        Collections.sort(sorted, new Comparator<ProfileSpec>() {
+            @Override
+            public int compare(ProfileSpec a, ProfileSpec b) {
+                return Integer.compare(a.priority, b.priority);
+            }
+        });
+        ProfileSpec active = findById(sorted, activeProfileId);
+        if (active != null && (health == null || !health.isHardBlocked(active.id, nowMs))) {
+            return active;
+        }
+        for (ProfileSpec p : sorted) {
+            if (health == null || !health.isHardBlocked(p.id, nowMs)) {
+                return p;
+            }
+        }
+        return active != null ? active : sorted.get(0);
     }
 
     public static String resolveModelForProfile(ProfileSpec target,
@@ -358,21 +402,167 @@ public final class AiProfileStore {
         return cleanPath.substring(0, modelStart) + newModelId.trim() + cleanPath.substring(end);
     }
 
+    public static String normalizeEffortValue(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String s = raw.trim().toLowerCase(Locale.US);
+        if (s.isEmpty()) {
+            return "";
+        }
+        if ("off".equals(s) || "disabled".equals(s)) {
+            return "none";
+        }
+        if ("extra_high".equals(s) || "extra high".equals(s) || "extra-high".equals(s)) {
+            return "xhigh";
+        }
+        for (String c : CANONICAL_EFFORT_ORDER) {
+            if (c.equals(s)) {
+                return c;
+            }
+        }
+        return "";
+    }
+
+    public static List<String> canonicalizeEfforts(List<String> rawEfforts) {
+        if (rawEfforts == null || rawEfforts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> present = new LinkedHashSet<>();
+        for (String r : rawEfforts) {
+            String norm = normalizeEffortValue(r);
+            if (!norm.isEmpty()) {
+                present.add(norm);
+            }
+        }
+        if (present.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        for (String c : CANONICAL_EFFORT_ORDER) {
+            if (present.contains(c)) {
+                out.add(c);
+            }
+        }
+        return out;
+    }
+
+    public static String pickDefaultEffort(List<String> canonicalEfforts, String apiDefault) {
+        if (canonicalEfforts == null || canonicalEfforts.isEmpty()) {
+            return "";
+        }
+        String normDef = normalizeEffortValue(apiDefault);
+        if (!normDef.isEmpty() && canonicalEfforts.contains(normDef)) {
+            return normDef;
+        }
+        if (canonicalEfforts.contains("medium")) {
+            return "medium";
+        }
+        if (canonicalEfforts.contains("high")) {
+            return "high";
+        }
+        for (String c : canonicalEfforts) {
+            if (!"none".equals(c)) {
+                return c;
+            }
+        }
+        return canonicalEfforts.get(0);
+    }
+
+    public static String formatEffortDisplayName(String effort) {
+        String norm = normalizeEffortValue(effort);
+        if ("none".equals(norm)) return "Off";
+        if ("minimal".equals(norm)) return "Minimal";
+        if ("low".equals(norm)) return "Low";
+        if ("medium".equals(norm)) return "Medium";
+        if ("high".equals(norm)) return "High";
+        if ("xhigh".equals(norm)) return "Extra High";
+        if ("max".equals(norm)) return "Max";
+        return "";
+    }
+
+    private static int canonicalEffortIndex(String normEffort) {
+        for (int i = 0; i < CANONICAL_EFFORT_ORDER.length; i++) {
+            if (CANONICAL_EFFORT_ORDER[i].equals(normEffort)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public static String clampEffortForSupported(String requestedEffort, List<String> supportedEfforts) {
+        String normReq = normalizeEffortValue(requestedEffort);
+        if (normReq.isEmpty()) {
+            return "";
+        }
+        if (supportedEfforts == null) {
+            return normReq;
+        }
+        if (supportedEfforts.isEmpty()) {
+            return "";
+        }
+        List<String> canonical = canonicalizeEfforts(supportedEfforts);
+        if (canonical.isEmpty()) {
+            return "";
+        }
+        if (canonical.contains(normReq)) {
+            return normReq;
+        }
+        int reqIdx = canonicalEffortIndex(normReq);
+        if (reqIdx < 0) {
+            return pickDefaultEffort(canonical, null);
+        }
+        String best = canonical.get(0);
+        int bestDist = Integer.MAX_VALUE;
+        for (String cand : canonical) {
+            int candIdx = canonicalEffortIndex(cand);
+            int dist = Math.abs(candIdx - reqIdx);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = cand;
+            }
+        }
+        return best;
+    }
+
     public static String makeByokModelKey(String profileId, String rawModelId) {
         String pid = profileId != null ? profileId.trim() : "";
         String mid = rawModelId != null ? rawModelId.trim() : "";
         return BYOK_MODEL_PREFIX + pid + "::" + mid;
     }
 
+    public static String makeByokModelKey(String profileId, String rawModelId, String effort) {
+        String base = makeByokModelKey(profileId, rawModelId);
+        String eff = normalizeEffortValue(effort);
+        return eff.isEmpty() ? base : (base + BYOK_EFFORT_MARKER + eff);
+    }
+
+    public static String parseByokModelEffort(String key) {
+        if (key == null || !key.startsWith(BYOK_MODEL_PREFIX)) {
+            return "";
+        }
+        int markerIdx = key.lastIndexOf(BYOK_EFFORT_MARKER);
+        if (markerIdx < 0) {
+            return "";
+        }
+        String raw = key.substring(markerIdx + BYOK_EFFORT_MARKER.length());
+        return normalizeEffortValue(raw);
+    }
+
     /**
-     * Parses a hybrid BYOK model key {@code agy-byok::<profileId>::<rawModelId>}.
+     * Parses a hybrid BYOK model key {@code agy-byok::<profileId>::<rawModelId>[::effort=<tier>]}.
      * Returns a 2-element array {@code [profileId, rawModelId]}, or {@code null} if invalid.
      */
     public static String[] parseByokModelKey(String key) {
         if (key == null || !key.startsWith(BYOK_MODEL_PREFIX)) {
             return null;
         }
-        String rest = key.substring(BYOK_MODEL_PREFIX.length());
+        String trimmed = key;
+        int markerIdx = trimmed.lastIndexOf(BYOK_EFFORT_MARKER);
+        if (markerIdx >= 0) {
+            trimmed = trimmed.substring(0, markerIdx);
+        }
+        String rest = trimmed.substring(BYOK_MODEL_PREFIX.length());
         int sep = rest.indexOf("::");
         if (sep <= 0 || sep + 2 >= rest.length()) {
             return null;

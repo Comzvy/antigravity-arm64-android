@@ -5,6 +5,7 @@
 
 var activeStream = null;
 var scanTimer = null;
+var activeRemoteSwipeCtrl = null;
 
 function stopQrScanner() {
   if (scanTimer) {
@@ -24,6 +25,10 @@ function stopQrScanner() {
 
 function closeRemoteModal() {
   stopQrScanner();
+  if (activeRemoteSwipeCtrl) {
+    try { activeRemoteSwipeCtrl.destroy(); } catch (_) {}
+    activeRemoteSwipeCtrl = null;
+  }
   window.__onAgRemoteConnectResult = null;
   window.__agOnRemoteModalWorkspaceRefresh = null;
   var el = document.querySelector('.agy-remote-backdrop');
@@ -63,28 +68,29 @@ function openRemoteModal(autoStartScanner) {
   var backdrop = document.createElement('div');
   backdrop.className = 'agy-remote-backdrop';
   backdrop.addEventListener('click', function (ev) {
-    if (ev.target === backdrop) closeRemoteModal();
+    if (ev.target === backdrop) {
+      if (activeRemoteSwipeCtrl) activeRemoteSwipeCtrl.dismissAnimated();
+      else closeRemoteModal();
+    }
   });
 
   var modal = document.createElement('div');
   modal.className = 'agy-remote-modal';
 
-  var dragPill = document.createElement('div');
-  dragPill.className = 'agy-remote-drag-pill';
-  modal.appendChild(dragPill);
+  var handle = document.createElement('div');
+  handle.className = 'agy-sheet-handle';
+  handle.title = 'Swipe down to dismiss';
+  var handlePill = document.createElement('div');
+  handlePill.className = 'agy-sheet-handle-pill';
+  handle.appendChild(handlePill);
+  modal.appendChild(handle);
 
   var header = document.createElement('div');
   header.className = 'agy-remote-header';
   var title = document.createElement('h2');
   title.className = 'agy-remote-title';
   title.textContent = 'Remote Desktop';
-  var closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'agy-remote-btn';
-  closeBtn.textContent = 'Close';
-  closeBtn.addEventListener('click', closeRemoteModal);
   header.appendChild(title);
-  header.appendChild(closeBtn);
   modal.appendChild(header);
 
   var body = document.createElement('div');
@@ -92,6 +98,14 @@ function openRemoteModal(autoStartScanner) {
   modal.appendChild(body);
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
+
+  if (typeof window.__agAttachSwipeDismiss === 'function') {
+    activeRemoteSwipeCtrl = window.__agAttachSwipeDismiss(backdrop, modal, closeRemoteModal, {
+      scrollSelector: '.agy-remote-body',
+      headerEl: header,
+      handleEl: handle
+    });
+  }
 
   function buildStatusPill(status) {
     var pill = document.createElement('span');

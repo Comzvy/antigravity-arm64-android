@@ -36,7 +36,16 @@ public final class AiModelManager {
     private static final String TAG = "AiModelManager";
     private static final String PREFS_NAME = "agy_ai_models_prefs";
     private static final String KEY_CONFIG_JSON = "config_json_v1";
+    private static final String KEY_HEALTH_JSON = "profile_health_v1";
+    private static final String KEY_SLOT_MAP_JSON = "byok_slot_map_v1";
+    private static final Object HEALTH_PREFS_LOCK = new Object();
+    private static final Object SLOT_MAP_LOCK = new Object();
+    private static volatile boolean healthLoaded = false;
     private static volatile long lastSwitchToastMs = 0L;
+    private static final java.util.Set<String> CAPABILITY_SYNCED_PROFILES =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final Map<String, Map<String, JSONObject>> CACHED_MODEL_CAPABILITIES =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private AiModelManager() {
     }
@@ -68,6 +77,7 @@ public final class AiModelManager {
         }
         try {
             Context appContext = context.getApplicationContext();
+            ensureHealthLoaded(appContext);
             boolean hybridMode = isHybridModeActive(appContext);
             synchronized (AiModelManager.class) {
                 JSONObject oldCfg = getConfig(appContext);
@@ -110,7 +120,53 @@ public final class AiModelManager {
         }
     }
 
+    public static void ensureHealthLoaded(Context context) {
+        if (context == null || healthLoaded) {
+            return;
+        }
+        final Context app = context.getApplicationContext();
+        synchronized (HEALTH_PREFS_LOCK) {
+            if (healthLoaded) {
+                return;
+            }
+            try {
+                SharedPreferences prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(KEY_HEALTH_JSON, null);
+                AiProfileHealth health = AiProfileHealth.getInstance();
+                if (!TextUtils.isEmpty(raw)) {
+                    health.loadFromPersistJson(raw, System.currentTimeMillis());
+                }
+                health.setPersistCallback(new Runnable() {
+                    @Override
+                    public void run() {
+                        persistHealthSnapshot(app);
+                    }
+                });
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to load persisted profile health: " + e.getMessage());
+            }
+            healthLoaded = true;
+        }
+    }
+
+    private static void persistHealthSnapshot(Context app) {
+        if (app == null) {
+            return;
+        }
+        synchronized (HEALTH_PREFS_LOCK) {
+            try {
+                String json = AiProfileHealth.getInstance().toPersistJson(System.currentTimeMillis());
+                app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_HEALTH_JSON, json)
+                        .apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     public static String getProfileHealthJson(Context context) {
+        ensureHealthLoaded(context);
         JSONObject cfg = getConfig(context);
         String activeId = cfg.optString("activeProfileId", "");
         return AiProfileHealth.getInstance()
@@ -119,10 +175,286 @@ public final class AiModelManager {
     }
 
     public static void resetProfileHealth(Context context, String profileId) {
+        ensureHealthLoaded(context);
         if (profileId == null || profileId.trim().isEmpty()) {
             AiProfileHealth.getInstance().clearAll();
         } else {
             AiProfileHealth.getInstance().clearProfile(profileId.trim());
+        }
+    }
+
+    /**
+     * Tests an API profile and updates {@link AiProfileHealth} accurately:
+     * free {@code GET /v1/models} clears only transient errors (preserving {@code STATUS_EXHAUSTED}),
+     * whereas live probes clear all errors and HTTP failures record typed cooldown/exhaustion.
+     */
+    public static String testProfileAndFetchModels(Context context, String profileId,
+                                                   String providerId, String baseUrl,
+                                                   String apiKey, String wireProtocol) {
+        if (context != null) {
+            ensureHealthLoaded(context);
+        }
+        String raw = fetchModelsFromProvider(providerId, baseUrl, apiKey, wireProtocol);
+        if (context == null || TextUtils.isEmpty(profileId)) {
+            return raw;
+        }
+        try {
+            JSONObject res = new JSONObject(raw);
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            long now = System.currentTimeMillis();
+            String pid = profileId.trim();
+            if (res.optBoolean("ok", false)) {
+                if (res.optBoolean("verifiedViaProbe", false)) {
+                    health.recordSuccess(pid, now);
+                } else {
+                    health.clearTransientIfNotExhausted(pid);
+                }
+            } else {
+                int status = res.optInt("status", 0);
+                if (status > 0) {
+                    JSONObject cfg = getConfig(context);
+                    long cdMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
+                            AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
+                    String err = res.optString("error", "");
+                    AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                            status, err, null, cdMs, now);
+                    if (decision.shouldFailover) {
+                        health.recordFailure(pid, decision, now);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return raw;
+    }
+
+    private static String normalizeBaseUrlKey(String rawBaseUrl) {
+        String s = rawBaseUrl != null ? rawBaseUrl.trim().toLowerCase(java.util.Locale.US) : "";
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (s.endsWith("/chat/completions")) {
+            s = s.substring(0, s.length() - "/chat/completions".length());
+        } else if (s.endsWith("/messages")) {
+            s = s.substring(0, s.length() - "/messages".length());
+        } else if (s.endsWith("/models")) {
+            s = s.substring(0, s.length() - "/models".length());
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
+    private static boolean applyCapabilitiesToModelsArray(JSONArray profModels, Map<String, JSONObject> byId)
+            throws Exception {
+        if (profModels == null || byId == null) {
+            return false;
+        }
+        boolean changed = false;
+        for (int i = 0; i < profModels.length(); i++) {
+            JSONObject pm = profModels.optJSONObject(i);
+            if (pm == null) continue;
+            String rawId = pm.optString("modelId", "").trim();
+            JSONObject fm = byId.get(rawId.toLowerCase(java.util.Locale.US));
+            if (fm != null) {
+                JSONArray fe = fm.optJSONArray("supportedEfforts");
+                if (fe != null) {
+                    pm.put("supportedEfforts", new JSONArray(fe.toString()));
+                    changed = true;
+                } else if (!pm.has("supportedEfforts")) {
+                    pm.put("supportedEfforts", new JSONArray());
+                    changed = true;
+                }
+                String defEf = fm.optString("defaultEffort", "");
+                if (!defEf.isEmpty()) {
+                    pm.put("defaultEffort", defEf);
+                }
+                if (fm.has("supportsThinking")) {
+                    pm.put("supportsThinking", fm.optBoolean("supportsThinking", false));
+                }
+                if (fm.optLong("maxTokens", 0L) > 0L) {
+                    pm.put("maxTokens", fm.optLong("maxTokens"));
+                }
+                if (fm.optLong("maxOutputTokens", 0L) > 0L) {
+                    pm.put("maxOutputTokens", fm.optLong("maxOutputTokens"));
+                }
+            } else if (!pm.has("supportedEfforts")) {
+                pm.put("supportedEfforts", new JSONArray());
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * Synchronously ensures {@code supportedEfforts}/{@code defaultEffort} are populated from the
+     * provider's {@code /models} endpoint once per normalized baseUrl/protocol per process when any
+     * enabled model lacks effort metadata. Updates {@code spec.rawJson} in place and persists across
+     * all profiles sharing the same normalized baseUrl so the very first catalog load emits efforts.
+     */
+    public static boolean ensureCapabilitiesSynced(Context context, AiProfileStore.ProfileSpec spec) {
+        if (context == null || spec == null || spec.rawJson == null || TextUtils.isEmpty(spec.id)) {
+            return false;
+        }
+        JSONArray mArr = spec.rawJson.optJSONArray("models");
+        if (mArr == null || mArr.length() == 0) {
+            return false;
+        }
+        boolean missingMetadata = false;
+        for (int i = 0; i < mArr.length(); i++) {
+            JSONObject m = mArr.optJSONObject(i);
+            if (m != null && m.optBoolean("enabled", true) && !m.has("supportedEfforts")) {
+                missingMetadata = true;
+                break;
+            }
+        }
+        if (!missingMetadata) {
+            CAPABILITY_SYNCED_PROFILES.add(spec.id);
+            return false;
+        }
+
+        String normUrl = normalizeBaseUrlKey(spec.baseUrl);
+        String proto = normalizeWireProtocol(spec.wireProtocol, spec.providerId);
+        String syncKey = normUrl.isEmpty() ? spec.id : (normUrl + "|" + proto);
+
+        try {
+            Map<String, JSONObject> byId = CACHED_MODEL_CAPABILITIES.get(syncKey);
+            if (byId == null) {
+                if (!CAPABILITY_SYNCED_PROFILES.add(syncKey)) {
+                    return false;
+                }
+                String raw = fetchModelsFromProviderInternal(
+                        spec.providerId, spec.baseUrl, spec.apiKey, spec.wireProtocol, 4000, 5000);
+                JSONObject res = new JSONObject(raw);
+                if (!res.optBoolean("ok", false)) {
+                    return false;
+                }
+                JSONArray fetched = res.optJSONArray("models");
+                if (fetched == null || fetched.length() == 0) {
+                    return false;
+                }
+                Map<String, JSONObject> built = new HashMap<>();
+                for (int i = 0; i < fetched.length(); i++) {
+                    JSONObject fm = fetched.optJSONObject(i);
+                    if (fm == null) continue;
+                    String fid = fm.optString("modelId", "").trim();
+                    if (!fid.isEmpty()) {
+                        built.put(fid.toLowerCase(java.util.Locale.US), fm);
+                    }
+                }
+                if (built.isEmpty()) {
+                    return false;
+                }
+                CACHED_MODEL_CAPABILITIES.put(syncKey, built);
+                byId = built;
+            }
+
+            boolean inPlaceUpdated = applyCapabilitiesToModelsArray(mArr, byId);
+
+            final Context appContext = context.getApplicationContext();
+            boolean configChanged = false;
+            synchronized (AiModelManager.class) {
+                JSONObject cfg = getConfig(appContext);
+                JSONArray profiles = cfg.optJSONArray("profiles");
+                if (profiles != null) {
+                    for (int i = 0; i < profiles.length(); i++) {
+                        JSONObject p = profiles.optJSONObject(i);
+                        if (p == null) continue;
+                        String pid = p.optString("id", "");
+                        String pNorm = normalizeBaseUrlKey(p.optString("baseUrl", ""));
+                        if (spec.id.equals(pid) || (!normUrl.isEmpty() && normUrl.equals(pNorm))) {
+                            CAPABILITY_SYNCED_PROFILES.add(pid);
+                            JSONArray pmArr = p.optJSONArray("models");
+                            if (applyCapabilitiesToModelsArray(pmArr, byId)) {
+                                configChanged = true;
+                            }
+                        }
+                    }
+                }
+                if (configChanged) {
+                    SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                    prefs.edit().putString(KEY_CONFIG_JSON, cfg.toString()).commit();
+                }
+            }
+            CAPABILITY_SYNCED_PROFILES.add(spec.id);
+            return inPlaceUpdated;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Allocates a deterministic placeholder slot in [{@link AiProfileStore#BYOK_PLACEHOLDER_START},
+     * {@link AiProfileStore#BYOK_PLACEHOLDER_MAX}) for a given BYOK model key, persisting across
+     * catalog refreshes so active conversations and Orchestrator prefs never shift slots.
+     */
+    public static int allocateStableByokSlot(Context context, String modelKey, java.util.Set<String> activeKeys) {
+        if (context == null || TextUtils.isEmpty(modelKey)) {
+            return AiProfileStore.BYOK_PLACEHOLDER_START;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (SLOT_MAP_LOCK) {
+            try {
+                SharedPreferences prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(KEY_SLOT_MAP_JSON, "{}");
+                JSONObject map = TextUtils.isEmpty(raw) ? new JSONObject() : new JSONObject(raw);
+                int existing = map.optInt(modelKey, -1);
+                if (existing >= AiProfileStore.BYOK_PLACEHOLDER_START
+                        && existing < AiProfileStore.BYOK_PLACEHOLDER_MAX) {
+                    return existing;
+                }
+
+                java.util.Set<Integer> used = new java.util.HashSet<>();
+                Iterator<String> keys = map.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    int slot = map.optInt(k, -1);
+                    if (slot >= AiProfileStore.BYOK_PLACEHOLDER_START
+                            && slot < AiProfileStore.BYOK_PLACEHOLDER_MAX) {
+                        used.add(slot);
+                    }
+                }
+
+                int chosen = -1;
+                for (int s = AiProfileStore.BYOK_PLACEHOLDER_START; s < AiProfileStore.BYOK_PLACEHOLDER_MAX; s++) {
+                    if (!used.contains(s)) {
+                        chosen = s;
+                        break;
+                    }
+                }
+
+                // If all 150 slots were previously used, evict an inactive key first.
+                if (chosen < 0) {
+                    String victimKey = null;
+                    int victimSlot = -1;
+                    Iterator<String> it = map.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if (activeKeys == null || !activeKeys.contains(k)) {
+                            int s = map.optInt(k, -1);
+                            if (s >= AiProfileStore.BYOK_PLACEHOLDER_START
+                                    && s < AiProfileStore.BYOK_PLACEHOLDER_MAX) {
+                                victimKey = k;
+                                victimSlot = s;
+                                break;
+                            }
+                        }
+                    }
+                    if (victimKey != null) {
+                        map.remove(victimKey);
+                        chosen = victimSlot;
+                    } else {
+                        chosen = AiProfileStore.BYOK_PLACEHOLDER_START;
+                    }
+                }
+
+                map.put(modelKey, chosen);
+                prefs.edit().putString(KEY_SLOT_MAP_JSON, map.toString()).apply();
+                return chosen;
+            } catch (Exception e) {
+                return AiProfileStore.BYOK_PLACEHOLDER_START;
+            }
         }
     }
 
@@ -158,20 +490,37 @@ public final class AiModelManager {
         return !isHybridModeActive(context) && getConfig(context).optBoolean("enabled", false);
     }
 
+    /** Returns true when multi-profile "Combine All" catalog mode is enabled. */
+    public static boolean isMultiProviderMode(Context context) {
+        JSONObject cfg = getConfig(context);
+        return cfg.optBoolean("multiProviderMode", false)
+                || "multi".equals(cfg.optString("activeProvider", ""));
+    }
+
     /**
      * Returns enabled, usable BYOK profiles for hybrid CloudCode model injection and routing.
+     * In single/pool mode ({@code multiProviderMode == false}), returns only the first healthy
+     * active profile so the Model Picker stays uncluttered while failover runs invisibly.
      */
     public static List<AiProfileStore.ProfileSpec> getUsableProfilesForHybrid(Context context) {
+        ensureHealthLoaded(context);
         JSONObject cfg = getConfig(context);
         List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
         List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-        boolean multiMode = cfg.optBoolean("multiProviderMode", false)
-                || "multi".equals(cfg.optString("activeProvider", ""));
-        if (multiMode || usable.size() <= 1) {
+        if (usable.isEmpty()) {
             return usable;
         }
-        AiProfileStore.ProfileSpec active = resolveActiveSpec(
-                usable, allSpecs, cfg.optString("activeProfileId", ""));
+        String activeId = cfg.optString("activeProfileId", "");
+        boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                || "multi".equals(cfg.optString("activeProvider", ""));
+        if (!multiMode) {
+            AiProfileStore.ProfileSpec picked = AiProfileStore.selectFirstHealthyProfile(
+                    usable, activeId, AiProfileHealth.getInstance(), System.currentTimeMillis());
+            return picked != null
+                    ? java.util.Collections.singletonList(picked)
+                    : java.util.Collections.<AiProfileStore.ProfileSpec>emptyList();
+        }
+        AiProfileStore.ProfileSpec active = resolveActiveSpec(usable, allSpecs, activeId);
         List<AiProfileStore.ProfileSpec> out = new ArrayList<>();
         if (active != null) {
             out.add(active);
@@ -191,6 +540,7 @@ public final class AiModelManager {
     public static void applyEnvironment(Context context, Map<String, String> env) {
         try {
             Context appContext = context.getApplicationContext();
+            ensureHealthLoaded(appContext);
             boolean hybridMode = isHybridModeActive(appContext);
             synchronized (AiModelManager.class) {
                 JSONObject cfg = getConfig(appContext);
@@ -258,7 +608,7 @@ public final class AiModelManager {
         }
     }
 
-    private static List<AiProfileStore.ProfileSpec> filterUsableSpecs(List<AiProfileStore.ProfileSpec> allSpecs) {
+    public static List<AiProfileStore.ProfileSpec> filterUsableSpecs(List<AiProfileStore.ProfileSpec> allSpecs) {
         List<AiProfileStore.ProfileSpec> out = new ArrayList<>();
         if (allSpecs != null) {
             for (AiProfileStore.ProfileSpec s : allSpecs) {
@@ -541,6 +891,12 @@ public final class AiModelManager {
      */
     public static String fetchModelsFromProvider(String providerId, String baseUrl,
                                                  String apiKey, String wireProtocol) {
+        return fetchModelsFromProviderInternal(providerId, baseUrl, apiKey, wireProtocol, 10000, 15000);
+    }
+
+    private static String fetchModelsFromProviderInternal(String providerId, String baseUrl,
+                                                          String apiKey, String wireProtocol,
+                                                          int connectTimeoutMs, int readTimeoutMs) {
         JSONObject result = new JSONObject();
         HttpURLConnection conn = null;
         try {
@@ -563,8 +919,8 @@ public final class AiModelManager {
 
             conn = (HttpURLConnection) new URL(targetUrl).openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
 
@@ -649,6 +1005,18 @@ public final class AiModelManager {
                         mObj.put("enabled", true);
                         mObj.put("maxTokens", item.optLong("inputTokenLimit", 1048576L));
                         mObj.put("maxOutputTokens", item.optLong("outputTokenLimit", 65536L));
+                        JSONArray gEfforts = new JSONArray();
+                        if (thinking) {
+                            String nLower = name.toLowerCase(java.util.Locale.US);
+                            if (nLower.contains("2.5") || nLower.contains("3") || nLower.contains("flash")) {
+                                gEfforts.put("none");
+                            }
+                            gEfforts.put("low");
+                            gEfforts.put("medium");
+                            gEfforts.put("high");
+                            mObj.put("defaultEffort", "medium");
+                        }
+                        mObj.put("supportedEfforts", gEfforts);
                         discovered.put(mObj);
                     }
                 } else if (json.has("data") && json.optJSONArray("data") != null) {
@@ -674,6 +1042,50 @@ public final class AiModelManager {
         }
     }
 
+    private static List<String> extractEffortsFromModelJson(JSONObject item) {
+        if (item == null) {
+            return java.util.Collections.emptyList();
+        }
+        JSONObject caps = item.optJSONObject("capabilities");
+        JSONObject reasoningObj = item.optJSONObject("reasoning");
+        JSONArray src = null;
+        if (caps != null) {
+            src = caps.optJSONArray("efforts");
+            if (src == null) src = caps.optJSONArray("supported_efforts");
+        }
+        if (src == null && reasoningObj != null) {
+            src = reasoningObj.optJSONArray("supported_efforts");
+            if (src == null) src = reasoningObj.optJSONArray("efforts");
+        }
+        if (src == null) src = item.optJSONArray("supported_efforts");
+        if (src == null) src = item.optJSONArray("efforts");
+        if (src == null) src = item.optJSONArray("reasoning_efforts");
+        if (src == null || src.length() == 0) {
+            return java.util.Collections.emptyList();
+        }
+        List<String> raw = new ArrayList<>();
+        for (int i = 0; i < src.length(); i++) {
+            String val = src.optString(i, "").trim();
+            if (!val.isEmpty()) {
+                raw.add(val);
+            }
+        }
+        return AiProfileStore.canonicalizeEfforts(raw);
+    }
+
+    private static boolean containsStringInJsonArray(JSONArray arr, String targetLower) {
+        if (arr == null || targetLower == null) {
+            return false;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            String s = arr.optString(i, "").trim().toLowerCase(java.util.Locale.US);
+            if (targetLower.equals(s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void parseOpenAiOrAnthropicModelArray(JSONArray arr, JSONArray discovered,
                                                          boolean isAnthropic) throws Exception {
         if (arr == null) return;
@@ -685,7 +1097,36 @@ public final class AiModelManager {
             String disp = item.optString("display_name",
                     item.optString("name", item.optString("displayName", id))).trim();
             if (disp.isEmpty()) disp = id;
-            boolean thinking = isReasoningModelId(id);
+
+            List<String> efforts = extractEffortsFromModelJson(item);
+            JSONObject caps = item.optJSONObject("capabilities");
+            JSONObject reasoningObj = item.optJSONObject("reasoning");
+            JSONArray supportedParams = item.optJSONArray("supported_parameters");
+
+            String apiDefault = "";
+            if (caps != null) apiDefault = caps.optString("default_effort", "");
+            if (apiDefault.isEmpty() && reasoningObj != null) apiDefault = reasoningObj.optString("default_effort", "");
+            if (apiDefault.isEmpty()) apiDefault = item.optString("default_effort", "");
+            String defEffort = AiProfileStore.pickDefaultEffort(efforts, apiDefault);
+
+            boolean hasNonNoneEffort = false;
+            for (String e : efforts) {
+                if (!"none".equals(e)) {
+                    hasNonNoneEffort = true;
+                    break;
+                }
+            }
+            boolean explicitCapNoReasoning = caps != null
+                    && caps.has("reasoning_text")
+                    && !caps.optBoolean("reasoning_text", false)
+                    && efforts.isEmpty();
+            boolean apiSupportsReasoning = hasNonNoneEffort
+                    || (caps != null && (caps.optBoolean("reasoning_text", false) || caps.optBoolean("reasoning", false)))
+                    || (reasoningObj != null && reasoningObj.optBoolean("mandatory", false))
+                    || containsStringInJsonArray(supportedParams, "reasoning")
+                    || containsStringInJsonArray(supportedParams, "reasoning_effort");
+            boolean thinking = apiSupportsReasoning || (!explicitCapNoReasoning && isReasoningModelId(id));
+
             long defaultCtx = (isAnthropic || id.contains("claude")) ? 200000L : 128000L;
             long defaultOut = 16384L;
             if (id.contains("claude-sonnet-4") || id.contains("claude-3-7") || id.contains("claude-haiku-4")) {
@@ -706,6 +1147,14 @@ public final class AiModelManager {
             mObj.put("enabled", i < 15); // enable first 15 by default so catalog isn't flooded
             mObj.put("maxTokens", maxTokens > 0 ? maxTokens : defaultCtx);
             mObj.put("maxOutputTokens", maxOut > 0 ? maxOut : defaultOut);
+            JSONArray effortsArr = new JSONArray();
+            for (String ef : efforts) {
+                effortsArr.put(ef);
+            }
+            mObj.put("supportedEfforts", effortsArr);
+            if (!defEffort.isEmpty()) {
+                mObj.put("defaultEffort", defEffort);
+            }
             discovered.put(mObj);
         }
     }
@@ -858,7 +1307,50 @@ public final class AiModelManager {
         } catch (Exception ignored) {
         }
         String clean = body.trim().replaceAll("\\s+", " ");
-        return clean.length() > 240 ? clean.substring(0, 240) + "..." : clean;
+        return clean.length() > 420 ? clean.substring(0, 420) + "..." : clean;
+    }
+
+    /**
+     * Builds a concise user-facing error message when no usable profile remains eligible in the
+     * failover chain (either none configured or all enabled keys are exhausted/invalid).
+     */
+    public static String buildExhaustedPoolErrorMessage(List<AiProfileStore.ProfileSpec> usable,
+                                                        AiProfileHealth health,
+                                                        long nowMs) {
+        if (usable == null || usable.isEmpty()) {
+            return "No enabled BYOK profile with valid credentials found";
+        }
+        List<String> ids = new ArrayList<>(usable.size());
+        for (AiProfileStore.ProfileSpec s : usable) {
+            if (s != null) {
+                ids.add(s.id);
+            }
+        }
+        long earliestResetMs = health != null ? health.getEarliestHardBlockResetMs(ids, nowMs) : 0L;
+        if (earliestResetMs > 0L) {
+            return "All " + usable.size() + " enabled API key profile(s) are exhausted or invalid "
+                    + "(next reset in " + formatDurationHuman(earliestResetMs)
+                    + "). Add a new key or reset status in AI Models & API Keys.";
+        }
+        return "All " + usable.size() + " enabled API key profile(s) are exhausted or invalid. "
+                + "Add a new key or reset status in AI Models & API Keys.";
+    }
+
+    public static String formatDurationHuman(long ms) {
+        if (ms <= 0L) {
+            return "now";
+        }
+        long totalSec = Math.max(1L, (ms + 999L) / 1000L);
+        long hours = totalSec / 3600L;
+        long mins = (totalSec % 3600L) / 60L;
+        long secs = totalSec % 60L;
+        if (hours > 0L) {
+            return mins > 0L ? (hours + "h " + mins + "m") : (hours + "h");
+        }
+        if (mins > 0L) {
+            return secs > 0L ? (mins + "m " + secs + "s") : (mins + "m");
+        }
+        return secs + "s";
     }
 
     private enum AttemptOutcome {
@@ -903,6 +1395,7 @@ public final class AiModelManager {
      */
     public static void proxyChatCompletions(Context context, String requestBody, OutputStream clientOut) {
         try {
+            ensureHealthLoaded(context);
             JSONObject baseReq = new JSONObject(requestBody);
             String requestedModel = baseReq.optString("model", "");
             JSONObject cfg = getConfig(context);
@@ -935,17 +1428,21 @@ public final class AiModelManager {
 
             AiProfileHealth health = AiProfileHealth.getInstance();
             long nowMs = System.currentTimeMillis();
+            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
             List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
                     allSpecs, activeProfileId, preferredProfileId, preferredProviderId,
                     autoFailover, health, nowMs);
 
             if (chain.isEmpty()) {
-                writeHttpJsonError(clientOut, 400, "No enabled BYOK profile with valid credentials found");
+                int errStatus = usable.isEmpty() ? 400 : 429;
+                writeHttpJsonError(clientOut, errStatus,
+                        buildExhaustedPoolErrorMessage(usable, health, nowMs));
                 return;
             }
 
             sanitizeOpenAiMessages(baseReq);
             AiProfileStore.ProfileSpec primary = chain.get(0);
+            AiProfileStore.ProfileSpec configuredActive = findSpecById(allSpecs, activeProfileId);
             String originProviderId = preferredProviderId != null ? preferredProviderId : primary.providerId;
             boolean requestedIsReasoning = AiProfileStore.isReasoningModelId(baseModelId);
 
@@ -969,8 +1466,12 @@ public final class AiModelManager {
 
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
                     health.recordSuccess(cand.id, System.currentTimeMillis());
-                    if (i > 0) {
-                        promoteActiveProfileOnFailover(context, primary, cand, lastReason, actualModelId);
+                    if (i > 0 || !cand.id.equals(activeProfileId)) {
+                        AiProfileStore.ProfileSpec fromSpec = i > 0 ? primary : configuredActive;
+                        String reason = !lastReason.isEmpty()
+                                ? lastReason
+                                : "Previous active profile exhausted/blocked";
+                        promoteActiveProfileOnFailover(context, fromSpec, cand, reason, actualModelId);
                     }
                     return;
                 }
@@ -1100,6 +1601,7 @@ public final class AiModelManager {
      */
     public static void proxyNativeAnthropicMessages(Context context, String requestBody, OutputStream clientOut) {
         try {
+            ensureHealthLoaded(context);
             JSONObject baseReq = new JSONObject(requestBody);
             JSONObject cfg = getConfig(context);
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
@@ -1115,16 +1617,23 @@ public final class AiModelManager {
                     AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
 
             AiProfileHealth health = AiProfileHealth.getInstance();
+            long nowMs = System.currentTimeMillis();
+            List<AiProfileStore.ProfileSpec> anthUsable = filterUsableSpecs(anthSpecs);
             List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
                     anthSpecs, activeProfileId, null, "anthropic",
-                    autoFailover, health, System.currentTimeMillis());
+                    autoFailover, health, nowMs);
 
             if (chain.isEmpty()) {
-                writeHttpJsonError(clientOut, 400, "No Anthropic profile configured");
+                int errStatus = anthUsable.isEmpty() ? 400 : 429;
+                writeHttpJsonError(clientOut, errStatus,
+                        anthUsable.isEmpty()
+                                ? "No Anthropic profile configured"
+                                : buildExhaustedPoolErrorMessage(anthUsable, health, nowMs));
                 return;
             }
 
             AiProfileStore.ProfileSpec primary = chain.get(0);
+            AiProfileStore.ProfileSpec configuredActive = findSpecById(anthSpecs, activeProfileId);
             String requestedModel = baseReq.optString("model", "");
             boolean isReasoning = AiProfileStore.isReasoningModelId(requestedModel);
             StringBuilder failureSummary = new StringBuilder();
@@ -1143,8 +1652,12 @@ public final class AiModelManager {
                 AttemptResult res = attemptNativeAnthropic(cand, attemptReq, cooldownMs, clientOut);
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
                     health.recordSuccess(cand.id, System.currentTimeMillis());
-                    if (i > 0) {
-                        promoteActiveProfileOnFailover(context, primary, cand, lastReason, targetModel);
+                    if (i > 0 || !cand.id.equals(activeProfileId)) {
+                        AiProfileStore.ProfileSpec fromSpec = i > 0 ? primary : configuredActive;
+                        String reason = !lastReason.isEmpty()
+                                ? lastReason
+                                : "Previous active profile exhausted/blocked";
+                        promoteActiveProfileOnFailover(context, fromSpec, cand, reason, targetModel);
                     }
                     return;
                 }
@@ -1254,6 +1767,7 @@ public final class AiModelManager {
     public static void proxyNativeGenAi(Context context, String requestPath,
                                         String requestBody, OutputStream clientOut) {
         try {
+            ensureHealthLoaded(context);
             JSONObject cfg = getConfig(context);
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
             List<AiProfileStore.ProfileSpec> genAiSpecs = new ArrayList<>();
@@ -1269,12 +1783,18 @@ public final class AiModelManager {
                     AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
 
             AiProfileHealth health = AiProfileHealth.getInstance();
+            long nowMs = System.currentTimeMillis();
+            List<AiProfileStore.ProfileSpec> genAiUsable = filterUsableSpecs(genAiSpecs);
             List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
                     genAiSpecs, activeProfileId, null, "gemini",
-                    autoFailover, health, System.currentTimeMillis());
+                    autoFailover, health, nowMs);
 
             if (chain.isEmpty()) {
-                writeHttpJsonError(clientOut, 400, "No Gemini (GenAI) profile configured");
+                int errStatus = genAiUsable.isEmpty() ? 400 : 429;
+                writeHttpJsonError(clientOut, errStatus,
+                        genAiUsable.isEmpty()
+                                ? "No Gemini (GenAI) profile configured"
+                                : buildExhaustedPoolErrorMessage(genAiUsable, health, nowMs));
                 return;
             }
 
@@ -1282,6 +1802,7 @@ public final class AiModelManager {
             String requestedModel = AiProfileStore.extractGenAiModelFromPath(cleanPath);
             boolean isReasoning = AiProfileStore.isReasoningModelId(requestedModel);
             AiProfileStore.ProfileSpec primary = chain.get(0);
+            AiProfileStore.ProfileSpec configuredActive = findSpecById(genAiSpecs, activeProfileId);
 
             StringBuilder failureSummary = new StringBuilder();
             String lastReason = "";
@@ -1302,8 +1823,12 @@ public final class AiModelManager {
                 AttemptResult res = attemptNativeGenAi(cand, candPath, requestBody, cooldownMs, clientOut);
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
                     health.recordSuccess(cand.id, System.currentTimeMillis());
-                    if (i > 0) {
-                        promoteActiveProfileOnFailover(context, primary, cand, lastReason, targetModel);
+                    if (i > 0 || !cand.id.equals(activeProfileId)) {
+                        AiProfileStore.ProfileSpec fromSpec = i > 0 ? primary : configuredActive;
+                        String reason = !lastReason.isEmpty()
+                                ? lastReason
+                                : "Previous active profile exhausted/blocked";
+                        promoteActiveProfileOnFailover(context, fromSpec, cand, reason, targetModel);
                     }
                     return;
                 }
@@ -1514,6 +2039,7 @@ public final class AiModelManager {
         if (to == null) return;
         try {
             Context appContext = context.getApplicationContext();
+            ensureHealthLoaded(appContext);
             boolean hybridMode = isHybridModeActive(appContext);
             final JSONObject ev = new JSONObject();
             synchronized (AiModelManager.class) {

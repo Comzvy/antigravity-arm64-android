@@ -63,7 +63,16 @@ public final class CloudCodeHybridProxy {
     private static final Object AUTH_REFRESH_LOCK = new Object();
     private static final AtomicInteger PROXY_EPOCH = new AtomicInteger(0);
     private static volatile String switchedAccountOverrideId = null;
+    private static volatile String syntheticOrchestratorFallbackModel = null;
+    private static volatile boolean hasNativeEnabledOrchestrator = false;
+
+    private static boolean isOrchestratorModelKey(String k) {
+        return "gemini-pro-coordinator".equals(k)
+                || "gemini-pro-orchestrator".equals(k)
+                || (k != null && k.startsWith("gemini-pro-orchestrator-"));
+    }
     private static volatile SSLSocketFactory loopbackSslFactory;
+    private static volatile long lastCatalogInvalidationMs = 0L;
 
     private static final class CachedAccountAuth {
         String accessToken = "";
@@ -266,6 +275,7 @@ public final class CloudCodeHybridProxy {
 
     private static void injectHybridModelsIntoCatalog(Context app, JSONObject root) {
         try {
+            AiModelManager.ensureHealthLoaded(app);
             JSONObject cfg = AiModelManager.getConfig(app);
             if (!cfg.optBoolean("enabled", false)) {
                 return;
@@ -277,43 +287,207 @@ public final class CloudCodeHybridProxy {
                 root.put("models", modelsObj);
             }
 
-            List<String> injectedIds = new ArrayList<>();
+            java.util.Set<String> sortedIds = new java.util.HashSet<>();
+            JSONArray preSorts = root.optJSONArray("agentModelSorts");
+            if (preSorts != null) {
+                for (int si = 0; si < preSorts.length(); si++) {
+                    JSONObject sObj = preSorts.optJSONObject(si);
+                    if (sObj == null) continue;
+                    JSONArray sGroups = sObj.optJSONArray("groups");
+                    if (sGroups == null) continue;
+                    for (int gi = 0; gi < sGroups.length(); gi++) {
+                        JSONObject gObj = sGroups.optJSONObject(gi);
+                        if (gObj == null) continue;
+                        JSONArray gMids = gObj.optJSONArray("modelIds");
+                        if (gMids == null) continue;
+                        for (int mi = 0; mi < gMids.length(); mi++) {
+                            String mid = gMids.optString(mi, "").trim();
+                            if (!mid.isEmpty()) {
+                                sortedIds.add(mid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            boolean hasEnabledOrchestrator = false;
+            String firstEnabledGoogleModelId = null;
+            Iterator<String> existingKeys = modelsObj.keys();
+            while (existingKeys.hasNext()) {
+                String k = existingKeys.next();
+                if (k == null) continue;
+                JSONObject entry = modelsObj.optJSONObject(k);
+                boolean entryDisabled = entry != null && entry.optBoolean("disabled", false);
+                if (isOrchestratorModelKey(k)) {
+                    if (!entryDisabled && (sortedIds.isEmpty() || sortedIds.contains(k))) {
+                        hasEnabledOrchestrator = true;
+                    }
+                    continue;
+                }
+                if (!k.startsWith(AiProfileStore.BYOK_MODEL_PREFIX) && !entryDisabled) {
+                    if (firstEnabledGoogleModelId == null) {
+                        firstEnabledGoogleModelId = k;
+                    } else {
+                        String kLow = k.toLowerCase(Locale.US);
+                        String curLow = firstEnabledGoogleModelId.toLowerCase(Locale.US);
+                        boolean curGood = curLow.contains("high") || curLow.contains("medium");
+                        boolean kGood = kLow.contains("high") || kLow.contains("medium");
+                        if (!curGood && kGood) {
+                            firstEnabledGoogleModelId = k;
+                        }
+                    }
+                }
+            }
+            hasNativeEnabledOrchestrator = hasEnabledOrchestrator;
+
+            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                    || "multi".equals(cfg.optString("activeProvider", ""));
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            AiProfileHealth health = AiProfileHealth.getInstance();
+            long nowMs = System.currentTimeMillis();
+
             List<AiProfileStore.ProfileSpec> profiles = AiModelManager.getUsableProfilesForHybrid(app);
-            int slot = AiProfileStore.BYOK_PLACEHOLDER_START;
-            for (AiProfileStore.ProfileSpec spec : profiles) {
+            if (profiles.isEmpty()) {
+                return;
+            }
+
+            java.util.Set<String> healthyModelIds = new java.util.HashSet<>();
+            if (multiMode) {
+                for (AiProfileStore.ProfileSpec sp : profiles) {
+                    if (sp == null || health.isHardBlocked(sp.id, nowMs)) continue;
+                    for (String mid : sp.enabledModelIds) {
+                        if (mid != null && !mid.isEmpty()) {
+                            healthyModelIds.add(mid.toLowerCase(Locale.US));
+                        }
+                    }
+                }
+            }
+
+            class PendingByokEntry {
+                final String modelKey;
+                final String disp;
+                final boolean supportsThinking;
+                final long maxTokens;
+                final long maxOutputTokens;
+                final String tagTitle;
+                final boolean disabled;
+
+                PendingByokEntry(String modelKey, String disp, boolean supportsThinking,
+                                 long maxTokens, long maxOutputTokens, String tagTitle, boolean disabled) {
+                    this.modelKey = modelKey;
+                    this.disp = disp;
+                    this.supportsThinking = supportsThinking;
+                    this.maxTokens = maxTokens;
+                    this.maxOutputTokens = maxOutputTokens;
+                    this.tagTitle = tagTitle;
+                    this.disabled = disabled;
+                }
+            }
+
+            List<PendingByokEntry> pending = new ArrayList<>();
+            java.util.Set<String> activeKeys = new java.util.LinkedHashSet<>();
+            int maxByokSlots = AiProfileStore.BYOK_PLACEHOLDER_MAX - AiProfileStore.BYOK_PLACEHOLDER_START;
+
+            int limitCount = !multiMode ? 1 : profiles.size();
+            for (int pi = 0; pi < limitCount; pi++) {
+                AiProfileStore.ProfileSpec spec = profiles.get(pi);
                 if (spec == null || spec.rawJson == null) continue;
+                AiModelManager.ensureCapabilitiesSynced(app, spec);
+
+                boolean blocked = health.isHardBlocked(spec.id, nowMs);
+                String statusCat = blocked ? health.getState(spec.id).status : "";
+                String tag = blocked
+                        ? (AiProfileHealth.STATUS_AUTH_ERROR.equals(statusCat) ? "Auth Err" : "Exhausted")
+                        : "API Key";
+                String targetPid = !multiMode ? AiProfileStore.AUTO_PROFILE_ID : spec.id;
+                boolean appendProfTag = multiMode && profiles.size() > 1;
+
                 JSONArray mArr = spec.rawJson.optJSONArray("models");
                 if (mArr == null) continue;
                 for (int i = 0; i < mArr.length(); i++) {
-                    if (slot > AiProfileStore.BYOK_PLACEHOLDER_MAX) break;
+                    if (pending.size() >= maxByokSlots) break;
                     JSONObject m = mArr.optJSONObject(i);
                     if (m == null || !m.optBoolean("enabled", true)) continue;
                     String rawId = m.optString("modelId", "").trim();
                     if (rawId.isEmpty()) continue;
-
-                    String disp = m.optString("displayName", rawId).trim();
-                    if (profiles.size() > 1 && !disp.contains(spec.name)) {
-                        disp = disp + " [" + spec.name + "]";
+                    if (multiMode && blocked && autoFailover && healthyModelIds.contains(rawId.toLowerCase(Locale.US))) {
+                        continue;
                     }
-                    String modelKey = AiProfileStore.makeByokModelKey(spec.id, rawId);
-                    String enumName = "MODEL_PLACEHOLDER_M" + slot;
-                    slot++;
+                    String baseDisp = m.optString("displayName", rawId).trim();
+                    if (appendProfTag && !baseDisp.contains(spec.name)) {
+                        baseDisp = baseDisp + " [" + spec.name + "]";
+                    }
+                    boolean supportsThinking = m.optBoolean("supportsThinking", false);
+                    long maxTokens = m.optLong("maxTokens", 128000L);
+                    long maxOut = m.optLong("maxOutputTokens", 16384L);
 
-                    JSONObject info = buildCatalogModelEntry(
-                            disp,
-                            enumName,
-                            m.optBoolean("supportsThinking", false),
-                            m.optLong("maxTokens", 128000L),
-                            m.optLong("maxOutputTokens", 16384L),
-                            "API Key"
-                    );
-                    modelsObj.put(modelKey, info);
-                    injectedIds.add(modelKey);
+                    List<String> efforts = extractCanonicalEfforts(m);
+                    int remainingSlots = maxByokSlots - pending.size();
+                    if (efforts.size() >= 2 && efforts.size() <= remainingSlots) {
+                        for (String ef : efforts) {
+                            String efKey = AiProfileStore.makeByokModelKey(targetPid, rawId, ef);
+                            String efDisp = baseDisp + " (" + AiProfileStore.formatEffortDisplayName(ef) + ")";
+                            boolean efThink = !"none".equals(ef);
+                            if (activeKeys.add(efKey)) {
+                                pending.add(new PendingByokEntry(
+                                        efKey, efDisp, efThink, maxTokens, maxOut, tag, blocked));
+                            }
+                        }
+                    } else {
+                        String modelKey = AiProfileStore.makeByokModelKey(targetPid, rawId);
+                        if (activeKeys.add(modelKey)) {
+                            pending.add(new PendingByokEntry(
+                                    modelKey, baseDisp, supportsThinking, maxTokens, maxOut, tag, blocked));
+                        }
+                    }
                 }
             }
 
+            List<String> injectedIds = new ArrayList<>();
+            for (PendingByokEntry entry : pending) {
+                if (injectedIds.size() >= maxByokSlots) break;
+                int slot = AiModelManager.allocateStableByokSlot(app, entry.modelKey, activeKeys);
+                String enumName = "MODEL_PLACEHOLDER_M" + slot;
+                JSONObject info = buildCatalogModelEntry(
+                        entry.disp,
+                        enumName,
+                        entry.supportsThinking,
+                        entry.maxTokens,
+                        entry.maxOutputTokens,
+                        entry.tagTitle,
+                        entry.disabled
+                );
+                modelsObj.put(entry.modelKey, info);
+                injectedIds.add(entry.modelKey);
+            }
+
             if (injectedIds.isEmpty()) {
+                syntheticOrchestratorFallbackModel = null;
                 return;
+            }
+
+            // Inject a synthetic Orchestrator entry when Google didn't expose an enabled one so
+            // accounts without a native Orchestrator can still pair Google Account <-> Custom API Key.
+            if (!hasEnabledOrchestrator) {
+                String firstByokKey = injectedIds.get(0);
+                String orchKey = "gemini-pro-orchestrator-hybrid";
+                String orchEnum = "MODEL_PLACEHOLDER_M" + AiProfileStore.BYOK_ORCHESTRATOR_SLOT;
+                JSONObject orchInfo = buildCatalogModelEntry(
+                        "Orchestrator",
+                        orchEnum,
+                        true,
+                        1048576L,
+                        65536L,
+                        "Hybrid",
+                        false
+                );
+                modelsObj.put(orchKey, orchInfo);
+                injectedIds.add(0, orchKey);
+                syntheticOrchestratorFallbackModel = (firstEnabledGoogleModelId != null && !firstEnabledGoogleModelId.isEmpty())
+                        ? firstEnabledGoogleModelId
+                        : firstByokKey;
+            } else {
+                syntheticOrchestratorFallbackModel = null;
             }
 
             // Append injected model IDs into agentModelSorts[0].groups[0].modelIds so UI renders them
@@ -358,7 +532,8 @@ public final class CloudCodeHybridProxy {
                                                      boolean supportsThinking,
                                                      long maxTokens,
                                                      long maxOutputTokens,
-                                                     String tagTitle) throws Exception {
+                                                     String tagTitle,
+                                                     boolean disabled) throws Exception {
         JSONObject info = new JSONObject();
         info.put("displayName", displayName);
         info.put("model", modelEnumName);
@@ -367,6 +542,9 @@ public final class CloudCodeHybridProxy {
         info.put("supportsThinking", supportsThinking);
         info.put("supportsImages", true);
         info.put("recommended", true);
+        if (disabled) {
+            info.put("disabled", true);
+        }
         info.put("maxTokens", maxTokens > 0 ? maxTokens : 128000L);
         info.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 16384L);
         if (supportsThinking) {
@@ -376,7 +554,7 @@ public final class CloudCodeHybridProxy {
             info.put("tagTitle", tagTitle);
         }
         JSONObject quota = new JSONObject();
-        quota.put("remainingFraction", 1.0);
+        quota.put("remainingFraction", disabled ? 0.0 : 1.0);
         info.put("quotaInfo", quota);
 
         JSONObject mime = new JSONObject();
@@ -397,6 +575,18 @@ public final class CloudCodeHybridProxy {
                                              OutputStream clientOut) throws Exception {
         JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
         String model = reqJson.optString("model", "").trim();
+
+        if ("gemini-pro-orchestrator-hybrid".equals(model)
+                || (!hasNativeEnabledOrchestrator && "gemini-pro-orchestrator".equals(model))) {
+            String fallback = syntheticOrchestratorFallbackModel;
+            if (fallback != null && !fallback.isEmpty()) {
+                model = fallback;
+                if (!model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
+                    reqJson.put("model", model);
+                    bodyStr = reqJson.toString();
+                }
+            }
+        }
 
         if (model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
             if (subPath.startsWith("/v1internal:countTokens")) {
@@ -420,6 +610,7 @@ public final class CloudCodeHybridProxy {
                                            JSONObject cloudCodeReq,
                                            boolean isStream,
                                            OutputStream clientOut) throws Exception {
+        AiModelManager.ensureHealthLoaded(app);
         String[] parsed = AiProfileStore.parseByokModelKey(byokModelKey);
         if (parsed == null) {
             writeHttpJsonError(clientOut, 400, "Invalid BYOK model key: " + byokModelKey);
@@ -430,17 +621,22 @@ public final class CloudCodeHybridProxy {
 
         JSONObject cfg = AiModelManager.getConfig(app);
         List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+        String activeProfileId = cfg.optString("activeProfileId", "");
         boolean autoFailover = cfg.optBoolean("autoFailover", true);
         long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
                 AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
 
         AiProfileHealth health = AiProfileHealth.getInstance();
+        long nowMs = System.currentTimeMillis();
+        List<AiProfileStore.ProfileSpec> usable = AiModelManager.filterUsableSpecs(allSpecs);
         List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
-                allSpecs, cfg.optString("activeProfileId", ""),
-                preferredProfileId, null, autoFailover, health, System.currentTimeMillis());
+                allSpecs, activeProfileId,
+                preferredProfileId, null, autoFailover, health, nowMs);
 
         if (chain.isEmpty()) {
-            writeHttpJsonError(clientOut, 400, "No enabled BYOK profile with valid credentials found");
+            int errStatus = usable.isEmpty() ? 400 : 429;
+            writeHttpJsonError(clientOut, errStatus,
+                    AiModelManager.buildExhaustedPoolErrorMessage(usable, health, nowMs));
             return;
         }
 
@@ -450,21 +646,35 @@ public final class CloudCodeHybridProxy {
         }
 
         AiProfileStore.ProfileSpec primary = chain.get(0);
-        boolean requestedIsReasoning = AiProfileStore.isReasoningModelId(baseModelId);
+        AiProfileStore.ProfileSpec configuredActive = findSpecById(allSpecs, activeProfileId);
+        String requestedEffort = AiProfileStore.parseByokModelEffort(byokModelKey);
+        boolean requestedIsReasoning = (!requestedEffort.isEmpty() && !"none".equals(requestedEffort))
+                || AiProfileStore.isReasoningModelId(baseModelId);
         StringBuilder failureSummary = new StringBuilder();
         String lastReason = "";
         int lastStatus = 502;
+        boolean hardBlockedAny = false;
 
         for (int i = 0; i < chain.size(); i++) {
             AiProfileStore.ProfileSpec cand = chain.get(i);
             String actualModelId = AiProfileStore.resolveModelForProfile(
                     cand, baseModelId, primary.providerId, requestedIsReasoning);
+            List<String> candEfforts = findModelSupportedEfforts(cand, actualModelId);
+            String effectiveEffort = AiProfileStore.clampEffortForSupported(requestedEffort, candEfforts);
 
-            ByokAttemptResult res = executeByokAttempt(cand, actualModelId, innerGeminiReq, isStream, cooldownMs, clientOut);
+            ByokAttemptResult res = executeByokAttempt(
+                    cand, actualModelId, effectiveEffort, innerGeminiReq, isStream, cooldownMs, clientOut);
             if (res.outcome == AttemptOutcome.SUCCEEDED) {
                 health.recordSuccess(cand.id, System.currentTimeMillis());
-                if (i > 0) {
-                    AiModelManager.promoteActiveProfileOnFailover(app, primary, cand, lastReason, actualModelId);
+                if (i > 0 || !cand.id.equals(activeProfileId)) {
+                    AiProfileStore.ProfileSpec fromSpec = i > 0 ? primary : configuredActive;
+                    String reason = !lastReason.isEmpty()
+                            ? lastReason
+                            : "Previous active profile exhausted/blocked";
+                    AiModelManager.promoteActiveProfileOnFailover(app, fromSpec, cand, reason, actualModelId);
+                }
+                if (hardBlockedAny) {
+                    scheduleDebouncedCatalogInvalidation(app);
                 }
                 return;
             }
@@ -476,6 +686,10 @@ public final class CloudCodeHybridProxy {
             if (res.decision != null) {
                 health.recordFailure(cand.id, res.decision, System.currentTimeMillis());
                 lastReason = res.decision.shortReason;
+                if (AiProfileHealth.STATUS_EXHAUSTED.equals(res.decision.category)
+                        || AiProfileHealth.STATUS_AUTH_ERROR.equals(res.decision.category)) {
+                    hardBlockedAny = true;
+                }
             } else {
                 lastReason = "HTTP " + res.httpStatus;
             }
@@ -484,8 +698,38 @@ public final class CloudCodeHybridProxy {
             failureSummary.append(cand.name).append(": ").append(lastReason);
         }
 
+        if (hardBlockedAny) {
+            scheduleDebouncedCatalogInvalidation(app);
+        }
         writeHttpJsonError(clientOut, lastStatus,
                 "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+    }
+
+    private static AiProfileStore.ProfileSpec findSpecById(List<AiProfileStore.ProfileSpec> list, String id) {
+        if (list == null || id == null || id.isEmpty()) return null;
+        for (AiProfileStore.ProfileSpec s : list) {
+            if (s != null && id.equals(s.id)) return s;
+        }
+        return null;
+    }
+
+    private static void scheduleDebouncedCatalogInvalidation(final Context app) {
+        long now = System.currentTimeMillis();
+        if (now - lastCatalogInvalidationMs < 10_000L) {
+            return;
+        }
+        lastCatalogInvalidationMs = now;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    invalidateCoreCaches(app);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "AgyByokCatalogRefresh");
+        t.setDaemon(true);
+        t.start();
     }
 
     private enum AttemptOutcome {
@@ -509,8 +753,45 @@ public final class CloudCodeHybridProxy {
         }
     }
 
+    private static List<String> extractCanonicalEfforts(JSONObject modelJson) {
+        if (modelJson == null || !modelJson.has("supportedEfforts")) {
+            return java.util.Collections.emptyList();
+        }
+        JSONArray arr = modelJson.optJSONArray("supportedEfforts");
+        if (arr == null || arr.length() == 0) {
+            return java.util.Collections.emptyList();
+        }
+        List<String> raw = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            String s = arr.optString(i, "").trim();
+            if (!s.isEmpty()) raw.add(s);
+        }
+        return AiProfileStore.canonicalizeEfforts(raw);
+    }
+
+    private static List<String> findModelSupportedEfforts(AiProfileStore.ProfileSpec spec, String modelId) {
+        if (spec == null || spec.rawJson == null || modelId == null || modelId.isEmpty()) {
+            return null;
+        }
+        JSONArray mArr = spec.rawJson.optJSONArray("models");
+        if (mArr == null) {
+            return null;
+        }
+        for (int i = 0; i < mArr.length(); i++) {
+            JSONObject m = mArr.optJSONObject(i);
+            if (m != null && modelId.equalsIgnoreCase(m.optString("modelId", "").trim())) {
+                if (!m.has("supportedEfforts")) {
+                    return null;
+                }
+                return extractCanonicalEfforts(m);
+            }
+        }
+        return null;
+    }
+
     private static ByokAttemptResult executeByokAttempt(AiProfileStore.ProfileSpec cand,
                                                       String actualModelId,
+                                                      String effectiveEffort,
                                                       JSONObject innerGeminiReq,
                                                       boolean isStream,
                                                       long cooldownMs,
@@ -530,17 +811,41 @@ public final class CloudCodeHybridProxy {
                 }
                 String action = isStream ? "streamGenerateContent?alt=sse" : "generateContent";
                 targetUrl = baseUrl + "/v1beta/models/" + actualModelId + ":" + action;
-                outBytes = innerGeminiReq.toString().getBytes(StandardCharsets.UTF_8);
+                JSONObject genReq = innerGeminiReq;
+                if (effectiveEffort != null && !effectiveEffort.isEmpty()) {
+                    genReq = new JSONObject(innerGeminiReq.toString());
+                    String cfgKey = genReq.has("generation_config") && !genReq.has("generationConfig")
+                            ? "generation_config" : "generationConfig";
+                    JSONObject genCfg = genReq.optJSONObject(cfgKey);
+                    if (genCfg == null) {
+                        genCfg = new JSONObject();
+                        genReq.put(cfgKey, genCfg);
+                    }
+                    JSONObject thinkCfg = genCfg.optJSONObject("thinkingConfig");
+                    if (thinkCfg == null) {
+                        thinkCfg = new JSONObject();
+                        genCfg.put("thinkingConfig", thinkCfg);
+                    }
+                    if ("none".equals(effectiveEffort)) {
+                        thinkCfg.put("thinkingBudget", 0);
+                    } else {
+                        int budget = GeminiWireTranslator.mapEffortToAnthropicBudget(effectiveEffort, 65536);
+                        if (budget > 0) {
+                            thinkCfg.put("thinkingBudget", budget);
+                        }
+                    }
+                }
+                outBytes = genReq.toString().getBytes(StandardCharsets.UTF_8);
             } else if ("anthropic".equals(proto)) {
                 String baseUrl = cand.baseUrl.isEmpty() ? "https://api.anthropic.com/v1" : cand.baseUrl;
                 targetUrl = AiModelManager.resolveAnthropicMessagesUrl(baseUrl);
                 JSONObject anthReq = GeminiWireTranslator.geminiToAnthropicRequest(
-                        innerGeminiReq, actualModelId, cand.rawJson, isStream);
+                        innerGeminiReq, actualModelId, cand.rawJson, isStream, effectiveEffort);
                 outBytes = anthReq.toString().getBytes(StandardCharsets.UTF_8);
             } else {
                 targetUrl = AiModelManager.resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, proto);
                 JSONObject oaiReq = GeminiWireTranslator.geminiToOpenAiRequest(
-                        innerGeminiReq, actualModelId, isStream);
+                        innerGeminiReq, actualModelId, isStream, effectiveEffort, cand.providerId);
                 outBytes = oaiReq.toString().getBytes(StandardCharsets.UTF_8);
             }
 

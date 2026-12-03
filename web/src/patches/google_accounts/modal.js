@@ -4,9 +4,14 @@
  */
 
 var MODAL_ID = 'agy-google-accounts-modal';
+var activeGaSwipeCtrl = null;
 
 function closeGoogleAccountsModal() {
   modalState.isOpen = false;
+  if (activeGaSwipeCtrl) {
+    try { activeGaSwipeCtrl.destroy(); } catch (_) {}
+    activeGaSwipeCtrl = null;
+  }
   var existing = document.getElementById(MODAL_ID);
   if (existing && existing.parentNode) {
     existing.parentNode.removeChild(existing);
@@ -24,15 +29,22 @@ function openGoogleAccountsModal() {
   backdrop.id = MODAL_ID;
   backdrop.className = 'agy-ga-backdrop';
   backdrop.addEventListener('click', function (ev) {
-    if (ev.target === backdrop) closeGoogleAccountsModal();
+    if (ev.target === backdrop) {
+      if (activeGaSwipeCtrl) activeGaSwipeCtrl.dismissAnimated();
+      else closeGoogleAccountsModal();
+    }
   });
 
   var modal = document.createElement('div');
   modal.className = 'agy-ga-modal';
 
-  var pill = document.createElement('div');
-  pill.className = 'agy-ga-drag-pill';
-  modal.appendChild(pill);
+  var handle = document.createElement('div');
+  handle.className = 'agy-sheet-handle';
+  handle.title = 'Swipe down to dismiss';
+  var handlePill = document.createElement('div');
+  handlePill.className = 'agy-sheet-handle-pill';
+  handle.appendChild(handlePill);
+  modal.appendChild(handle);
 
   var header = document.createElement('div');
   header.className = 'agy-ga-header';
@@ -43,18 +55,11 @@ function openGoogleAccountsModal() {
   title.textContent = 'Google Accounts';
   var sub = document.createElement('div');
   sub.className = 'agy-ga-subtitle';
-  sub.textContent = 'Manage saved Google accounts and view per-model quota.';
+  sub.textContent = 'Manage saved Google accounts and view per-model quota. Swipe down to close.';
   titleWrap.appendChild(title);
   titleWrap.appendChild(sub);
 
-  var closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-  closeBtn.textContent = 'Close';
-  closeBtn.addEventListener('click', closeGoogleAccountsModal);
-
   header.appendChild(titleWrap);
-  header.appendChild(closeBtn);
   modal.appendChild(header);
 
   var body = document.createElement('div');
@@ -67,6 +72,14 @@ function openGoogleAccountsModal() {
 
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
+
+  if (typeof window.__agAttachSwipeDismiss === 'function') {
+    activeGaSwipeCtrl = window.__agAttachSwipeDismiss(backdrop, modal, closeGoogleAccountsModal, {
+      scrollSelector: '.agy-ga-body',
+      headerEl: header,
+      handleEl: handle
+    });
+  }
 
   renderModalContent(body, footer);
   refreshLiveQuota(true);
