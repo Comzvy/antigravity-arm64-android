@@ -186,12 +186,34 @@ public final class HybridProxyTest {
         }
     }
 
+    private static void testOpenAiFunctionResponseUnderModelRole() throws Exception {
+        org.json.JSONObject req = new org.json.JSONObject(
+                "{\"contents\":["
+                + "{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]},"
+                + "{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"run_command\",\"args\":{}}}]},"
+                + "{\"role\":\"model\",\"parts\":[{\"functionResponse\":"
+                + "{\"name\":\"run_command\",\"response\":{\"output\":\"ok\"}}}]}]}");
+        org.json.JSONArray messages = GeminiWireTranslator
+                .geminiToOpenAiRequest(req, "m", true)
+                .getJSONArray("messages");
+        org.json.JSONObject last = messages.getJSONObject(messages.length() - 1);
+        assertEq("last role is tool", "tool", last.optString("role"));
+        assertEq("tool content", "ok",
+                new org.json.JSONObject(last.optString("content")).optString("output"));
+        assertEq("tool_call_id linked", true, !last.optString("tool_call_id").isEmpty());
+        assertEq("assistant turn keeps tool_calls", "run_command",
+                messages.getJSONObject(messages.length() - 2)
+                        .getJSONArray("tool_calls").getJSONObject(0)
+                        .getJSONObject("function").optString("name"));
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
         testAuthorizationHeaderPreservation();
         testProxyEpochAndProjectHelpers();
         testExtractedWebBundleCheck();
+        testOpenAiFunctionResponseUnderModelRole();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

@@ -198,12 +198,33 @@ public final class GeminiWireTranslator {
                 if ("model".equals(role) || "assistant".equals(role)) {
                     StringBuilder textBuf = new StringBuilder();
                     JSONArray toolCalls = new JSONArray();
+                    JSONArray toolResponses = new JSONArray();
                     for (int j = 0; j < parts.length(); j++) {
                         JSONObject p = parts.optJSONObject(j);
                         if (p == null) continue;
                         if (p.optBoolean("thought", false)) continue;
                         if (p.has("text")) {
                             textBuf.append(p.optString("text", ""));
+                        }
+                        // Some backends (e.g. CloudCode via GOOGLE_GEMINI provider) label the
+                        // tool-result turn as "model"; keep it as role:"tool" or the upstream
+                        // rejects the payload ("last message must have role=user").
+                        JSONObject fr = p.optJSONObject("functionResponse");
+                        if (fr == null) fr = p.optJSONObject("function_response");
+                        if (fr != null) {
+                            String frName = fr.optString("name", "").trim();
+                            String frCallId = fr.optString("id", "").trim();
+                            if (frCallId.isEmpty()) {
+                                frCallId = lastCallIdByName.get(frName);
+                            }
+                            frCallId = sanitizeToolCallId(frCallId, "call_" + frName, ++toolSeq);
+                            Object frResp = fr.opt("response");
+                            JSONObject tm = new JSONObject();
+                            tm.put("role", "tool");
+                            tm.put("tool_call_id", frCallId);
+                            tm.put("content", frResp != null ? frResp.toString() : "{}");
+                            toolResponses.put(tm);
+                            continue;
                         }
                         JSONObject fc = p.optJSONObject("functionCall");
                         if (fc == null) fc = p.optJSONObject("function_call");
@@ -235,6 +256,9 @@ public final class GeminiWireTranslator {
                             asst.put("tool_calls", toolCalls);
                         }
                         messages.put(asst);
+                    }
+                    for (int k = 0; k < toolResponses.length(); k++) {
+                        messages.put(toolResponses.opt(k));
                     }
                 } else {
                     JSONArray contentBlocks = new JSONArray();
