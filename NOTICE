@@ -1,0 +1,81 @@
+Antigravity for Android (ARM64)
+Copyright 2026 Comzvy and contributors
+
+This project includes original source code licensed under the Apache License,
+Version 2.0 (see LICENSE), together with upstream runtime binaries and
+third-party open-source components governed by their respective licenses.
+
+===============================================================================
+1. Apache License 2.0 Scope (Original Port & Tooling)
+===============================================================================
+
+Unless otherwise noted in individual files, the original source code, build
+pipelines, patches, and documentation in this repository are licensed under the
+Apache License, Version 2.0:
+
+  - app/               Android native host (Java), AI gateway, hybrid proxy,
+                       multi-account OAuth vault, Remote Desktop relay,
+                       SidecarAuthProxy, CatalogueManager, and foreground service
+  - modules/           APK build pipeline, ELF binary patchers, core validator,
+                       and runtime packagers
+  - web/src/,          Modular web UI patches, boot guards, and non-destructive
+    web/patch_main.*   JavaScript/Python workbench patchers
+  - rust/              Zero-dependency ARMv8.0-A Rust workspace (agy-daemon,
+                       agy-fix-paths, agy-notify, agy-upgrade, libagy_native)
+  - env/               Bionic userland bootstrap packaging, pure Bash/AWK pkg
+                       package manager, overlay scripts, and liblse_compat.c
+  - config/, .github/  Build constants and CI/release automation scripts
+
+===============================================================================
+2. Upstream Proprietary & Third-Party Components
+===============================================================================
+
+The following components are NOT covered by the Apache License 2.0 of this
+repository and remain subject to their respective owners' terms and licenses:
+
+  1. Upstream Antigravity Core & Web Workbench Assets (Google LLC)
+     - Linux ARM64 `language_server` binary (hydrated during CI / build)
+     - Upstream workbench bundle and static assets (web/main.js, CSS,
+       workers, Prism bundles, icons, and notification audio)
+     Provided by Google LLC and governed by Google's applicable Terms of
+     Service and proprietary software terms.
+
+  2. GNU C Library (glibc) — modules/core/glibc/
+     - ld-linux-aarch64.so.1, libc.so.6, libm.so.6, libdl.so.2, libpthread.so.0,
+       libresolv.so.2, librt.so.1, libnss_dns.so.2, libnss_files.so.2
+     Licensed under the GNU Lesser General Public License v2.1 or later
+     (LGPL-2.1-or-later), dynamically linked at runtime.
+
+  3. GCC Runtime Library — modules/core/glibc/libgcc_s.so.1
+     Licensed under the GNU General Public License v3.0 with the GCC Runtime
+     Library Exception (GPL-3.0-with-GCC-exception).
+
+  4. Termux Bootstrap & libtermux-exec.so
+     - Upstream termux/termux-packages bootstrap-aarch64.zip and pre-seeded
+       packages (such as git.deb)
+     - env/overlay/lib/libtermux-exec.so
+     Subject to their respective upstream open-source licenses (GPL-2.0/3.0,
+     Apache-2.0, MIT, BSD; termux-exec is licensed under Apache-2.0).
+
+  5. Shizuku Shell Helper (rish / rish_shizuku.dex)
+     Optional elevated ADB shell integration from RikkaApps/Shizuku, licensed
+     under the Apache License, Version 2.0.
+
+  6. CA Root Certificates — modules/core/certs/ca-certificates.crt
+     Derived from the Mozilla / Debian CA certificate store, licensed under the
+     Mozilla Public License 2.0 (MPL-2.0).
+
+  7. Optional Skills & Plugins Catalogue Extensions
+     Plugins and skills installed on demand from the in-app Catalogue or
+     external repositories remain governed by their respective upstream
+     licenses.
+
+===============================================================================
+3. Disclaimer & Trademarks
+===============================================================================
+
+Antigravity for Android is an independent, unofficial community port and is not
+affiliated with, endorsed by, or sponsored by Google LLC or any third-party AI
+provider. All product names, logos, and trademarks belong to their respective
+owners. When using Bring-Your-Own-Key (BYOK) endpoints or OAuth sign-in, you
+are responsible for complying with each provider's Terms of Service.

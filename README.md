@@ -1,187 +1,329 @@
 <div align="center">
-  <img src="docs/assets/logo.png" alt="Antigravity for Android" width="72" />
+  <img src="docs/assets/logo.png" alt="Antigravity for Android" width="80" />
   <h1>Antigravity for Android</h1>
   <p>
-    Run the <strong>Antigravity AI coding agent on Android</strong> (ARM64 APK).<br />
-    Antigravity <strong>v2.37.0</strong> (Linux ARM64) runs natively on Android Bionic — no PRoot, chroot, or root.
+    <strong>Native ARM64 Android port of Antigravity v2.37.0</strong><br />
+    Runs the Linux AArch64 <code>language_server</code> directly on Android Bionic — no PRoot, chroot, or root required.
   </p>
   <p>
-    <a href="https://github.com/Comzvy/antigravity-arm64-android/releases/latest"><img src="https://img.shields.io/github/v/release/Comzvy/antigravity-arm64-android?style=flat-square&color=38bdf8" alt="Release" /></a>
-    <a href="https://github.com/Comzvy/antigravity-arm64-android/actions/workflows/build-and-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Comzvy/antigravity-arm64-android/build-and-release.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square" alt="Android 7.0+" />
-    <img src="https://img.shields.io/badge/ARM64-v8.0%2B-6366F1?style=flat-square" alt="ARM64 v8.0+" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square" alt="License" /></a>
+    <a href="https://github.com/Comzvy/antigravity-arm64-android/releases/latest"><img src="https://img.shields.io/github/v/release/Comzvy/antigravity-arm64-android?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
+    <a href="https://github.com/Comzvy/antigravity-arm64-android/actions/workflows/build-and-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Comzvy/antigravity-arm64-android/build-and-release.yml?branch=main&style=flat-square&label=CI" alt="CI Build" /></a>
+    <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024)-3DDC84?style=flat-square" alt="Android 7.0+ (API 24)" />
+    <img src="https://img.shields.io/badge/Arch-ARM64%20(v8.0--A%2B)-6366F1?style=flat-square" alt="ARM64 v8.0-A+" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square" alt="Apache-2.0 License" /></a>
   </p>
   <p>
-    <strong><a href="https://github.com/Comzvy/antigravity-arm64-android/releases/latest">Download APK</a></strong>
+    <strong><a href="#download">Download</a></strong>
     &nbsp;·&nbsp;
     <a href="#features">Features</a>
     &nbsp;·&nbsp;
-    <a href="#quick-start">Quick Start</a>
+    <a href="#how-it-works">How It Works</a>
+    &nbsp;·&nbsp;
+    <a href="#usage-guide">Usage Guide</a>
     &nbsp;·&nbsp;
     <a href="#build-from-source">Build</a>
     &nbsp;·&nbsp;
     <a href="RELEASE_NOTES.md">Release Notes</a>
+    &nbsp;·&nbsp;
+    <a href="#license-and-notices">License</a>
   </p>
 </div>
 
 <br />
 
 <p align="center">
-  <img alt="Antigravity for Android interface" src="docs/assets/hero_dark.png" width="100%" />
+  <img alt="Antigravity for Android workbench interface" src="docs/assets/hero_dark.png" width="100%" />
 </p>
+
+> [!NOTE]
+> **Release vs. `main`:** The latest packaged APK on GitHub Releases is **v2.37.0**. Capabilities tagged **`main`** below are merged on the default branch and included when building from source or in the next release.
+
+---
 
 ## Features
 
-At a glance:
+| Feature | Capabilities | Where to Find It | Status |
+| :--- | :--- | :--- | :--- |
+| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.37.0) via bundled glibc loader & ARMv8.0-A emulation | Starts automatically | `v2.37.0` |
+| **Multi-Provider BYOK & Failover** | 10 provider types (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, xAI, Mistral, Custom/Local) with priority failover & cooldowns | **Settings ➔ Models & Usage** ➔ **AI Models & API Keys** | `v2.37.0` + Hybrid on `main` |
+| **Hybrid Orchestrator** | Pair **Google Account ⇄ Custom API Key** as Planner & Executor across all account plans | **AI Models & API Keys ➔ Orchestrator** | `main` |
+| **Multi-Account Google OAuth** | Save multiple Google sign-ins in a `0600` vault, view Weekly & 5-Hour quotas, and switch accounts seamlessly without core restarts | **Settings ➔ Account ➔ Google Accounts** or **Saved Accounts** | `main` |
+| **Native Remote Desktop** | Dual-WebView **Android ⇄ Desktop** workspace switcher via QR scan or link with OAuth auto-refresh | **Settings ➔ Remote** / **Settings ➔ Application** | `v2.37.0` |
+| **Bionic PTY Terminal & `pkg`** | Full `xterm-256color` Bash PTY shell with Termux-compatible `pkg` manager (`git`, `python`, `nodejs`) | Built-in terminal | `v2.37.0` |
+| **Native Rust Tools & JNI** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`) | Terminal & background service | `v2.37.0` |
+| **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (with bi-directional **Installed** tab sync on `main`) | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.37.0` + Sync on `main` |
+| **Voice Mode** | On-device `SpeechRecognizer` or cloud Whisper/Gemini transcription + native Android TTS | Composer mic button | `v2.37.0` |
+| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode**, large local APK/file opener (`> 20 MB`), and Swarm/sidecar cookie/token proxy | Workbench UI, **Appearance**, sidecar plugins | `v2.37.0` + UX/Proxy on `main` |
+| **Shizuku Elevated Shell** | Optional `uid=2000` ADB shell (`rish`) for `pm`, `logcat`, `dumpsys`, and `Android/data` | Terminal: `rish -c "..."` | `v2.37.0` |
 
-| Area | What you get | Where to find it |
-| :--- | :--- | :--- |
-| Native core | Antigravity v2.37.0 agent running natively on Android | Starts automatically |
-| AI providers (BYOK) | Gemini, OpenAI, Claude, OpenRouter, Groq, DeepSeek, custom endpoints with auto-failover | **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys** |
-| Google accounts (`main`) | Multiple Google sign-ins with real-time quota & failover | **Settings ➔ Account** ➔ **Google Accounts (Auto-Switch)** |
-| Remote Desktop | Control a desktop Antigravity workspace from your phone | **Settings ➔ Remote** (and **Settings ➔ Application**) |
-| Terminal & packages | PTY bash shell, `pkg` package manager, git/python/node | Built-in terminal |
-| Background tasks | `agy-daemon` scheduler (cron, interval, file watch, battery, GitHub PRs) | Terminal: `agy-daemon` |
-| Skills & Plugins | One-tap catalogue (10 plugins, 23 skills) | **Settings ➔ Skills & Plugins** (or `/customizations`) |
-| Voice | Speech-to-text and text-to-speech | Composer mic button |
-| Shizuku | Optional elevated ADB shell (`rish`) | Terminal: `rish -c "..."` |
+---
 
 ## Download
 
-Get the latest release from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest):
+Get the signed production APK from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest):
 
-| File | Details |
+| Asset | Details |
 | :--- | :--- |
-| **`antigravity-vX.Y.Z-arm64.apk`** | Production release (~125 MB, `com.agy`, port `45157`, Android 7.0+ ARM64) |
-| **`SHA256SUMS.txt`** | SHA-256 checksum for package verification |
+| **`antigravity-vX.Y.Z-arm64.apk`** | Production release (~125 MB, package `com.agy`, port `45157`, Android 7.0+ ARM64) |
+| **`SHA256SUMS.txt`** | SHA-256 checksum manifest for download verification |
 
-Verify the download:
+Verify checksum integrity before installing:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 ```
 
 > [!NOTE]
-> **Seamless upgrades:** Signed with the repository keystore — installs directly over earlier `v2.x` builds without losing local data.
+> **Seamless In-Place Upgrades:** All official release APKs are signed with the same repository keystore. Newer `v2.x` builds install directly over older versions while preserving your workspace, `$PREFIX` packages, and local settings.
 
-## Requirements
+### Requirements
 
 | Requirement | Details |
 | :--- | :--- |
 | **OS** | Android 7.0+ (API 24) |
 | **Architecture** | ARM64 (`aarch64` / ARMv8.0-A+, LSE/SIMD emulated via `liblse_compat.so`) |
-| **Storage** | ~125 MB APK plus space for the extracted Bionic runtime & packages |
+| **Storage** | ~125 MB APK plus space for extracted Bionic `$PREFIX`, runtime binary, and installed packages |
+| **Permissions** | **All Files Access** (recommended for `/storage/emulated/0` projects); **Microphone** (optional, Voice Mode); **Camera** (optional, Remote QR scan) |
 | **Optional** | [Shizuku](https://shizuku.rikka.app/) for elevated ADB shell (`rish`) |
 
-## Quick Start
+---
 
-1. Download `antigravity-v2.37.0-arm64.apk` from the [latest release](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) (installs cleanly over existing `v2.x` builds).
-2. Grant **All Files Access**, and **Microphone** if using voice mode (optional: Shizuku).
-3. Install CLI tools inside the built-in terminal:
-   ```bash
-   pkg update && pkg install git python nodejs bash
-   ```
-4. Configure BYOK API keys under **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, browse extensions under **Settings ➔ Skills & Plugins**, or pair a computer under **Settings ➔ Remote**.
+## How It Works
 
-## Feature Details
+Antigravity for Android pairs a native Android Java/JNI host with two isolated loopback userlands—a **glibc** loader sandbox for the upstream Go `language_server` and an **Android Bionic** `$PREFIX` for terminal tools and Rust daemons—connected exclusively over `127.0.0.1`.
 
-### Native Antigravity Core (No PRoot, No Root)
-- Runs the official Linux ARM64 `language_server` (Antigravity **v2.37.0**) directly on Android, using a bundled glibc loader. There is no PRoot, chroot, or root, so it starts fast and avoids translation overhead.
-- **Works on older CPUs:** `liblse_compat.so` emulates ARMv8.1+ instructions (LSE atomics, RDM, DotProd, LRCPC, FCMA) through a `SIGILL` handler, so ARMv8.0-A phones (for example Cortex-A53, Snapdragon 680/685) do not crash.
-- **Android compatibility patches** (`modules/patches/`): the binary is patched to fit Android's seccomp rules (`faccessat2` → `faccessat`, `fchmodat2` → `fchmodat`), the Bionic filesystem layout (`/etc/resolv.conf`, PTY shell path), and in-process command execution without user namespaces.
-- **Integrity checks:** every runtime file is verified with SHA-256 manifests at install time.
-- **Stays alive in the background:** a foreground service with wake/Wi-Fi locks keeps the agent working when the screen is off. The persistent notification has a **Stop** button that shuts down the core, gateway, and daemon cleanly.
+```mermaid
+flowchart LR
+  UI["Android Host\n(WebViewHost, AndroidBridge, SidecarAuthProxy)"]
+  CORE["Core Server (127.0.0.1:45157)\n(Patched language_server + ld-linux + liblse_compat.so)"]
+  GW["System & AI Gateway (127.0.0.1:45160)\n(SystemGatewayServer, CloudCodeHybridProxy, BYOK)"]
+  REM["Remote Relay (127.0.0.1:45162)\n(RemoteRelayServer + $rpc Cloud Relay)"]
+  BIONIC["Bionic $PREFIX\n(PTY Bash, pkg, Rust tools, optional rish)"]
 
-### Multi-Provider AI Gateway (BYOK)
-- Open **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, or tap **Use API Key** on the sign-in screen.
-- Bring your own API keys for **Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Groq, DeepSeek**, or any **OpenAI- or Anthropic-compatible** endpoint.
-- **Multiple profiles with automatic failover:** save several keys or providers, order them by priority, and when one runs out of credit or returns errors the app switches to the next one (with cooldown, sticky promotion, and live health status).
-- **Protocol translation:** a local gateway (`127.0.0.1:45160`) exposes `/v1/chat/completions`, `/v1/messages`, and `/v1beta/...` and translates between OpenAI and Anthropic formats, including streaming (SSE).
-- Keys are stored only on the device (app-private storage) and are never sent anywhere except the provider you choose.
-
-### Google Multi-Account Sign-In
-*(available on `main`, upcoming release)*
-- Manage accounts from **Settings ➔ Account ➔ Google Accounts (Auto-Switch)** or the **Saved Accounts** button on the sign-in screen.
-- Sign in with more than one Google account through Chrome Custom Tabs, monitor real-time quota, and switch, reorder, or remove accounts.
-- When one account hits its quota, the next account is used automatically.
-- Tokens are kept in a private `0600` vault on the device (`agy-google-accounts.json`).
-
-### Remote Desktop
-- Pair with Antigravity on your computer from **Settings ➔ Remote**, by scanning the QR code with the camera or pasting the remote-control link.
-- Switch between the **Android** and **Desktop** workspaces with one tap, and run desktop projects from your phone.
-- OAuth sessions refresh automatically, so you do not need to sign out and back in after a restart. The app checks whether the desktop is offline first and shows a recovery screen if it is.
-- Each desktop gets isolated storage. Traffic goes through Antigravity's cloud relay over a local multiplexed WebSocket (`127.0.0.1:45162`).
-
-### Built-in Terminal & Linux Userland
-- Full **PTY bash shell** with `xterm-256color`, running in a self-contained Bionic `$PREFIX` (`<app-files>/usr`) that is extracted on first launch.
-- **`pkg` package manager** (pure Bash/AWK, Termux-compatible repositories): `pkg install git python nodejs bash`, `pkg search`, `pkg remove`, `pkg selftest`.
-- Hardcoded Termux paths, shebangs, and symlinks are rewritten automatically. Run `agy-fix-paths` after `pip`/`npm` global installs.
-- The agent can run commands, edit files, and use git in your projects under `/storage/emulated/0/` (the default project folder).
-
-### Native Rust Tools
-Small native binaries for ARMv8.0-A that replace the earlier Python/Bash tools:
-
-| Tool | Purpose |
-| :--- | :--- |
-| `agy-daemon` | Background task scheduler: delay, interval, cron, file-watch, battery-level, GitHub PR, and webhook triggers (< 3 MB RAM, 0% idle CPU). Runs AI prompts or shell commands. |
-| `agy-notify` | Post or cancel Android status-bar notifications from the terminal. |
-| `agy-fix-paths` | Rewrites `$PREFIX` paths and shebangs in one pass. |
-| `agy-upgrade` | Backs up and restores app state and handles in-place APK upgrades. |
-| `libagy_native.so` | JNI accelerator for SHA-256, process cleanup, env setup, and log redaction, with Java fallbacks. |
-
-Example:
-```bash
-agy-daemon task add --name "Nightly Clean" --cron "0 3 * * *" --command "rm -rf ~/.gemini/tmp/*"
-agy-notify post -t "Build Finished" -m "Tests passed"
+  UI <-->|"HTTPS / WS (wsTransport=3) + JS Bridge"| CORE
+  UI <-->|"HTTP / SSE + Local Auth"| GW
+  CORE <-->|"/cloudcode/* Hybrid Proxy"| GW
+  CORE -->|"PTY Shell & Commands"| BIONIC
+  UI <-->|"Dual-WebView Switcher"| REM
 ```
 
-### Skills & Plugins Catalogue
-- A built-in catalogue of **10 plugins and 23 skills** with one-tap install and uninstall from **Settings ➔ Skills & Plugins** or the `/customizations` Marketplace view (synced bi-directionally with the **Customizations ➔ Installed** tab on `main`).
-- Archives are extracted with path-traversal protection. Optional tools such as the `rtk` ARM64 binary are installed automatically.
+### Local Ports & Storage Map
 
-### Voice Mode
-- **Speech-to-text:** on-device Android `SpeechRecognizer` (streaming), or cloud transcription through Whisper (OpenAI/Groq) or Gemini with 16 kHz PCM capture.
-- **Text-to-speech:** reads replies aloud with native Android TTS.
+| Endpoint / Path | Owner | Purpose |
+| :--- | :--- | :--- |
+| `https://127.0.0.1:45157` (`45158` dev) | `language_server` | Main workbench origin & ConnectRPC/WebSocket core (`?wsTransport=3`) |
+| `http://127.0.0.1:45160` (`45161` dev) | `SystemGatewayServer` | Device helpers, OpenAI/Anthropic/GenAI translation, & `/cloudcode/*` hybrid proxy |
+| `http://127.0.0.1:45162` | `RemoteRelayServer` | Multiplexed WebSocket bridge for the isolated Remote Desktop WebView |
+| `<app-files>/usr` (`$PREFIX`) | `EnvInstaller` | Self-contained Bionic Linux userland (`bash`, `pkg`, Rust binaries) |
+| `<app-files>/.gemini/` & `SharedPreferences` | `GoogleAccountManager`, `AiProfileStore` | On-device `0600` OAuth vault (`agy-google-accounts.json`) & BYOK vault (`agy_ai_models_prefs`) |
+| `/storage/emulated/0/` | User workspace | Default project folder (shared storage mounted `noexec` by Android) |
 
-### Mobile-Friendly Interface
-- Touch-optimized workbench: bottom sheets, larger tap targets, a touch model picker, and IME-safe composer `+` menus that avoid soft-keyboard focus conflicts.
-- Long-press a project folder to open **Project Settings**. The folder picker starts at `/storage/emulated/0/`.
-- **Desktop Mode** toggle (**Settings ➔ Appearance**) for the full desktop layout on tablets, foldables, and portrait phones (`main`).
-- Light/dark/system theme kept in sync across the WebView, system bars, and launcher icon. The hardware Back button works smartly, and files download to the Downloads folder.
+### Feature Mechanisms
 
-### Shizuku Integration (Optional)
-- With [Shizuku](https://shizuku.rikka.app/) running, the agent and terminal can use an elevated ADB shell (`uid=2000`) through `rish`: install APKs (`pm`), read `logcat`, use `dumpsys`, and access `Android/data`.
-- The local gateway also offers `notify`, `clipboard`, `vibrate`, `toast`, `open_url`, and `system_info` helpers to the agent.
+#### 1. Native Core, Dual Userland & ARMv8.0-A Emulation
+- **Direct Bionic + glibc Execution (No PRoot, No Root):** The official Linux ARM64 `language_server` (`v2.37.0`, Go `go1.28-20261102-RC01`) runs directly via a bundled `ld-linux-aarch64.so.1` + glibc runtime in `modules/core/glibc/`, while interactive shells (`bash`, `git`, `python`, `nodejs`) link against Android Bionic in `$PREFIX`. Keeping `liblse_compat.so` scoped to the glibc preload prevents cross-libc conflicts.
+- **ARMv8.0-A Instruction Emulation (`liblse_compat.so`):** Traps `SIGILL` for ARMv8.1+ `FEAT_LSE` atomics, `RDM`, `DotProd`, `LRCPC`, and `FCMA` instructions and emulates them in userspace so older ARMv8.0-A SoCs (e.g., Cortex-A53, Snapdragon 680/685) run without crashing.
+- **ELF Binary Patches & SHA-256 Verification:** On build, `modules/patches/pipeline.py` patches the binary for Android's seccomp filter, Bionic filesystem paths, and in-process command execution. At install time, every runtime file is verified against `manifest.json` using streaming SHA-256 (`libagy_native.so`).
+- **Foreground Lifecycle Persistence:** `CoreServerService` holds `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY` so tasks continue when the screen turns off. A pinned ongoing notification provides a **Stop** button (`ACTION_STOP_APP`) that cleanly shuts down the core, HTTP gateway, wake locks, and `agy-daemon`.
 
-### Privacy & Security
-- Everything runs locally on loopback (`127.0.0.1`). The JavaScript bridge requires a token, and logs are redacted before they are stored.
-- Release APKs are signed with the same keystore, so updates install over each other and keep your data. Every release ships `SHA256SUMS.txt`.
+<details>
+<summary><strong>ELF Binary Patch Modules (<code>modules/patches/groups/</code>)</strong></summary>
+
+| Group | Module | Mechanism |
+| :--- | :--- | :--- |
+| `gates/` | `cli_gate.py` | Bypasses CLI gate checks (`ldrb w1, [x0, #8]` ➔ `mov w1, #1`) |
+| `gates/` | `enterprise_auth.py` | Forces `EnterpriseAuthValidator.Validate` gate bit |
+| `syscalls/` | `faccessat.py` | Retargets `faccessat2` (`439`) ➔ `faccessat` (`48`) via Go `pclntab` to avoid Android seccomp traps |
+| `syscalls/` | `fchmodat.py` | Retargets `fchmodat2` (`452`) ➔ `fchmodat` (`53`) via Go `pclntab` |
+| `sigill/` | `sigill_handler.py` | Skips Go `rt_sigaction` for `SIGILL` (`4`) so `liblse_compat.so` keeps its emulator handler |
+| `resolv/` | `resolv_redirect.py` | Rewrites `/etc/resolv.conf` to relative `etc//resolv.conf` in-place |
+| `failfast/` | `crash_suppressor.py` | Skips ARMv8.1+ preinit CPU feature gate and rewrites preinit `ldaddal` inside `PT_LOAD` `PF_X` |
+| `pty_shell/` | `pty_shell.py` | Rewrites `/bin/bash` ➔ `/bin///sh` for Android PTY shell fallback (`$SHELL` ➔ `$PREFIX/bin/bash` ➔ `/system/bin/sh`) |
+| `pty_shell/` | `nosandbox.py` | Sets `exebox.newBox` `NoSandbox=true` and `isSandboxEnabled=false` so commands run without user namespaces |
+
+</details>
+
+#### 2. Multi-Provider BYOK Gateway, Hybrid Coexistence & Hybrid Orchestrator
+- **10 Built-In Provider Types:** Supports **Gemini API**, **OpenRouter**, **OpenAI**, **Anthropic Claude**, **Custom Anthropic** (`/v1/messages` relays such as LiteLLM, Bedrock Gateway, Zhipu GLM, MiniMax), **DeepSeek**, **Groq Cloud**, **xAI (Grok)**, **Mistral / Codestral**, and **Custom / Local** (Ollama, vLLM, LiteLLM, Together, Fireworks, etc.).
+- **Local Wire Translation (`GeminiWireTranslator`):** `SystemGatewayServer` (`127.0.0.1:45160`) exposes `/v1/chat/completions`, `/v1/messages`, and `/v1beta/...` and translates streaming SSE responses and tool calls between Gemini, OpenAI, and Anthropic wire protocols.
+- **Multi-Profile Auto-Failover (`AiProfileStore`, `AiProfileHealth`):** Profiles are ordered by priority and tracked in `profile_health_v1`. On rate-limit, quota exhaustion, or auth errors, `AiModelManager` strictly excludes failing profiles using reset-time parsing and cooldowns, automatically failing over to the next healthy profile with sticky promotion.
+- **Hybrid Coexistence & Effort Discovery (`main`, `CloudCodeHybridProxy`):** Local `/cloudcode/*` proxy routing injects enabled BYOK models onto stable slots `1500..1649` (`byok_slot_map_v1`) alongside Google Account models—meaning both appear simultaneously in the Model Picker without restarting `language_server`—and synchronously discovers effort capabilities from `/models`.
+- **Hybrid Orchestrator (`main`, `agy_hybrid_orchestrator_v1`):** Exposes synthetic slot `1650` (`gemini-pro-orchestrator-hybrid`) and an **Orchestrator** ON/OFF toggle that unlocks **Google Account ⇄ Custom API Key** Planner/Executor pairing on any plan (including Starter/Pro plans without native Orchestrator), complete with a composer `Hybrid` pill and `< Orchestrator` role badges.
+
+#### 3. Multi-Account Google OAuth & Live Quota (`main`)
+- **Non-Destructive Multi-Account Vault:** Signs in through Chrome Custom Tabs (`prompt=select_account`) via `antigravity://` deep links and stores tokens in `<filesDir>/.gemini/agy-google-accounts.json` with `0600` permissions (`GoogleAccountManager`, `GoogleAccountPool`).
+- **Manual Seamless Switching:** Unlike destructive logout/login flows, switching accounts updates the active OAuth token and `cloudaicompanionProject` dynamically inside `CloudCodeHybridProxy`—taking effect immediately without restarting `language_server` or revoking refresh tokens.
+- **Isolated Quota Tracking:** Displays per-model **Weekly** and **5-Hour** remaining quota windows inside the **Google Accounts** sheet.
+
+#### 4. Native Remote Desktop Workspace
+- **Dual-WebView Switcher:** `RemoteDesktopManager` and `RemoteSessionHost` maintain an isolated Desktop WebView alongside the local Android workspace, bridged over `127.0.0.1:45162` (`RemoteRelayServer`) using multiplexed RFC 6455 WebSockets (`MessagePortTransport`) and the `$rpc` cloud relay (`ListInstances`, `ProxyCommand`, `StreamProxyCommand`).
+- **Auto-Refresh & Offline Recovery:** `RemoteAuthClient` resolves tokens via `GetHubOAuthAccessToken` (`X-Codeium-Hub-Auth-Secret`) + `OAuthTokenStore` refresh fallback so sessions survive restarts, and runs pre-flight reachability checks to show a recovery overlay when the host computer is offline.
+
+#### 5. Bionic Terminal, `pkg`, Native Rust Tools & Optional Shizuku
+- **Termux-Compatible Userland:** `$PREFIX` ships a full PTY `bash` shell (`xterm-256color`) and a pure Bash/AWK `pkg` package manager (`pkg update`, `pkg install`, `pkg search`, `pkg remove`, `pkg selftest`). `EnvInstaller` and `agy-fix-paths` rewrite hardcoded Termux prefixes, shebangs, and symlinks automatically.
+- **Zero-Dependency Rust Runtime (`rust/`):** Five ARMv8.0-A (`-lse`) crates compiled directly against Bionic replace legacy Python/Bash scripts:
+
+| Binary / Library | Purpose |
+| :--- | :--- |
+| `agy-daemon` | Background scheduler supporting `--delay`, `--interval`, `--cron`, `--watch-file`, `--battery-below`, `--github-pr`, and webhook triggers (< 3 MB RSS, 0% idle CPU) |
+| `agy-notify` | Post, list, or cancel Android status-bar notifications from the terminal |
+| `agy-fix-paths` | Single-pass recursive `$PREFIX` path & shebang rewriter |
+| `agy-upgrade` | State backup/restore and in-place upgrade helper with tar path-traversal checks |
+| `libagy_native.so` | JNI accelerator (`sha256`, `/proc` orphan core cleanup, env tree prep, log redaction, remote URL helpers, extensible `nativeDispatch`) with Java fallbacks |
+
+- **Optional Shizuku (`rish`):** When [Shizuku](https://shizuku.rikka.app/) is active, `rish -c "<cmd>"` provides an elevated `uid=2000` ADB shell (`pm`, `am`, `logcat`, `dumpsys`, `/storage/emulated/0/Android/data`). `SystemGatewayServer` also exposes `notify`, `open_url`, `wakelock`, `clipboard`, `vibrate`, `toast`, `system_info`, and `exec` to the agent.
+
+#### 6. Mobile Workbench, Sidecar Auth Proxy, Catalogue & Voice
+- **Mobile UI & Portrait Desktop Mode:** Custom modals use native Antigravity CSS tokens (`--primary`, `--card`, `--text-sm`, `--text-xs`). On `main`, sheets support swipe-down dismissal, 2-level grouped `< Model Name` pickers, and a responsive portrait **Desktop Mode** (`Settings ➔ Appearance`). Composer `+` menus coordinate focus with the soft keyboard (IME), and `openLocalFile` supports opening files and installing APKs `> 20 MB` (`main`).
+- **Loopback CSP & `SidecarAuthProxy` (`main`):** Allows `http://localhost:*` and `http://127.0.0.1:*` iframes/connections in CSP. `SidecarAuthProxy` captures `?token=` and `Set-Cookie` per sidecar port and forwards them on subresources/SSE so local UI plugins (Swarm, Device Hub, Compose Preview) work without Chromium cross-site `SameSite=Strict` 401 drops.
+- **Skills & Plugins Catalogue (`CatalogueManager`):** Bundles **10 plugins** and **23 skills** with path-traversal-guarded extraction and automatic `rtk` ARM64 binary setup. On `main`, the Catalogue is bi-directionally synced with **Customizations ➔ Installed**.
+- **Voice Mode:** Combines streaming Android `SpeechRecognizer` (or 16 kHz PCM WebAudio capture routed to Gemini Audio / Groq Whisper / OpenAI Whisper) with native Android `TextToSpeech`.
+
+#### 7. Privacy & Local-First Security
+- **Loopback-Only Binding:** Core (`45157`), Gateway (`45160`), and Remote Relay (`45162`) bind strictly to `127.0.0.1`.
+- **Token-Gated Bridge & Redacted Logs:** `AndroidBridge` authenticates calls using constant-time `MessageDigest.isEqual` token checks, while `LogRedactor` / `libagy_native.so` scrubs secrets before writing diagnostic logs.
+- **Local Credential Vaults:** BYOK keys stay in Android `SharedPreferences` (`agy_ai_models_prefs`), and Google OAuth tokens stay in `0600` private file storage (`agy-google-accounts.json`), transmitted only to the endpoints you configure.
+
+---
+
+## Usage Guide
+
+### 1. Install & First Launch
+1. Download `antigravity-v2.37.0-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
+2. Install the APK (enable *Install unknown apps* if prompted). First launch extracts `$PREFIX` and verifies the core SHA-256 manifest.
+3. Grant **All Files Access** so the agent and terminal can work in `/storage/emulated/0/` (grant **Microphone** for Voice Mode and **Camera** for Remote QR scanning if needed).
+
+### 2. Terminal, `pkg` & Shared Storage (`noexec`)
+Open the built-in terminal and bootstrap common CLI tools:
+
+```bash
+pkg update && pkg install git python nodejs bash
+```
+
+If you install global Node or Python packages, rewrite hardcoded shebangs once:
+
+```bash
+agy-fix-paths
+```
+
+> [!TIP]
+> **Running scripts in `/storage/emulated/0/`:** Android mounts shared storage with `noexec`, so `./script.sh` fails with `Permission denied`. Always invoke scripts via their interpreter (`bash script.sh` or `python script.py`), and keep native compiled binaries inside `$PREFIX/bin` or `$HOME/`.
+>
+> For git repositories on shared storage, configure safe directory once:
+> ```bash
+> export GIT_CONFIG_NOSYSTEM=1
+> git config --global --add safe.directory "$(pwd)"
+> ```
+
+### 3. Configuring BYOK Keys, Failover & Hybrid Orchestrator
+1. Open **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, or tap **Use API Key** on the sign-in screen.
+2. In **Edit Profile**, choose a provider preset (e.g., Gemini API, OpenRouter, Anthropic, Custom Anthropic, or Local Ollama), enter your API key/Base URL, and tap **Test Connection** to verify reachability and discover supported models.
+3. In **Profiles**, enable multiple profiles and drag/order them by priority. When a profile hits quota limits or errors, Antigravity automatically fails over to the next healthy profile.
+4. *(On `main`)* Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
+
+### 4. Managing Multiple Google Accounts (`main`)
+1. Open **Settings ➔ Account ➔ Google Accounts** (or tap **Saved Accounts** on the sign-in screen).
+2. Tap **+ Add Account** to sign in with an additional Google account via Chrome Custom Tabs.
+3. Inspect each account's isolated **Weekly** and **5-Hour** quota bars, and tap an account to switch immediately without restarting the core server.
+
+### 5. Pairing Remote Desktop
+1. Start Antigravity on your computer and open its Remote Control pairing QR code or link.
+2. On Android, open **Settings ➔ Remote** (or **Settings ➔ Application ➔ Open Remote**).
+3. Scan the QR code with your camera or paste the link, then use the **Android ⇄ Desktop** switcher to jump between local mobile projects and your desktop workspace.
+
+### 6. Installing Skills & Plugins
+1. Open **Settings ➔ Skills & Plugins** (or type `/customizations` in chat to browse Marketplace).
+2. Install any of the **10 plugins** or **23 skills** with one tap.
+3. Manage or uninstall extensions anytime from the **Installed** tab (bi-directionally synced on `main`).
+
+### 7. Background Tasks (`agy-daemon`) & Notifications (`agy-notify`)
+Schedule persistent jobs that run under the foreground service even when the screen is off:
+
+```bash
+# Check daemon status
+agy-daemon status
+
+# Schedule a recurring cron shell job
+agy-daemon task add --name "Nightly Clean" --cron "0 3 * * *" --command "rm -rf ~/.gemini/tmp/*"
+
+# Schedule a delayed AI prompt
+agy-daemon task add --name "Review Code" --delay 30m --prompt "Check test results and summarize changes"
+
+# Watch a file or monitor battery level
+agy-daemon task add --name "Battery Alert" --battery-below 15 --command "agy-notify post -t 'Low Battery' -m 'Save your work'"
+
+# List or inspect scheduled tasks
+agy-daemon task list
+```
+
+### 8. Voice Mode, Mobile Controls & Optional Shizuku
+- **Voice Input & TTS:** Tap the microphone button in the composer to dictate via Android `SpeechRecognizer` or cloud transcription.
+- **Touch & Layout Shortcuts:** Long-press any project folder to open **Project Settings**. Toggle **Desktop Mode** under **Settings ➔ Appearance**. Use swipe-down gestures (on `main`) or the Android hardware **Back** button to dismiss sheets cleanly.
+- **Clean Shutdown:** Tap **Stop** on the persistent Android notification to stop the core server, gateway, wake locks, and `agy-daemon` cleanly.
+- **Shizuku (`rish`):** Start the [Shizuku](https://shizuku.rikka.app/) app on your device, then run `rish -c "pm list packages -3"` or `rish -c "logcat -d -t 100"` from the built-in terminal.
+
+<details>
+<summary><strong>Troubleshooting & Upgrades</strong></summary>
+
+- **Upgrading without losing data:** Simply install the newer signed `antigravity-vX.Y.Z-arm64.apk` over your existing `v2.x` install. Do not uninstall first unless you want a clean reset.
+- **`Permission denied` running a script in `/storage/emulated/0/`:** Caused by Android's `noexec` mount flag on shared storage. Run `bash your_script.sh` or `python your_script.py` instead of `./your_script.sh`.
+- **`rish: Server is not running`:** Open the Shizuku app and ensure its service is running and authorized for Antigravity (`com.agy`).
+- **Remote Desktop shows offline recovery:** Verify the desktop Antigravity host is awake and connected to the internet, then tap retry on the recovery overlay.
+
+</details>
+
+---
 
 ## Build from Source
 
+Requires Java 17, Python 3.11+, Rust (`aarch64-linux-android`), Android NDK `r26d`, and Android SDK build tools (`aapt`, `zipalign`, `apksigner`) — see [`.github/workflows/build-and-release.yml`](.github/workflows/build-and-release.yml) for the exact CI setup.
+
 ```bash
-bash build.sh            # dist/antigravity.apk (production, com.agy, port 45157)
-                         # CI renames the release asset to antigravity-v<APP_VERSION_NAME>-arm64.apk
-bash build.sh --dev      # dist/antigravity-dev.apk
-bash test_all_modules.sh # full modular & live core test suite
+bash build.sh                              # Production APK -> dist/antigravity.apk (com.agy, port 45157)
+                                           # CI names release assets antigravity-v<APP_VERSION_NAME>-arm64.apk
+bash build.sh --dev                        # Dev APK -> dist/antigravity-dev.apk (com.agy.dev, port 45158)
+bash build.sh --fast                       # Fast iteration build (uncompressed assets)
+
+bash test_all_modules.sh                   # Full modular & live core test suite
+cargo test --manifest-path rust/Cargo.toml # Rust unit tests
 ```
 
-## Structure
+---
 
-| Directory | Purpose |
-| :--- | :--- |
-| [`.github/`](.github/) | CI build workflow and release-notes generator |
-| [`app/`](app/) | Android host — Activities, WebView bridge, AI router, Remote Desktop, multi-account OAuth, `CatalogueManager`, foreground service |
-| [`web/`](web/) | Workbench UI bundle and modular JS patches |
-| [`modules/`](modules/) | APK builder, runtime packager, ELF binary patchers, standalone runner |
-| [`env/`](env/) | Bionic userspace bootstrap, `pkg` package manager, overlay scripts, and `liblse_compat.so` |
-| [`rust/`](rust/) | Native Rust tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`) and the `libagy_native.so` JNI library |
-| [`config/`](config/) | Version, build, and runtime constants |
-| [`docs/`](docs/) | Logo and screenshot assets |
+## Project Structure
+
+| Directory | Purpose | Module Docs |
+| :--- | :--- | :--- |
+| [`.github/`](.github/) | CI build workflow and release-notes generator | [`release_notes.sh`](.github/scripts/release_notes.sh) |
+| [`app/`](app/) | Android host — `WebViewHost`, `AndroidBridge`, `SidecarAuthProxy`, AI router, `CloudCodeHybridProxy`, `GoogleAccountManager`, Remote Desktop, `CatalogueManager`, foreground service | [`app/README.md`](app/README.md) |
+| [`web/`](web/) | Workbench bundle, `patch_main.py` / `patch_main.js`, and modular UI patches (`ai_models_menu`, `google_accounts`, `remote_desktop`, `catalogue`, `voice_input`, `web_optimizations`) | [`web/README.md`](web/README.md) |
+| [`modules/`](modules/) | APK builder, core runtime packager, ELF binary patch pipeline, I/O & env tests, standalone runner | [`patches`](modules/patches/README.md) · [`core`](modules/core/README.md) · [`builder`](modules/builder/README.md) |
+| [`env/`](env/) | Bionic userspace bootstrap, `pkg` package manager, overlay scripts, and `liblse_compat.so` | [`env/README.md`](env/README.md) |
+| [`rust/`](rust/) | Zero-dependency ARMv8.0-A Rust binaries (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`) and `libagy_native.so` JNI | [`rust/README.md`](rust/README.md) |
+| [`config/`](config/) | Single source of truth for versions (`app.env`), paths, and tool constants | [`config/app.env`](config/app.env) |
+| [`docs/`](docs/) | Logo, hero screenshots, and architecture specs | [`docs/assets/`](docs/assets/) |
+
+---
+
+## License and Notices
+
+- **Repository Code ([`LICENSE`](LICENSE) / [`NOTICE`](NOTICE)):** Original source code, build scripts, ELF/web patchers, Rust runtime utilities, and documentation created in this repository (`app/`, `modules/`, `web/src/`, `web/patch_main.*`, `rust/`, `env/`, `config/`, `.github/`) are licensed under the **Apache License, Version 2.0**.
+- **Upstream Antigravity Core & Web Assets (Not Apache-2.0):** The upstream Linux ARM64 `language_server` binary and Google's upstream web workbench assets (`web/main.js`, CSS, workers, icons, and audio) are **proprietary components provided by Google LLC** and are **not** licensed under Apache-2.0; they remain governed by Google's applicable Terms of Service and software terms.
+- **Third-Party Open-Source Components Bundled at Runtime:**
+
+| Component | Location / Source | License |
+| :--- | :--- | :--- |
+| **GNU C Library (`glibc`)** | `modules/core/glibc/` (`ld-linux-aarch64.so.1`, `libc.so.6`, etc.) | **LGPL-2.1+** (dynamically linked at runtime) |
+| **GCC Runtime (`libgcc_s.so.1`)** | `modules/core/glibc/libgcc_s.so.1` | **GPL-3.0** with GCC Runtime Library Exception |
+| **Termux Bootstrap & `libtermux-exec.so`** | `termux/termux-packages` `bootstrap-aarch64.zip`, `env/packages/`, `env/overlay/lib/` | Upstream open-source licenses (GPL-2.0/3.0, **Apache-2.0**, MIT, BSD) |
+| **Shizuku (`rish` / `rish_shizuku.dex`)** | RikkaApps/Shizuku (optional elevated shell integration) | **Apache-2.0** |
+| **CA Root Certificates** | `modules/core/certs/ca-certificates.crt` | **MPL-2.0** |
+| **Catalogue Skills & Plugins** | Installed on demand via **Skills & Plugins Catalogue** | Respective upstream repository licenses |
+
+- **Disclaimer:** This is an independent, unofficial community port and is not affiliated with, endorsed by, or sponsored by Google LLC or any third-party AI provider. All trademarks belong to their respective owners. When using BYOK API keys or Google OAuth, you are responsible for complying with each provider's Terms of Service.
 
 ---
 
 <p align="center">
-  <sub>Maintained by <a href="https://github.com/Comzvy">Comzvy</a> · Licensed under <a href="LICENSE">Apache-2.0</a></sub>
+  <sub>Maintained by <a href="https://github.com/Comzvy">Comzvy</a> · Port code licensed under <a href="LICENSE">Apache-2.0</a> · See <a href="NOTICE">NOTICE</a> for third-party attributions</sub>
 </p>

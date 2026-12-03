@@ -2,19 +2,24 @@
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ -z "$1" ]; then
-  echo "Usage: $0 <version-without-v> [dist_dir] [apk_size_bytes]" >&2
+  echo "Usage: $0 <version-without-v> [dist_dir] [apk_size_bytes] [sha256]" >&2
   exit 1
 fi
 
 V="${1#v}"
 DIST_DIR="${2:-}"
 SIZE_BYTES="${3:-}"
+ARG_SHA="${4:-}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+REPO_URL="https://github.com/Comzvy/antigravity-arm64-android"
 APK="antigravity-v${V}-arm64.apk"
 
 SHA=""
 if [ -n "$DIST_DIR" ] && [ -f "$DIST_DIR/SHA256SUMS.txt" ]; then
   SHA="$(awk 'NR==1 {print $1; exit}' "$DIST_DIR/SHA256SUMS.txt")"
+fi
+if [ -z "$SHA" ] && [ -n "$ARG_SHA" ]; then
+  SHA="$ARG_SHA"
 fi
 
 if ! [[ "$SIZE_BYTES" =~ ^[0-9]+$ ]] || [ "$SIZE_BYTES" -le 0 ]; then
@@ -29,11 +34,11 @@ if [ -n "$SIZE_BYTES" ] && [ "$SIZE_BYTES" -gt 0 ]; then
   SIZE_LABEL="$(awk -v b="$SIZE_BYTES" 'BEGIN {printf "%.1f MB", b / 1048576}')"
 fi
 
-PREV="$(git -C "$REPO_ROOT" tag --sort=v:refname | awk -v cur="v$V" '$0 == cur {print prev; exit} {prev = $0}')"
+PREV="$(GIT_CONFIG_NOSYSTEM=1 git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" tag --sort=v:refname | awk -v cur="v$V" '$0 == cur {print prev; exit} {prev = $0}')"
 
 NOTES="$(awk -v ver="$V" '
   $0 == "## v" ver { in_sec=1; next }
-  in_sec && (/^## v/ || /^---$/) { exit }
+  in_sec && (/^## / || /^---$/) { exit }
   in_sec { lines[++n] = $0 }
   END {
     start = 1
@@ -45,43 +50,20 @@ NOTES="$(awk -v ver="$V" '
 ' "$REPO_ROOT/RELEASE_NOTES.md")"
 
 if [ -z "$NOTES" ]; then
-  NOTES="See [RELEASE_NOTES.md](https://github.com/Comzvy/antigravity-arm64-android/blob/main/RELEASE_NOTES.md)."
+  NOTES="See [RELEASE_NOTES.md](${REPO_URL}/blob/main/RELEASE_NOTES.md)."
 fi
 
 cat <<EOF
-> Native Android ARM64 port of **Antigravity v${V}**. Runs directly on Android Bionic — no PRoot, chroot, or root.
+> Native Android ARM64 port of **Antigravity v${V}**. Runs the Linux AArch64 \`language_server\` directly on Android Bionic — no PRoot, chroot, or root required.
 
-## Download
+[README & Architecture](${REPO_URL}#how-it-works) · [Usage Guide](${REPO_URL}#usage-guide) · [Full Release Notes](${REPO_URL}/blob/main/RELEASE_NOTES.md) · [License & Notices](${REPO_URL}#license-and-notices)
+
+## Download & Verification
 
 | File | Size | Description |
 | :--- | :--- | :--- |
-| **\`${APK}\`** | ${SIZE_LABEL} | Production APK (\`com.agy\`, port \`45157\`, Android 7.0+ ARM64) |
-| **\`SHA256SUMS.txt\`** | — | SHA-256 checksum for package verification |
-
-> [!NOTE]
-> **Seamless upgrades:** Signed with the repository keystore — installs directly over earlier \`v2.x\` builds without losing local data.
-
-## What's New in v${V}
-
-${NOTES}
-
-## Requirements
-
-| Requirement | Details |
-| :--- | :--- |
-| **OS** | Android 7.0+ (API 24) |
-| **Architecture** | ARM64 / ARMv8.0-A+ (\`liblse_compat.so\` emulates LSE/SIMD) |
-| **Optional** | [Shizuku](https://shizuku.rikka.app/) for elevated ADB shell (\`rish\`) |
-
-## Install & Verify
-
-1. Download \`${APK}\` (and \`SHA256SUMS.txt\` to verify).
-2. Allow installing apps from unknown sources if prompted.
-3. Grant **All Files Access** on first launch (**Microphone** optional for voice mode, **Shizuku** optional for elevated ADB).
-4. In the built-in terminal, install CLI tools:
-   \`\`\`bash
-   pkg update && pkg install git python nodejs bash
-   \`\`\`
+| **\`${APK}\`** | ${SIZE_LABEL} | Signed production APK (\`com.agy\`, port \`45157\`, Android 7.0+ ARM64) |
+| **\`SHA256SUMS.txt\`** | — | SHA-256 checksum manifest for package verification |
 
 \`\`\`bash
 sha256sum -c SHA256SUMS.txt
@@ -89,15 +71,65 @@ sha256sum -c SHA256SUMS.txt
 EOF
 
 if [ -n "$SHA" ]; then
-  echo ""
-  echo "SHA-256: \`${SHA}\`"
+  cat <<EOF
+
+**APK SHA-256:** \`${SHA}\`
+EOF
 fi
 
-echo ""
-echo "---"
-echo ""
+cat <<EOF
+
+> [!NOTE]
+> **Seamless In-Place Upgrades:** Signed with the repository keystore — installs directly over earlier \`v2.x\` builds while preserving your workspace, \`\$PREFIX\` packages, and local configuration.
+
+## What's New in v${V}
+
+${NOTES}
+
+## Core Mechanisms
+
+| Mechanism | How It Works |
+| :--- | :--- |
+| **Native Core & ARMv8.0-A Emulation** | Runs the ELF-patched Linux ARM64 \`language_server\` via a bundled \`ld-linux-aarch64.so.1\` glibc sandbox, while \`liblse_compat.so\` traps \`SIGILL\` to emulate ARMv8.1+ atomics/SIMD on older ARMv8.0-A SoCs. |
+| **Loopback Isolation & Security** | Binds strictly to \`127.0.0.1\`, guards \`window.Android\` with constant-time token checks, verifies runtime manifests with SHA-256, and redacts diagnostic logs. |
+| **On-Device BYOK Gateway** | Translates OpenAI, Anthropic \`/v1/messages\`, and Gemini \`/v1beta\` traffic locally while storing API keys exclusively in device \`SharedPreferences\`. |
+| **Bionic Terminal & Optional Shizuku** | Provides a self-contained \`\$PREFIX\` PTY \`bash\` shell with Termux-compatible \`pkg\` and optional \`uid=2000\` ADB execution via Shizuku \`rish\`. |
+
+See the [Architecture & Feature Mechanisms](${REPO_URL}#how-it-works) section in \`README.md\` for full technical details.
+
+## Requirements & Quick Usage Guide
+
+| Requirement | Details |
+| :--- | :--- |
+| **OS** | Android 7.0+ (API 24) |
+| **Architecture** | ARM64 (\`aarch64\` / ARMv8.0-A+ with \`liblse_compat.so\`) |
+| **Permissions** | **All Files Access** (for \`/storage/emulated/0\` projects); **Microphone** & **Camera** optional |
+| **Optional** | [Shizuku](https://shizuku.rikka.app/) for elevated ADB shell (\`rish\`) |
+
+1. **Install & verify:** Download \`${APK}\` (and \`SHA256SUMS.txt\`), verify the checksum, and install over any existing \`v2.x\` release.
+2. **Grant permissions:** Allow **All Files Access** on first launch (**Microphone** optional for Voice Mode; **Camera** optional for Remote QR pairing).
+3. **Bootstrap CLI tools:** Open the built-in terminal and run:
+   \`\`\`bash
+   pkg update && pkg install git python nodejs bash
+   \`\`\`
+   *(Note: Android mounts \`/storage/emulated/0/\` with \`noexec\`, so run scripts there with \`bash script.sh\` or \`python script.py\`.)*
+4. **Configure AI / Remote / Extensions:** Set BYOK keys in **Settings ➔ Models & Usage ➔ AI Models & API Keys**, pair a computer in **Settings ➔ Remote**, or install extensions in **Settings ➔ Skills & Plugins**.
+5. **Control lifecycle:** Long-press a project folder for **Project Settings**, or tap **Stop** on the persistent Android notification to shut down the core server, gateway, and background daemon cleanly.
+
+Full workflows are documented in the [Usage Guide](${REPO_URL}#usage-guide).
+
+## License & Legal Notice
+
+- **Original Port & Tooling:** Licensed under the [Apache License 2.0](${REPO_URL}/blob/main/LICENSE) — see [NOTICE](${REPO_URL}/blob/main/NOTICE) for full scope and attributions.
+- **Upstream Antigravity Core & Web Assets:** The bundled Linux ARM64 \`language_server\` binary and Google's upstream web workbench assets are proprietary software provided by Google LLC and are **not** covered by Apache-2.0.
+- **Bundled Open-Source Runtime:** Ships \`glibc\` (LGPL-2.1+), \`libgcc_s.so.1\` (GPL-3.0 w/ GCC Runtime Exception), Termux bootstrap / \`libtermux-exec\` (GPL/Apache-2.0/MIT/BSD), Shizuku \`rish\` (Apache-2.0), and Mozilla/Debian CA roots (MPL-2.0).
+- **Disclaimer:** Independent, unofficial community port — not affiliated with or endorsed by Google LLC.
+
+---
+EOF
+
 if [ -n "$PREV" ]; then
-  echo "**Full Changelog**: https://github.com/Comzvy/antigravity-arm64-android/compare/${PREV}...v${V} · [RELEASE_NOTES.md](https://github.com/Comzvy/antigravity-arm64-android/blob/main/RELEASE_NOTES.md)"
+  echo "**Full Changelog**: ${REPO_URL}/compare/${PREV}...v${V} · [RELEASE_NOTES.md](${REPO_URL}/blob/main/RELEASE_NOTES.md)"
 else
-  echo "**Full Changelog**: [RELEASE_NOTES.md](https://github.com/Comzvy/antigravity-arm64-android/blob/main/RELEASE_NOTES.md)"
+  echo "**Full Changelog**: [RELEASE_NOTES.md](${REPO_URL}/blob/main/RELEASE_NOTES.md)"
 fi

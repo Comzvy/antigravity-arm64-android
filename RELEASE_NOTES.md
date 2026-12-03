@@ -1,5 +1,27 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## Unreleased (`main`)
+
+### Hybrid BYOK Coexistence & Hybrid Orchestrator
+- **Simultaneous Google + BYOK Models (`CloudCodeHybridProxy`):** Added local `/cloudcode/*` proxy routing that injects enabled Custom API Key (BYOK) models onto stable slots `1500..1649` (`byok_slot_map_v1`) alongside Google Account models without restarting `language_server`.
+- **Synchronous Effort Discovery & Strict Failover:** Added synchronous `/models` effort capability discovery and persisted profile health (`profile_health_v1`) with strict exhaustion/auth-error exclusion, reset-time parsing, cooldowns, and sticky promotion (`AiModelManager`, `AiProfileStore`, `AiProfileHealth`, `GeminiWireTranslator`).
+- **Hybrid Orchestrator (`agy_hybrid_orchestrator_v1`):** Added an ON/OFF Orchestrator toggle and synthetic slot `1650` (`gemini-pro-orchestrator-hybrid`) unlocking **Google ⇄ Custom API Key** Planner/Executor pairing across all account plans (including Starter/Pro plans without native Orchestrator), complete with a composer `Hybrid` pill and `< Orchestrator` Planner/Executor role badges.
+
+### Multi-Account Google OAuth & Seamless Switching
+- **Multi-Account Vault (`GoogleAccountManager` / `GoogleAccountPool`):** Added Chrome Custom Tabs `prompt=select_account` sign-in (`+ Add Account`), `0600` vault persistence (`agy-google-accounts.json`), and non-destructive token swapping without calling `authLogout` or deadlocking on Add Account.
+- **Manual Seamless Switching & Isolated Quotas:** `CloudCodeHybridProxy` dynamically swaps the active Google Account's OAuth token and `cloudaicompanionProject` without restarting `language_server`, while the **Google Accounts** sheet displays isolated per-model **Weekly** and **5-Hour** quota windows.
+
+### Swarm & Local Sidecar Auth Proxy
+- **Cross-Site Loopback Auth (`SidecarAuthProxy`):** Captured initial `?token=` and `Set-Cookie` headers per local sidecar port (`http://localhost:<port>` / `http://127.0.0.1:<port>`) and forwarded them on GET/HEAD/SSE subresources, resolving Chromium cross-site `SameSite=Strict` cookie drops for Swarm, Device Hub, and Compose Preview UIs.
+
+### Mobile UX, Portrait Desktop Mode, Catalogue Sync & File Opener
+- **Swipe-Down Sheets & Grouped Model Pickers:** Added shared swipe-down dismissal (`window.__agAttachSwipeDismiss`) and 2-level grouped `< Model Name` pickers across **AI Models & API Keys**, **Google Accounts**, **Skills & Plugins Catalogue**, and **Remote Desktop**.
+- **Portrait Desktop Mode & Composer Fix:** Improved portrait **Desktop Mode** responsive layout, narrow portrait Settings ergonomics, and composer `+` IME focus coordination.
+- **Catalogue Bi-Directional Sync:** Updated **Skills & Plugins Catalogue** to single-row cards synced bi-directionally with **Customizations ➔ Installed** (`__agCustomizationsStorePatch`).
+- **Large Local File & APK Opener & Shell Fixes:** Extended `openLocalFile` to support installing APKs and opening local files `> 20 MB` from the error view, fixed terminal PTY shell fallback, added web extraction verification, and fixed core restart reload.
+
+---
+
 ## v2.37.0
 
 ### Core Runtime & Web Sync
