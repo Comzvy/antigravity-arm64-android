@@ -35,7 +35,7 @@ class TestElfValidator(unittest.TestCase):
             elf_header.validate_elf_header(self.archive_path)
 
     def test_03_checksum_verification(self):
-        expected_binary_sha = "fb69ae2716a7e7e125cb7565a85bcffb5d94354a710464fad115ecf4046089e9"
+        expected_binary_sha = "d54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec"
         tmp_dir = tempfile.mkdtemp(prefix="agy_elf_test_")
         try:
             extracted_bin = os.path.join(tmp_dir, "language_server")

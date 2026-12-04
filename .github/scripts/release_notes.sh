@@ -92,7 +92,7 @@ ${NOTES}
 | :--- | :--- |
 | **Native Core & ARMv8.0-A Emulation** | Runs the ELF-patched Linux ARM64 \`language_server\` via a bundled \`ld-linux-aarch64.so.1\` glibc sandbox, while \`liblse_compat.so\` traps \`SIGILL\` to emulate ARMv8.1+ atomics/SIMD on older ARMv8.0-A SoCs. |
 | **Loopback Isolation & Security** | Binds strictly to \`127.0.0.1\`, guards \`window.Android\` with constant-time token checks, verifies runtime manifests with SHA-256, and redacts diagnostic logs. |
-| **On-Device BYOK Gateway** | Translates OpenAI, Anthropic \`/v1/messages\`, and Gemini \`/v1beta\` traffic locally while storing API keys exclusively in device \`SharedPreferences\`. |
+| **On-Device BYOK Gateway (No Google Login Needed)** | Boots \`language_server\` in local Gateway mode without a Google token and translates OpenAI, Anthropic \`/v1/messages\`, and Gemini \`/v1beta\` traffic locally; API keys stay in device \`SharedPreferences\`. Google sign-in is optional and only needed for Google-account models or Hybrid mode. |
 | **Bionic Terminal & Optional Shizuku** | Provides a self-contained \`\$PREFIX\` PTY \`bash\` shell with Termux-compatible \`pkg\` and optional \`uid=2000\` ADB execution via Shizuku \`rish\`. |
 
 See the [Architecture & Feature Mechanisms](${REPO_URL}#how-it-works) section in \`README.md\` for full technical details.
@@ -113,7 +113,7 @@ See the [Architecture & Feature Mechanisms](${REPO_URL}#how-it-works) section in
    pkg update && pkg install git python nodejs bash
    \`\`\`
    *(Note: Android mounts \`/storage/emulated/0/\` with \`noexec\`, so run scripts there with \`bash script.sh\` or \`python script.py\`.)*
-4. **Configure AI / Remote / Extensions:** Set BYOK keys in **Settings ➔ Models & Usage ➔ AI Models & API Keys**, pair a computer in **Settings ➔ Remote**, or install extensions in **Settings ➔ Skills & Plugins**.
+4. **Configure AI / Remote / Extensions:** No Google login required — add a BYOK key in **Settings ➔ Account ➔ AI Models & API Keys** (or tap **Use API Key (No Google Login)** / **Skip Login (BYOK Mode)** on the welcome screen). Sign in with Google only if you want Google-account models or **Hybrid** mode. Pair a computer in **Settings ➔ Remote**, or install extensions in **Settings ➔ Skills & Plugins**.
 5. **Control lifecycle:** Long-press a project folder for **Project Settings**, or tap **Stop** on the persistent Android notification to shut down the core server, gateway, and background daemon cleanly.
 
 Full workflows are documented in the [Usage Guide](${REPO_URL}#usage-guide).

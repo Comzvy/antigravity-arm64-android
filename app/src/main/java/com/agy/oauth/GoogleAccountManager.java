@@ -280,11 +280,51 @@ public final class GoogleAccountManager {
             }
             saveStateLocked(app, state);
         }
-        if (restored || (wasPending && isByokEnabled(app))) {
+        if (restored || wasPending) {
             CloudCodeHybridProxy.clearSwitchedAccountOverride();
             CoreServerService.restartCore(app);
         }
         return getAccountsStatusJson(app);
+    }
+
+    /** Clears a pending add-account flag without touching tokens (used when BYOK is saved from login). */
+    public static void clearPendingAddAccount(Context context) {
+        if (context == null) {
+            return;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            GoogleAccountPool.PoolState state = loadStateLocked(app);
+            if (state.pendingAddAccount) {
+                state.pendingAddAccount = false;
+                saveStateLocked(app, state);
+            }
+        }
+    }
+
+    /**
+     * Disconnects the active Google login (keeping saved accounts in the vault) and restarts
+     * {@code language_server} in local No-Login BYOK Gateway mode.
+     */
+    public static boolean enterLocalByokMode(Context context) {
+        if (context == null) {
+            return false;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            GoogleAccountPool.PoolState state = loadStateLocked(app);
+            syncActiveTokenLocked(app, state, System.currentTimeMillis());
+            state.pendingAddAccount = false;
+            state.activeAccountId = "";
+            saveStateLocked(app, state);
+            File tokenFile = OAuthTokenStore.tokenFile(app);
+            if (tokenFile != null && tokenFile.exists() && !tokenFile.delete()) {
+                Log.w(TAG, "Could not delete disk token file when entering BYOK mode");
+            }
+        }
+        CloudCodeHybridProxy.clearSwitchedAccountOverride();
+        CoreServerService.restartCore(app);
+        return true;
     }
 
     /** Returns a defensive copy of the currently active Google account entry, or null. */
@@ -379,7 +419,7 @@ public final class GoogleAccountManager {
 
         if (switched) {
             showToast(app, toastMsg);
-            boolean canSeamless = (CoreRuntimeState.serverUrl != null) && !AiModelManager.isPureByokMode(app);
+            boolean canSeamless = (CoreRuntimeState.serverUrl != null) && !AiModelManager.isCoreRunningInGatewayMode();
             if (canSeamless && switchedTargetCopy != null) {
                 CloudCodeHybridProxy.onActiveAccountSwitched(app, switchedTargetCopy);
                 seamless = true;

@@ -914,7 +914,7 @@ function renderModalContent(body, footer) {
   if (accounts.length === 0) {
     var empty = document.createElement('div');
     empty.className = 'agy-ga-section agy-ga-hint';
-    empty.textContent = 'No Google accounts saved yet. Sign in with a Google account or click "+ Add Account" below.';
+    empty.textContent = 'No Google accounts signed in. Antigravity works without Google login using BYOK (Settings -> AI Models & API Keys), or tap "+ Add Account" below to sign in with Google.';
     list.appendChild(empty);
   } else {
     for (var i = 0; i < accounts.length; i++) {
@@ -940,6 +940,21 @@ function renderModalContent(body, footer) {
   });
 
   footerLeft.appendChild(addBtn);
+
+  if (data.hasDiskToken) {
+    var byokBtn = document.createElement('button');
+    byokBtn.type = 'button';
+    byokBtn.className = 'agy-ga-btn';
+    byokBtn.textContent = 'Use BYOK Only';
+    byokBtn.title = 'Disconnect Google login (account stays saved) and use your own API keys';
+    byokBtn.addEventListener('click', function () {
+      byokBtn.disabled = true;
+      byokBtn.textContent = 'Switching...';
+      callBridge('enterLocalByokMode');
+      closeGoogleAccountsModal();
+    });
+    footerLeft.appendChild(byokBtn);
+  }
 
   var footerRight = document.createElement('div');
   footerRight.className = 'agy-ga-hint';
@@ -1109,13 +1124,16 @@ var GA_BANNER_ID = 'agy-google-accounts-banner';
 function getSummaryText(data) {
   var accounts = Array.isArray(data.accounts) ? data.accounts : [];
   if (accounts.length === 0) {
-    return 'Save and switch between multiple Google accounts.';
+    return 'Optional — App works without Google login via BYOK. Tap Manage Account to sign in.';
   }
   var active = null;
   for (var i = 0; i < accounts.length; i++) {
     if (accounts[i].active) active = accounts[i];
   }
-  var activeLabel = active ? (active.email || active.id) : 'None';
+  if (!active) {
+    return 'No Google account active (BYOK mode) — ' + accounts.length + ' saved';
+  }
+  var activeLabel = active.email || active.id;
   return 'Active: ' + activeLabel + ' (' + accounts.length + (accounts.length === 1 ? ' account)' : ' accounts)');
 }
 

@@ -174,7 +174,16 @@ public final class AndroidBridge {
         if (!matchesNativeBridgeToken(token)) {
             return false;
         }
-        return com.agy.ai.AiModelManager.isHybridModeActive(appContext);
+        return com.agy.oauth.OAuthTokenStore.hasToken(appContext);
+    }
+
+    /** Disconnects active Google login and restarts the core in No-Login BYOK Gateway mode. */
+    @JavascriptInterface
+    public boolean enterLocalByokMode(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        return com.agy.oauth.GoogleAccountManager.enterLocalByokMode(appContext);
     }
 
     /** Returns the user's AI Provider, API Key, and Model configuration JSON. */
@@ -197,6 +206,10 @@ public final class AndroidBridge {
         }
         boolean saved = com.agy.ai.AiModelManager.saveConfigJson(appContext, jsonConfig);
         if (saved) {
+            if (!com.agy.oauth.OAuthTokenStore.hasToken(appContext)
+                    && com.agy.oauth.GoogleAccountManager.isPendingAddAccount(appContext)) {
+                com.agy.oauth.GoogleAccountManager.clearPendingAddAccount(appContext);
+            }
             if (com.agy.ai.AiModelManager.isHybridModeActive(appContext)
                     && com.agy.core.CoreRuntimeState.serverUrl != null) {
                 com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(appContext);

@@ -12,7 +12,7 @@ function getActiveSummaryText() {
     if (hybrid) {
       return 'Google Account active — Enable Custom API Key models to use both side-by-side';
     }
-    return 'Mode: Default Google Account (OAuth) — Click to use your own API Keys with multi-profile auto-failover';
+    return 'No-Login BYOK Mode — Tap Manage Keys to add your API key (no Google login required)';
   }
   var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
   var enabledCount = profiles.filter(function (p) { return p && p.enabled !== false; }).length;
@@ -110,26 +110,62 @@ function scanAndInjectAiMenu() {
       }
     }
 
-    // 2. Inject "Use API Key" button next to "To use the agent, please login here" or "Sign In" buttons
+    // 2. Inject "Use API Key" next to the Welcome "Continue with Google" button and inline "Sign In" links
     var buttons = document.querySelectorAll('button, a');
     for (var j = 0; j < buttons.length; j++) {
       var btn = buttons[j];
       var txt = (btn.textContent || '').trim();
-      if ((txt === 'Sign In' || txt === 'here' || txt === 'Sign in with Google') && btn.parentElement) {
+      var isWelcomeGoogle = txt === 'Continue with Google';
+      var isInlineSignIn = txt === 'Sign In' || txt === 'here' || txt === 'Sign in with Google';
+      if ((isWelcomeGoogle || isInlineSignIn) && btn.parentElement) {
         if (!btn.parentElement.querySelector('[' + LOGIN_BTN_MARKER + ']')) {
           ensureStyles();
           var apiBtn = document.createElement('button');
           apiBtn.type = 'button';
           apiBtn.setAttribute(LOGIN_BTN_MARKER, '1');
-          apiBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-          apiBtn.style.marginLeft = '8px';
-          apiBtn.textContent = 'Use API Key';
+          if (isWelcomeGoogle) {
+            apiBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+            apiBtn.style.width = '100%';
+            apiBtn.style.marginTop = '8px';
+            apiBtn.style.padding = '10px 14px';
+            apiBtn.style.justifyContent = 'center';
+            apiBtn.textContent = 'Use API Key (No Google Login)';
+          } else {
+            apiBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+            apiBtn.style.marginLeft = '8px';
+            apiBtn.textContent = 'Use API Key';
+          }
           apiBtn.addEventListener('click', function (ev) {
             ev.preventDefault();
             ev.stopPropagation();
             openAiModelsModal();
           });
           btn.parentElement.appendChild(apiBtn);
+
+          if (isWelcomeGoogle && !isHybridModeViaBridge()) {
+            var skipBtn = document.createElement('button');
+            skipBtn.type = 'button';
+            skipBtn.setAttribute('data-agy-ai-skip-btn', '1');
+            skipBtn.className = 'agy-ai-btn';
+            skipBtn.style.width = '100%';
+            skipBtn.style.marginTop = '6px';
+            skipBtn.style.padding = '8px 14px';
+            skipBtn.style.justifyContent = 'center';
+            skipBtn.style.opacity = '0.8';
+            skipBtn.textContent = 'Skip Login (BYOK Mode)';
+            skipBtn.addEventListener('click', function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              var b = ev.currentTarget;
+              b.disabled = true;
+              b.textContent = 'Starting BYOK Mode...';
+              enterLocalByokModeViaBridge();
+              waitForCoreRestart(12000).then(function () {
+                window.location.reload();
+              });
+            });
+            btn.parentElement.appendChild(skipBtn);
+          }
         }
       }
     }

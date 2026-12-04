@@ -38,6 +38,11 @@ public final class AiModelManager {
     private static final String KEY_CONFIG_JSON = "config_json_v1";
     private static final String KEY_HEALTH_JSON = "profile_health_v1";
     private static final String KEY_SLOT_MAP_JSON = "byok_slot_map_v1";
+    static final String BYOK_SETUP_MODEL_ID = "byok-setup-required";
+    static final String BYOK_SETUP_MODEL_LABEL = "Configure API Key (BYOK)";
+    static final String BYOK_SETUP_ERROR = "No API key configured yet. Open Settings -> Account -> "
+            + "AI Models & API Keys to add your API key (BYOK), or sign in with Google.";
+    private static volatile boolean coreRunningInGatewayMode = false;
     private static final Object HEALTH_PREFS_LOCK = new Object();
     private static final Object SLOT_MAP_LOCK = new Object();
     private static volatile boolean healthLoaded = false;
@@ -467,6 +472,16 @@ public final class AiModelManager {
         return hasOAuthToken || pendingAddAccount;
     }
 
+    /** True when {@code language_server} must boot in local Gateway mode (no Google login needed). */
+    static boolean shouldUseLocalGatewayMode(boolean hasOAuthToken, boolean pendingAddAccount) {
+        return !shouldUseHybridGoogleMode(hasOAuthToken, pendingAddAccount);
+    }
+
+    /** True when the running core was launched in local Gateway (No-Login BYOK) mode. */
+    public static boolean isCoreRunningInGatewayMode() {
+        return coreRunningInGatewayMode;
+    }
+
     /**
      * Returns true when a Google OAuth token is present on disk (or an {@code + Add Account}
      * sign-in is pending), so {@code language_server} runs in Google OAuth mode through our
@@ -542,6 +557,7 @@ public final class AiModelManager {
             Context appContext = context.getApplicationContext();
             ensureHealthLoaded(appContext);
             boolean hybridMode = isHybridModeActive(appContext);
+            coreRunningInGatewayMode = !hybridMode;
             synchronized (AiModelManager.class) {
                 JSONObject cfg = getConfig(appContext);
                 syncSettingsFileLocked(appContext, cfg, hybridMode);
@@ -562,18 +578,20 @@ public final class AiModelManager {
                 }
 
                 boolean enabled = cfg.optBoolean("enabled", false);
-                if (!enabled) {
-                    env.remove("AGY_LLM_GATEWAY_URL");
-                    env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
-                    env.remove("AGY_LLM_GATEWAY_API_KEY");
-                    env.remove("AGY_LLM_GATEWAY_HEADERS");
-                    env.remove("AGY_LLM_GATEWAY_MODELS");
-                    env.remove("GEMINI_API_KEY");
-                    return;
-                }
-
                 List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
                 List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+                if (!enabled || usable.isEmpty()) {
+                    // No Google token and no usable key yet: still boot in Gateway mode so the
+                    // app is reachable without Google login (user adds a BYOK key afterwards).
+                    String setupUrl = "http://127.0.0.1:" + gwPort + "/v1";
+                    env.put("AGY_LLM_GATEWAY_URL", setupUrl);
+                    env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
+                    env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-byok-setup");
+                    env.remove("GEMINI_API_KEY");
+                    Log.i(TAG, "Configured No-Login BYOK Setup Gateway at " + setupUrl
+                            + " (enabled=" + enabled + ", usableProfiles=" + usable.size() + ")");
+                    return;
+                }
                 AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
                         usable, allSpecs, cfg.optString("activeProfileId", ""));
                 boolean autoFailover = cfg.optBoolean("autoFailover", true);
@@ -664,8 +682,7 @@ public final class AiModelManager {
             }
             File settingsFile = new File(agyDir, "settings.json");
 
-            boolean enabled = cfg.optBoolean("enabled", false) && !hybridMode;
-            if (!enabled) {
+            if (hybridMode) {
                 if (settingsFile.isFile()) {
                     JSONObject disabledRoot = new JSONObject();
                     JSONObject gw = new JSONObject();
@@ -690,8 +707,17 @@ public final class AiModelManager {
             JSONArray modelList = new JSONArray();
 
             int gwPort = resolveGatewayPort(context);
+            boolean byokReady = cfg.optBoolean("enabled", false) && !usable.isEmpty();
 
-            if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
+            if (!byokReady) {
+                // No-Login setup gateway: lets language_server authenticate without Google.
+                gatewayObj.put("enabled", true);
+                gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
+                gatewayObj.put("wireProtocol", "openai");
+                gatewayObj.put("routeWebFetch", false);
+                headersObj.put("Authorization", "Bearer agy-local-byok-setup");
+                gatewayObj.put("customHeaders", headersObj);
+            } else if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
                 gatewayObj.put("enabled", true);
                 gatewayObj.put("url", "http://127.0.0.1:" + gwPort);
                 gatewayObj.put("wireProtocol", "genai");
@@ -723,10 +749,10 @@ public final class AiModelManager {
                 }
             }
 
-            // Ensure at least one fallback model entry exists so Tier 1 validation succeeds
+            // Ensure at least one model entry exists so Tier 1 validation succeeds
             if (modelList.length() == 0) {
                 modelList.put(buildGatewayModelEntry(
-                        "gemini-2.5-flash", "Gemini 2.5 Flash", true, 1048576L, 65536L));
+                        BYOK_SETUP_MODEL_ID, BYOK_SETUP_MODEL_LABEL, false, 128000L, 4096L));
             }
 
             JSONObject modelsObj = new JSONObject();
@@ -1318,7 +1344,7 @@ public final class AiModelManager {
                                                         AiProfileHealth health,
                                                         long nowMs) {
         if (usable == null || usable.isEmpty()) {
-            return "No enabled BYOK profile with valid credentials found";
+            return BYOK_SETUP_ERROR;
         }
         List<String> ids = new ArrayList<>(usable.size());
         for (AiProfileStore.ProfileSpec s : usable) {
@@ -1401,8 +1427,9 @@ public final class AiModelManager {
             JSONObject cfg = getConfig(context);
 
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
-            if (allSpecs.isEmpty()) {
-                writeHttpJsonError(clientOut, 500, "No AI profiles configured");
+            if (!cfg.optBoolean("enabled", false) || BYOK_SETUP_MODEL_ID.equals(requestedModel)
+                    || allSpecs.isEmpty()) {
+                writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
                 return;
             }
 
@@ -1604,6 +1631,10 @@ public final class AiModelManager {
             ensureHealthLoaded(context);
             JSONObject baseReq = new JSONObject(requestBody);
             JSONObject cfg = getConfig(context);
+            if (!cfg.optBoolean("enabled", false)) {
+                writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                return;
+            }
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
             List<AiProfileStore.ProfileSpec> anthSpecs = new ArrayList<>();
             for (AiProfileStore.ProfileSpec s : allSpecs) {
@@ -1769,6 +1800,10 @@ public final class AiModelManager {
         try {
             ensureHealthLoaded(context);
             JSONObject cfg = getConfig(context);
+            if (!cfg.optBoolean("enabled", false)) {
+                writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                return;
+            }
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
             List<AiProfileStore.ProfileSpec> genAiSpecs = new ArrayList<>();
             for (AiProfileStore.ProfileSpec s : allSpecs) {
@@ -2924,6 +2959,9 @@ public final class AiModelManager {
             List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
             boolean multiMode = cfg.optBoolean("multiProviderMode", false)
                     || "multi".equals(cfg.optString("activeProvider", ""));
+            if (!cfg.optBoolean("enabled", false)) {
+                usable = new ArrayList<>();
+            }
 
             if (multiMode) {
                 for (AiProfileStore.ProfileSpec spec : usable) {
@@ -2935,7 +2973,7 @@ public final class AiModelManager {
                         data.put(item);
                     }
                 }
-            } else {
+            } else if (!usable.isEmpty()) {
                 AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
                         usable, allSpecs, cfg.optString("activeProfileId", ""));
                 if (activeSpec != null) {
@@ -2947,6 +2985,13 @@ public final class AiModelManager {
                         data.put(item);
                     }
                 }
+            }
+            if (data.length() == 0) {
+                JSONObject setup = new JSONObject();
+                setup.put("id", BYOK_SETUP_MODEL_ID);
+                setup.put("object", "model");
+                setup.put("owned_by", "byok");
+                data.put(setup);
             }
             root.put("data", data);
         } catch (Exception ignored) {

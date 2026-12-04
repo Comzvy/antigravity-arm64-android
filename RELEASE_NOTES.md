@@ -1,6 +1,15 @@
 # Release Notes — Antigravity for Android (ARM64)
 
-## Unreleased (`main`)
+## v2.38.0
+
+### Core Runtime & Web Sync
+- **Upstream Antigravity v2.38.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`227,562,472` bytes, Go `go1.28-20261102-RC01`, build `2.38.0-4725664708952064`) and the upstream web workbench assets (`main.js`, `compiled_tailwind.css`).
+- **Updated ELF & Web Patchers:** Extended `modules/patches/groups/pty_shell/nosandbox.py` with the v2.38.0 `exebox` gate signatures (deduplicated scan offsets) and re-anchored `web/patch_main.py` / `web/patch_main.js` to the v2.38.0 `main.js` (including the orchestrator executor lookup and the Tailwind class changes), keeping byte-for-byte Python/Node parity.
+
+### No-Google-Login BYOK Access
+- **Gateway Mode Without Google Sign-In:** `language_server` now always boots in local **Enterprise Gateway** mode when no Google OAuth token is present, so the app is fully usable without logging in with a Google account. The local gateway advertises a `byok-setup-required` ("Configure API Key (BYOK)") placeholder model until the first API key is saved, and each chat request returns a clear setup message pointing at **Settings ➔ Account ➔ AI Models & API Keys** (`AiModelManager.applyEnvironment`, `syncSettingsFileLocked`, `buildLocalModelsListJson`).
+- **Direct BYOK Entry From the Welcome Screen:** The `"Continue with Google"` onboarding screen now offers **Use API Key (No Google Login)** and **Skip Login (BYOK Mode)** actions (`web/src/patches/ai_models_menu/inject.js`), and the AI Models sheet opens directly in BYOK setup state with a `BYOK READY` / `BYOK SETUP` badge instead of a misleading "Google Account" mode toggle.
+- **1-Tap Switch Between BYOK and Google:** Added `GoogleAccountManager.enterLocalByokMode()` + the `AndroidBridge.enterLocalByokMode` bridge method, exposing a **Use BYOK Only** action in the Google Accounts sheet and a **Sign in with Google** action in the AI Models sheet. Saved Google accounts stay in the `0600` vault when switching, and `Hybrid` mode is now reported only while a Google token is actually on disk.
 
 ### Hybrid BYOK Coexistence & Hybrid Orchestrator
 - **Simultaneous Google + BYOK Models (`CloudCodeHybridProxy`):** Added local `/cloudcode/*` proxy routing that injects enabled Custom API Key (BYOK) models onto stable slots `1500..1649` (`byok_slot_map_v1`) alongside Google Account models without restarting `language_server`.

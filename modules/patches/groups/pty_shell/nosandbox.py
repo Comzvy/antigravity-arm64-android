@@ -17,6 +17,9 @@ from typing import Tuple, Dict, Any, List, Union
 #    bl validateHostLoopbackPorts; cbnz x0, ...; ldr x0, [sp, #88]
 # -> str x1, [sp, #128]; mov x1, #1; strb w1, [sp, #39];
 #    ldr x2, [x0]; strb w1, [x2]; b <bl exebox.(*Box).init>
+# v2.38.0 (0x69134d4..0x69134ec -> b +0x70 to 0x6913558)
+EXEBOX_CLEAN_V238 = bytes.fromhex("e14300f9e10340b2e19f0039ac030094e00e00b5e02f40f9")
+EXEBOX_PATCHED_V238 = bytes.fromhex("e14300f9e10340b2e19f0039020040f9410000391c000014")
 # v2.34.0 (0x646c5c4..0x646c5dc -> b +0x70 to 0x646c648)
 EXEBOX_CLEAN_V234 = bytes.fromhex("e14300f9e10340b2e19f003904040094e00e00b5e02f40f9")
 EXEBOX_PATCHED_V234 = bytes.fromhex("e14300f9e10340b2e19f0039020040f9410000391c000014")
@@ -38,6 +41,7 @@ SANDBOX_ENABLED_PATCHED_V233 = bytes.fromhex(
 )
 
 PATTERNS = [
+    ("exebox_newbox_v238", EXEBOX_CLEAN_V238, EXEBOX_PATCHED_V238),
     ("exebox_newbox_v234", EXEBOX_CLEAN_V234, EXEBOX_PATCHED_V234),
     ("exebox_newbox_v233", EXEBOX_CLEAN_V233, EXEBOX_PATCHED_V233),
     ("is_sandbox_enabled_v234", SANDBOX_ENABLED_CLEAN_V234, SANDBOX_ENABLED_PATCHED_V234),
@@ -62,11 +66,17 @@ def _find_all(data: Union[bytes, bytearray, memoryview], needle: bytes) -> List[
 def scan(data: Union[bytes, bytearray, memoryview]) -> Tuple[List[Tuple[str, int, bytes]], List[Tuple[str, int]]]:
     clean_hits = []
     repl_hits = []
+    seen_clean = set()
+    seen_repl = set()
     for label, clean_sig, repl_sig in PATTERNS:
         for pos in _find_all(data, clean_sig):
-            clean_hits.append((label, pos, repl_sig))
+            if pos not in seen_clean:
+                seen_clean.add(pos)
+                clean_hits.append((label, pos, repl_sig))
         for pos in _find_all(data, repl_sig):
-            repl_hits.append((label, pos))
+            if pos not in seen_repl:
+                seen_repl.add(pos)
+                repl_hits.append((label, pos))
     return clean_hits, repl_hits
 
 

@@ -386,6 +386,11 @@ function openAiModelsModal(initialProvider, initialTab) {
     }
   }
 
+  if (!hybridMode && !cfg.enabled) {
+    // No-Login BYOK: go straight to key setup instead of a misleading "Google Account" state.
+    cfg.enabled = true;
+  }
+
   if (cfg.enabled) {
     ensureAtLeastOneProfile();
   }
@@ -780,11 +785,14 @@ function openAiModelsModal(initialProvider, initialTab) {
     titleWrap.appendChild(h2);
     titleWrap.appendChild(sub);
 
+    var byokReady = cfg.enabled && cfg.profiles.some(function (p) {
+      return p && p.enabled !== false && isProfileUsable(p);
+    });
     var coexPill = document.createElement('span');
-    coexPill.className = 'agy-ai-pill ' + (cfg.enabled ? 'active' : 'off');
+    coexPill.className = 'agy-ai-pill ' + ((hybridMode ? cfg.enabled : byokReady) ? 'active' : 'off');
     coexPill.textContent = hybridMode
       ? (cfg.enabled ? 'BYOK ON' : 'GOOGLE ONLY')
-      : (cfg.enabled ? 'BYOK ON' : 'GOOGLE');
+      : (byokReady ? 'BYOK READY' : 'BYOK SETUP');
 
     titleRow.appendChild(titleWrap);
     titleRow.appendChild(coexPill);
@@ -868,36 +876,37 @@ function openAiModelsModal(initialProvider, initialTab) {
       return;
     }
 
-    var modeBar = document.createElement('div');
-    modeBar.className = 'agy-ai-mode-bar';
+    var byokSec = document.createElement('div');
+    byokSec.className = 'agy-ai-section';
+    var byokRow = document.createElement('div');
+    byokRow.className = 'agy-ai-row';
+    byokRow.style.justifyContent = 'space-between';
 
-    var btnDefault = document.createElement('button');
-    btnDefault.type = 'button';
-    btnDefault.className = 'agy-ai-mode-btn' + (!cfg.enabled ? ' active' : '');
-    btnDefault.textContent = 'Google Account';
-    btnDefault.addEventListener('click', function () {
-      cfg.enabled = false;
-      profilesDirty = true;
-      statusMsg = '';
-      render();
+    var byokInfo = document.createElement('div');
+    byokInfo.style.flex = '1 1 200px';
+    var byokTitle = document.createElement('div');
+    byokTitle.style.fontWeight = '600';
+    byokTitle.style.fontSize = 'var(--text-sm, 12px)';
+    byokTitle.textContent = 'No-Login BYOK Mode';
+    var byokHint = document.createElement('div');
+    byokHint.className = 'agy-ai-hint';
+    byokHint.textContent = 'Using your own API keys without a Google account.';
+    byokInfo.appendChild(byokTitle);
+    byokInfo.appendChild(byokHint);
+
+    var googleBtn = document.createElement('button');
+    googleBtn.type = 'button';
+    googleBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    googleBtn.textContent = 'Sign in with Google';
+    googleBtn.addEventListener('click', function () {
+      beginGoogleSignInViaBridge();
+      dismissSheet();
     });
 
-    var btnCustom = document.createElement('button');
-    btnCustom.type = 'button';
-    btnCustom.className = 'agy-ai-mode-btn' + (cfg.enabled ? ' active' : '');
-    btnCustom.textContent = 'Custom API Key';
-    btnCustom.addEventListener('click', function () {
-      cfg.enabled = true;
-      profilesDirty = true;
-      ensureAtLeastOneProfile();
-      if (!editingProfileId && cfg.profiles[0]) editingProfileId = cfg.profiles[0].id;
-      statusMsg = '';
-      render();
-    });
-
-    modeBar.appendChild(btnDefault);
-    modeBar.appendChild(btnCustom);
-    body.appendChild(modeBar);
+    byokRow.appendChild(byokInfo);
+    byokRow.appendChild(googleBtn);
+    byokSec.appendChild(byokRow);
+    body.appendChild(byokSec);
   }
 
   function renderProfilesTab(body) {
@@ -2520,10 +2529,12 @@ function openAiModelsModal(initialProvider, initialTab) {
     } else {
       footerHint.textContent = isSaving
         ? 'Saving & restarting Core Engine...'
-        : (cfg.enabled
-            ? 'Active: ' + (activeProfFooter ? activeProfFooter.name : 'BYOK')
-              + (cfg.autoFailover !== false ? ' (Auto-Failover ON)' : '')
-            : 'Mode: Default Google Account');
+        : (!hybridMode && !(activeProfFooter && isProfileUsable(activeProfFooter))
+            ? 'No-Login BYOK Mode — Add an API key and tap Save & Apply'
+            : (cfg.enabled
+                ? 'Active: ' + (activeProfFooter ? activeProfFooter.name : 'BYOK')
+                  + (cfg.autoFailover !== false ? ' (Auto-Failover ON)' : '')
+                : 'Mode: Default Google Account'));
     }
 
     footer.appendChild(footerHint);

@@ -131,7 +131,7 @@ function renderModalContent(body, footer) {
   if (accounts.length === 0) {
     var empty = document.createElement('div');
     empty.className = 'agy-ga-section agy-ga-hint';
-    empty.textContent = 'No Google accounts saved yet. Sign in with a Google account or click "+ Add Account" below.';
+    empty.textContent = 'No Google accounts signed in. Antigravity works without Google login using BYOK (Settings -> AI Models & API Keys), or tap "+ Add Account" below to sign in with Google.';
     list.appendChild(empty);
   } else {
     for (var i = 0; i < accounts.length; i++) {
@@ -157,6 +157,21 @@ function renderModalContent(body, footer) {
   });
 
   footerLeft.appendChild(addBtn);
+
+  if (data.hasDiskToken) {
+    var byokBtn = document.createElement('button');
+    byokBtn.type = 'button';
+    byokBtn.className = 'agy-ga-btn';
+    byokBtn.textContent = 'Use BYOK Only';
+    byokBtn.title = 'Disconnect Google login (account stays saved) and use your own API keys';
+    byokBtn.addEventListener('click', function () {
+      byokBtn.disabled = true;
+      byokBtn.textContent = 'Switching...';
+      callBridge('enterLocalByokMode');
+      closeGoogleAccountsModal();
+    });
+    footerLeft.appendChild(byokBtn);
+  }
 
   var footerRight = document.createElement('div');
   footerRight.className = 'agy-ga-hint';

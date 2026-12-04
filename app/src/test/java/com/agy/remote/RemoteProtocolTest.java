@@ -389,9 +389,38 @@ public final class RemoteProtocolTest {
                     for (int i = 0; i < 3; i++) {
                         try (java.net.Socket s = ss.accept()) {
                             java.io.InputStream in = s.getInputStream();
+                            // Read the full request (headers + Content-Length body): a single read()
+                            // can return only the headers, hiding the form body from the branches below.
+                            java.io.ByteArrayOutputStream acc = new java.io.ByteArrayOutputStream();
                             byte[] buf = new byte[4096];
-                            int n = in.read(buf);
-                            String req = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                            String req = "";
+                            while (true) {
+                                int n = in.read(buf);
+                                if (n <= 0) {
+                                    break;
+                                }
+                                acc.write(buf, 0, n);
+                                req = new String(acc.toByteArray(), StandardCharsets.UTF_8);
+                                int hdrEnd = req.indexOf("\r\n\r\n");
+                                if (hdrEnd < 0) {
+                                    continue;
+                                }
+                                int contentLength = 0;
+                                String[] headerLines = req.substring(0, hdrEnd).split("\r\n");
+                                for (String line : headerLines) {
+                                    int colon = line.indexOf(':');
+                                    if (colon > 0
+                                            && "content-length".equalsIgnoreCase(line.substring(0, colon).trim())) {
+                                        try {
+                                            contentLength = Integer.parseInt(line.substring(colon + 1).trim());
+                                        } catch (NumberFormatException ignored) {
+                                        }
+                                    }
+                                }
+                                if (acc.size() >= hdrEnd + 4 + contentLength) {
+                                    break;
+                                }
+                            }
                             java.io.OutputStream out = s.getOutputStream();
                             int code;
                             String body;

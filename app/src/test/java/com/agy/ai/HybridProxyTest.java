@@ -132,6 +132,19 @@ public final class HybridProxyTest {
         assertEq("pure BYOK allowed when no token and not adding account",
                 Boolean.FALSE,
                 AiModelManager.shouldUseHybridGoogleMode(false, false));
+
+        assertEq("local gateway mode when no token and not adding account",
+                Boolean.TRUE,
+                AiModelManager.shouldUseLocalGatewayMode(false, false));
+        assertEq("no local gateway mode when token present",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalGatewayMode(true, false));
+        assertEq("no local gateway mode while adding account",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalGatewayMode(false, true));
+        assertEq("no local gateway mode when token present and adding account",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalGatewayMode(true, true));
     }
 
     private static void testExtractedWebBundleCheck() throws Exception {

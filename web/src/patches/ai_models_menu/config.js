@@ -692,6 +692,25 @@ function isHybridModeViaBridge() {
   return false;
 }
 
+function beginGoogleSignInViaBridge() {
+  try {
+    if (window.Android && typeof window.Android.beginAddGoogleAccount === 'function') {
+      window.Android.beginAddGoogleAccount(getBridgeToken());
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function enterLocalByokModeViaBridge() {
+  try {
+    if (window.Android && typeof window.Android.enterLocalByokMode === 'function') {
+      return Boolean(window.Android.enterLocalByokMode(getBridgeToken()));
+    }
+  } catch (_) {}
+  return false;
+}
+
 function waitForCoreRestart(maxWaitMs) {
   var start = Date.now();
   var limit = maxWaitMs || 12000;

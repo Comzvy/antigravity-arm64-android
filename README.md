@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.png" alt="Antigravity for Android" width="80" />
   <h1>Antigravity for Android</h1>
   <p>
-    <strong>Native ARM64 Android port of Antigravity v2.37.0</strong><br />
+    <strong>Native ARM64 Android port of Antigravity v2.38.0</strong><br />
     Runs the Linux AArch64 <code>language_server</code> directly on Android Bionic — no PRoot, chroot, or root required.
   </p>
   <p>
@@ -36,7 +36,7 @@
 </p>
 
 > [!NOTE]
-> **Release vs. `main`:** The latest packaged APK on GitHub Releases is **v2.37.0**. Capabilities tagged **`main`** below are merged on the default branch and included when building from source or in the next release.
+> **Release vs. `main`:** The latest packaged APK on GitHub Releases is **v2.38.0**. Capabilities tagged **`main`** below are merged on the default branch and included when building from source or in the next release.
 
 ---
 
@@ -44,17 +44,18 @@
 
 | Feature | Capabilities | Where to Find It | Status |
 | :--- | :--- | :--- | :--- |
-| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.37.0) via bundled glibc loader & ARMv8.0-A emulation | Starts automatically | `v2.37.0` |
-| **Multi-Provider BYOK & Failover** | 10 provider types (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, xAI, Mistral, Custom/Local) with priority failover & cooldowns | **Settings ➔ Models & Usage** ➔ **AI Models & API Keys** | `v2.37.0` + Hybrid on `main` |
+| **No Google Login Required (BYOK)** | Boots straight into local Gateway mode with a `byok-setup-required` placeholder; `Use API Key (No Google Login)` / `Skip Login (BYOK Mode)` on the welcome screen, and 1-tap `Use BYOK Only` / `Sign in with Google` switching | **Settings ➔ Account ➔ AI Models & API Keys** | `v2.38.0` |
+| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.38.0) via bundled glibc loader & ARMv8.0-A emulation | Starts automatically | `v2.38.0` |
+| **Multi-Provider BYOK & Failover** | 10 provider types (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, xAI, Mistral, Custom/Local) with priority failover & cooldowns | **Settings ➔ Models & Usage** ➔ **AI Models & API Keys** | `v2.38.0` |
 | **Hybrid Orchestrator** | Pair **Google Account ⇄ Custom API Key** as Planner & Executor across all account plans | **AI Models & API Keys ➔ Orchestrator** | `main` |
 | **Multi-Account Google OAuth** | Save multiple Google sign-ins in a `0600` vault, view Weekly & 5-Hour quotas, and switch accounts seamlessly without core restarts | **Settings ➔ Account ➔ Google Accounts** or **Saved Accounts** | `main` |
-| **Native Remote Desktop** | Dual-WebView **Android ⇄ Desktop** workspace switcher via QR scan or link with OAuth auto-refresh | **Settings ➔ Remote** / **Settings ➔ Application** | `v2.37.0` |
-| **Bionic PTY Terminal & `pkg`** | Full `xterm-256color` Bash PTY shell with Termux-compatible `pkg` manager (`git`, `python`, `nodejs`) | Built-in terminal | `v2.37.0` |
-| **Native Rust Tools & JNI** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`) | Terminal & background service | `v2.37.0` |
-| **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (with bi-directional **Installed** tab sync on `main`) | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.37.0` + Sync on `main` |
-| **Voice Mode** | On-device `SpeechRecognizer` or cloud Whisper/Gemini transcription + native Android TTS | Composer mic button | `v2.37.0` |
-| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode**, large local APK/file opener (`> 20 MB`), and Swarm/sidecar cookie/token proxy | Workbench UI, **Appearance**, sidecar plugins | `v2.37.0` + UX/Proxy on `main` |
-| **Shizuku Elevated Shell** | Optional `uid=2000` ADB shell (`rish`) for `pm`, `logcat`, `dumpsys`, and `Android/data` | Terminal: `rish -c "..."` | `v2.37.0` |
+| **Native Remote Desktop** | Dual-WebView **Android ⇄ Desktop** workspace switcher via QR scan or link with OAuth auto-refresh | **Settings ➔ Remote** / **Settings ➔ Application** | `v2.38.0` |
+| **Bionic PTY Terminal & `pkg`** | Full `xterm-256color` Bash PTY shell with Termux-compatible `pkg` manager (`git`, `python`, `nodejs`) | Built-in terminal | `v2.38.0` |
+| **Native Rust Tools & JNI** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`) | Terminal & background service | `v2.38.0` |
+| **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (with bi-directional **Installed** tab sync on `main`) | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.38.0` |
+| **Voice Mode** | On-device `SpeechRecognizer` or cloud Whisper/Gemini transcription + native Android TTS | Composer mic button | `v2.38.0` |
+| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode**, large local APK/file opener (`> 20 MB`), and Swarm/sidecar cookie/token proxy | Workbench UI, **Appearance**, sidecar plugins | `v2.38.0` |
+| **Shizuku Elevated Shell** | Optional `uid=2000` ADB shell (`rish`) for `pm`, `logcat`, `dumpsys`, and `Android/data` | Terminal: `rish -c "..."` | `v2.38.0` |
 
 ---
 
@@ -121,7 +122,7 @@ flowchart LR
 ### Feature Mechanisms
 
 #### 1. Native Core, Dual Userland & ARMv8.0-A Emulation
-- **Direct Bionic + glibc Execution (No PRoot, No Root):** The official Linux ARM64 `language_server` (`v2.37.0`, Go `go1.28-20261102-RC01`) runs directly via a bundled `ld-linux-aarch64.so.1` + glibc runtime in `modules/core/glibc/`, while interactive shells (`bash`, `git`, `python`, `nodejs`) link against Android Bionic in `$PREFIX`. Keeping `liblse_compat.so` scoped to the glibc preload prevents cross-libc conflicts.
+- **Direct Bionic + glibc Execution (No PRoot, No Root):** The official Linux ARM64 `language_server` (`v2.38.0`, Go `go1.28-20261102-RC01`) runs directly via a bundled `ld-linux-aarch64.so.1` + glibc runtime in `modules/core/glibc/`, while interactive shells (`bash`, `git`, `python`, `nodejs`) link against Android Bionic in `$PREFIX`. Keeping `liblse_compat.so` scoped to the glibc preload prevents cross-libc conflicts.
 - **ARMv8.0-A Instruction Emulation (`liblse_compat.so`):** Traps `SIGILL` for ARMv8.1+ `FEAT_LSE` atomics, `RDM`, `DotProd`, `LRCPC`, and `FCMA` instructions and emulates them in userspace so older ARMv8.0-A SoCs (e.g., Cortex-A53, Snapdragon 680/685) run without crashing.
 - **ELF Binary Patches & SHA-256 Verification:** On build, `modules/patches/pipeline.py` patches the binary for Android's seccomp filter, Bionic filesystem paths, and in-process command execution. At install time, every runtime file is verified against `manifest.json` using streaming SHA-256 (`libagy_native.so`).
 - **Foreground Lifecycle Persistence:** `CoreServerService` holds `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY` so tasks continue when the screen turns off. A pinned ongoing notification provides a **Stop** button (`ACTION_STOP_APP`) that cleanly shuts down the core, HTTP gateway, wake locks, and `agy-daemon`.
@@ -144,13 +145,14 @@ flowchart LR
 </details>
 
 #### 2. Multi-Provider BYOK Gateway, Hybrid Coexistence & Hybrid Orchestrator
+- **No Google Login Required (`v2.38.0`):** With no Google OAuth token on disk, `language_server` still boots in local **Enterprise Gateway** mode (`AiModelManager.applyEnvironment` / `syncSettingsFileLocked`) and advertises a `byok-setup-required` placeholder model, so the app is reachable and usable before any Google sign-in. The welcome screen offers **Use API Key (No Google Login)** and **Skip Login (BYOK Mode)**, and the Google Accounts sheet offers **Use BYOK Only** to disconnect Google login (accounts stay in the vault); the AI Models sheet offers **Sign in with Google** to switch back to Google/Hybrid mode. Chat requests without a key return a setup hint pointing at **Settings ➔ Account ➔ AI Models & API Keys**.
 - **10 Built-In Provider Types:** Supports **Gemini API**, **OpenRouter**, **OpenAI**, **Anthropic Claude**, **Custom Anthropic** (`/v1/messages` relays such as LiteLLM, Bedrock Gateway, Zhipu GLM, MiniMax), **DeepSeek**, **Groq Cloud**, **xAI (Grok)**, **Mistral / Codestral**, and **Custom / Local** (Ollama, vLLM, LiteLLM, Together, Fireworks, etc.).
 - **Local Wire Translation (`GeminiWireTranslator`):** `SystemGatewayServer` (`127.0.0.1:45160`) exposes `/v1/chat/completions`, `/v1/messages`, and `/v1beta/...` and translates streaming SSE responses and tool calls between Gemini, OpenAI, and Anthropic wire protocols.
 - **Multi-Profile Auto-Failover (`AiProfileStore`, `AiProfileHealth`):** Profiles are ordered by priority and tracked in `profile_health_v1`. On rate-limit, quota exhaustion, or auth errors, `AiModelManager` strictly excludes failing profiles using reset-time parsing and cooldowns, automatically failing over to the next healthy profile with sticky promotion.
-- **Hybrid Coexistence & Effort Discovery (`main`, `CloudCodeHybridProxy`):** Local `/cloudcode/*` proxy routing injects enabled BYOK models onto stable slots `1500..1649` (`byok_slot_map_v1`) alongside Google Account models—meaning both appear simultaneously in the Model Picker without restarting `language_server`—and synchronously discovers effort capabilities from `/models`.
-- **Hybrid Orchestrator (`main`, `agy_hybrid_orchestrator_v1`):** Exposes synthetic slot `1650` (`gemini-pro-orchestrator-hybrid`) and an **Orchestrator** ON/OFF toggle that unlocks **Google Account ⇄ Custom API Key** Planner/Executor pairing on any plan (including Starter/Pro plans without native Orchestrator), complete with a composer `Hybrid` pill and `< Orchestrator` role badges.
+- **Hybrid Coexistence & Effort Discovery (`v2.38.0`, `CloudCodeHybridProxy`):** Local `/cloudcode/*` proxy routing injects enabled BYOK models onto stable slots `1500..1649` (`byok_slot_map_v1`) alongside Google Account models—meaning both appear simultaneously in the Model Picker without restarting `language_server`—and synchronously discovers effort capabilities from `/models`.
+- **Hybrid Orchestrator (`v2.38.0`, `agy_hybrid_orchestrator_v1`):** Exposes synthetic slot `1650` (`gemini-pro-orchestrator-hybrid`) and an **Orchestrator** ON/OFF toggle that unlocks **Google Account ⇄ Custom API Key** Planner/Executor pairing on any plan (including Starter/Pro plans without native Orchestrator), complete with a composer `Hybrid` pill and `< Orchestrator` role badges.
 
-#### 3. Multi-Account Google OAuth & Live Quota (`main`)
+#### 3. Multi-Account Google OAuth & Live Quota
 - **Non-Destructive Multi-Account Vault:** Signs in through Chrome Custom Tabs (`prompt=select_account`) via `antigravity://` deep links and stores tokens in `<filesDir>/.gemini/agy-google-accounts.json` with `0600` permissions (`GoogleAccountManager`, `GoogleAccountPool`).
 - **Manual Seamless Switching:** Unlike destructive logout/login flows, switching accounts updates the active OAuth token and `cloudaicompanionProject` dynamically inside `CloudCodeHybridProxy`—taking effect immediately without restarting `language_server` or revoking refresh tokens.
 - **Isolated Quota Tracking:** Displays per-model **Weekly** and **5-Hour** remaining quota windows inside the **Google Accounts** sheet.
@@ -189,9 +191,11 @@ flowchart LR
 ## Usage Guide
 
 ### 1. Install & First Launch
-1. Download `antigravity-v2.37.0-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
+1. Download `antigravity-v2.38.0-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
 2. Install the APK (enable *Install unknown apps* if prompted). First launch extracts `$PREFIX` and verifies the core SHA-256 manifest.
 3. Grant **All Files Access** so the agent and terminal can work in `/storage/emulated/0/` (grant **Microphone** for Voice Mode and **Camera** for Remote QR scanning if needed).
+4. **No Google login required:** the core starts in local BYOK Gateway mode, so you can tap **Use API Key (No Google Login)** or **Skip Login (BYOK Mode)** on the welcome screen and add a key in **Settings ➔ Account ➔ AI Models & API Keys**. Google sign-in is optional — only needed for Google-account models or **Hybrid** mode (**Use BYOK Only** and **Sign in with Google** switch between them at any time).
+
 
 ### 2. Terminal, `pkg` & Shared Storage (`noexec`)
 Open the built-in terminal and bootstrap common CLI tools:

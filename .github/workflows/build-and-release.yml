@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v2.37.0); empty = v<APP_VERSION_NAME> from config/app.env'
+        description: 'Release tag (e.g. v2.38.0); empty = v<APP_VERSION_NAME> from config/app.env'
         required: false
         default: ''
       draft:
@@ -86,11 +86,11 @@ jobs:
           fi
           bash env/build.sh assets
 
-          # 2. Hydrate pristine Antigravity v2.37.0 Linux ARM64 language_server if absent
+          # 2. Hydrate pristine Antigravity v2.38.0 Linux ARM64 language_server if absent
           if [ ! -f "modules/core/pristine/language_server.tar.gz" ]; then
-            echo "[CI] Downloading Antigravity v2.37.0 Linux ARM64 language_server..."
-            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/unsigned/language_server-linux-arm64"
-            echo "fb69ae2716a7e7e125cb7565a85bcffb5d94354a710464fad115ecf4046089e9  /tmp/language_server" | sha256sum -c -
+            echo "[CI] Downloading Antigravity v2.38.0 Linux ARM64 language_server..."
+            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/unsigned/language_server-linux-arm64"
+            echo "d54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
             tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
             rm -f /tmp/language_server

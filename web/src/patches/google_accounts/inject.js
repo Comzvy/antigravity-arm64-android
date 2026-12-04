@@ -10,13 +10,16 @@ var GA_BANNER_ID = 'agy-google-accounts-banner';
 function getSummaryText(data) {
   var accounts = Array.isArray(data.accounts) ? data.accounts : [];
   if (accounts.length === 0) {
-    return 'Save and switch between multiple Google accounts.';
+    return 'Optional — App works without Google login via BYOK. Tap Manage Account to sign in.';
   }
   var active = null;
   for (var i = 0; i < accounts.length; i++) {
     if (accounts[i].active) active = accounts[i];
   }
-  var activeLabel = active ? (active.email || active.id) : 'None';
+  if (!active) {
+    return 'No Google account active (BYOK mode) — ' + accounts.length + ' saved';
+  }
+  var activeLabel = active.email || active.id;
   return 'Active: ' + activeLabel + ' (' + accounts.length + (accounts.length === 1 ? ' account)' : ' accounts)');
 }
 
