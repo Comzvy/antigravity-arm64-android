@@ -163,6 +163,14 @@ public final class RelayWebSocket {
         writeServerFrame(out, OP_TEXT, bytes);
     }
 
+    public static void writeBinaryFrame(OutputStream out, byte[] payload) throws IOException {
+        writeServerFrame(out, OP_BINARY, payload != null ? payload : new byte[0]);
+    }
+
+    public static void writePingFrame(OutputStream out, byte[] payload) throws IOException {
+        writeServerFrame(out, OP_PING, payload != null ? payload : new byte[0]);
+    }
+
     public static void writePongFrame(OutputStream out, byte[] payload) throws IOException {
         writeServerFrame(out, OP_PONG, payload != null ? payload : new byte[0]);
     }
@@ -176,26 +184,54 @@ public final class RelayWebSocket {
         writeServerFrame(out, OP_CLOSE, payload);
     }
 
+    public static void writeMaskedTextFrame(OutputStream out, String text) throws IOException {
+        byte[] bytes = text != null ? text.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        writeMaskedFrame(out, OP_TEXT, bytes);
+    }
+
+    public static void writeMaskedFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
+        writeFrame(out, opcode, payload != null ? payload : new byte[0], true);
+    }
+
     private static void writeServerFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
+        writeFrame(out, opcode, payload != null ? payload : new byte[0], false);
+    }
+
+    private static void writeFrame(OutputStream out, int opcode, byte[] payload, boolean mask) throws IOException {
         int len = payload.length;
-        ByteArrayOutputStream header = new ByteArrayOutputStream(10);
+        int maskBit = mask ? 0x80 : 0;
+        ByteArrayOutputStream header = new ByteArrayOutputStream(14);
         header.write(0x80 | (opcode & 0x0F));
         if (len <= 125) {
-            header.write(len);
+            header.write(maskBit | len);
         } else if (len <= 65535) {
-            header.write(126);
+            header.write(maskBit | 126);
             header.write((len >>> 8) & 0xFF);
             header.write(len & 0xFF);
         } else {
-            header.write(127);
+            header.write(maskBit | 127);
             long l = len & 0xFFFFFFFFL;
             for (int shift = 56; shift >= 0; shift -= 8) {
                 header.write((int) ((l >>> shift) & 0xFF));
             }
         }
-        out.write(header.toByteArray());
-        if (len > 0) {
-            out.write(payload);
+        if (mask) {
+            byte[] maskKey = new byte[4];
+            java.util.concurrent.ThreadLocalRandom.current().nextBytes(maskKey);
+            header.write(maskKey);
+            out.write(header.toByteArray());
+            if (len > 0) {
+                byte[] masked = new byte[len];
+                for (int i = 0; i < len; i++) {
+                    masked[i] = (byte) (payload[i] ^ maskKey[i & 3]);
+                }
+                out.write(masked);
+            }
+        } else {
+            out.write(header.toByteArray());
+            if (len > 0) {
+                out.write(payload);
+            }
         }
         out.flush();
     }

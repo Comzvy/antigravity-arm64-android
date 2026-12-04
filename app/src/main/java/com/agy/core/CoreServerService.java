@@ -36,6 +36,7 @@ public final class CoreServerService extends Service {
     private CoreProcessSupervisor supervisor;
     private com.agy.log.LogRingBuffer logBuffer;
     private com.agy.gateway.SystemGatewayServer gatewayServer;
+    private com.agy.browser.AgentBrowserCdpRouter browserCdpRouter;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
     private volatile boolean destroyed;
@@ -94,6 +95,8 @@ public final class CoreServerService extends Service {
         logBuffer = new com.agy.log.LogRingBuffer();
         gatewayServer = new com.agy.gateway.SystemGatewayServer(this, logBuffer, com.agy.BuildConfig.GATEWAY_PORT);
         gatewayServer.start();
+        browserCdpRouter = new com.agy.browser.AgentBrowserCdpRouter(this);
+        browserCdpRouter.start();
 
         Log.i(TAG, "state paths: HOME=" + getFilesDir().getAbsolutePath()
                 + " appData=" + runtime.getAppDataDir().getAbsolutePath()
@@ -198,6 +201,9 @@ public final class CoreServerService extends Service {
         if (gatewayServer != null) {
             gatewayServer.stop();
         }
+        if (browserCdpRouter != null) {
+            browserCdpRouter.stop();
+        }
         // Intentional stop: the watchdog must not treat the exit as a crash.
         if (supervisor != null) {
             supervisor.stop();
@@ -264,6 +270,11 @@ public final class CoreServerService extends Service {
             return START_STICKY;
         }
         return START_STICKY;
+    }
+
+    public static com.agy.browser.AgentBrowserCdpRouter getBrowserCdpRouter() {
+        CoreServerService svc = activeService;
+        return svc != null ? svc.browserCdpRouter : null;
     }
 
     @Override

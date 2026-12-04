@@ -144,6 +144,19 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name="com.agy.browser.AgentBrowserService"
+            android:exported="false"
+            android:process=":browser" />
+
+        <activity
+            android:name="com.agy.browser.AgentBrowserActivity"
+            android:exported="false"
+            android:process=":browser"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode|density"
+            android:windowSoftInputMode="adjustResize" />
+
         <provider
             android:name="com.agy.util.AppFileProvider"
             android:authorities="${applicationId}.fileprovider"

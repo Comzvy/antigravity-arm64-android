@@ -1,6 +1,7 @@
 package com.agy.gateway;
 
 import android.content.Context;
+import android.content.Intent;
 import com.agy.gateway.handlers.*;
 import com.agy.log.CrashRecorder;
 import com.agy.log.LogRingBuffer;
@@ -11,6 +12,7 @@ import org.json.JSONObject;
  */
 public final class GatewayDispatcher {
 
+    private final Context context;
     private final NotificationHandler notificationHandler;
     private final BrowserHandler browserHandler;
     private final PowerHandler powerHandler;
@@ -21,6 +23,7 @@ public final class GatewayDispatcher {
     private final ExecHandler execHandler;
 
     public GatewayDispatcher(Context context, LogRingBuffer logBuffer) {
+        this.context = context.getApplicationContext();
         this.notificationHandler = new NotificationHandler(context);
         this.browserHandler = new BrowserHandler(context);
         this.powerHandler = new PowerHandler(context);
@@ -87,6 +90,30 @@ public final class GatewayDispatcher {
                     crashResp.put("crash", latest != null ? latest : JSONObject.NULL);
                 } catch (Exception ignored) {}
                 return crashResp;
+            case "open_agent_browser":
+                JSONObject openResp = new JSONObject();
+                try {
+                    Intent intent = new Intent(context, com.agy.browser.AgentBrowserActivity.class);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(intent);
+                    openResp.put("ok", true);
+                } catch (Exception e) {
+                    try {
+                        openResp.put("ok", false);
+                        openResp.put("error", e.getMessage() != null ? e.getMessage() : "failed");
+                    } catch (Exception ignored) {}
+                }
+                return openResp;
+            case "browser_status":
+                JSONObject statusResp = new JSONObject();
+                try {
+                    com.agy.browser.AgentBrowserCdpRouter router =
+                            com.agy.core.CoreServerService.getBrowserCdpRouter();
+                    statusResp.put("ok", router != null);
+                    statusResp.put("cdp_port", router != null ? router.getPort() : -1);
+                    statusResp.put("mode", router != null ? router.getActiveMode() : "stopped");
+                } catch (Exception ignored) {}
+                return statusResp;
             default:
                 JSONObject err = new JSONObject();
                 try {
