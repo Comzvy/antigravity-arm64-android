@@ -46,4 +46,22 @@ grep -Fq '_isFam=v.kind===' "$TMP/web/generated/main.js" || {
 grep -Fq '_showB&&_bR.length>0' "$TMP/web/generated/main.js" || {
     echo "BYOK-only orchestrator rows gating missing (_showB not found)" >&2; exit 1; }
 
+# Welcome screen must render a single "Without Account" button instead of legacy dual BYOK buttons.
+grep -Fq 'Without Account' "$TMP/web/generated/patches/ai_models_menu.js" || {
+    echo "Welcome screen 'Without Account' button missing in generated/patches/ai_models_menu.js" >&2; exit 1; }
+if grep -Fq 'Use API Key (No Google Login)' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Legacy 'Use API Key (No Google Login)' button still present in generated/patches/ai_models_menu.js" >&2
+    exit 1
+fi
+if grep -Fq 'Skip Login (BYOK Mode)' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Legacy 'Skip Login (BYOK Mode)' button still present in generated/patches/ai_models_menu.js" >&2
+    exit 1
+fi
+if grep -Fq 'data-agy-ai-skip-btn' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Legacy data-agy-ai-skip-btn marker still present in generated/patches/ai_models_menu.js" >&2
+    exit 1
+fi
+grep -Fq "'Use API Key'" "$TMP/web/generated/patches/ai_models_menu.js" || {
+    echo "Inline 'Use API Key' button missing in generated/patches/ai_models_menu.js" >&2; exit 1; }
+
 echo "web build selftest: OK"

@@ -35,7 +35,7 @@ public final class ShellBridgeInstaller {
     /** Records which prefix the bulk bridges were generated for. Bump when the
      *  bridge script format changes so a warm launch regenerates them once. */
     private static final String BRIDGE_MARKER = ".agy-bridges";
-    private static final int BRIDGE_FORMAT = 4;
+    private static final int BRIDGE_FORMAT = 5;
 
     private ShellBridgeInstaller() {
     }
@@ -246,7 +246,7 @@ public final class ShellBridgeInstaller {
         sb.append("  unset LD_PRELOAD\n");
         sb.append("fi\n");
         sb.append("export LD_LIBRARY_PATH=\"$PREFIX/lib\"\n");
-        sb.append("export PATH=\"$PREFIX/bin:/system/bin\"\n");
+        sb.append("export PATH=\"${ANTIGRAVITY_PLUGIN_SHIM_DIR:+$ANTIGRAVITY_PLUGIN_SHIM_DIR:}${ANTIGRAVITY_APP_DATA_DIR:+$ANTIGRAVITY_APP_DATA_DIR/bin:}$PREFIX/bin:/system/bin\"\n");
         sb.append("unset GODEBUG\n");
         sb.append("export npm_config_update_notifier=\"false\"\n");
         sb.append("export npm_config_loglevel=\"error\"\n");

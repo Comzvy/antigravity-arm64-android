@@ -1,0 +1,569 @@
+package com.agy.gateway;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+
+/**
+ * Pure-Java loopback HTTP forward and {@code CONNECT} tunnel proxy using Android's
+ * native {@link InetAddress#getByName(String)} DNS resolver.
+ *
+ * <p>Deliberately free of {@code android.*} imports so JVM unit tests run directly
+ * without the Android runtime.
+ */
+public final class LoopbackHttpProxy {
+
+    private static final int CONNECT_TIMEOUT_MS = 15_000;
+    private static final int HTTP_READ_TIMEOUT_MS = 30_000;
+    private static final int RELAY_BUFFER_SIZE = 16_384;
+
+    private static final byte[] RESP_200_ESTABLISHED =
+            "HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_400_BAD_REQUEST =
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_403_FORBIDDEN =
+            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_502_BAD_GATEWAY =
+            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+
+    private static final Set<String> HOP_BY_HOP_HEADERS;
+    static {
+        Set<String> s = new HashSet<>();
+        s.add("connection");
+        s.add("keep-alive");
+        s.add("proxy-authenticate");
+        s.add("proxy-authorization");
+        s.add("proxy-connection");
+        s.add("te");
+        s.add("trailer");
+        s.add("transfer-encoding");
+        s.add("upgrade");
+        HOP_BY_HOP_HEADERS = Collections.unmodifiableSet(s);
+    }
+
+    private LoopbackHttpProxy() {
+    }
+
+    private static final class ParsedTarget {
+        final String host;
+        final int port;
+        final String originTarget;
+
+        ParsedTarget(String host, int port, String originTarget) {
+            this.host = host;
+            this.port = port;
+            this.originTarget = originTarget;
+        }
+    }
+
+    /**
+     * Handles an HTTP {@code CONNECT host:port} tunnel request.
+     */
+    public static void handleConnect(String target,
+                                     Map<String, String> headers,
+                                     Socket clientSocket,
+                                     InputStream clientIn,
+                                     OutputStream clientOut,
+                                     int selfGatewayPort,
+                                     ExecutorService executor) {
+        ParsedTarget parsed = parseConnectTarget(target);
+        if (parsed == null) {
+            writeBytesQuietly(clientOut, RESP_400_BAD_REQUEST);
+            return;
+        }
+        if (isSelfLoop(parsed.host, parsed.port, selfGatewayPort)) {
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
+        }
+
+        Socket upstream = null;
+        try {
+            upstream = connectUpstream(parsed.host, parsed.port, 0);
+        } catch (IOException e) {
+            closeQuietly(upstream);
+            writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+            return;
+        }
+
+        try {
+            if (clientOut == null || clientIn == null) {
+                return;
+            }
+            clientOut.write(RESP_200_ESTABLISHED);
+            clientOut.flush();
+
+            if (clientSocket != null) {
+                clientSocket.setSoTimeout(0);
+                try {
+                    clientSocket.setTcpNoDelay(true);
+                } catch (IOException ignored) {
+                }
+            }
+            upstream.setSoTimeout(0);
+            try {
+                upstream.setTcpNoDelay(true);
+            } catch (IOException ignored) {
+            }
+
+            final Socket finalUpstream = upstream;
+            final InputStream upstreamIn = upstream.getInputStream();
+            final OutputStream upstreamOut = upstream.getOutputStream();
+
+            Future<?> clientToUpstreamFuture = null;
+            Thread fallbackThread = null;
+            Runnable c2uTask = new Runnable() {
+                @Override
+                public void run() {
+                    pumpStream(clientIn, upstreamOut, finalUpstream, clientSocket);
+                }
+            };
+
+            if (executor != null) {
+                try {
+                    clientToUpstreamFuture = executor.submit(new Callable<Void>() {
+                        @Override
+                        public Void call() {
+                            c2uTask.run();
+                            return null;
+                        }
+                    });
+                } catch (RuntimeException rejected) {
+                    writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+                    return;
+                }
+            } else {
+                fallbackThread = new Thread(c2uTask, "LoopbackHttpProxy-C2U");
+                fallbackThread.setDaemon(true);
+                fallbackThread.start();
+            }
+
+            // Pump upstream -> client on current thread.
+            pumpStream(upstreamIn, clientOut, clientSocket, finalUpstream);
+
+            // Wait for client -> upstream direction before closing sockets in finally.
+            if (clientToUpstreamFuture != null) {
+                try {
+                    clientToUpstreamFuture.get();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception ignored) {
+                }
+            } else if (fallbackThread != null) {
+                try {
+                    fallbackThread.join();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            closeQuietly(upstream);
+            closeQuietly(clientSocket);
+        }
+    }
+
+    /**
+     * Handles an absolute-form plain {@code http://host[:port]/path} forward proxy request.
+     */
+    public static void handleHttpForward(String method,
+                                         String urlStr,
+                                         Map<String, String> headers,
+                                         byte[] bodyBytes,
+                                         OutputStream clientOut,
+                                         int selfGatewayPort) {
+        if (!isValidToken(method)) {
+            writeBytesQuietly(clientOut, RESP_400_BAD_REQUEST);
+            return;
+        }
+        ParsedTarget parsed = parseHttpUrl(urlStr);
+        if (parsed == null) {
+            writeBytesQuietly(clientOut, RESP_400_BAD_REQUEST);
+            return;
+        }
+        if (isSelfLoop(parsed.host, parsed.port, selfGatewayPort)) {
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
+        }
+
+        Socket upstream = null;
+        try {
+            upstream = connectUpstream(parsed.host, parsed.port, HTTP_READ_TIMEOUT_MS);
+        } catch (IOException e) {
+            closeQuietly(upstream);
+            writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+            return;
+        }
+
+        boolean sentAnyBytes = false;
+        try {
+            OutputStream upstreamOut = upstream.getOutputStream();
+            InputStream upstreamIn = upstream.getInputStream();
+
+            byte[] requestHead = buildForwardRequestHead(method, parsed, headers, bodyBytes);
+            upstreamOut.write(requestHead);
+            if (bodyBytes != null && bodyBytes.length > 0) {
+                upstreamOut.write(bodyBytes);
+            }
+            upstreamOut.flush();
+
+            byte[] buf = new byte[RELAY_BUFFER_SIZE];
+            int n;
+            while ((n = upstreamIn.read(buf)) != -1) {
+                if (clientOut != null) {
+                    clientOut.write(buf, 0, n);
+                    sentAnyBytes = true;
+                }
+            }
+            if (clientOut != null) {
+                clientOut.flush();
+            }
+        } catch (IOException e) {
+            if (!sentAnyBytes) {
+                writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+            }
+        } finally {
+            closeQuietly(upstream);
+        }
+    }
+
+    private static Socket connectUpstream(String host, int port, int readTimeoutMs) throws IOException {
+        InetAddress addr = InetAddress.getByName(host);
+        Socket sock = new Socket();
+        try {
+            sock.connect(new InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS);
+            if (readTimeoutMs > 0) {
+                sock.setSoTimeout(readTimeoutMs);
+            }
+            return sock;
+        } catch (IOException e) {
+            closeQuietly(sock);
+            throw e;
+        } catch (RuntimeException e) {
+            closeQuietly(sock);
+            throw new IOException("upstream connect failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static void pumpStream(InputStream in,
+                                   OutputStream out,
+                                   Socket dstSocket,
+                                   Socket srcSocket) {
+        byte[] buf = new byte[RELAY_BUFFER_SIZE];
+        try {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                out.flush();
+            }
+            if (dstSocket != null && !dstSocket.isClosed()) {
+                try {
+                    dstSocket.shutdownOutput();
+                } catch (IOException ignored) {
+                }
+            }
+        } catch (IOException e) {
+            // Unblock peer pump thread on abnormal socket error/reset.
+            closeQuietly(srcSocket);
+            closeQuietly(dstSocket);
+        }
+    }
+
+    private static byte[] buildForwardRequestHead(String method,
+                                                  ParsedTarget parsed,
+                                                  Map<String, String> headers,
+                                                  byte[] bodyBytes) {
+        Set<String> connectionTokens = collectConnectionTokens(headers);
+        StringBuilder sb = new StringBuilder();
+        sb.append(method).append(' ').append(parsed.originTarget).append(" HTTP/1.1\r\n");
+
+        boolean hasHost = false;
+        boolean wroteContentLength = false;
+        boolean hadChunked = false;
+
+        if (headers != null) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                String rawName = entry.getKey();
+                String rawVal = entry.getValue();
+                if (rawName == null || rawVal == null) {
+                    continue;
+                }
+                String name = rawName.trim();
+                if (!isValidToken(name)) {
+                    continue;
+                }
+                String val = sanitizeHeaderValue(rawVal);
+                String lower = name.toLowerCase(Locale.US);
+                if ("transfer-encoding".equals(lower)
+                        && val.toLowerCase(Locale.US).contains("chunked")) {
+                    hadChunked = true;
+                }
+                if (HOP_BY_HOP_HEADERS.contains(lower) || connectionTokens.contains(lower)) {
+                    continue;
+                }
+                if ("host".equals(lower)) {
+                    if (val.isEmpty()) {
+                        continue;
+                    }
+                    hasHost = true;
+                }
+                if ("content-length".equals(lower)) {
+                    if (bodyBytes != null && bodyBytes.length > 0) {
+                        continue;
+                    }
+                    wroteContentLength = true;
+                }
+                sb.append(name).append(": ").append(val).append("\r\n");
+            }
+        }
+
+        if (!hasHost) {
+            sb.append("Host: ").append(formatHostHeader(parsed.host, parsed.port)).append("\r\n");
+        }
+        if (bodyBytes != null && bodyBytes.length > 0) {
+            sb.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+        } else if (hadChunked && !wroteContentLength) {
+            sb.append("Content-Length: 0\r\n");
+        }
+        sb.append("Connection: close\r\n\r\n");
+        return sb.toString().getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    private static Set<String> collectConnectionTokens(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> tokens = null;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            String k = entry.getKey();
+            String v = entry.getValue();
+            if (k != null && v != null && "connection".equalsIgnoreCase(k.trim())) {
+                String[] parts = v.split(",");
+                for (String p : parts) {
+                    String tok = p.trim().toLowerCase(Locale.US);
+                    if (!tok.isEmpty()) {
+                        if (tokens == null) {
+                            tokens = new HashSet<>();
+                        }
+                        tokens.add(tok);
+                    }
+                }
+            }
+        }
+        return tokens != null ? tokens : Collections.<String>emptySet();
+    }
+
+    private static ParsedTarget parseConnectTarget(String target) {
+        if (target == null || target.isEmpty() || hasControlOrWhitespace(target)) {
+            return null;
+        }
+        return parseAuthority(target, false);
+    }
+
+    private static ParsedTarget parseHttpUrl(String urlStr) {
+        if (urlStr == null || urlStr.length() < 8 || hasControlOrWhitespace(urlStr)) {
+            return null;
+        }
+        if (!urlStr.regionMatches(true, 0, "http://", 0, 7)) {
+            return null;
+        }
+        String rest = urlStr.substring(7);
+        int delim = -1;
+        for (int i = 0; i < rest.length(); i++) {
+            char c = rest.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                delim = i;
+                break;
+            }
+        }
+        String authority = delim >= 0 ? rest.substring(0, delim) : rest;
+        if (authority.indexOf('@') >= 0) {
+            return null;
+        }
+        String originTarget;
+        if (delim < 0 || rest.charAt(delim) == '#') {
+            originTarget = "/";
+        } else {
+            int hashIdx = rest.indexOf('#', delim);
+            String pathAndQuery = hashIdx >= 0 ? rest.substring(delim, hashIdx) : rest.substring(delim);
+            originTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
+        }
+        ParsedTarget auth = parseAuthority(authority, true);
+        if (auth == null) {
+            return null;
+        }
+        return new ParsedTarget(auth.host, auth.port, originTarget);
+    }
+
+    private static ParsedTarget parseAuthority(String authority, boolean allowDefaultPort80) {
+        if (authority == null || authority.isEmpty() || hasControlOrWhitespace(authority)) {
+            return null;
+        }
+        String host;
+        int port;
+        if (authority.startsWith("[")) {
+            int closeIdx = authority.indexOf(']');
+            if (closeIdx <= 1) {
+                return null;
+            }
+            host = authority.substring(1, closeIdx);
+            if (closeIdx == authority.length() - 1) {
+                if (!allowDefaultPort80) {
+                    return null;
+                }
+                port = 80;
+            } else {
+                if (authority.charAt(closeIdx + 1) != ':') {
+                    return null;
+                }
+                port = parsePort(authority.substring(closeIdx + 2));
+                if (port < 0) {
+                    return null;
+                }
+            }
+        } else {
+            if (authority.indexOf('[') >= 0 || authority.indexOf(']') >= 0) {
+                return null;
+            }
+            int firstColon = authority.indexOf(':');
+            int lastColon = authority.lastIndexOf(':');
+            if (firstColon < 0) {
+                if (!allowDefaultPort80) {
+                    return null;
+                }
+                host = authority;
+                port = 80;
+            } else if (firstColon == 0 || firstColon != lastColon) {
+                return null;
+            } else {
+                host = authority.substring(0, firstColon);
+                port = parsePort(authority.substring(firstColon + 1));
+                if (port < 0) {
+                    return null;
+                }
+            }
+        }
+
+        if (!isValidHost(host)) {
+            return null;
+        }
+        return new ParsedTarget(host, port, null);
+    }
+
+    private static int parsePort(String portStr) {
+        if (portStr == null || portStr.isEmpty() || portStr.length() > 5) {
+            return -1;
+        }
+        for (int i = 0; i < portStr.length(); i++) {
+            char c = portStr.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+        }
+        int port = Integer.parseInt(portStr);
+        return (port >= 1 && port <= 65535) ? port : -1;
+    }
+
+    private static boolean isValidHost(String host) {
+        if (host == null || host.isEmpty() || hasControlOrWhitespace(host)) {
+            return false;
+        }
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '[' || c == ']') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasControlOrWhitespace(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c == 0x7f || Character.isWhitespace(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidToken(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c >= 0x7f || "()<>@,;:\\\"/[]?={}".indexOf(c) >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String sanitizeHeaderValue(String val) {
+        StringBuilder sb = new StringBuilder(val.length());
+        for (int i = 0; i < val.length(); i++) {
+            char c = val.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') {
+                sb.append(' ');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static String formatHostHeader(String host, int port) {
+        String h = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
+        return port == 80 ? h : h + ":" + port;
+    }
+
+    private static boolean isSelfLoop(String host, int port, int selfGatewayPort) {
+        if (selfGatewayPort <= 0 || port != selfGatewayPort || host == null) {
+            return false;
+        }
+        String norm = host.trim().toLowerCase(Locale.US);
+        if (norm.startsWith("[") && norm.endsWith("]") && norm.length() >= 2) {
+            norm = norm.substring(1, norm.length() - 1);
+        }
+        return "127.0.0.1".equals(norm)
+                || "localhost".equals(norm)
+                || "::1".equals(norm)
+                || "0:0:0:0:0:0:0:1".equals(norm)
+                || "::ffff:127.0.0.1".equals(norm)
+                || "0.0.0.0".equals(norm)
+                || "::".equals(norm);
+    }
+
+    private static void writeBytesQuietly(OutputStream out, byte[] data) {
+        if (out == null || data == null) {
+            return;
+        }
+        try {
+            out.write(data);
+            out.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static void closeQuietly(Socket sock) {
+        if (sock == null) {
+            return;
+        }
+        try {
+            sock.close();
+        } catch (IOException ignored) {
+        }
+    }
+}

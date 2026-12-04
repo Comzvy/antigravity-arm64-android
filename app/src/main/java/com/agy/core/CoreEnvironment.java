@@ -86,6 +86,18 @@ public final class CoreEnvironment {
         // glibc loader's CLI argument: --preload <path>/liblse_compat.so.
         env.remove("LD_PRELOAD");
 
+        // Route outbound HTTP(S) from core and plugin-cli subprocesses through the local
+        // SystemGateway proxy (which uses Android native DNS) while bypassing loopback.
+        int gwPort = com.agy.ai.AiModelManager.resolveGatewayPort(rm.appContext());
+        String proxyUrl = "http://127.0.0.1:" + gwPort;
+        String noProxy = "127.0.0.1,localhost,::1";
+        env.put("HTTP_PROXY", proxyUrl);
+        env.put("http_proxy", proxyUrl);
+        env.put("HTTPS_PROXY", proxyUrl);
+        env.put("https_proxy", proxyUrl);
+        env.put("NO_PROXY", noProxy);
+        env.put("no_proxy", noProxy);
+
         // Apply user-configured AI Provider, API Key, and Model Gateway overrides.
         com.agy.ai.AiModelManager.applyEnvironment(rm.appContext(), env);
     }

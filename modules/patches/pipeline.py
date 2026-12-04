@@ -21,11 +21,13 @@ import cli_gate
 import enterprise_auth
 import faccessat
 import fchmodat
+import pidfd
 import sigill_handler
 import resolv_redirect
 import crash_suppressor
 import pty_shell
 import nosandbox
+import plugin_cli
 import reporter
 
 ACTIVE_MODULES = [
@@ -33,11 +35,13 @@ ACTIVE_MODULES = [
     enterprise_auth,
     faccessat,
     fchmodat,
+    pidfd,
     sigill_handler,
     resolv_redirect,
     crash_suppressor,
     pty_shell,
-    nosandbox
+    nosandbox,
+    plugin_cli
 ]
 
 def sha256_bytes(b: bytes) -> str:

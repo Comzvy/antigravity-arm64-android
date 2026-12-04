@@ -17,10 +17,11 @@
     },
     {
       "name": "syscalls",
-      "description": "Android seccomp faccessat2/fchmodat2 retargeting",
+      "description": "Android seccomp faccessat2/fchmodat2/pidfd_open retargeting",
       "expected": {
         "faccessat2": 1,
-        "fchmodat2": 1
+        "fchmodat2": 1,
+        "pidfd": 1
       }
     },
     {
@@ -49,6 +50,11 @@
     {
       "name": "nosandbox",
       "description": "Force exebox NoSandbox=true and RunCommandHandler.isSandboxEnabled=false on Android",
+      "expected": 2
+    },
+    {
+      "name": "plugin_cli",
+      "description": "Retarget os.executable (/proc/self/exe -> runtime/agy-ex) and bypass plugincli.ignoreCommandProxy",
       "expected": 2
     }
   ]

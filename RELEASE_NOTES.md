@@ -1,5 +1,23 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## v2.38.1
+
+App release `v2.38.1` (`versionCode 39`), targeting upstream Antigravity `language_server` `v2.38.0`.
+
+### Android 10 (API 29) `SIGSYS` Fix (Issue #2)
+- **`pidfd_open` Seccomp Fallback (`modules/patches/groups/syscalls/pidfd.py`):** Added a patch module for `internal/syscall/unix.PidFDOpen` that replaces the `BL syscall.Syscall` immediately after `MOVZ X0, #434` (`SYS_pidfd_open` / `0x1b2`) and before `CBZ X2, ...` with `MOVZ X2, #38` (`ENOSYS`). This lets `os.checkPidfd` cleanly fall back instead of crashing on Android 10 devices whose seccomp policy terminates `pidfd_open` with `SIGSYS` (`exit code 2`).
+- **Go PIE `.text` CRT Offset Resolution:** Fixed Go PIE `.text` base calculation in `modules/patches/engine/pclntab_scanner.py` (`resolve_text_start` via `pcHeader.textStart` or `.rela.dyn` `R_AARCH64_RELATIVE` entries referencing `firstmoduledata`), backed by new ELF section/vaddr helpers in `modules/patches/engine/elf_scanner.py`, and updated `faccessat.py` and `fchmodat.py` to use `resolve_text_start`.
+
+### Google Drive Plugin & Static Go CLI Fixes
+- **Pure-Java Loopback DNS HTTP/CONNECT Proxy (`LoopbackHttpProxy`):** Added `app/src/main/java/com/agy/gateway/LoopbackHttpProxy.java` (zero `android.*` imports) supporting `CONNECT` tunnels and plain `http://` forward proxying over Android's native DNS (`InetAddress.getByName`) with host/port validation (`400`) and self-loop protection (`403`), wired into `SystemGatewayServer` ahead of `/cloudcode` and `/v1/` routes.
+- **Core Proxy Environment (`CoreEnvironment`):** Exported `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy` (`http://127.0.0.1:<gwPort>`), and `NO_PROXY`/`no_proxy` (`127.0.0.1,localhost,::1`) to `language_server` and spawned plugin CLIs.
+- **Static Go CLI Wrapper & Proxy Propagation (`plugin_cli.py`, `CoreInstaller`, `ShellBridgeInstaller`):** Added `modules/patches/groups/pty_shell/plugin_cli.py` rewriting `os.executable`'s `"/proc/self/exe"` literal to `"runtime/agy-ex"` (14 bytes) and patching `plugincli.ignoreCommandProxy` to `RET` (`0xd65f03c0`) so loopback proxy environment variables reach plugin CLIs (e.g. `gdrive`). Paired this with `CoreInstaller` writing `runtime/bin/agy-core` (`0755`) and atomically symlinking `runtime/agy-ex` on every `installCore()`, and updated `ShellBridgeInstaller` (`BRIDGE_FORMAT=5`) to keep `$ANTIGRAVITY_PLUGIN_SHIM_DIR` and `$ANTIGRAVITY_APP_DATA_DIR/bin` ahead of `$PREFIX/bin:/system/bin` in `PATH`.
+
+### Single Welcome-Screen No-Account Option (`Without Account`)
+- **Consolidated Welcome Button:** Replaced the two separate welcome-screen buttons (`Use API Key (No Google Login)` and `Skip Login (BYOK Mode)`) with a single **`Without Account`** button next to `Continue with Google` (`web/src/patches/ai_models_menu/inject.js`, `web/generated/patches/ai_models_menu.js`, `web/tests/selftest.sh`), while preserving the inline `Use API Key` prompt action.
+
+---
+
 ## v2.38.0
 
 ### Hotfix: Hybrid Orchestrator Blank Screen & BYOK-Only Orchestrator

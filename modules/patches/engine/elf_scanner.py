@@ -2,10 +2,12 @@
 elf_scanner.py - Locates ELF headers and .text sections in 64-bit Little-Endian binaries.
 """
 import struct
-from typing import List, Tuple, Optional, Union
+from typing import List, Tuple, Optional, Union, Dict, Any
 
 ELF_MAGIC = b"\x7fELF"
 EM_AARCH64 = 183
+SHT_NOBITS = 8
+SHF_ALLOC = 0x2
 
 def is_valid_elf64(data: Union[bytes, bytearray, memoryview], base: int) -> bool:
     if base + 64 > len(data):
@@ -49,36 +51,100 @@ def find_elf_headers(data: Union[bytes, bytearray, memoryview]) -> List[int]:
         pos += 4
     return bases
 
-def get_text_section(data: Union[bytes, bytearray, memoryview], base: int) -> Optional[Tuple[int, int]]:
-    if base + 64 > len(data):
-        return None
+def get_sections(data: Union[bytes, bytearray, memoryview], base: int) -> List[Dict[str, Any]]:
+    """Parse ELF64 section headers starting at `base`, returning an empty list if absent or invalid."""
+    if base < 0 or base + 64 > len(data):
+        return []
     e_shoff = struct.unpack_from("<Q", data, base + 40)[0]
     e_shentsize = struct.unpack_from("<H", data, base + 58)[0]
     e_shnum = struct.unpack_from("<H", data, base + 60)[0]
     e_shstrndx = struct.unpack_from("<H", data, base + 62)[0]
 
-    if e_shoff > 0 and e_shnum > 0 and e_shentsize == 64 and e_shstrndx < e_shnum:
-        table_end = base + e_shoff + e_shnum * e_shentsize
-        if table_end <= len(data):
-            shstr_entry = base + e_shoff + e_shstrndx * e_shentsize
-            if shstr_entry + 32 <= len(data):
-                shstr_off, shstr_size = struct.unpack_from("<QQ", data, shstr_entry + 24)
-                shstr_start = base + shstr_off
-                shstr_end = shstr_start + shstr_size
-                if 0 <= shstr_start < len(data) and shstr_end <= len(data):
-                    shstr = data[shstr_start:shstr_end]
-                    for i in range(e_shnum):
-                        s_entry = base + e_shoff + i * e_shentsize
-                        if s_entry + 32 <= len(data):
-                            sh_name = struct.unpack_from("<I", data, s_entry)[0]
-                            sh_offset, sh_size = struct.unpack_from("<QQ", data, s_entry + 24)
-                            if 0 <= sh_name < len(shstr):
-                                end = shstr.find(b"\x00", sh_name)
-                                sec_name = shstr[sh_name:end] if end != -1 else shstr[sh_name:]
-                                if sec_name == b".text":
-                                    text_start = base + sh_offset
-                                    if 0 <= text_start < len(data) and text_start + sh_size <= len(data):
-                                        return text_start, sh_size
+    if not (e_shoff > 0 and e_shnum > 0 and e_shentsize == 64 and e_shnum <= 4096 and e_shstrndx < e_shnum):
+        return []
+
+    table_end = base + e_shoff + e_shnum * e_shentsize
+    if table_end > len(data):
+        return []
+
+    shstr_entry = base + e_shoff + e_shstrndx * e_shentsize
+    shstr_off, shstr_size = struct.unpack_from("<QQ", data, shstr_entry + 24)
+    shstr_start = base + shstr_off
+    shstr_end = shstr_start + shstr_size
+    if not (0 <= shstr_start < len(data) and shstr_end <= len(data)):
+        return []
+
+    shstr = bytes(data[shstr_start:shstr_end])
+    sections: List[Dict[str, Any]] = []
+    for i in range(e_shnum):
+        s_entry = base + e_shoff + i * e_shentsize
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", data, s_entry)
+        if 0 <= sh_name < len(shstr):
+            end = shstr.find(b"\x00", sh_name)
+            sec_name = shstr[sh_name:end] if end != -1 else shstr[sh_name:]
+        else:
+            sec_name = b""
+        sections.append({
+            "name": sec_name,
+            "type": sh_type,
+            "flags": sh_flags,
+            "addr": sh_addr,
+            "offset": sh_offset,
+            "size": sh_size,
+        })
+    return sections
+
+
+def find_section(sections: List[Dict[str, Any]], name: bytes) -> Optional[Dict[str, Any]]:
+    """Return the first parsed section matching `name`."""
+    for sec in sections:
+        if sec["name"] == name:
+            return sec
+    return None
+
+
+def vaddr_to_offset(sections: List[Dict[str, Any]], base: int, vaddr: int) -> Optional[int]:
+    """Map an ELF virtual address to a file offset using parsed section headers."""
+    for require_alloc in (True, False):
+        for sec in sections:
+            if sec["type"] == SHT_NOBITS or sec["size"] == 0:
+                continue
+            if require_alloc:
+                if not (sec["flags"] & SHF_ALLOC):
+                    continue
+            elif sec["addr"] == 0:
+                continue
+            addr = sec["addr"]
+            if addr <= vaddr < addr + sec["size"]:
+                return base + sec["offset"] + (vaddr - addr)
+    return None
+
+
+def offset_to_vaddr(sections: List[Dict[str, Any]], base: int, file_off: int) -> Optional[int]:
+    """Map a file offset to an ELF virtual address using parsed section headers."""
+    for require_alloc in (True, False):
+        for sec in sections:
+            if sec["type"] == SHT_NOBITS or sec["size"] == 0:
+                continue
+            if require_alloc and not (sec["flags"] & SHF_ALLOC):
+                continue
+            start = base + sec["offset"]
+            if start <= file_off < start + sec["size"]:
+                return sec["addr"] + (file_off - start)
+    return None
+
+
+def get_text_section(data: Union[bytes, bytearray, memoryview], base: int) -> Optional[Tuple[int, int]]:
+    if base + 64 > len(data):
+        return None
+
+    sections = get_sections(data, base)
+    text_sec = find_section(sections, b".text")
+    if text_sec is not None:
+        text_start = base + text_sec["offset"]
+        sh_size = text_sec["size"]
+        if 0 <= text_start < len(data) and text_start + sh_size <= len(data):
+            return text_start, sh_size
 
     # Fallback for stripped binaries via Program Headers (PT_LOAD executable)
     e_phoff = struct.unpack_from("<Q", data, base + 32)[0]

@@ -1,14 +1,19 @@
 package com.agy.runtime;
 
 import android.content.Context;
+import android.system.Os;
 import android.util.Log;
 
 import com.agy.install.EnvInstaller;
 import com.agy.util.AssetUnpacker;
 import com.agy.util.FileModeUtil;
+import com.agy.util.ShellQuote;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 
 /** Phase 1: extract + verify the core runtime and the web UI (fail-closed). */
 public final class CoreInstaller {
@@ -64,10 +69,101 @@ public final class CoreInstaller {
         // in runtime/bin immediately regardless of whether the bionic prefix is extracted.
         ShellBridgeInstaller.installFallbackBridges(rm.getBinDir(), ctx);
         ShellBridgeInstaller.installOpenUrlShims(rm.getBinDir(), ctx);
+        installCoreExecutableWrapper(rm);
         // If the env prefix survived a previous launch, its bridges are cheap to
         // (re)write now. A fresh env install rewrites them when it finishes.
         if (EnvInstaller.isInstalled(ctx)) {
             ShellBridgeInstaller.install(rm);
+        }
+    }
+
+    /**
+     * Writes {@code runtime/bin/agy-core} (0755) and atomically links
+     * {@code runtime/agy-ex} to it on every launch so Go's patched
+     * {@code os.executable()} resolves cleanly for {@code plugin-cli} and {@code agentapi}.
+     */
+    private static void installCoreExecutableWrapper(RuntimeManager rm) {
+        File bin = rm.getBinDir();
+        if (!bin.isDirectory() && !bin.mkdirs() && !bin.isDirectory()) {
+            Log.w(TAG, "cannot create " + bin + "; skipping agy-core wrapper");
+            return;
+        }
+        File loader = new File(bin, RuntimePaths.LOADER_NAME);
+        File core = new File(bin, RuntimePaths.CORE_NAME);
+        File lib = rm.getLibDir();
+        File lseCompat = new File(lib, "liblse_compat.so");
+        File cert = rm.getCertFile();
+        File agyCore = new File(bin, "agy-core");
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/system/bin/sh\n");
+        sb.append("# AGY core wrapper for os.executable() -> runtime/agy-ex\n");
+        sb.append("unset LD_PRELOAD\n");
+        sb.append("unset LD_LIBRARY_PATH\n");
+        sb.append("export GODEBUG=netdns=go\n");
+        sb.append("export SSL_CERT_FILE=").append(ShellQuote.quote(cert.getAbsolutePath())).append('\n');
+        sb.append("exec ").append(ShellQuote.quote(loader.getAbsolutePath()))
+                .append(" --library-path ").append(ShellQuote.quote(lib.getAbsolutePath()));
+        if (lseCompat.isFile()) {
+            sb.append(" --preload ").append(ShellQuote.quote(lseCompat.getAbsolutePath()));
+        }
+        sb.append(' ').append(ShellQuote.quote(core.getAbsolutePath()))
+                .append(" \"$@\"\n");
+
+        File tmpCore = new File(bin, "agy-core.tmp");
+        try (OutputStream out = new FileOutputStream(tmpCore)) {
+            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (IOException e) {
+            deleteQuietly(tmpCore);
+            Log.w(TAG, "cannot write " + agyCore + ": " + e.getMessage());
+            return;
+        }
+        FileModeUtil.setExec(tmpCore);
+        try {
+            Os.rename(tmpCore.getAbsolutePath(), agyCore.getAbsolutePath());
+        } catch (Exception e) {
+            if (!tmpCore.renameTo(agyCore)) {
+                deleteQuietly(agyCore);
+                if (!tmpCore.renameTo(agyCore)) {
+                    deleteQuietly(tmpCore);
+                    Log.w(TAG, "cannot install " + agyCore + ": " + e.getMessage());
+                    return;
+                }
+            }
+        }
+
+        File runtimeDir = rm.getRuntimeDir();
+        if (!runtimeDir.isDirectory() && !runtimeDir.mkdirs() && !runtimeDir.isDirectory()) {
+            Log.w(TAG, "cannot create " + runtimeDir + "; skipping agy-ex symlink");
+            return;
+        }
+        File agyEx = new File(runtimeDir, "agy-ex");
+        File tmpEx = new File(runtimeDir, "agy-ex.tmp");
+        try {
+            deleteQuietly(tmpEx);
+            Os.symlink(agyCore.getAbsolutePath(), tmpEx.getAbsolutePath());
+            try {
+                Os.rename(tmpEx.getAbsolutePath(), agyEx.getAbsolutePath());
+            } catch (Exception renameErr) {
+                deleteQuietly(agyEx);
+                Os.symlink(agyCore.getAbsolutePath(), agyEx.getAbsolutePath());
+                deleteQuietly(tmpEx);
+            }
+        } catch (Exception e) {
+            deleteQuietly(tmpEx);
+            Log.w(TAG, "cannot create symlink " + agyEx + " -> " + agyCore + ": " + e.getMessage());
+        }
+    }
+
+    private static void deleteQuietly(File file) {
+        if (file == null) {
+            return;
+        }
+        try {
+            Os.remove(file.getAbsolutePath());
+        } catch (Exception ignored) {
+            file.delete();
         }
     }
 

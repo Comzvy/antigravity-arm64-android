@@ -153,6 +153,18 @@ public final class SystemGatewayServer {
                 throw new IOException("Payload too large: " + contentLength);
             }
 
+            if ("CONNECT".equals(method)) {
+                LoopbackHttpProxy.handleConnect(path, headersMap, sock, in, out, port, executor);
+                return;
+            }
+
+            if (path.startsWith("http://")) {
+                sock.setSoTimeout(30000);
+                byte[] bodyBytes = readRequestBodyBytes(in, contentLength, isChunked);
+                LoopbackHttpProxy.handleHttpForward(method, path, headersMap, bodyBytes, out, port);
+                return;
+            }
+
             if ("/cloudcode".equals(path) || path.startsWith("/cloudcode/")) {
                 sock.setSoTimeout(180000);
                 byte[] bodyBytes = readRequestBodyBytes(in, contentLength, isChunked);

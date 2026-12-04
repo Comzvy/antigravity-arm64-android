@@ -2,8 +2,8 @@
   <img src="docs/assets/logo.png" alt="Antigravity for Android" width="80" />
   <h1>Antigravity for Android</h1>
   <p>
-    <strong>Native ARM64 Android port of Antigravity v2.38.0</strong><br />
-    Runs the Linux AArch64 <code>language_server</code> directly on Android Bionic — no PRoot, chroot, or root required.
+    <strong>Native ARM64 Android port of Antigravity v2.38.1</strong><br />
+    Runs the Linux AArch64 <code>language_server</code> (v2.38.0) directly on Android Bionic — no PRoot, chroot, or root required.
   </p>
   <p>
     <a href="https://github.com/Comzvy/antigravity-arm64-android/releases/latest"><img src="https://img.shields.io/github/v/release/Comzvy/antigravity-arm64-android?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
@@ -36,7 +36,7 @@
 </p>
 
 > [!NOTE]
-> **Release vs. `main`:** The latest packaged APK on GitHub Releases is **v2.38.0**. Capabilities tagged **`main`** below are merged on the default branch and included when building from source or in the next release.
+> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.1** (App `v2.38.1` / `versionCode 39`, upstream `language_server` `v2.38.0`).
 
 ---
 
@@ -44,17 +44,17 @@
 
 | Feature | Capabilities | Where to Find It | Status |
 | :--- | :--- | :--- | :--- |
-| **No Google Login Required (BYOK)** | Boots straight into local Gateway mode with a `byok-setup-required` placeholder; `Use API Key (No Google Login)` / `Skip Login (BYOK Mode)` on the welcome screen, and 1-tap `Use BYOK Only` / `Sign in with Google` switching | **Settings ➔ Account ➔ AI Models & API Keys** | `v2.38.0` |
-| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.38.0) via bundled glibc loader & ARMv8.0-A emulation | Starts automatically | `v2.38.0` |
+| **No Google Login Required (BYOK)** | Boots straight into local Gateway mode with a `byok-setup-required` placeholder; `Without Account` on the welcome screen, and 1-tap `Use BYOK Only` / `Sign in with Google` switching | **Settings ➔ Account ➔ AI Models & API Keys** | `v2.38.1` |
+| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.38.0) via bundled glibc loader, ARMv8.0-A emulation, and Android 10 `pidfd_open` `SIGSYS` fix (#2) | Starts automatically | `v2.38.1` |
 | **Multi-Provider BYOK & Failover** | 10 provider types (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, xAI, Mistral, Custom/Local) with priority failover & cooldowns | **Settings ➔ Models & Usage** ➔ **AI Models & API Keys** | `v2.38.0` |
-| **Hybrid Orchestrator** | Pair **Google Account ⇄ Custom API Key** as Planner & Executor across all account plans, including **BYOK-only** (no Google login) setups | **AI Models & API Keys ➔ Orchestrator** | `main` |
-| **Multi-Account Google OAuth** | Save multiple Google sign-ins in a `0600` vault, view Weekly & 5-Hour quotas, and switch accounts seamlessly without core restarts | **Settings ➔ Account ➔ Google Accounts** or **Saved Accounts** | `main` |
+| **Hybrid Orchestrator** | Pair **Google Account ⇄ Custom API Key** as Planner & Executor across all account plans, including **BYOK-only** (no Google login) setups | **AI Models & API Keys ➔ Orchestrator** | `v2.38.1` |
+| **Multi-Account Google OAuth** | Save multiple Google sign-ins in a `0600` vault, view Weekly & 5-Hour quotas, and switch accounts seamlessly without core restarts | **Settings ➔ Account ➔ Google Accounts** or **Saved Accounts** | `v2.38.1` |
 | **Native Remote Desktop** | Dual-WebView **Android ⇄ Desktop** workspace switcher via QR scan or link with OAuth auto-refresh | **Settings ➔ Remote** / **Settings ➔ Application** | `v2.38.0` |
 | **Bionic PTY Terminal & `pkg`** | Full `xterm-256color` Bash PTY shell with Termux-compatible `pkg` manager (`git`, `python`, `nodejs`) | Built-in terminal | `v2.38.0` |
 | **Native Rust Tools & JNI** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`) | Terminal & background service | `v2.38.0` |
-| **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (with bi-directional **Installed** tab sync on `main`) | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.38.0` |
+| **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (bi-directionally synced with **Installed**), plus Loopback DNS proxy & `agy-core`/`runtime/agy-ex` plugin CLI support | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.38.1` |
 | **Voice Mode** | On-device `SpeechRecognizer` or cloud Whisper/Gemini transcription + native Android TTS | Composer mic button | `v2.38.0` |
-| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode**, large local APK/file opener (`> 20 MB`), and Swarm/sidecar cookie/token proxy | Workbench UI, **Appearance**, sidecar plugins | `v2.38.0` |
+| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode**, large local APK/file opener (`> 20 MB`), and Swarm/sidecar cookie/token proxy | Workbench UI, **Appearance**, sidecar plugins | `v2.38.1` |
 | **Shizuku Elevated Shell** | Optional `uid=2000` ADB shell (`rish`) for `pm`, `logcat`, `dumpsys`, and `Android/data` | Terminal: `rish -c "..."` | `v2.38.0` |
 
 ---
@@ -97,7 +97,7 @@ Antigravity for Android pairs a native Android Java/JNI host with two isolated l
 flowchart LR
   UI["Android Host\n(WebViewHost, AndroidBridge, SidecarAuthProxy)"]
   CORE["Core Server (127.0.0.1:45157)\n(Patched language_server + ld-linux + liblse_compat.so)"]
-  GW["System & AI Gateway (127.0.0.1:45160)\n(SystemGatewayServer, CloudCodeHybridProxy, BYOK)"]
+  GW["System & AI Gateway (127.0.0.1:45160)\n(SystemGatewayServer, LoopbackHttpProxy, CloudCodeHybridProxy, BYOK)"]
   REM["Remote Relay (127.0.0.1:45162)\n(RemoteRelayServer + $rpc Cloud Relay)"]
   BIONIC["Bionic $PREFIX\n(PTY Bash, pkg, Rust tools, optional rish)"]
 
@@ -113,7 +113,7 @@ flowchart LR
 | Endpoint / Path | Owner | Purpose |
 | :--- | :--- | :--- |
 | `https://127.0.0.1:45157` (`45158` dev) | `language_server` | Main workbench origin & ConnectRPC/WebSocket core (`?wsTransport=3`) |
-| `http://127.0.0.1:45160` (`45161` dev) | `SystemGatewayServer` | Device helpers, OpenAI/Anthropic/GenAI translation, & `/cloudcode/*` hybrid proxy |
+| `http://127.0.0.1:45160` (`45161` dev) | `SystemGatewayServer` | Device helpers, Loopback DNS HTTP/`CONNECT` proxy (`LoopbackHttpProxy`), OpenAI/Anthropic/GenAI translation, & `/cloudcode/*` hybrid proxy |
 | `http://127.0.0.1:45162` | `RemoteRelayServer` | Multiplexed WebSocket bridge for the isolated Remote Desktop WebView |
 | `<app-files>/usr` (`$PREFIX`) | `EnvInstaller` | Self-contained Bionic Linux userland (`bash`, `pkg`, Rust binaries) |
 | `<app-files>/.gemini/` & `SharedPreferences` | `GoogleAccountManager`, `AiProfileStore` | On-device `0600` OAuth vault (`agy-google-accounts.json`) & BYOK vault (`agy_ai_models_prefs`) |
@@ -124,7 +124,7 @@ flowchart LR
 #### 1. Native Core, Dual Userland & ARMv8.0-A Emulation
 - **Direct Bionic + glibc Execution (No PRoot, No Root):** The official Linux ARM64 `language_server` (`v2.38.0`, Go `go1.28-20261102-RC01`) runs directly via a bundled `ld-linux-aarch64.so.1` + glibc runtime in `modules/core/glibc/`, while interactive shells (`bash`, `git`, `python`, `nodejs`) link against Android Bionic in `$PREFIX`. Keeping `liblse_compat.so` scoped to the glibc preload prevents cross-libc conflicts.
 - **ARMv8.0-A Instruction Emulation (`liblse_compat.so`):** Traps `SIGILL` for ARMv8.1+ `FEAT_LSE` atomics, `RDM`, `DotProd`, `LRCPC`, and `FCMA` instructions and emulates them in userspace so older ARMv8.0-A SoCs (e.g., Cortex-A53, Snapdragon 680/685) run without crashing.
-- **ELF Binary Patches & SHA-256 Verification:** On build, `modules/patches/pipeline.py` patches the binary for Android's seccomp filter, Bionic filesystem paths, and in-process command execution. At install time, every runtime file is verified against `manifest.json` using streaming SHA-256 (`libagy_native.so`).
+- **ELF Binary Patches & SHA-256 Verification:** On build, `modules/patches/pipeline.py` runs 11 binary patch modules using Go `pclntab` + PIE `.text` CRT offset resolution (`resolve_text_start` via `pcHeader.textStart`/`.rela.dyn`) to adapt the binary for Android's seccomp filter (including Android 10 `pidfd_open` `SIGSYS` fallback `#2`), Bionic filesystem paths, in-process command execution, and plugin CLI proxy propagation. At install time, every runtime file is verified against `manifest.json` using streaming SHA-256 (`libagy_native.so`).
 - **Foreground Lifecycle Persistence:** `CoreServerService` holds `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY` so tasks continue when the screen turns off. A pinned ongoing notification provides a **Stop** button (`ACTION_STOP_APP`) that cleanly shuts down the core, HTTP gateway, wake locks, and `agy-daemon`.
 
 <details>
@@ -134,18 +134,20 @@ flowchart LR
 | :--- | :--- | :--- |
 | `gates/` | `cli_gate.py` | Bypasses CLI gate checks (`ldrb w1, [x0, #8]` ➔ `mov w1, #1`) |
 | `gates/` | `enterprise_auth.py` | Forces `EnterpriseAuthValidator.Validate` gate bit |
-| `syscalls/` | `faccessat.py` | Retargets `faccessat2` (`439`) ➔ `faccessat` (`48`) via Go `pclntab` to avoid Android seccomp traps |
-| `syscalls/` | `fchmodat.py` | Retargets `fchmodat2` (`452`) ➔ `fchmodat` (`53`) via Go `pclntab` |
+| `syscalls/` | `faccessat.py` | Retargets `faccessat2` (`439`) ➔ `faccessat` (`48`) via Go `pclntab` + `resolve_text_start` to avoid Android seccomp traps |
+| `syscalls/` | `fchmodat.py` | Retargets `fchmodat2` (`452`) ➔ `fchmodat` (`53`) via Go `pclntab` + `resolve_text_start` |
+| `syscalls/` | `pidfd.py` | Replaces `BL` after `MOVZ X0, #434` in `internal/syscall/unix.PidFDOpen` with `MOVZ X2, #38` (`ENOSYS`) so `os.checkPidfd` cleanly falls back on Android 10 seccomp (#2) |
 | `sigill/` | `sigill_handler.py` | Skips Go `rt_sigaction` for `SIGILL` (`4`) so `liblse_compat.so` keeps its emulator handler |
 | `resolv/` | `resolv_redirect.py` | Rewrites `/etc/resolv.conf` to relative `etc//resolv.conf` in-place |
 | `failfast/` | `crash_suppressor.py` | Skips ARMv8.1+ preinit CPU feature gate and rewrites preinit `ldaddal` inside `PT_LOAD` `PF_X` |
 | `pty_shell/` | `pty_shell.py` | Rewrites `/bin/bash` ➔ `/bin///sh` for Android PTY shell fallback (`$SHELL` ➔ `$PREFIX/bin/bash` ➔ `/system/bin/sh`) |
 | `pty_shell/` | `nosandbox.py` | Sets `exebox.newBox` `NoSandbox=true` and `isSandboxEnabled=false` so commands run without user namespaces |
+| `pty_shell/` | `plugin_cli.py` | Rewrites `os.executable` `/proc/self/exe` ➔ `runtime/agy-ex` (14B) and patches `plugincli.ignoreCommandProxy` ➔ `RET` so plugin CLIs preserve loopback proxy env vars |
 
 </details>
 
 #### 2. Multi-Provider BYOK Gateway, Hybrid Coexistence & Hybrid Orchestrator
-- **No Google Login Required (`v2.38.0`):** With no Google OAuth token on disk, `language_server` still boots in local **Enterprise Gateway** mode (`AiModelManager.applyEnvironment` / `syncSettingsFileLocked`) and advertises a `byok-setup-required` placeholder model, so the app is reachable and usable before any Google sign-in. The welcome screen offers **Use API Key (No Google Login)** and **Skip Login (BYOK Mode)**, and the Google Accounts sheet offers **Use BYOK Only** to disconnect Google login (accounts stay in the vault); the AI Models sheet offers **Sign in with Google** to switch back to Google/Hybrid mode. Chat requests without a key return a setup hint pointing at **Settings ➔ Account ➔ AI Models & API Keys**.
+- **No Google Login Required (`v2.38.0` / `v2.38.1`):** With no Google OAuth token on disk, `language_server` still boots in local **Enterprise Gateway** mode (`AiModelManager.applyEnvironment` / `syncSettingsFileLocked`) and advertises a `byok-setup-required` placeholder model, so the app is reachable and usable before any Google sign-in. The welcome screen offers a single **Without Account** button, and the Google Accounts sheet offers **Use BYOK Only** to disconnect Google login (accounts stay in the vault); the AI Models sheet offers **Sign in with Google** to switch back to Google/Hybrid mode. Chat requests without a key return a setup hint pointing at **Settings ➔ Account ➔ AI Models & API Keys**.
 - **10 Built-In Provider Types:** Supports **Gemini API**, **OpenRouter**, **OpenAI**, **Anthropic Claude**, **Custom Anthropic** (`/v1/messages` relays such as LiteLLM, Bedrock Gateway, Zhipu GLM, MiniMax), **DeepSeek**, **Groq Cloud**, **xAI (Grok)**, **Mistral / Codestral**, and **Custom / Local** (Ollama, vLLM, LiteLLM, Together, Fireworks, etc.).
 - **Local Wire Translation (`GeminiWireTranslator`):** `SystemGatewayServer` (`127.0.0.1:45160`) exposes `/v1/chat/completions`, `/v1/messages`, and `/v1beta/...` and translates streaming SSE responses and tool calls between Gemini, OpenAI, and Anthropic wire protocols.
 - **Multi-Profile Auto-Failover (`AiProfileStore`, `AiProfileHealth`):** Profiles are ordered by priority and tracked in `profile_health_v1`. On rate-limit, quota exhaustion, or auth errors, `AiModelManager` strictly excludes failing profiles using reset-time parsing and cooldowns, automatically failing over to the next healthy profile with sticky promotion.
@@ -175,10 +177,11 @@ flowchart LR
 
 - **Optional Shizuku (`rish`):** When [Shizuku](https://shizuku.rikka.app/) is active, `rish -c "<cmd>"` provides an elevated `uid=2000` ADB shell (`pm`, `am`, `logcat`, `dumpsys`, `/storage/emulated/0/Android/data`). `SystemGatewayServer` also exposes `notify`, `open_url`, `wakelock`, `clipboard`, `vibrate`, `toast`, `system_info`, and `exec` to the agent.
 
-#### 6. Mobile Workbench, Sidecar Auth Proxy, Catalogue & Voice
-- **Mobile UI & Portrait Desktop Mode:** Custom modals use native Antigravity CSS tokens (`--primary`, `--card`, `--text-sm`, `--text-xs`). On `main`, sheets support swipe-down dismissal, 2-level grouped `< Model Name` pickers, and a responsive portrait **Desktop Mode** (`Settings ➔ Appearance`). Composer `+` menus coordinate focus with the soft keyboard (IME), and `openLocalFile` supports opening files and installing APKs `> 20 MB` (`main`).
-- **Loopback CSP & `SidecarAuthProxy` (`main`):** Allows `http://localhost:*` and `http://127.0.0.1:*` iframes/connections in CSP. `SidecarAuthProxy` captures `?token=` and `Set-Cookie` per sidecar port and forwards them on subresources/SSE so local UI plugins (Swarm, Device Hub, Compose Preview) work without Chromium cross-site `SameSite=Strict` 401 drops.
-- **Skills & Plugins Catalogue (`CatalogueManager`):** Bundles **10 plugins** and **23 skills** with path-traversal-guarded extraction and automatic `rtk` ARM64 binary setup. On `main`, the Catalogue is bi-directionally synced with **Customizations ➔ Installed**.
+#### 6. Mobile Workbench, Sidecar & Loopback DNS Proxies, Catalogue & Voice
+- **Mobile UI & Portrait Desktop Mode:** Custom modals use native Antigravity CSS tokens (`--primary`, `--card`, `--text-sm`, `--text-xs`). Sheets support swipe-down dismissal, 2-level grouped `< Model Name` pickers, and a responsive portrait **Desktop Mode** (`Settings ➔ Appearance`). Composer `+` menus coordinate focus with the soft keyboard (IME), and `openLocalFile` supports opening files and installing APKs `> 20 MB`.
+- **Loopback CSP & `SidecarAuthProxy`:** Allows `http://localhost:*` and `http://127.0.0.1:*` iframes/connections in CSP. `SidecarAuthProxy` captures `?token=` and `Set-Cookie` per sidecar port and forwards them on subresources/SSE so local UI plugins (Swarm, Device Hub, Compose Preview) work without Chromium cross-site `SameSite=Strict` 401 drops.
+- **Loopback DNS Proxy & Plugin CLI Support (`v2.38.1`):** `SystemGatewayServer` embeds pure-Java `LoopbackHttpProxy` (HTTP forward & `CONNECT` tunnel using Android native `InetAddress` DNS with `400` host/port validation and `403` self-loop protection), and `CoreEnvironment` exports `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (+ lowercase) so static Go plugin CLIs (e.g. `gdrive`) resolve external hosts cleanly. `CoreInstaller` creates `runtime/bin/agy-core` (`0755`) and the atomic `runtime/agy-ex` symlink paired with `plugin_cli.py`, while `ShellBridgeInstaller` (`BRIDGE_FORMAT=5`) keeps `$ANTIGRAVITY_PLUGIN_SHIM_DIR` and `$ANTIGRAVITY_APP_DATA_DIR/bin` ahead in `PATH`.
+- **Skills & Plugins Catalogue (`CatalogueManager`):** Bundles **10 plugins** and **23 skills** with path-traversal-guarded extraction and automatic `rtk` ARM64 binary setup, bi-directionally synced with **Customizations ➔ Installed**.
 - **Voice Mode:** Combines streaming Android `SpeechRecognizer` (or 16 kHz PCM WebAudio capture routed to Gemini Audio / Groq Whisper / OpenAI Whisper) with native Android `TextToSpeech`.
 
 #### 7. Privacy & Local-First Security
@@ -191,10 +194,10 @@ flowchart LR
 ## Usage Guide
 
 ### 1. Install & First Launch
-1. Download `antigravity-v2.38.0-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
+1. Download `antigravity-v2.38.1-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
 2. Install the APK (enable *Install unknown apps* if prompted). First launch extracts `$PREFIX` and verifies the core SHA-256 manifest.
 3. Grant **All Files Access** so the agent and terminal can work in `/storage/emulated/0/` (grant **Microphone** for Voice Mode and **Camera** for Remote QR scanning if needed).
-4. **No Google login required:** the core starts in local BYOK Gateway mode, so you can tap **Use API Key (No Google Login)** or **Skip Login (BYOK Mode)** on the welcome screen and add a key in **Settings ➔ Account ➔ AI Models & API Keys**. Google sign-in is optional — only needed for Google-account models or **Hybrid** mode (**Use BYOK Only** and **Sign in with Google** switch between them at any time).
+4. **No Google login required:** the core starts in local BYOK Gateway mode, so you can tap **Without Account** on the welcome screen and add a key in **Settings ➔ Account ➔ AI Models & API Keys**. Google sign-in is optional — only needed for Google-account models or **Hybrid** mode (**Use BYOK Only** and **Sign in with Google** switch between them at any time).
 
 
 ### 2. Terminal, `pkg` & Shared Storage (`noexec`)
@@ -220,12 +223,12 @@ agy-fix-paths
 > ```
 
 ### 3. Configuring BYOK Keys, Failover & Hybrid Orchestrator
-1. Open **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, or tap **Use API Key** on the sign-in screen.
+1. Open **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, or tap **Without Account** on the welcome screen (or **Use API Key** on inline sign-in prompts).
 2. In **Edit Profile**, choose a provider preset (e.g., Gemini API, OpenRouter, Anthropic, Custom Anthropic, or Local Ollama), enter your API key/Base URL, and tap **Test Connection** to verify reachability and discover supported models.
 3. In **Profiles**, enable multiple profiles and drag/order them by priority. When a profile hits quota limits or errors, Antigravity automatically fails over to the next healthy profile.
-4. *(On `main`)* Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
+4. Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
 
-### 4. Managing Multiple Google Accounts (`main`)
+### 4. Managing Multiple Google Accounts
 1. Open **Settings ➔ Account ➔ Google Accounts** (or tap **Saved Accounts** on the sign-in screen).
 2. Tap **+ Add Account** to sign in with an additional Google account via Chrome Custom Tabs.
 3. Inspect each account's isolated **Weekly** and **5-Hour** quota bars, and tap an account to switch immediately without restarting the core server.
@@ -238,7 +241,7 @@ agy-fix-paths
 ### 6. Installing Skills & Plugins
 1. Open **Settings ➔ Skills & Plugins** (or type `/customizations` in chat to browse Marketplace).
 2. Install any of the **10 plugins** or **23 skills** with one tap.
-3. Manage or uninstall extensions anytime from the **Installed** tab (bi-directionally synced on `main`).
+3. Manage or uninstall extensions anytime from the **Installed** tab (bi-directionally synced).
 
 ### 7. Background Tasks (`agy-daemon`) & Notifications (`agy-notify`)
 Schedule persistent jobs that run under the foreground service even when the screen is off:
@@ -262,7 +265,7 @@ agy-daemon task list
 
 ### 8. Voice Mode, Mobile Controls & Optional Shizuku
 - **Voice Input & TTS:** Tap the microphone button in the composer to dictate via Android `SpeechRecognizer` or cloud transcription.
-- **Touch & Layout Shortcuts:** Long-press any project folder to open **Project Settings**. Toggle **Desktop Mode** under **Settings ➔ Appearance**. Use swipe-down gestures (on `main`) or the Android hardware **Back** button to dismiss sheets cleanly.
+- **Touch & Layout Shortcuts:** Long-press any project folder to open **Project Settings**. Toggle **Desktop Mode** under **Settings ➔ Appearance**. Use swipe-down gestures or the Android hardware **Back** button to dismiss sheets cleanly.
 - **Clean Shutdown:** Tap **Stop** on the persistent Android notification to stop the core server, gateway, wake locks, and `agy-daemon` cleanly.
 - **Shizuku (`rish`):** Start the [Shizuku](https://shizuku.rikka.app/) app on your device, then run `rish -c "pm list packages -3"` or `rish -c "logcat -d -t 100"` from the built-in terminal.
 

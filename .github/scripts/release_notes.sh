@@ -11,6 +11,8 @@ DIST_DIR="${2:-}"
 SIZE_BYTES="${3:-}"
 ARG_SHA="${4:-}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+CORE_VER="$(grep '^CORE_VERSION=' "$REPO_ROOT/config/app.env" 2>/dev/null | cut -d= -f2 || true)"
+CORE_VER="${CORE_VER:-$V}"
 REPO_URL="https://github.com/Comzvy/antigravity-arm64-android"
 APK="antigravity-v${V}-arm64.apk"
 
@@ -54,7 +56,7 @@ if [ -z "$NOTES" ]; then
 fi
 
 cat <<EOF
-> Native Android ARM64 port of **Antigravity v${V}**. Runs the Linux AArch64 \`language_server\` directly on Android Bionic — no PRoot, chroot, or root required.
+> Native Android ARM64 port of **Antigravity v${V}** (upstream \`language_server\` **v${CORE_VER}**). Runs the Linux AArch64 core directly on Android Bionic — no PRoot, chroot, or root required.
 
 [README & Architecture](${REPO_URL}#how-it-works) · [Usage Guide](${REPO_URL}#usage-guide) · [Full Release Notes](${REPO_URL}/blob/main/RELEASE_NOTES.md) · [License & Notices](${REPO_URL}#license-and-notices)
 
@@ -113,7 +115,7 @@ See the [Architecture & Feature Mechanisms](${REPO_URL}#how-it-works) section in
    pkg update && pkg install git python nodejs bash
    \`\`\`
    *(Note: Android mounts \`/storage/emulated/0/\` with \`noexec\`, so run scripts there with \`bash script.sh\` or \`python script.py\`.)*
-4. **Configure AI / Remote / Extensions:** No Google login required — add a BYOK key in **Settings ➔ Account ➔ AI Models & API Keys** (or tap **Use API Key (No Google Login)** / **Skip Login (BYOK Mode)** on the welcome screen). Sign in with Google only if you want Google-account models or **Hybrid** mode. Pair a computer in **Settings ➔ Remote**, or install extensions in **Settings ➔ Skills & Plugins**.
+4. **Configure AI / Remote / Extensions:** No Google login required — add a BYOK key in **Settings ➔ Account ➔ AI Models & API Keys** (or tap **Without Account** on the welcome screen). Sign in with Google only if you want Google-account models or **Hybrid** mode. Pair a computer in **Settings ➔ Remote**, or install extensions in **Settings ➔ Skills & Plugins**.
 5. **Control lifecycle:** Long-press a project folder for **Project Settings**, or tap **Stop** on the persistent Android notification to shut down the core server, gateway, and background daemon cleanly.
 
 Full workflows are documented in the [Usage Guide](${REPO_URL}#usage-guide).

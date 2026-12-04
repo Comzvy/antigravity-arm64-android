@@ -49,6 +49,8 @@ def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_mi
 
         found = pclntab_scanner.find_function(data, pcln, FUNC_NAME)
         if found is None:
+            if base == 0 and not allow_missing:
+                ok = False
             continue
 
         entry_off, size = found
@@ -56,8 +58,12 @@ def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_mi
             ok = False
             continue
 
-        start = text_off + entry_off
+        text_start = pclntab_scanner.resolve_text_start(data, base, region_end, pcln, text_off)
+        start = text_start + entry_off
         end = start + size
+        if end > region_end or end > len(data):
+            ok = False
+            continue
         body = bytes(data[start:end])
         status, rel_off, c_old, c_new = patch_in_body(body)
 
