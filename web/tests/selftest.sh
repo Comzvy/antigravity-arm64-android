@@ -36,4 +36,14 @@ for f in "$TMP"/web/generated/boot/*.js "$TMP"/web/generated/patches/*.js; do
     fi
 done
 
+# Orchestrator rows must not read v.kind after v is reassigned to icon details (blank-screen crash).
+if grep -Fq '_isP=_showHyb&&(v.kind===' "$TMP/web/generated/main.js"; then
+    echo "Hybrid orchestrator row regressed: reads v.kind after v was reassigned" >&2
+    exit 1
+fi
+grep -Fq '_isFam=v.kind===' "$TMP/web/generated/main.js" || {
+    echo "Hybrid orchestrator row fix missing (_isFam snapshot not found)" >&2; exit 1; }
+grep -Fq '_showB&&_bR.length>0' "$TMP/web/generated/main.js" || {
+    echo "BYOK-only orchestrator rows gating missing (_showB not found)" >&2; exit 1; }
+
 echo "web build selftest: OK"

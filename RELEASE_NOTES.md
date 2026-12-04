@@ -1,5 +1,15 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## Unreleased (main)
+
+### Hybrid Orchestrator Fixes
+- **Blank White Screen on the Orchestrator Option:** Tapping the **Orchestrator** row or a `Hybrid <Planner> → <Executor>` submenu entry could render the whole workbench blank. Root cause was in the patched model-menu row renderer (`__agHybridOrchestratorPatch`): the minified row code reassigns the row descriptor `v` to the icon-details value (`v = v.kind === "family" ? pV(...) : pV(v.option.iconDetails)`), so the later `_isP` / `_isE` checks reading `v.kind` were evaluating `kind` on an icon object (`undefined`) and threw `TypeError: Cannot read properties of undefined (reading 'kind')` inside React's render pass. The patch now snapshots `_isFam = v.kind === "family"` **before** the reassignment and reuses it. Shipped since v2.37.0 (`53bc9b8`), fixed here.
+- **Hybrid Orchestrator Without a Google Account:** The Orchestrator submenu is now usable in **No-Google-Login BYOK mode**. Previously the BYOK-row filter (`_hideByok`) suppressed every row when the Hybrid toggle was OFF and there were no Google Account models, leaving the submenu empty. The filter now only hides BYOK rows when Google rows exist (`_showB = !(_hideByok && _gR.length > 0)`).
+- **Orchestrator Model Advertised by the BYOK Gateway:** Added `AiModelManager.BYOK_ORCHESTRATOR_MODEL_ID` (`gemini-pro-orchestrator-hybrid`) plus the pure gate `shouldAdvertiseByokOrchestrator(byokEnabled, usableProfileCount)`. The synthetic orchestrator entry is now written to `~/.antigravity/settings.json` (`models.list`) and to the local `/v1/models` response whenever BYOK is enabled with at least one usable profile, instead of only in combined mult-profile mode. `proxyChatCompletions` routes a request for that synthetic id to the active profile's first enabled model (HTTP 400 `BYOK_SETUP_ERROR` when no profile is usable).
+- **Regression Guards:** `web/tests/selftest.sh` now fails the build if the stale `_isP=_showHyb&&(v.kind===` pattern reappears or if the `_isFam` snapshot / `_showB` BYOK-row gate disappear; `HybridProxyTest` covers the three `shouldAdvertiseByokOrchestrator` cases (53 assertions).
+
+---
+
 ## v2.38.0
 
 ### Core Runtime & Web Sync

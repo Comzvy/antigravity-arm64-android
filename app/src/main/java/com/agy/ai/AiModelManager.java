@@ -39,6 +39,7 @@ public final class AiModelManager {
     private static final String KEY_HEALTH_JSON = "profile_health_v1";
     private static final String KEY_SLOT_MAP_JSON = "byok_slot_map_v1";
     static final String BYOK_SETUP_MODEL_ID = "byok-setup-required";
+    static final String BYOK_ORCHESTRATOR_MODEL_ID = "gemini-pro-orchestrator-hybrid";
     static final String BYOK_SETUP_MODEL_LABEL = "Configure API Key (BYOK)";
     static final String BYOK_SETUP_ERROR = "No API key configured yet. Open Settings -> Account -> "
             + "AI Models & API Keys to add your API key (BYOK), or sign in with Google.";
@@ -483,6 +484,14 @@ public final class AiModelManager {
     }
 
     /**
+     * True when the local gateway should advertise the synthetic Hybrid Orchestrator so a
+     * BYOK-only (no Google account) setup can still pair models across API keys.
+     */
+    static boolean shouldAdvertiseByokOrchestrator(boolean byokEnabled, int usableProfileCount) {
+        return byokEnabled && usableProfileCount > 0;
+    }
+
+    /**
      * Returns true when a Google OAuth token is present on disk (or an {@code + Add Account}
      * sign-in is pending), so {@code language_server} runs in Google OAuth mode through our
      * local {@link CloudCodeHybridProxy} instead of Pure BYOK mode.
@@ -733,6 +742,11 @@ public final class AiModelManager {
                 headersObj.put("Authorization", "Bearer agy-local-multi-router");
                 gatewayObj.put("customHeaders", headersObj);
 
+                // Advertise the Hybrid Orchestrator so BYOK-only (no Google) setups can pair models.
+                if (shouldAdvertiseByokOrchestrator(true, usable.size())) {
+                    modelList.put(buildGatewayModelEntry(
+                            BYOK_ORCHESTRATOR_MODEL_ID, "Hybrid Orchestrator", true, 1048576L, 65536L));
+                }
                 for (AiProfileStore.ProfileSpec spec : usable) {
                     appendProfileModels(modelList, spec, true);
                 }
@@ -744,6 +758,10 @@ public final class AiModelManager {
                 headersObj.put("Authorization", "Bearer agy-local-router");
                 gatewayObj.put("customHeaders", headersObj);
 
+                if (shouldAdvertiseByokOrchestrator(true, usable.size())) {
+                    modelList.put(buildGatewayModelEntry(
+                            BYOK_ORCHESTRATOR_MODEL_ID, "Hybrid Orchestrator", true, 1048576L, 65536L));
+                }
                 if (activeSpec != null) {
                     appendProfileModels(modelList, activeSpec, false);
                 }
@@ -1436,6 +1454,18 @@ public final class AiModelManager {
             String preferredProfileId = null;
             String preferredProviderId = null;
             String baseModelId = requestedModel;
+
+            // BYOK-only Hybrid Orchestrator: route the synthetic orchestrator model to a real key.
+            if (BYOK_ORCHESTRATOR_MODEL_ID.equals(baseModelId)) {
+                AiProfileStore.ProfileSpec orchSpec = resolveActiveSpec(
+                        filterUsableSpecs(allSpecs), allSpecs, cfg.optString("activeProfileId", ""));
+                if (orchSpec != null && !orchSpec.enabledModelIds.isEmpty()) {
+                    baseModelId = orchSpec.enabledModelIds.get(0);
+                } else {
+                    writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                    return;
+                }
+            }
 
             if (requestedModel.contains("::")) {
                 int idx = requestedModel.indexOf("::");
@@ -2961,6 +2991,13 @@ public final class AiModelManager {
                     || "multi".equals(cfg.optString("activeProvider", ""));
             if (!cfg.optBoolean("enabled", false)) {
                 usable = new ArrayList<>();
+            }
+            if (shouldAdvertiseByokOrchestrator(cfg.optBoolean("enabled", false), usable.size())) {
+                JSONObject orch = new JSONObject();
+                orch.put("id", BYOK_ORCHESTRATOR_MODEL_ID);
+                orch.put("object", "model");
+                orch.put("owned_by", "orchestrator");
+                data.put(orch);
             }
 
             if (multiMode) {

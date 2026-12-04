@@ -145,6 +145,16 @@ public final class HybridProxyTest {
         assertEq("no local gateway mode when token present and adding account",
                 Boolean.FALSE,
                 AiModelManager.shouldUseLocalGatewayMode(true, true));
+
+        assertEq("advertise BYOK orchestrator when enabled with profiles",
+                Boolean.TRUE,
+                AiModelManager.shouldAdvertiseByokOrchestrator(true, 2));
+        assertEq("no BYOK orchestrator when BYOK disabled",
+                Boolean.FALSE,
+                AiModelManager.shouldAdvertiseByokOrchestrator(false, 2));
+        assertEq("no BYOK orchestrator without usable profiles",
+                Boolean.FALSE,
+                AiModelManager.shouldAdvertiseByokOrchestrator(true, 0));
     }
 
     private static void testExtractedWebBundleCheck() throws Exception {
