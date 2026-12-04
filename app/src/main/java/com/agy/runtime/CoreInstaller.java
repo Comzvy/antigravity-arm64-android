@@ -1,7 +1,10 @@
 package com.agy.runtime;
 
 import android.content.Context;
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Log;
 
 import com.agy.install.EnvInstaller;
@@ -27,28 +30,44 @@ public final class CoreInstaller {
         Context ctx = rm.appContext();
         File runtimeDir = rm.getRuntimeDir();
         String expectedHash = getAssetManifestHash(ctx);
-        boolean upToDate = isRuntimeUpToDate(rm, expectedHash);
 
-        if (!upToDate) {
-            Log.i(TAG, "extracting assets/runtime (first launch or runtime update)");
-            try {
-                wipe(rm, runtimeDir);
-                AssetUnpacker.unpackTree(ctx.getAssets(), RuntimePaths.RUNTIME_ASSET, runtimeDir);
-            } catch (IOException e) {
-                throw new IllegalStateException(
-                        "cannot unpack assets/runtime into " + runtimeDir
-                                + ": " + e.getMessage(), e);
+        // Serialize runtime/ wipe, unpack, wrapper and bridge writes against
+        // background EnvInstallThread (ShellBridgeInstaller.install) and any
+        // overlapping retry/restart calls across RuntimeManager instances.
+        synchronized (ShellBridgeInstaller.class) {
+            boolean upToDate = isRuntimeUpToDate(rm, expectedHash);
+
+            if (!upToDate) {
+                Log.i(TAG, "extracting assets/runtime (first launch or runtime update)");
+                try {
+                    wipe(rm, runtimeDir);
+                    AssetUnpacker.unpackTree(ctx.getAssets(), RuntimePaths.RUNTIME_ASSET, runtimeDir);
+                } catch (IOException e) {
+                    throw new IllegalStateException(
+                            "cannot unpack assets/runtime into " + runtimeDir
+                                    + ": " + e.getMessage(), e);
+                }
+                FileModeUtil.recursiveSetReadableExecutable(rm.getBinDir());
+                FileModeUtil.recursiveSetReadableExecutable(rm.getLibDir());
+                String manifestError = ManifestVerifier.verifyError(ctx, runtimeDir);
+                if (manifestError != null) {
+                    throw new IllegalStateException(
+                            "runtime integrity check failed: " + manifestError);
+                }
+                writeMarker(rm.getRuntimeDir(), RuntimePaths.RUNTIME_MARKER, expectedHash);
+            } else {
+                Log.i(TAG, "runtime up to date (manifest hash matched); skipping extract");
             }
-            FileModeUtil.recursiveSetReadableExecutable(rm.getBinDir());
-            FileModeUtil.recursiveSetReadableExecutable(rm.getLibDir());
-            String manifestError = ManifestVerifier.verifyError(ctx, runtimeDir);
-            if (manifestError != null) {
-                throw new IllegalStateException(
-                        "runtime integrity check failed: " + manifestError);
+            // Always ensure fallback shells and open-url shims are installed
+            // in runtime/bin immediately regardless of whether the bionic prefix is extracted.
+            ShellBridgeInstaller.installFallbackBridges(rm.getBinDir(), ctx);
+            ShellBridgeInstaller.installOpenUrlShims(rm.getBinDir(), ctx);
+            installCoreExecutableWrapper(rm);
+            // If the env prefix survived a previous launch, its bridges are cheap to
+            // (re)write now. A fresh env install rewrites them when it finishes.
+            if (EnvInstaller.isInstalled(ctx)) {
+                ShellBridgeInstaller.install(rm);
             }
-            writeMarker(rm.getRuntimeDir(), RuntimePaths.RUNTIME_MARKER, expectedHash);
-        } else {
-            Log.i(TAG, "runtime up to date (manifest hash matched); skipping extract");
         }
         if (!isWebExtracted(rm)) {
             try {
@@ -65,16 +84,6 @@ public final class CoreInstaller {
         rm.writeNetworkConfig();
         rm.startNetworkMonitor();
         OnboardingSeeder.seed(ctx, rm.getAppDataDir(), rm.getProjectsDir());
-        // Always ensure fallback shells and open-url shims are installed
-        // in runtime/bin immediately regardless of whether the bionic prefix is extracted.
-        ShellBridgeInstaller.installFallbackBridges(rm.getBinDir(), ctx);
-        ShellBridgeInstaller.installOpenUrlShims(rm.getBinDir(), ctx);
-        installCoreExecutableWrapper(rm);
-        // If the env prefix survived a previous launch, its bridges are cheap to
-        // (re)write now. A fresh env install rewrites them when it finishes.
-        if (EnvInstaller.isInstalled(ctx)) {
-            ShellBridgeInstaller.install(rm);
-        }
     }
 
     /**
@@ -235,18 +244,87 @@ public final class CoreInstaller {
     }
 
     private static void wipe(RuntimeManager rm, File dir) throws IOException {
-        assertSafeToWipe(rm, dir);
-        if (!dir.exists()) {
-            return;
+        File files = rm.appContext().getFilesDir();
+        String filesPath = files.getCanonicalPath();
+        String geminiPath = new File(files, RuntimePaths.GEMINI_DIR).getCanonicalPath();
+        wipeRecursive(filesPath, geminiPath, dir);
+    }
+
+    private static void wipeRecursive(String filesPath, String geminiPath, File dir)
+            throws IOException {
+        StructStat st;
+        try {
+            st = Os.lstat(dir.getAbsolutePath());
+        } catch (ErrnoException e) {
+            if (e.errno == OsConstants.ENOENT) {
+                assertSafeToWipe(filesPath, geminiPath, dir, false);
+                return;
+            }
+            throw new IOException("cannot stat " + dir + ": " + e.getMessage(), e);
         }
-        File[] children = dir.listFiles();
-        if (children != null) {
-            for (File child : children) {
-                wipe(rm, child);
+
+        boolean isSymlink = OsConstants.S_ISLNK(st.st_mode);
+        boolean isDir = OsConstants.S_ISDIR(st.st_mode);
+        assertSafeToWipe(filesPath, geminiPath, dir, isSymlink);
+
+        // Never follow symlinks (live or dangling, such as runtime/agy-ex after
+        // runtime/bin is removed): unlink the symlink itself and never recurse
+        // into list().
+        if (isDir) {
+            // Ensure owner rwx so read-only subdirs inside runtime/ can be listed and deleted.
+            if ((st.st_mode & 0700) != 0700) {
+                try {
+                    Os.chmod(dir.getAbsolutePath(), (st.st_mode & 0777) | 0700);
+                } catch (ErrnoException e) {
+                    Log.w(TAG, "cannot chmod directory before wipe " + dir + ": " + e.getMessage());
+                }
+            }
+            String[] childNames = dir.list();
+            if (childNames == null) {
+                throw new IOException("cannot list " + dir);
+            }
+            for (String childName : childNames) {
+                wipeRecursive(filesPath, geminiPath, new File(dir, childName));
             }
         }
-        if (!dir.delete()) {
-            throw new IOException("cannot delete " + dir);
+
+        removeEntry(dir);
+    }
+
+    private static void removeEntry(File target) throws IOException {
+        String path = target.getAbsolutePath();
+        try {
+            Os.remove(path);
+            return;
+        } catch (ErrnoException e) {
+            if (e.errno == OsConstants.ENOENT) {
+                return;
+            }
+            if (target.delete()) {
+                return;
+            }
+            String detail = OsConstants.errnoName(e.errno);
+            if (detail == null) {
+                detail = "errno=" + e.errno;
+            }
+            if (e.errno == OsConstants.ENOTEMPTY) {
+                String[] remaining = target.list();
+                if (remaining != null && remaining.length > 0) {
+                    StringBuilder sb = new StringBuilder();
+                    int limit = Math.min(remaining.length, 5);
+                    for (int i = 0; i < limit; i++) {
+                        if (i > 0) {
+                            sb.append(", ");
+                        }
+                        sb.append(remaining[i]);
+                    }
+                    if (remaining.length > limit) {
+                        sb.append(", ... (").append(remaining.length).append(" total)");
+                    }
+                    detail += " (remaining: " + sb + ")";
+                }
+            }
+            throw new IOException("cannot delete " + target + " (" + detail + ")", e);
         }
     }
 
@@ -254,19 +332,43 @@ public final class CoreInstaller {
      * Hard safety net: only regenerable state may be wiped. Refuses the app
      * files dir itself, the {@code $HOME/.gemini} user data, any ancestor of it,
      * and anything outside {@code getFilesDir()}.
+     *
+     * For symlinks, validates the link's own location (canonical parent + leaf
+     * name) instead of resolving the symlink target, so dangling or external
+     * symlinks inside {@code runtime/} are unlinked safely without ever touching
+     * their targets.
      */
-    private static void assertSafeToWipe(RuntimeManager rm, File dir) throws IOException {
-        File files = rm.appContext().getFilesDir();
-        String filesPath = files.getCanonicalPath();
-        String geminiPath = new File(files, RuntimePaths.GEMINI_DIR).getCanonicalPath();
-        String target = dir.getCanonicalPath();
-        if (!target.startsWith(filesPath + File.separator)) {
-            throw new IOException("refusing to wipe outside filesDir: " + dir);
+    private static void assertSafeToWipe(
+            String filesPath, String geminiPath, File dir, boolean isSymlink) throws IOException {
+        File abs = dir.getAbsoluteFile();
+        File parent = abs.getParentFile();
+        String name = abs.getName();
+        if (parent == null || name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+            throw new IOException("refusing to wipe unsafe path: " + dir);
+        }
+        String parentCanonical = parent.getCanonicalPath();
+        String entryPath = parentCanonical.endsWith(File.separator)
+                ? parentCanonical + name
+                : parentCanonical + File.separator + name;
+        assertPathWithinRegenerableFiles(dir, filesPath, geminiPath, entryPath);
+
+        if (!isSymlink) {
+            assertPathWithinRegenerableFiles(dir, filesPath, geminiPath, abs.getCanonicalPath());
+        }
+    }
+
+    private static void assertPathWithinRegenerableFiles(
+            File original, String filesPath, String geminiPath, String target) throws IOException {
+        String filesPrefix = filesPath.endsWith(File.separator)
+                ? filesPath
+                : filesPath + File.separator;
+        if (!target.startsWith(filesPrefix)) {
+            throw new IOException("refusing to wipe outside filesDir: " + original);
         }
         if (target.equals(geminiPath)
                 || target.startsWith(geminiPath + File.separator)
                 || geminiPath.startsWith(target + File.separator)) {
-            throw new IOException("refusing to wipe user data under .gemini: " + dir);
+            throw new IOException("refusing to wipe user data under .gemini: " + original);
         }
     }
 }
