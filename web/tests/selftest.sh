@@ -176,4 +176,236 @@ assert.strictEqual(docked.dispatched.length, 0, 'docked: must not dispatch occlu
 EOF
 fi
 
+# Desktop Mode interior-screen horizontal swipe for Left Sidebar & Right Side Panel (including popover mode).
+grep -Fq '__agDesktopSwipePatch' "$TMP/web/generated/main.js" || {
+    echo "Desktop swipe patch missing (__agDesktopSwipePatch not found)" >&2; exit 1; }
+grep -Fq 'ob=WZd({left:!y||E||(ca||jb&&ba)&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||U&&k?void 0:{isOpen:ba,setOpen:Ya}})' "$TMP/web/generated/main.js" || {
+    echo "Desktop swipe c_d wiring missing (popover right swipe not enabled)" >&2; exit 1; }
+
+if command -v node >/dev/null 2>&1; then
+    node - "$TMP/web/generated/main.js" <<'EOF'
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const code = fs.readFileSync(process.argv[2], 'utf8');
+const start = code.indexOf('const UZd=1/3;function VZd(');
+assert.ok(start !== -1, 'VZd/WZd start not found');
+const end = code.indexOf('function XZd(', start);
+assert.ok(end !== -1, 'WZd end not found');
+const swipeSrc = code.slice(start, end);
+
+class MockElement {
+  constructor({ parent = null, style = {}, scrollWidth = 400, clientWidth = 400, scrollLeft = 0, closestMatches = false } = {}) {
+    this.parentElement = parent;
+    this._style = { touchAction: 'auto', overflowX: 'visible', direction: 'ltr', ...style };
+    this.scrollWidth = scrollWidth;
+    this.clientWidth = clientWidth;
+    this.scrollLeft = scrollLeft;
+    this._closestMatches = closestMatches;
+  }
+  closest() { return this._closestMatches ? this : null; }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  getBoundingClientRect() { return { left: 0, right: 400, width: 400, top: 0, height: 800 }; }
+}
+
+function runSwipe({ leftCfg, rightCfg, startX, moves, endX, targetOpts = {}, modalOpen = false }) {
+  let now = 1000;
+  const listeners = new Map();
+  const win = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
+    getComputedStyle(el) { return el._style; },
+  };
+  const doc = {
+    defaultView: win,
+    querySelector: () => (modalOpen ? {} : null),
+  };
+  const container = new MockElement();
+  container.ownerDocument = doc;
+  const target = new MockElement({ parent: container, ...targetOpts });
+  target.ownerDocument = doc;
+
+  const ctx = {
+    Element: MockElement,
+    HTMLElement: MockElement,
+    window: win,
+    performance: { now: () => now },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Pk: (v) => ({ current: v }),
+    F: {
+      useRef: (init) => ({ current: init }),
+      useCallback: (fn) => fn,
+      useEffect: () => {},
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(swipeSrc, ctx);
+
+  const calls = [];
+  const cfg = {
+    left: leftCfg ? { isOpen: leftCfg.isOpen, setOpen: (v) => calls.push(['left', v]) } : undefined,
+    right: rightCfg ? { isOpen: rightCfg.isOpen, setOpen: (v) => calls.push(['right', v]) } : undefined,
+  };
+  const onTouchStartCapture = ctx.WZd(cfg);
+  assert.strictEqual(typeof onTouchStartCapture, 'function');
+
+  const touch = (x, y) => ({ identifier: 1, target, clientX: x, clientY: y });
+  onTouchStartCapture({ touches: [touch(startX, 300)], currentTarget: container, target });
+
+  for (const [dx, dy, dt] of moves) {
+    now += dt;
+    const onMove = listeners.get('touchmove');
+    if (onMove) {
+      onMove({
+        touches: [touch(startX + dx, 300 + dy)],
+        cancelable: true,
+        defaultPrevented: false,
+        preventDefault() {},
+      });
+    }
+  }
+  now += 16;
+  const onEnd = listeners.get('touchend');
+  if (onEnd) {
+    onEnd({
+      touches: [],
+      changedTouches: [touch(endX, 300)],
+    });
+  }
+  return { calls, activeListeners: listeners.size };
+}
+
+// 1. Center swipe right opens left sidebar without needing edge start.
+let res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 200,
+  moves: [[20, 4, 16], [55, 6, 16], [85, 8, 16]],
+  endX: 285,
+});
+assert.deepStrictEqual(res.calls, [['left', true]], 'center swipe right must open left sidebar');
+assert.strictEqual(res.activeListeners, 0, 'listeners must be cleaned up');
+
+// 2. Center swipe left opens right side panel (including portrait popover mode).
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 200,
+  moves: [[-20, 4, 16], [-55, 6, 16], [-85, 8, 16]],
+  endX: 115,
+});
+assert.deepStrictEqual(res.calls, [['right', true]], 'center swipe left must open right side panel');
+
+// 3. Left overlay open (right disabled by U&&k): swipe left from right side closes left sidebar.
+res = runSwipe({
+  leftCfg: { isOpen: true },
+  rightCfg: null,
+  startX: 300,
+  moves: [[-25, 2, 16], [-75, 4, 16]],
+  endX: 225,
+});
+assert.deepStrictEqual(res.calls, [['left', false]], 'swipe left anywhere must close open left sidebar');
+
+// 4. Right popover open (left disabled by jb&&ba&&!k): swipe right from left/center closes right panel.
+res = runSwipe({
+  leftCfg: null,
+  rightCfg: { isOpen: true },
+  startX: 100,
+  moves: [[25, 2, 16], [75, 4, 16]],
+  endX: 175,
+});
+assert.deepStrictEqual(res.calls, [['right', false]], 'swipe right anywhere must close open right popover');
+
+// 5. Outer 24px edges are ignored so Android system back gesture is never intercepted.
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 10,
+  moves: [[25, 0, 16], [80, 0, 16]],
+  endX: 90,
+});
+assert.deepStrictEqual(res.calls, [], 'left 24px edge must be ignored for system back');
+
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 390,
+  moves: [[-25, 0, 16], [-80, 0, 16]],
+  endX: 310,
+});
+assert.deepStrictEqual(res.calls, [], 'right 24px edge must be ignored for system back');
+
+// 6. Vertical scrolling does not trigger sidebar swipe.
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 200,
+  moves: [[15, 40, 16], [25, 90, 16]],
+  endX: 225,
+});
+assert.deepStrictEqual(res.calls, [], 'vertical scroll must not trigger swipe');
+
+// 7. Horizontally scrollable code block with room to scroll left blocks right-panel open,
+//    while swiping right at scrollLeft=0 still opens left sidebar.
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 200,
+  moves: [[-25, 0, 16], [-80, 0, 16]],
+  endX: 120,
+  targetOpts: { style: { overflowX: 'auto' }, scrollWidth: 800, clientWidth: 360, scrollLeft: 0 },
+});
+assert.deepStrictEqual(res.calls, [], 'scrollable ancestor with remaining right scroll must not trigger swipe left');
+
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 200,
+  moves: [[25, 0, 16], [80, 0, 16]],
+  endX: 280,
+  targetOpts: { style: { overflowX: 'auto' }, scrollWidth: 800, clientWidth: 360, scrollLeft: 0 },
+});
+assert.deepStrictEqual(res.calls, [['left', true]], 'at scrollLeft=0, swipe right should open left sidebar');
+
+// 8. Open modal/sheet blocks background swipe.
+res = runSwipe({
+  leftCfg: { isOpen: false },
+  rightCfg: { isOpen: false },
+  startX: 200,
+  moves: [[25, 0, 16], [80, 0, 16]],
+  endX: 280,
+  modalOpen: true,
+});
+assert.deepStrictEqual(res.calls, [], 'open modal must block sidebar swipe');
+
+// 9. Wide docked mode disambiguation: left docked open + right closed, swipe left on left half closes left,
+//    swipe left on right half opens right.
+res = runSwipe({
+  leftCfg: { isOpen: true },
+  rightCfg: { isOpen: false },
+  startX: 120,
+  moves: [[-25, 0, 16], [-80, 0, 16]],
+  endX: 40,
+});
+assert.deepStrictEqual(res.calls, [['left', false]], 'docked left half swipe left closes left sidebar');
+
+res = runSwipe({
+  leftCfg: { isOpen: true },
+  rightCfg: { isOpen: false },
+  startX: 280,
+  moves: [[-25, 0, 16], [-80, 0, 16]],
+  endX: 200,
+});
+assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe left opens right side panel');
+EOF
+fi
+
 echo "web build selftest: OK"

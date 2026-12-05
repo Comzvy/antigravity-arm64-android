@@ -1280,6 +1280,89 @@ def patch_side_question_insert(content):
     return content, True
 
 
+def patch_desktop_swipe(content):
+    """Enable interior-screen horizontal swipe in Desktop Mode for both Left Sidebar and Right Side Panel (including narrow popover mode)."""
+    if "__agDesktopSwipePatch" in content:
+        print("[web-patch] Desktop swipe patch already present in main.js")
+        return content, False
+
+    wzd_target = (
+        'const UZd=1/3;function VZd(a,b){if(!(a<b.left+24||a>b.right-24)){var c=b.width*UZd;if(a<=b.left+c)return"left";if(a>=b.right-c)return"right"}}\n'
+        'function WZd(a){var b=Pk(a),c=(0,F.useRef)(null),d=(0,F.useRef)(null),f=(0,F.useCallback)(()=>{d.current!==null&&(clearTimeout(d.current),d.current=null)},[]),g=(0,F.useCallback)(()=>{f();c.current?.();c.current=null},[f]);(0,F.useEffect)(()=>()=>{g()},[g]);var h=(0,F.useCallback)(k=>{g();if(k.touches.length===1){var l=k.touches[0],m=k.currentTarget,n=l.target??k.target;if(n instanceof Element&&m.contains(n)&&(k=m.getBoundingClientRect(),!(k.width<=0))){var p=VZd(l.clientX,k);if(p&&(k=b.current[p])&&\n'
+        '!n.closest(\'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="slider"]\')){var q=k.isOpen,r=q?p:p==="left"?"right":"left",t=r==="left"?-1:1,v=m.ownerDocument.defaultView??window,w=performance.now(),x=l.clientX,y=l.clientY,z=x,A=0,B=0,C=!1,D=!1,E=[{x,time:w}],G=R=>{for(let S=0;S<R.length;S++){let T=R[S];if(T.identifier===l.identifier&&T.target===l.target)return T}},I=()=>{var R=(z-x)*t;if(R>=64&&B-R<=24)return!0;if(A!==t)return!1;for(var S=performance.now();E.length>\n'
+        '1&&S-E[0].time>120;)E.shift();var T=E[0];S-=T.time;T=(z-T.x)*t;return R>=48&&T>=48&&S>=16&&T/S>=.5},J=()=>{var R=b.current[p];R&&R.isOpen===q&&R.setOpen(!q)},K=()=>{D=!0;d.current=null;J()},L=R=>{var S=performance.now(),T=R-z;T!==0&&(A=T>0?1:-1);z=R;E.length===1&&Math.abs(R-x)<=22&&(E[0].time=Math.max(E[0].time,S-16));for(E.push({x:R,time:S});E.length>2&&S-E[0].time>120;)E.shift();B=Math.max(B,(R-x)*t)},N=R=>{var S=R.touches.length===1?G(R.touches):void 0;if(S)if(D)R.cancelable&&R.preventDefault();\n'
+        'else{if(!C){var T=S.clientX-x,V=S.clientY-y;if(Math.hypot(T,V)<11){performance.now()-w>450?g():T*t>0&&L(S.clientX);return}if(!(T=performance.now()-w>450||Math.abs(T)<=2*Math.abs(V)||(T<0?"left":"right")!==r||R.defaultPrevented))a:{for(T=n;T&&T!==m;T=T.parentElement){var W=window.getComputedStyle(T);if(W.touchAction!=="auto"&&W.touchAction!=="manipulation"&&!/pan-(x|left|right)/.test(W.touchAction)){T=!0;break a}if(T instanceof HTMLElement&&(W.overflowX==="auto"||W.overflowX==="scroll")){V=T.scrollWidth-\n'
+        'T.clientWidth;var X=W.direction==="rtl";W=X?-V:0;X=X?0:V;if(V>1&&(r==="left"?T.scrollLeft<X-1:T.scrollLeft>W+1)){T=!0;break a}}}T=!1}if(T){g();return}C=!0}R.cancelable&&R.preventDefault();L(S.clientX);R=(z-x)*t;R>=64&&B-R<=24?d.current===null&&(d.current=setTimeout(K,220)):f()}else g()},O=R=>{if(!G(R.touches)&&(g(),!D&&C)){var S=G(R.changedTouches);!S&&R.changedTouches.length>0||(S&&(S.clientX-z)*t>0&&L(S.clientX),I()&&J())}},P=R=>{G(R.touches)||g()},Q=()=>{D||g()};v.addEventListener("touchmove",\n'
+        'N,{passive:!1});v.addEventListener("touchend",O);v.addEventListener("touchcancel",P);v.addEventListener("contextmenu",Q,!0);c.current=()=>{v.removeEventListener("touchmove",N);v.removeEventListener("touchend",O);v.removeEventListener("touchcancel",P);v.removeEventListener("contextmenu",Q,!0)}}}}},[f,g,b]);return a.left||a.right?h:void 0};'
+    )
+    # Resolve target side from swipe direction rather than edge thirds so swipes work from anywhere
+    # across the screen interior while excluding the 24px outer strips to avoid Android system back.
+    wzd_repl = (
+        'const UZd=1/3;function VZd(a,b,c,d){var f=c.left&&(c.left.isOpen?d==="left":d==="right"),'
+        'g=c.right&&(c.right.isOpen?d==="right":d==="left");'
+        'return f&&g?a<b.left+b.width/2?"left":"right":f?"left":g?"right":void 0}\n'
+        'function WZd(a){/*__agDesktopSwipePatch*/var b=Pk(a),c=(0,F.useRef)(null),d=(0,F.useRef)(null),'
+        'f=(0,F.useCallback)(()=>{d.current!==null&&(clearTimeout(d.current),d.current=null)},[]),'
+        'g=(0,F.useCallback)(()=>{f();c.current?.();c.current=null},[f]);'
+        '(0,F.useEffect)(()=>()=>{g()},[g]);'
+        'var h=(0,F.useCallback)(k=>{g();if(k.touches.length===1){var l=k.touches[0],m=k.currentTarget,n=l.target??k.target;'
+        'n instanceof Element||(n=n?.parentElement);'
+        'if(n instanceof Element&&m.contains(n)&&(k=m.getBoundingClientRect(),!(k.width<=0))){'
+        'var _doc=m.ownerDocument;'
+        'if(!(l.clientX<k.left+24||l.clientX>k.right-24)&&(b.current.left||b.current.right)&&'
+        '!n.closest(\'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="slider"]\')&&'
+        '!(_doc&&_doc.querySelector(\'.agy-picker-backdrop,.agy-remote-backdrop,.agy-ga-backdrop,.agy-cat-backdrop,.agy-ai-backdrop,[role="dialog"][data-state="open"],[role="dialog"][data-open],[role="alertdialog"][data-state="open"],[role="alertdialog"][data-open],[role="menu"][data-open],[data-radix-popper-content-wrapper],[data-bottom-sheet-popup]\'))){'
+        'var p=void 0,q=!1,r="",t=0,_rc=k,v=_doc?.defaultView??window,w=performance.now(),'
+        'x=l.clientX,y=l.clientY,z=x,A=0,B=0,C=!1,D=!1,E=[{x,time:w}],'
+        'G=R=>{for(let S=0;S<R.length;S++){let T=R[S];if(T.identifier===l.identifier&&T.target===l.target)return T}},'
+        'I=()=>{var R=(z-x)*t;if(R>=64&&B-R<=24)return!0;if(A!==t)return!1;'
+        'for(var S=performance.now();E.length>1&&S-E[0].time>120;)E.shift();'
+        'var T=E[0];S-=T.time;T=(z-T.x)*t;return R>=48&&T>=48&&S>=16&&T/S>=.5},'
+        'J=()=>{var R=p?b.current[p]:void 0;R&&R.isOpen===q&&R.setOpen(!q)},'
+        'K=()=>{D=!0;d.current=null;J()},'
+        'L=R=>{var S=performance.now(),T=R-z;T!==0&&(A=T>0?1:-1);z=R;'
+        'E.length===1&&Math.abs(R-x)<=22&&(E[0].time=Math.max(E[0].time,S-16));'
+        'for(E.push({x:R,time:S});E.length>2&&S-E[0].time>120;)E.shift();B=Math.max(B,(R-x)*t)},'
+        'N=R=>{var S=R.touches.length===1?G(R.touches):void 0;if(S)if(D)R.cancelable&&R.preventDefault();'
+        'else{if(!C){var T=S.clientX-x,V=S.clientY-y;'
+        'if(Math.hypot(T,V)<11){performance.now()-w>450&&g();return}'
+        'var _dir=T<0?"left":"right",_side=VZd(x,_rc,b.current,_dir),_cfg=_side?b.current[_side]:void 0;'
+        'if(!_cfg||performance.now()-w>450||Math.abs(T)<=1.5*Math.abs(V)||R.defaultPrevented){g();return}'
+        'p=_side;q=_cfg.isOpen;r=_dir;t=r==="left"?-1:1;var _blk=!1;'
+        'a:{for(T=n;T&&T!==m;T=T.parentElement){var W=v.getComputedStyle(T);'
+        'if(W.touchAction!=="auto"&&W.touchAction!=="manipulation"&&!/pan-(x|left|right)/.test(W.touchAction)){_blk=!0;break a}'
+        'if(T instanceof HTMLElement&&(W.overflowX==="auto"||W.overflowX==="scroll")){V=T.scrollWidth-T.clientWidth;'
+        'var X=W.direction==="rtl";W=X?-V:0;X=X?0:V;'
+        'if(V>1&&(r==="left"?T.scrollLeft<X-1:T.scrollLeft>W+1)){_blk=!0;break a}}}}'
+        'if(_blk){g();return}C=!0}'
+        'R.cancelable&&R.preventDefault();L(S.clientX);R=(z-x)*t;'
+        'R>=64&&B-R<=24?d.current===null&&(d.current=setTimeout(K,220)):f()}else g()},'
+        'O=R=>{if(!G(R.touches)&&(g(),!D&&C)){var S=G(R.changedTouches);'
+        '!S&&R.changedTouches.length>0||(S&&(S.clientX-z)*t>0&&L(S.clientX),I()&&J())}},'
+        'P=R=>{G(R.touches)||g()},Q=()=>{D||g()};'
+        'v.addEventListener("touchmove",N,{passive:!1});v.addEventListener("touchend",O);'
+        'v.addEventListener("touchcancel",P);v.addEventListener("contextmenu",Q,!0);'
+        'c.current=()=>{v.removeEventListener("touchmove",N);v.removeEventListener("touchend",O);'
+        'v.removeEventListener("touchcancel",P);v.removeEventListener("contextmenu",Q,!0)}}}}},[f,g,b]);'
+        'return a.left||a.right?h:void 0};'
+    )
+
+    cd_target = 'ob=WZd({left:!y||E||ca&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||jb||U&&k?void 0:{isOpen:ba,setOpen:Ya}})'
+    cd_repl = 'ob=WZd({left:!y||E||(ca||jb&&ba)&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||U&&k?void 0:{isOpen:ba,setOpen:Ya}})'
+
+    if wzd_target not in content or cd_target not in content:
+        print(
+            f"[web-patch] WARNING: Desktop swipe patterns did not match in main.js (wzd={wzd_target in content}, cd={cd_target in content})",
+            file=sys.stderr,
+        )
+        return content, False
+
+    content = content.replace(wzd_target, wzd_repl, 1)
+    content = content.replace(cd_target, cd_repl, 1)
+    print("[web-patch] Successfully patched Desktop Mode full-screen horizontal swipe (__agDesktopSwipePatch)")
+    return content, True
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -1307,8 +1390,9 @@ def patch_main(file_path):
     content, mod17 = patch_hybrid_models(content)
     content, mod18 = patch_hybrid_orchestrator(content)
     content, mod19 = patch_side_question_insert(content)
+    content, mod20 = patch_desktop_swipe(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -1335,6 +1419,7 @@ def patch_main(file_path):
         and "__agHybridModelsPatch" in content
         and "__agHybridOrchestratorPatch" in content
         and "__agSideQuestionInsertPatch" in content
+        and "__agDesktopSwipePatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content
