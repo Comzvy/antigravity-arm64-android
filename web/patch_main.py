@@ -1235,6 +1235,51 @@ def patch_terminal_not_found(content):
     return content, True
 
 
+def patch_side_question_insert(content):
+    """Fix Side Question 'Insert into main conversation' when main composer is occluded by mobile sheet/popover/maximized pane."""
+    if "__agSideQuestionInsertPatch" in content:
+        print("[web-patch] Side Question insert patch already present in main.js")
+        return content, False
+
+    target = (
+        'function Wid(){var a=Zp();return(0,F.useCallback)((b,c)=>{a:{if(b=o3.get(b)){b=Array.from(b);'
+        'for(var d=b.length-1;d>=0;d--){let f=b[d].current?.lexicalRef.current;if(f){b=f;break a}}}'
+        'b=void 0}if(!b)return a({tag:"side-question-composer-unavailable",'
+        'title:"The main conversation\'s input isn\'t available right now."}),!1;'
+        'd=b._rootElement;d=d!==null&&d.contains(document.activeElement);'
+        'H0a(b,c,{skipDomSelection:!d});return!0},[a])};'
+    )
+    # Persist updated editor state into Redux inputDrafts before closing/unmaximizing so kzd.onReveal()
+    # does not overwrite the inserted quote with a stale pre-occlusion draft.
+    repl = (
+        'function Wid(){/*__agSideQuestionInsertPatch*/var a=Zp(),_st=am(),_cl=SZ(),_ps=SP(),_pr=KOc();'
+        'return(0,F.useCallback)((b,c)=>{var _cid=b,_ref;a:{if(b=o3.get(b)){b=Array.from(b);'
+        'for(var d=b.length-1;d>=0;d--){let f=b[d].current?.lexicalRef.current;if(f){_ref=b[d].current;b=f;break a}}}'
+        'b=void 0}if(!b)return a({tag:"side-question-composer-unavailable",'
+        'title:"The main conversation\'s input isn\'t available right now."}),!1;'
+        'var _occ=_pr==="stacked"||_pr==="popover"||_pr==="maximized",'
+        '_prev=_occ?_st.getState()?.inputDrafts?.drafts?.[_cid]:void 0;'
+        'if(_occ){try{_prev?.editorStateJson?.root?.children?.length?'
+        'b.setEditorState(tw(b,_prev.editorStateJson),{tag:"input-draft-sync"}):'
+        'b.update(()=>{var _r=Cw();_r.setDirection(null);_r.clear()},'
+        '{discrete:!0,tag:["skip-dom-selection","input-draft-sync"]})}catch(_){}}'
+        'd=b._rootElement;d=d!==null&&d.contains(document.activeElement);'
+        'H0a(b,c,{skipDomSelection:!d});'
+        'if(_occ){try{var _json=hB(b.getEditorState().toJSON()),'
+        '_media=_prev?.media??jzd(_ref?.getMediaAttachments?.()??[]);'
+        '_st.dispatch(b1a({scope:_cid,draft:{editorStateJson:_json,media:_media}}))}catch(_){}}'
+        '_pr==="stacked"||_pr==="popover"?_ps&&_cl(_ps):_pr==="maximized"&&_st.dispatch(fu(!1));'
+        'return!0},[a,_st,_cl,_ps,_pr])};'
+    )
+    if target not in content:
+        print("[web-patch] WARNING: Side Question insert pattern (Wid) did not match in main.js", file=sys.stderr)
+        return content, False
+
+    content = content.replace(target, repl, 1)
+    print("[web-patch] Successfully patched Side Question insert (__agSideQuestionInsertPatch)")
+    return content, True
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -1261,8 +1306,9 @@ def patch_main(file_path):
     content, mod16 = patch_terminal_not_found(content)
     content, mod17 = patch_hybrid_models(content)
     content, mod18 = patch_hybrid_orchestrator(content)
+    content, mod19 = patch_side_question_insert(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -1288,6 +1334,7 @@ def patch_main(file_path):
         and "__agTerminalNotFoundPatch" in content
         and "__agHybridModelsPatch" in content
         and "__agHybridOrchestratorPatch" in content
+        and "__agSideQuestionInsertPatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

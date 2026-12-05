@@ -885,6 +885,51 @@ function patchTerminalNotFound(content) {
   return [content, true];
 }
 
+function patchSideQuestionInsert(content) {
+  if (content.includes('__agSideQuestionInsertPatch')) {
+    console.log('[web-patch] Side Question insert patch already present in main.js');
+    return [content, false];
+  }
+
+  const target =
+    'function Wid(){var a=Zp();return(0,F.useCallback)((b,c)=>{a:{if(b=o3.get(b)){b=Array.from(b);' +
+    'for(var d=b.length-1;d>=0;d--){let f=b[d].current?.lexicalRef.current;if(f){b=f;break a}}}' +
+    'b=void 0}if(!b)return a({tag:"side-question-composer-unavailable",' +
+    'title:"The main conversation\'s input isn\'t available right now."}),!1;' +
+    'd=b._rootElement;d=d!==null&&d.contains(document.activeElement);' +
+    'H0a(b,c,{skipDomSelection:!d});return!0},[a])};';
+  // Persist updated editor state into Redux inputDrafts before closing/unmaximizing so kzd.onReveal()
+  // does not overwrite the inserted quote with a stale pre-occlusion draft.
+  const repl =
+    'function Wid(){/*__agSideQuestionInsertPatch*/var a=Zp(),_st=am(),_cl=SZ(),_ps=SP(),_pr=KOc();' +
+    'return(0,F.useCallback)((b,c)=>{var _cid=b,_ref;a:{if(b=o3.get(b)){b=Array.from(b);' +
+    'for(var d=b.length-1;d>=0;d--){let f=b[d].current?.lexicalRef.current;if(f){_ref=b[d].current;b=f;break a}}}' +
+    'b=void 0}if(!b)return a({tag:"side-question-composer-unavailable",' +
+    'title:"The main conversation\'s input isn\'t available right now."}),!1;' +
+    'var _occ=_pr==="stacked"||_pr==="popover"||_pr==="maximized",' +
+    '_prev=_occ?_st.getState()?.inputDrafts?.drafts?.[_cid]:void 0;' +
+    'if(_occ){try{_prev?.editorStateJson?.root?.children?.length?' +
+    'b.setEditorState(tw(b,_prev.editorStateJson),{tag:"input-draft-sync"}):' +
+    'b.update(()=>{var _r=Cw();_r.setDirection(null);_r.clear()},' +
+    '{discrete:!0,tag:["skip-dom-selection","input-draft-sync"]})}catch(_){}}' +
+    'd=b._rootElement;d=d!==null&&d.contains(document.activeElement);' +
+    'H0a(b,c,{skipDomSelection:!d});' +
+    'if(_occ){try{var _json=hB(b.getEditorState().toJSON()),' +
+    '_media=_prev?.media??jzd(_ref?.getMediaAttachments?.()??[]);' +
+    '_st.dispatch(b1a({scope:_cid,draft:{editorStateJson:_json,media:_media}}))}catch(_){}}' +
+    '_pr==="stacked"||_pr==="popover"?_ps&&_cl(_ps):_pr==="maximized"&&_st.dispatch(fu(!1));' +
+    'return!0},[a,_st,_cl,_ps,_pr])};';
+
+  if (!content.includes(target)) {
+    console.error('[web-patch] WARNING: Side Question insert pattern (Wid) did not match in main.js');
+    return [content, false];
+  }
+
+  content = content.replace(target, repl);
+  console.log('[web-patch] Successfully patched Side Question insert (__agSideQuestionInsertPatch)');
+  return [content, true];
+}
+
 function patchMain(filePath) {
   let content = fs.readFileSync(filePath, 'utf8');
   let changed = false;
@@ -907,6 +952,7 @@ function patchMain(filePath) {
     patchTerminalNotFound,
     patchHybridModels,
     patchHybridOrchestrator,
+    patchSideQuestionInsert,
   ]) {
     const [next, mod] = fn(content);
     content = next;
@@ -936,6 +982,7 @@ function patchMain(filePath) {
     content.includes('__agTerminalNotFoundPatch') &&
     content.includes('__agHybridModelsPatch') &&
     content.includes('__agHybridOrchestratorPatch') &&
+    content.includes('__agSideQuestionInsertPatch') &&
     content.includes('_agPid=') &&
     !content.includes('__agDragFoldersPatch') &&
     content.includes('moveConversationToProject:{feature:{enabled:!1}');
