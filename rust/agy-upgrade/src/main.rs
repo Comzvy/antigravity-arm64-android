@@ -8,6 +8,197 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_ROOT: &str = "/storage/emulated/0/Documents/antigravity-backup";
 
+const SECRET_EXCLUDE_PATTERNS: &[&str] = &[
+    "*oauth*",
+    "*token*",
+    "*credential*",
+    "*credentials*",
+    "*secret*",
+    "*api_key*",
+    "*api-key*",
+    "*apikey*",
+    "agy-google-accounts.json",
+    "*.pem",
+    "*.key",
+    ".bash_history",
+];
+
+fn is_shared_storage_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/storage/emulated/") || s.starts_with("/sdcard") || s.starts_with("/mnt/sdcard")
+}
+
+fn parse_backup_args(args: &[String]) -> Result<(Option<String>, bool), String> {
+    let mut dest: Option<String> = None;
+    let mut exclude_secrets = false;
+    for arg in args {
+        match arg.as_str() {
+            "--exclude-secrets" => exclude_secrets = true,
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown backup option: {}", s));
+            }
+            _ => {
+                if dest.is_some() {
+                    return Err(format!("Unexpected extra backup argument: {}", arg));
+                }
+                dest = Some(arg.clone());
+            }
+        }
+    }
+    Ok((dest, exclude_secrets))
+}
+
+fn parse_apply_args(args: &[String]) -> Result<(String, bool), String> {
+    let mut apk: Option<String> = None;
+    let mut exclude_secrets = false;
+    for arg in args {
+        match arg.as_str() {
+            "--exclude-secrets" => exclude_secrets = true,
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown apply option: {}", s));
+            }
+            _ => {
+                if apk.is_some() {
+                    return Err(format!("Unexpected extra apply argument: {}", arg));
+                }
+                apk = Some(arg.clone());
+            }
+        }
+    }
+    let apk_path = apk.ok_or_else(|| {
+        "Missing APK path. Usage: agy-upgrade apply [--exclude-secrets] <path_to_apk>".to_string()
+    })?;
+    Ok((apk_path, exclude_secrets))
+}
+
+fn build_backup_tar_args(
+    home: &Path,
+    tar_items: &[String],
+    exclude_secrets: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if exclude_secrets {
+        for pat in SECRET_EXCLUDE_PATTERNS {
+            args.push(format!("--exclude={}", pat));
+        }
+    }
+    args.push("-cf".to_string());
+    args.push("-".to_string());
+    args.push("-C".to_string());
+    args.push(home.to_string_lossy().into_owned());
+    args.extend(tar_items.iter().cloned());
+    args
+}
+
+/// Creates a `.tar.gz` archive by piping `tar -cf -` directly into `gzip -c`
+/// (avoids GNU tar's internal `/data/data/com.termux/.../sh` compressor spawn).
+fn create_tar_gz(
+    dest: &Path,
+    home: &Path,
+    tar_items: &[String],
+    exclude_secrets: bool,
+) -> Result<(), String> {
+    let tar_args = build_backup_tar_args(home, tar_items, exclude_secrets);
+    let out_file = fs::File::create(dest)
+        .map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
+
+    let mut tar_child = Command::new("tar")
+        .args(&tar_args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to execute tar: {}", e))?;
+
+    let tar_stdout = tar_child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture tar stdout".to_string())?;
+
+    let mut gzip_child = match Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::from(tar_stdout))
+        .stdout(Stdio::from(out_file))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tar_child.kill();
+            let _ = tar_child.wait();
+            let _ = fs::remove_file(dest);
+            return Err(format!("Failed to execute gzip: {}", e));
+        }
+    };
+
+    let gzip_status = gzip_child
+        .wait()
+        .map_err(|e| format!("Failed waiting for gzip: {}", e))?;
+    let tar_status = tar_child
+        .wait()
+        .map_err(|e| format!("Failed waiting for tar: {}", e))?;
+
+    if !tar_status.success() {
+        let _ = fs::remove_file(dest);
+        return Err(format!("tar failed with exit code {:?}", tar_status.code()));
+    }
+    if !gzip_status.success() {
+        let _ = fs::remove_file(dest);
+        return Err(format!("gzip failed with exit code {:?}", gzip_status.code()));
+    }
+    Ok(())
+}
+
+/// Extracts a `.tar.gz` archive by piping `gzip -dc` directly into `tar -xf -`.
+fn extract_tar_gz(src: &Path, dest_dir: &Path) -> Result<(), String> {
+    let mut gzip_child = Command::new("gzip")
+        .args(["-dc", "--"])
+        .arg(src)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to execute gzip: {}", e))?;
+
+    let gzip_stdout = gzip_child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture gzip stdout".to_string())?;
+
+    let mut tar_child = match Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(dest_dir)
+        .stdin(Stdio::from(gzip_stdout))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = gzip_child.kill();
+            let _ = gzip_child.wait();
+            return Err(format!("Failed to execute tar: {}", e));
+        }
+    };
+
+    let tar_status = tar_child
+        .wait()
+        .map_err(|e| format!("Failed waiting for tar: {}", e))?;
+    let gzip_status = gzip_child
+        .wait()
+        .map_err(|e| format!("Failed waiting for gzip: {}", e))?;
+
+    if !gzip_status.success() {
+        return Err(format!("gzip failed (exit {:?})", gzip_status.code()));
+    }
+    if !tar_status.success() {
+        return Err(format!("tar extraction failed (exit {:?})", tar_status.code()));
+    }
+    Ok(())
+}
+
+fn run_rish_pm_install(runner: &str, apk_path: &Path) -> Result<(), i32> {
+    let cmd_str = build_pm_install_cmd(apk_path);
+    match Command::new(runner).args(["-c", &cmd_str]).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(s.code().unwrap_or(1)),
+        Err(_) => Err(1),
+    }
+}
+
 fn env_or_default(key: &str, default_val: &str) -> String {
     env::var(key)
         .ok()
@@ -693,29 +884,39 @@ fn usage() {
 Antigravity Safe Upgrade & State Preservation Manager (agy-upgrade)
 
 Usage:
-  agy-upgrade backup [destination.tar.gz]   Create a complete backup of agent brain, skills,
-                                            rules, and user package manifests.
+  agy-upgrade backup [--exclude-secrets] [destination.tar.gz]
+                                            Create a backup of agent brain, skills, rules, and
+                                            user package manifests. Pass --exclude-secrets to
+                                            omit credential/token files and shell history.
   agy-upgrade restore [backup.tar.gz]       Restore agent brain, skills, and reinstall user packages.
-  agy-upgrade apply <path_to_apk>           Safe 1-step upgrade: backs up current state, then
+  agy-upgrade apply [--exclude-secrets] <path_to_apk>
+                                            Safe 1-step upgrade: backs up current state, then
                                             installs new APK via pm install -r.
   agy-upgrade list                          List all available backups in external storage.
-  agy-upgrade status                        Display current agent memory, skills, and package stats."
+  agy-upgrade status                        Display current agent memory, skills, and package stats.
+  agy-upgrade --version | -V                Show version information."
     );
 }
 
-fn cmd_backup(dest_arg: Option<&str>) -> i32 {
+fn cmd_backup(dest_arg: Option<&str>, exclude_secrets: bool) -> i32 {
     let (home, prefix) = resolve_home_and_prefix();
     let backup_root = PathBuf::from(BACKUP_ROOT);
-    if let Err(e) = fs::create_dir_all(&backup_root) {
-        eprintln!("[ERROR] Cannot create backup directory {}: {}", BACKUP_ROOT, e);
-        return 1;
-    }
-
     let dest = dest_arg
         .map(PathBuf::from)
         .unwrap_or_else(|| backup_root.join(format!("backup_{}.tar.gz", format_timestamp_tag())));
+    if dest_arg.is_none() {
+        if let Err(e) = fs::create_dir_all(&backup_root) {
+            eprintln!("[ERROR] Cannot create backup directory {}: {}", BACKUP_ROOT, e);
+            return 1;
+        }
+    }
     if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("[ERROR] Cannot create destination directory {}: {}", parent.display(), e);
+                return 1;
+            }
+        }
     }
 
     println!("============================================================");
@@ -752,22 +953,44 @@ fn cmd_backup(dest_arg: Option<&str>) -> i32 {
     let _ = fs::write(tmp_meta_dir.join("manifests.json"), manifests_json);
 
     let metadata_json = format!(
-        "{{\n  \"timestamp\": {},\n  \"home\": {},\n  \"prefix\": {},\n  \"packages_count\": {},\n  \"pip_count\": {}\n}}\n",
+        "{{\n  \"timestamp\": {},\n  \"home\": {},\n  \"prefix\": {},\n  \"packages_count\": {},\n  \"pip_count\": {},\n  \"exclude_secrets\": {}\n}}\n",
         now_unix_secs(),
         json_escape(&home.to_string_lossy()),
         json_escape(&prefix.to_string_lossy()),
         pkg_lines.len(),
-        pip_lines.len()
+        pip_lines.len(),
+        exclude_secrets
     );
     let _ = fs::write(tmp_meta_dir.join("metadata.json"), metadata_json);
 
     println!("[*] Packaging Agent State (.gemini, brain, skills, configs)...");
     let mut tar_items: Vec<String> = Vec::new();
-    if home.join(".gemini").is_dir() {
-        println!("  + Adding ~/.gemini (conversations, brain, skills, rules, config)");
+    let has_gemini = home.join(".gemini").is_dir();
+    if has_gemini {
+        if exclude_secrets {
+            println!("  + Adding ~/.gemini (excluding OAuth tokens, account credentials, and key files)");
+        } else {
+            println!("  + Adding ~/.gemini (conversations, brain, skills, rules, config)");
+            eprintln!(
+                "[SECURITY WARNING] Backing up ~/.gemini in plaintext to {}{}.\n\
+                 This archive may contain OAuth tokens, Google account credentials, and API keys.\n\
+                 Protect or delete the archive after migration, or pass --exclude-secrets to omit credential files.",
+                dest.display(),
+                if is_shared_storage_path(&dest) {
+                    " (world-accessible shared storage)"
+                } else {
+                    ""
+                }
+            );
+        }
         tar_items.push(".gemini".to_string());
     }
-    for conf in [".bashrc", ".profile", ".gitconfig", ".bash_history"] {
+    let shell_confs: &[&str] = if exclude_secrets {
+        &[".bashrc", ".profile", ".gitconfig"]
+    } else {
+        &[".bashrc", ".profile", ".gitconfig", ".bash_history"]
+    };
+    for conf in shell_confs {
         if home.join(conf).is_file() {
             println!("  + Adding {}", conf);
             tar_items.push(conf.to_string());
@@ -775,29 +998,16 @@ fn cmd_backup(dest_arg: Option<&str>) -> i32 {
     }
     tar_items.push("backup_meta".to_string());
 
-    let mut cmd = Command::new("tar");
-    cmd.arg("-czf")
-        .arg(&dest)
-        .arg("-C")
-        .arg(&home)
-        .args(&tar_items);
-    let status = cmd.status();
+    let tar_res = create_tar_gz(&dest, &home, &tar_items, exclude_secrets);
     let _ = fs::remove_dir_all(&tmp_meta_dir);
 
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!("[ERROR] tar failed with exit code {:?}", s.code());
-            return 1;
-        }
-        Err(e) => {
-            eprintln!("[ERROR] Failed to execute tar: {}", e);
-            return 1;
-        }
+    if let Err(e) = tar_res {
+        eprintln!("[ERROR] {}", e);
+        return 1;
     }
 
     let latest = backup_root.join("latest.tar.gz");
-    if dest != latest {
+    if dest != latest && backup_root.is_dir() {
         let _ = fs::copy(&dest, &latest);
     }
     let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
@@ -806,7 +1016,9 @@ fn cmd_backup(dest_arg: Option<&str>) -> i32 {
         dest.display(),
         size_bytes as f64 / (1024.0 * 1024.0)
     );
-    println!("[SUCCESS] Updated latest pointer: {}", latest.display());
+    if latest.is_file() {
+        println!("[SUCCESS] Updated latest pointer: {}", latest.display());
+    }
     0
 }
 
@@ -832,27 +1044,15 @@ fn cmd_restore(src_arg: Option<&str>) -> i32 {
         return 1;
     }
 
-    let extract = Command::new("tar")
-        .arg("-xzf")
-        .arg(&src)
-        .arg("-C")
-        .arg(&home)
-        .status();
-    match extract {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!("[ERROR] Restore extraction failed (exit {:?})", s.code());
-            return 1;
-        }
-        Err(e) => {
-            eprintln!("[ERROR] Failed to execute tar: {}", e);
-            return 1;
-        }
+    if let Err(e) = extract_tar_gz(&src, &home) {
+        eprintln!("[ERROR] Restore extraction failed: {}", e);
+        return 1;
     }
     println!("[OK] Agent state, brain, and configs restored.");
 
     let meta_dir = home.join("backup_meta");
     let manifests_file = meta_dir.join("manifests.json");
+    let mut pkg_rc = 0i32;
     if let Ok(content) = fs::read_to_string(&manifests_file) {
         let pkgs = parse_pkg_names_from_manifest_json(&content);
         if !pkgs.is_empty() {
@@ -860,18 +1060,31 @@ fn cmd_restore(src_arg: Option<&str>) -> i32 {
             println!("[*] Reinstalling missing user dependencies...");
             let mut pkg_cmd = Command::new("pkg");
             pkg_cmd.arg("install").args(&pkgs);
-            let _ = pkg_cmd.status();
+            match pkg_cmd.status() {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    pkg_rc = s.code().unwrap_or(1);
+                    eprintln!("[ERROR] pkg install failed with exit code {}", pkg_rc);
+                }
+                Err(e) => {
+                    pkg_rc = 1;
+                    eprintln!("[ERROR] Failed to execute pkg install: {}", e);
+                }
+            }
         }
     }
     let _ = fs::remove_dir_all(&meta_dir);
 
     println!("[*] Aligning paths and symlinks with agy-fix-paths...");
     let _ = Command::new("agy-fix-paths").status();
+    if pkg_rc != 0 {
+        return pkg_rc;
+    }
     println!("[SUCCESS] All agent memory, skills, and dependencies fully restored!");
     0
 }
 
-fn cmd_apply(apk_arg: &str) -> i32 {
+fn cmd_apply(apk_arg: &str, exclude_secrets: bool) -> i32 {
     let apk_path = Path::new(apk_arg);
     if !apk_path.is_file() {
         eprintln!("[ERROR] APK file not found: {}", apk_arg);
@@ -893,7 +1106,7 @@ fn cmd_apply(apk_arg: &str) -> i32 {
     println!(">>> Step 1/3: Creating pre-update safeguard backup...");
     let pre_backup = PathBuf::from(BACKUP_ROOT)
         .join(format!("pre_update_{}.tar.gz", format_timestamp_tag()));
-    let backup_rc = cmd_backup(Some(&pre_backup.to_string_lossy()));
+    let backup_rc = cmd_backup(Some(&pre_backup.to_string_lossy()), exclude_secrets);
     if backup_rc != 0 {
         return backup_rc;
     }
@@ -905,10 +1118,12 @@ fn cmd_apply(apk_arg: &str) -> i32 {
 
     if rish_ok {
         println!("[*] Shizuku is active! Performing silent in-place upgrade via pm install -r...");
-        let cmd_str = build_pm_install_cmd(&abs_apk);
-        match Command::new("rish").args(["-c", &cmd_str]).status() {
-            Ok(s) if s.success() => println!("[OK] APK installed successfully via Shizuku!"),
-            _ => println!("[WARN] Shizuku pm install returned non-zero code."),
+        match run_rish_pm_install("rish", &abs_apk) {
+            Ok(()) => println!("[OK] APK installed successfully via Shizuku!"),
+            Err(code) => {
+                eprintln!("[ERROR] Shizuku pm install -r failed with exit code {}.", code);
+                return code;
+            }
         }
     } else {
         println!("[*] Shizuku is not available or server is not running.");
@@ -934,11 +1149,6 @@ fn cmd_apply(apk_arg: &str) -> i32 {
             .unwrap_or(false)
             || Command::new("xdg-open")
                 .arg(&shared_str)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            || Command::new("agy-system")
-                .args(["open", &shared_str])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -1025,19 +1235,29 @@ fn cmd_status() -> i32 {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let action = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+    let rest = if args.len() > 2 { &args[2..] } else { &[][..] };
     let code = match action {
-        "backup" => cmd_backup(args.get(2).map(|s| s.as_str())),
-        "restore" => cmd_restore(args.get(2).map(|s| s.as_str())),
-        "apply" | "install" => {
-            if let Some(apk) = args.get(2) {
-                cmd_apply(apk)
-            } else {
-                eprintln!("[ERROR] Missing APK path. Usage: agy-upgrade apply <path_to_apk>");
-                1
+        "backup" => match parse_backup_args(rest) {
+            Ok((dest, exclude_secrets)) => cmd_backup(dest.as_deref(), exclude_secrets),
+            Err(e) => {
+                eprintln!("[ERROR] {}", e);
+                2
             }
-        }
+        },
+        "restore" => cmd_restore(args.get(2).map(|s| s.as_str())),
+        "apply" | "install" => match parse_apply_args(rest) {
+            Ok((apk, exclude_secrets)) => cmd_apply(&apk, exclude_secrets),
+            Err(e) => {
+                eprintln!("[ERROR] {}", e);
+                2
+            }
+        },
         "list" => cmd_list(),
         "status" => cmd_status(),
+        "--version" | "-V" | "version" => {
+            println!("agy-upgrade {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         "help" | "--help" | "-h" => {
             usage();
             0
@@ -1366,5 +1586,127 @@ mod tests {
             .expect("sh execution failed");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), payload);
+    }
+
+    #[test]
+    fn parse_backup_and_apply_args_handle_exclude_secrets_and_reject_unknown() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_backup_args(&s(&[])), Ok((None, false)));
+        assert_eq!(
+            parse_backup_args(&s(&["/tmp/a.tar.gz"])),
+            Ok((Some("/tmp/a.tar.gz".into()), false))
+        );
+        assert_eq!(
+            parse_backup_args(&s(&["--exclude-secrets"])),
+            Ok((None, true))
+        );
+        assert_eq!(
+            parse_backup_args(&s(&["--exclude-secrets", "/tmp/a.tar.gz"])),
+            Ok((Some("/tmp/a.tar.gz".into()), true))
+        );
+        assert_eq!(
+            parse_backup_args(&s(&["/tmp/a.tar.gz", "--exclude-secrets"])),
+            Ok((Some("/tmp/a.tar.gz".into()), true))
+        );
+        assert!(parse_backup_args(&s(&["--bogus"])).is_err());
+        assert!(parse_backup_args(&s(&["a", "b"])).is_err());
+
+        assert_eq!(
+            parse_apply_args(&s(&["--exclude-secrets", "/tmp/app.apk"])),
+            Ok(("/tmp/app.apk".into(), true))
+        );
+        assert!(parse_apply_args(&s(&[])).is_err());
+        assert!(parse_apply_args(&s(&["--bad-flag", "a.apk"])).is_err());
+
+        assert!(is_shared_storage_path(Path::new("/storage/emulated/0/Documents/x.tar.gz")));
+        assert!(is_shared_storage_path(Path::new("/sdcard/Download/x.tar.gz")));
+        assert!(!is_shared_storage_path(Path::new("/data/user/0/com.agy/files/x.tar.gz")));
+    }
+
+    #[test]
+    fn backup_exclude_secrets_omits_credential_files_while_default_preserves_them() {
+        let root = env::temp_dir().join(format!(
+            "agy_upgrade_secrets_test_{}_{}",
+            process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::write(home.join(".gemini/agy-google-accounts.json"), b"{\"tok\":\"x\"}").unwrap();
+        fs::write(home.join(".gemini/jetski-standalone-oauth-token"), b"oauth-secret").unwrap();
+        fs::write(home.join(".gemini/config/.elevenlabs_api_key"), b"key-123").unwrap();
+        fs::write(home.join(".gemini/config/settings.json"), b"{\"theme\":\"dark\"}").unwrap();
+        fs::write(home.join(".bashrc"), b"export FOO=1\n").unwrap();
+        fs::write(home.join(".bash_history"), b"export SECRET=1\n").unwrap();
+
+        let filtered_tar = root.join("filtered.tar.gz");
+        let items_filtered = vec![".gemini".to_string(), ".bashrc".to_string()];
+        create_tar_gz(&filtered_tar, &home, &items_filtered, true).unwrap();
+        assert!(validate_tar_gz(&filtered_tar).is_ok());
+
+        let list_tar_gz = |archive: &Path| -> String {
+            let mut gz = Command::new("gzip")
+                .args(["-dc", "--"])
+                .arg(archive)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let gz_out = gz.stdout.take().unwrap();
+            let out = Command::new("tar")
+                .args(["-tf", "-"])
+                .stdin(Stdio::from(gz_out))
+                .output()
+                .unwrap();
+            assert!(gz.wait().unwrap().success());
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let listed = list_tar_gz(&filtered_tar);
+        assert!(listed.contains(".gemini/config/settings.json"), "listed: {}", listed);
+        assert!(listed.contains(".bashrc"), "listed: {}", listed);
+        assert!(!listed.contains("agy-google-accounts.json"), "leaked accounts: {}", listed);
+        assert!(!listed.contains("jetski-standalone-oauth-token"), "leaked oauth: {}", listed);
+        assert!(!listed.contains(".elevenlabs_api_key"), "leaked api key: {}", listed);
+        assert!(!listed.contains(".bash_history"), "leaked history: {}", listed);
+
+        // Default (exclude_secrets = false) stays backward-compatible and includes all files.
+        let full_tar = root.join("full.tar.gz");
+        let items_full = vec![
+            ".gemini".to_string(),
+            ".bashrc".to_string(),
+            ".bash_history".to_string(),
+        ];
+        create_tar_gz(&full_tar, &home, &items_full, false).unwrap();
+        assert!(validate_tar_gz(&full_tar).is_ok());
+        let full_listed = list_tar_gz(&full_tar);
+        assert!(full_listed.contains("agy-google-accounts.json"));
+        assert!(full_listed.contains("jetski-standalone-oauth-token"));
+        assert!(full_listed.contains(".bash_history"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_rish_pm_install_propagates_nonzero_exit_code() {
+        let root = env::temp_dir().join(format!("agy_upgrade_rc_test_{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fake_rish = root.join("fake_rish.sh");
+        fs::write(&fake_rish, "#!/system/bin/sh\nexit 7\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_rish, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = run_rish_pm_install(&fake_rish.to_string_lossy(), Path::new("/tmp/test.apk"));
+        assert_eq!(res, Err(7));
+
+        let missing = run_rish_pm_install(
+            &root.join("does_not_exist").to_string_lossy(),
+            Path::new("/tmp/test.apk"),
+        );
+        assert_eq!(missing, Err(1));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

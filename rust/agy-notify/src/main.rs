@@ -11,8 +11,43 @@ const USAGE: &str = "\
 Usage: agy-notify [post|cancel|list] [options]
 Commands:
   post    -t <title> [-s <subtitle>] [-m <message>] [--tag <tag>]
-  cancel  <tag>
-  list    Show active notifications";
+  cancel  [-t|--tag] <tag>
+  list    Show active notifications
+Options:
+  -h, --help     Show this help message
+  -V, --version  Show version information";
+
+fn parse_cancel_tag(rest: &[String]) -> Result<String, String> {
+    match rest {
+        [flag, val] if flag == "-t" || flag == "--tag" => {
+            if val.is_empty() {
+                Err("agy-notify: cancel tag cannot be empty".to_string())
+            } else {
+                Ok(val.clone())
+            }
+        }
+        [single] => {
+            if let Some(val) = single.strip_prefix("--tag=") {
+                if val.is_empty() {
+                    Err("agy-notify: cancel tag cannot be empty".to_string())
+                } else {
+                    Ok(val.to_string())
+                }
+            } else if single.is_empty() || single.starts_with('-') {
+                Err(format!(
+                    "agy-notify: cancel requires a tag (use `cancel <tag>` or `cancel -t <tag>`)\n{}",
+                    USAGE
+                ))
+            } else {
+                Ok(single.clone())
+            }
+        }
+        _ => Err(format!(
+            "agy-notify: cancel requires exactly one tag\n{}",
+            USAGE
+        )),
+    }
+}
 
 fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -94,6 +129,15 @@ fn main() {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("post");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
 
+    if matches!(cmd, "--version" | "-V") {
+        println!("agy-notify {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if matches!(cmd, "--help" | "-h" | "help") {
+        println!("{}", USAGE);
+        return;
+    }
+
     let prefix = resolve_prefix();
     let rish_bin = prefix.join("bin").join("rish");
     let has_rish = rish_bin.is_file();
@@ -109,15 +153,17 @@ fn main() {
     let mut tag = format!("agy_{}", now_secs);
 
     if cmd == "cancel" {
-        if rest.len() != 1 || rest[0].is_empty() {
-            eprintln!("agy-notify: cancel requires exactly one tag\n{}", USAGE);
-            std::process::exit(2);
-        }
-        let target_tag = &rest[0];
+        let target_tag = match parse_cancel_tag(rest) {
+            Ok(t) => t,
+            Err(msg) => {
+                eprintln!("{}", msg);
+                std::process::exit(2);
+            }
+        };
         if has_rish {
             let _ = Command::new(&rish_bin)
                 .arg("-c")
-                .arg(build_cancel_cmd(target_tag))
+                .arg(build_cancel_cmd(&target_tag))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -444,5 +490,29 @@ mod tests {
         assert_eq!(fs::read(&cache_file).expect("read staged"), b"NEW_LOGO");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_cancel_tag_supports_positional_and_flag_forms() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_cancel_tag(&s(&["task_123"])).unwrap(), "task_123");
+        assert_eq!(
+            parse_cancel_tag(&s(&["-t", "Build Finished"])).unwrap(),
+            "Build Finished"
+        );
+        assert_eq!(
+            parse_cancel_tag(&s(&["--tag", "post_456"])).unwrap(),
+            "post_456"
+        );
+        assert_eq!(
+            parse_cancel_tag(&s(&["--tag=post_789"])).unwrap(),
+            "post_789"
+        );
+        assert!(parse_cancel_tag(&s(&[])).is_err());
+        assert!(parse_cancel_tag(&s(&["-t"])).is_err());
+        assert!(parse_cancel_tag(&s(&["-t", ""])).is_err());
+        assert!(parse_cancel_tag(&s(&["--tag="])).is_err());
+        assert!(parse_cancel_tag(&s(&["--unknown", "x"])).is_err());
+        assert!(parse_cancel_tag(&s(&["a", "b"])).is_err());
     }
 }

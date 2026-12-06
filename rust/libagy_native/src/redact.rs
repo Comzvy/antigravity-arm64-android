@@ -99,12 +99,19 @@ fn is_bearer_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-' | b'=')
 }
 
-fn is_boundary_before(bytes: &[u8], pos: usize) -> bool {
+fn is_word_boundary_before(bytes: &[u8], pos: usize) -> bool {
     if pos == 0 {
         return true;
     }
     let prev = bytes[pos - 1];
     !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
+}
+
+fn is_key_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    !bytes[pos - 1].is_ascii_alphanumeric()
 }
 
 fn redact_secret_fields_and_headers(input: &str) -> String {
@@ -115,7 +122,7 @@ fn redact_secret_fields_and_headers(input: &str) -> String {
 
     while i < bytes.len() {
         // 1. Check "Bearer <token>"
-        if is_boundary_before(bytes, i) && lower[i..].starts_with("bearer") {
+        if is_word_boundary_before(bytes, i) && lower[i..].starts_with("bearer") {
             let mut ws = i + 6;
             if ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
                 while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
@@ -134,8 +141,8 @@ fn redact_secret_fields_and_headers(input: &str) -> String {
             }
         }
 
-        // 2. Check sensitive headers: authorization / cookie
-        if is_boundary_before(bytes, i) {
+        // 2. Check sensitive headers: authorization / cookie (including Set-Cookie, Proxy-Authorization)
+        if is_key_boundary_before(bytes, i) {
             let hdr_key = if lower[i..].starts_with("authorization") {
                 Some(13usize)
             } else if lower[i..].starts_with("cookie") {
@@ -145,7 +152,7 @@ fn redact_secret_fields_and_headers(input: &str) -> String {
             };
             if let Some(klen) = hdr_key {
                 let mut pos = i + klen;
-                if pos < bytes.len() && bytes[pos] == b'"' {
+                if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
                     pos += 1;
                 }
                 while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
@@ -170,8 +177,8 @@ fn redact_secret_fields_and_headers(input: &str) -> String {
             }
         }
 
-        // 3. Check secret key fields: key[:=]value
-        if is_boundary_before(bytes, i) {
+        // 3. Check secret key fields: key[:=]value (including X-API-Key, X-Auth-Token, google_api_key, my_secret)
+        if is_key_boundary_before(bytes, i) {
             let mut matched_key = None;
             for &key in SECRET_KEYS {
                 if lower[i..].starts_with(key) {
@@ -181,7 +188,7 @@ fn redact_secret_fields_and_headers(input: &str) -> String {
             }
             if let Some(klen) = matched_key {
                 let mut pos = i + klen;
-                if pos < bytes.len() && bytes[pos] == b'"' {
+                if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
                     pos += 1;
                 }
                 while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
@@ -192,7 +199,7 @@ fn redact_secret_fields_and_headers(input: &str) -> String {
                     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
                         pos += 1;
                     }
-                    if pos < bytes.len() && bytes[pos] == b'"' {
+                    if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
                         pos += 1;
                     }
                     let mut end = pos;
@@ -255,5 +262,51 @@ mod tests {
         assert!(out.contains("https://example.com/<redacted>"));
         assert!(!out.contains("ya29.abc-123"));
         assert!(!out.contains("sk-12345"));
+    }
+
+    #[test]
+    fn test_redact_hyphen_and_underscore_prefixed_headers_and_keys() {
+        let cases = [
+            ("X-API-Key: sk-live-98765", "sk-live-98765"),
+            ("X-Auth-Token: auth_tok_abc123", "auth_tok_abc123"),
+            ("X-CSRF-Token: csrf_val_456", "csrf_val_456"),
+            ("Set-Cookie: sid=deadbeef; HttpOnly; Path=/", "deadbeef"),
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("google_api_key=AIzaSyTestSecret999", "AIzaSyTestSecret999"),
+            ("my_secret=super_secret_val", "super_secret_val"),
+            ("my_secret='single_quoted_val'", "single_quoted_val"),
+            ("db_password=\"hunter2\"", "hunter2"),
+            ("oauth_client_secret: cs-xyz789", "cs-xyz789"),
+        ];
+        for (input, leaked) in cases {
+            let out_line = redact_line(input);
+            assert!(
+                !out_line.contains(leaked) && out_line.contains("<redacted>"),
+                "redact_line failed for {:?} -> {:?}",
+                input,
+                out_line
+            );
+            let out_log = redact_log(input);
+            assert!(
+                !out_log.contains(leaked) && out_log.contains("<redacted>"),
+                "redact_log failed for {:?} -> {:?}",
+                input,
+                out_log
+            );
+        }
+
+        let json_in = r#"{"X-API-Key": "sk-1", "google_api_key": "gk-2", "my_secret": "ms-3", "Set-Cookie": "sid=4", "status": "ok"}"#;
+        let json_out = redact_line(json_in);
+        for leaked in ["sk-1", "gk-2", "ms-3", "sid=4"] {
+            assert!(!json_out.contains(leaked), "leaked {} in {}", leaked, json_out);
+        }
+        assert!(json_out.contains("\"status\": \"ok\""), "mangled status: {}", json_out);
+    }
+
+    #[test]
+    fn test_redact_preserves_benign_text() {
+        let benign = "status: ok, secretary: Alice, cookies_enabled=true, nonsecret: visible, prompt_tokens: 4096, author: Bob, key: value, non-bearer item";
+        assert_eq!(redact_line(benign), benign);
+        assert_eq!(redact_log(benign), benign);
     }
 }

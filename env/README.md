@@ -7,11 +7,11 @@ Self-contained AArch64 Android Bionic userland prefix (`$PREFIX` at `<app-files>
 | Path | Purpose |
 | :--- | :--- |
 | `build.sh` | Stages `bootstrap.tar.gz`, `overlay/`, `pkg/`, and cryptographic `manifest.json` into `env/dist/env/`. |
-| `bootstrap/` | `pack_bootstrap.py` input (`bootstrap-aarch64.zip`), generated `bootstrap.tar.gz`, and ELF prefix helper. |
+| `bootstrap/` | `pack_bootstrap.py` input (`bootstrap-aarch64.zip`) and generated `bootstrap.tar.gz`. |
 | `packages/` | Pre-seeded `.deb` packages ingested directly into the initial bootstrap archive (e.g., `git.deb`). |
-| `overlay/` | Files copied verbatim into `$PREFIX` (`bin/agy-daemon`, `bin/agy-fix-paths`, `bin/agy-notify`, `bin/agy-upgrade` compiled from `rust/`, `bin/rish`, `etc/profile`, `etc/profile.d/00-env.sh`, `etc/tls/`, `lib/libtermux-exec.so`). |
+| `overlay/` | Files copied verbatim into `$PREFIX` (`bin/agy-daemon`, `bin/agy-fix-paths`, `bin/agy-notify`, `bin/agy-upgrade` compiled from `rust/`, `bin/rish`, `etc/profile`, `etc/profile.d/00-env.sh` setting `PATH="$PREFIX/bin:/system/bin"`, `etc/tls/`, `lib/libtermux-exec.so`). |
 | `pkg/` | Pure Bash/AWK package manager (`pkg` + `lib/{db,deb,fetch,index,resolver,util,version}.sh`, `index.awk`, `vercmp.awk`). |
-| `liblse_compat/` | C source (`liblse_compat.c`) and glibc shared library (`liblse_compat.so`) emulating ARMv8.1+ LSE atomics, RDM, DotProd, LRCPC, and FCMA instructions on ARMv8.0-A SoCs via `SIGILL` trapping. |
+| `liblse_compat/` | C source (`liblse_compat.c`) and glibc shared library (`liblse_compat.so`) emulating ARMv8.1+ LSE atomics, RDM, DotProd, LRCPC/LRCPC2, and FCMA instructions via `SIGILL` trapping with `AT_HWCAP` feature gating and async-signal-safe `raw_rt_sigaction` fallback restoration. |
 | `scripts/` | `pack_bootstrap.py` and `make_manifest.py`. |
 | `tests/` | `selftest` (offline `pkg`/vercmp/resolver/deb checks), `invariant` (1:1 staging & symlink checks), and `e3` (full live prefix verification). |
 

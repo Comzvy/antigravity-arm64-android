@@ -135,11 +135,24 @@ fn rewrite_env_shebang(bytes: &[u8], target_prefix: &[u8]) -> Option<Vec<u8>> {
     if prog_start >= after_env.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() + target_prefix.len());
+    let tail = &after_env[prog_start..];
+    let first_tok_end = tail
+        .iter()
+        .position(|&b| b == b' ' || b == b'\t' || b == b'\r')
+        .unwrap_or(tail.len());
+    let first_tok = &tail[..first_tok_end];
+    let preserve_env = first_tok.starts_with(b"-")
+        || first_tok.contains(&b'=')
+        || first_tok.starts_with(b"/");
+    let mut out = Vec::with_capacity(bytes.len() + target_prefix.len() + 8);
     out.extend_from_slice(b"#!");
     out.extend_from_slice(target_prefix);
-    out.extend_from_slice(b"/bin/");
-    out.extend_from_slice(&after_env[prog_start..]);
+    if preserve_env {
+        out.extend_from_slice(b"/bin/env ");
+    } else {
+        out.extend_from_slice(b"/bin/");
+    }
+    out.extend_from_slice(tail);
     out.extend_from_slice(&bytes[line_end..]);
     Some(out)
 }
@@ -361,5 +374,22 @@ mod tests {
         assert_eq!(&huge_head, b"/data/data/com.termux/files/usr/bin/bash\n");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_env_shebang_preserves_env_flags() {
+        let target = b"/data/user/0/com.agy/files/usr";
+        assert_eq!(
+            String::from_utf8_lossy(
+                &rewrite_env_shebang(b"#!/usr/bin/env -S python3 -u\n", target).unwrap()
+            ),
+            "#!/data/user/0/com.agy/files/usr/bin/env -S python3 -u\n"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &rewrite_env_shebang(b"#!/usr/bin/env bash\n", target).unwrap()
+            ),
+            "#!/data/user/0/com.agy/files/usr/bin/bash\n"
+        );
     }
 }

@@ -1,20 +1,127 @@
 #define _GNU_SOURCE
-#include <signal.h>
-#include <ucontext.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
+
+#if defined(LSE_TARGET_GLIBC) && !defined(__GLIBC__)
+/*
+ * Exact Linux AArch64 glibc ABI definitions so liblse_compat.c can be
+ * cross-compiled cleanly into a glibc DSO against modules/core/glibc/libc.so.6
+ * even on an Android Bionic host (where <signal.h> uses a 32-byte struct sigaction).
+ */
+#ifndef SIGILL
+#define SIGILL 4
+#endif
+#ifndef SA_SIGINFO
+#define SA_SIGINFO 0x00000004
+#endif
+#ifndef SA_NODEFER
+#define SA_NODEFER 0x40000000
+#endif
+#ifndef SIG_DFL
+#define SIG_DFL ((void (*)(int))0)
+#endif
+#ifndef SIG_IGN
+#define SIG_IGN ((void (*)(int))1)
+#endif
+#ifndef AT_HWCAP
+#define AT_HWCAP 16UL
+#endif
+#ifndef RTLD_NEXT
+#define RTLD_NEXT ((void *)-1L)
+#endif
+
+typedef void siginfo_t;
+
+typedef struct {
+    unsigned long __val[16];
+} lse_glibc_sigset_t;
+
+struct sigaction {
+    union {
+        void (*sa_handler)(int);
+        void (*sa_sigaction)(int, siginfo_t *, void *);
+    };
+    lse_glibc_sigset_t sa_mask;
+    int sa_flags;
+    void (*sa_restorer)(void);
+};
+
+struct lse_sigcontext {
+    uint64_t fault_address;
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+    uint8_t __reserved[4096] __attribute__((__aligned__(16)));
+};
+
+typedef struct {
+    unsigned long uc_flags;
+    void *uc_link;
+    struct {
+        void *ss_sp;
+        int ss_flags;
+        size_t ss_size;
+    } uc_stack;
+    lse_glibc_sigset_t uc_sigmask;
+    struct lse_sigcontext uc_mcontext;
+} ucontext_t;
+
+_Static_assert(sizeof(struct sigaction) == 152, "glibc aarch64 struct sigaction must be 152 bytes");
+_Static_assert(offsetof(struct sigaction, sa_handler) == 0, "glibc sa_handler offset mismatch");
+_Static_assert(offsetof(struct sigaction, sa_flags) == 0x88, "glibc sa_flags offset mismatch");
+_Static_assert(offsetof(struct sigaction, sa_restorer) == 0x90, "glibc sa_restorer offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext) == 176, "aarch64 uc_mcontext offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.regs) == 184, "aarch64 regs offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.sp) == 432, "aarch64 sp offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.pc) == 440, "aarch64 pc offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.__reserved) == 464, "aarch64 __reserved offset mismatch");
+
+extern void *dlsym(void *handle, const char *symbol);
+extern unsigned long getauxval(unsigned long type);
+extern void *memcpy(void *dst, const void *src, size_t n);
+extern void *memset(void *dst, int c, size_t n);
+#else
+#include <signal.h>
+#include <ucontext.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/auxv.h>
 #include <dlfcn.h>
+#endif
 
+/* Linux AArch64 AT_HWCAP bits for all instruction sets emulated by this library */
 #ifndef HWCAP_ATOMICS
-#define HWCAP_ATOMICS (1 << 8)
+#define HWCAP_ATOMICS (1UL << 8)
+#endif
+#ifndef HWCAP_ASIMDRDM
+#define HWCAP_ASIMDRDM (1UL << 12)
+#endif
+#ifndef HWCAP_FCMA
+#define HWCAP_FCMA (1UL << 14)
+#endif
+#ifndef HWCAP_LRCPC
+#define HWCAP_LRCPC (1UL << 15)
+#endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP_ILRCPC
+#define HWCAP_ILRCPC (1UL << 26)
+#endif
+
+#ifndef HWCAP_EMULATED_MASK
+#define HWCAP_EMULATED_MASK \
+    (HWCAP_ATOMICS | HWCAP_ASIMDRDM | HWCAP_FCMA | HWCAP_LRCPC | HWCAP_ASIMDDP | HWCAP_ILRCPC)
 #endif
 
 /* Linux kernel sigaction structure for AArch64 rt_sigaction syscall (134) */
 struct kernel_sigaction {
-    void (*k_handler)(int, siginfo_t *, void *);
+    union {
+        void (*k_handler)(int, siginfo_t *, void *);
+        void (*k_simple_handler)(int);
+    };
     unsigned long sa_flags;
     void (*sa_restorer)(void);
     unsigned long sa_mask;
@@ -50,12 +157,73 @@ static struct fpsimd_ctx_local *get_fpsimd_ctx(ucontext_t *uc) {
 }
 
 static struct sigaction old_sigill_act;
+static bool has_user_sigill_act = false;
+static struct kernel_sigaction saved_old_ksa;
+static bool has_saved_old_ksa = false;
 static bool lse_handler_installed = false;
+
+static long raw_write(int fd, const void *buf, size_t len) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)buf;
+    register long x2 __asm__("x2") = (long)len;
+    register long x8 __asm__("x8") = 64; /* __NR_write */
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+}
+
+static int raw_openat(int dirfd, const char *path, int flags) {
+    register long x0 __asm__("x0") = dirfd;
+    register long x1 __asm__("x1") = (long)path;
+    register long x2 __asm__("x2") = flags;
+    register long x3 __asm__("x3") = 0;
+    register long x8 __asm__("x8") = 56; /* __NR_openat */
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static long raw_read(int fd, void *buf, size_t len) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)buf;
+    register long x2 __asm__("x2") = (long)len;
+    register long x8 __asm__("x8") = 63; /* __NR_read */
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+}
+
+static int raw_close(int fd) {
+    register long x0 __asm__("x0") = fd;
+    register long x8 __asm__("x8") = 57; /* __NR_close */
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static int raw_getpid(void) {
+    register long x0 __asm__("x0");
+    register long x8 __asm__("x8") = 172; /* __NR_getpid */
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static int raw_gettid(void) {
+    register long x0 __asm__("x0");
+    register long x8 __asm__("x8") = 178; /* __NR_gettid */
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static int raw_tgkill(int tgid, int tid, int sig) {
+    register long x0 __asm__("x0") = tgid;
+    register long x1 __asm__("x1") = tid;
+    register long x2 __asm__("x2") = sig;
+    register long x8 __asm__("x8") = 131; /* __NR_tgkill */
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return (int)x0;
+}
 
 static void log_raw(const char *s) {
     const char *p = s;
     while (*p) p++;
-    write(2, s, (size_t)(p - s));
+    (void)raw_write(2, s, (size_t)(p - s));
 }
 
 static void log_hex(uint64_t val) {
@@ -67,7 +235,7 @@ static void log_hex(uint64_t val) {
         buf[2 + (15 - i)] = (char)((nib < 10) ? ('0' + nib) : ('a' + nib - 10));
     }
     buf[18] = '\0';
-    write(2, buf, 18);
+    (void)raw_write(2, buf, 18);
 }
 
 static int raw_rt_sigaction(int sig, const struct kernel_sigaction *act, struct kernel_sigaction *oact) {
@@ -78,6 +246,43 @@ static int raw_rt_sigaction(int sig, const struct kernel_sigaction *act, struct 
     register long x8 __asm__("x8") = 134; /* __NR_rt_sigaction */
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return (int)x0;
+}
+
+static void restore_sigill_and_reraise(const struct kernel_sigaction *act) {
+    (void)raw_rt_sigaction(SIGILL, act, NULL);
+    (void)raw_tgkill(raw_getpid(), raw_gettid(), SIGILL);
+}
+
+static unsigned long read_at_hwcap(void) {
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    if (hwcap != 0) {
+        return hwcap;
+    }
+    /* Fallback: parse AT_HWCAP from /proc/self/auxv using raw syscalls. */
+    int fd = raw_openat(-100 /* AT_FDCWD */, "/proc/self/auxv", 0 /* O_RDONLY */);
+    if (fd < 0) {
+        return 0;
+    }
+    unsigned long buf[64];
+    long n;
+    while ((n = raw_read(fd, buf, sizeof(buf))) > 0) {
+        size_t pairs = (size_t)n / (2 * sizeof(unsigned long));
+        for (size_t i = 0; i < pairs; i++) {
+            unsigned long key = buf[2 * i];
+            unsigned long val = buf[2 * i + 1];
+            if (key == 0) {
+                raw_close(fd);
+                return hwcap;
+            }
+            if (key == AT_HWCAP) {
+                hwcap = val;
+                raw_close(fd);
+                return hwcap;
+            }
+        }
+    }
+    raw_close(fd);
+    return hwcap;
 }
 
 static inline uint64_t get_reg(const ucontext_t *uc, unsigned reg, bool is_sp) {
@@ -745,35 +950,47 @@ static void sigill_handler(int sig, siginfo_t *info, void *ucontext) {
     log_hex((uint64_t)insn);
     log_raw("\n");
 
-    // Pass-through to original handler if not an LSE instruction
-    if (old_sigill_act.sa_flags & SA_SIGINFO) {
-        if (old_sigill_act.sa_sigaction) {
-            old_sigill_act.sa_sigaction(sig, info, ucontext);
+    // Pass-through to user-installed handler if registered via sigaction(SIGILL)
+    if (has_user_sigill_act) {
+        if ((old_sigill_act.sa_flags & SA_SIGINFO) != 0) {
+            if (old_sigill_act.sa_sigaction && old_sigill_act.sa_sigaction != sigill_handler) {
+                old_sigill_act.sa_sigaction(sig, info, ucontext);
+                return;
+            }
+        } else if (old_sigill_act.sa_handler == SIG_DFL || old_sigill_act.sa_handler == SIG_IGN) {
+            struct kernel_sigaction restore;
+            memset(&restore, 0, sizeof(restore));
+            restore.k_simple_handler = old_sigill_act.sa_handler;
+            restore_sigill_and_reraise(&restore);
+            return;
+        } else if (old_sigill_act.sa_handler
+                   && (void *)old_sigill_act.sa_handler != (void *)sigill_handler) {
+            old_sigill_act.sa_handler(sig);
             return;
         }
-    } else if (old_sigill_act.sa_handler) {
-        if (old_sigill_act.sa_handler == SIG_DFL || old_sigill_act.sa_handler == SIG_IGN) {
-            signal(SIGILL, old_sigill_act.sa_handler);
-            raise(SIGILL);
-            return;
-        }
-        old_sigill_act.sa_handler(sig);
-        return;
     }
 
-    signal(SIGILL, SIG_DFL);
-    raise(SIGILL);
+    // Async-signal-safe fallback: restore saved kernel handler (or SIG_DFL) and re-raise SIGILL
+    struct kernel_sigaction restore;
+    memset(&restore, 0, sizeof(restore));
+    if (has_saved_old_ksa && saved_old_ksa.k_handler != sigill_handler) {
+        restore = saved_old_ksa;
+    } else {
+        restore.k_simple_handler = SIG_DFL;
+    }
+    restore_sigill_and_reraise(&restore);
 }
 
 int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
-    if (signum == SIGILL) {
+    if (signum == SIGILL && lse_handler_installed) {
         if (oldact) {
             *oldact = old_sigill_act;
         }
         if (act) {
             old_sigill_act = *act;
+            has_user_sigill_act = true;
         }
-        return 0; // Keep kernel handler point to sigill_handler
+        return 0; // Keep kernel handler pointing to sigill_handler
     }
 
     typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
@@ -784,12 +1001,17 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
     if (real_sigaction) {
         return real_sigaction(signum, act, oldact);
     }
-    return 0;
+    return -1;
 }
 
 __attribute__((constructor(101))) static void init_lse_compat(void) {
+    unsigned long hwcap = read_at_hwcap();
+    if ((hwcap & HWCAP_EMULATED_MASK) == HWCAP_EMULATED_MASK) {
+        log_raw("[lse_compat] SKIP: CPU natively supports all emulated ARMv8.1-v8.4 features\n");
+        return;
+    }
+
     log_raw("[lse_compat] INIT: installing kernel SIGILL handler\n");
-    lse_handler_installed = true;
 
     struct kernel_sigaction ksa;
     memset(&ksa, 0, sizeof(ksa));
@@ -798,15 +1020,16 @@ __attribute__((constructor(101))) static void init_lse_compat(void) {
     ksa.sa_restorer = NULL;
     ksa.sa_mask = 0;
 
-    struct kernel_sigaction old_ksa;
-    memset(&old_ksa, 0, sizeof(old_ksa));
+    memset(&saved_old_ksa, 0, sizeof(saved_old_ksa));
 
-    int ret = raw_rt_sigaction(SIGILL, &ksa, &old_ksa);
+    int ret = raw_rt_sigaction(SIGILL, &ksa, &saved_old_ksa);
     if (ret != 0) {
         log_raw("[lse_compat] ERROR: raw_rt_sigaction failed with code: ");
         log_hex((uint64_t)(int64_t)ret);
         log_raw("\n");
     } else {
+        has_saved_old_ksa = true;
+        lse_handler_installed = true;
         log_raw("[lse_compat] SUCCESS: SIGILL handler active in Linux kernel\n");
     }
 }

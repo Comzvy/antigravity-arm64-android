@@ -11,13 +11,20 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOCK_EX: i32 = 2;
 const LOCK_UN: i32 = 8;
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+const WEBHOOK_MAX_HEADER_BYTES: usize = 16 * 1024; // 16 KiB
+const WEBHOOK_MAX_BODY_BYTES: usize = 64 * 1024; // 64 KiB
+const WEBHOOK_MAX_CONCURRENT: usize = 8;
+const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -178,10 +185,45 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
+fn rotate_log_if_needed(log_file: &Path, max_bytes: u64, rebind_stdio: bool) -> bool {
+    let Ok(meta) = fs::metadata(log_file) else {
+        return false;
+    };
+    if meta.len() <= max_bytes {
+        return false;
+    }
+    let rotated = log_file.with_file_name(format!(
+        "{}.1",
+        log_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("daemon.log")
+    ));
+    if fs::rename(log_file, &rotated).is_ok() {
+        if rebind_stdio {
+            if let Ok(fresh) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_file)
+            {
+                let fd = fresh.as_raw_fd();
+                unsafe {
+                    dup2(fd, 1);
+                    dup2(fd, 2);
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn log_msg(paths: &Paths, msg: &str) {
     let ts = cron::format_timestamp(now_secs_i64());
     let line = format!("[{}] {}", ts, msg);
+    let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::create_dir_all(&paths.config_dir);
+    rotate_log_if_needed(&paths.log_file, MAX_LOG_FILE_BYTES, paths.is_daemon_child);
     let wrote_file = if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
@@ -377,14 +419,41 @@ fn save_tasks_locked(
     Ok(())
 }
 
-fn get_running_pid(paths: &Paths) -> Option<i32> {
+fn is_agy_daemon_cmdline(cmdline: &[u8]) -> bool {
+    let Some(argv0) = cmdline.split(|&b| b == 0).next() else {
+        return false;
+    };
+    if argv0.is_empty() {
+        return false;
+    }
+    let Ok(argv0_str) = std::str::from_utf8(argv0) else {
+        return false;
+    };
+    let basename = argv0_str.rsplit('/').next().unwrap_or(argv0_str);
+    basename == "agy-daemon"
+}
+
+fn is_agy_daemon_pid(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let cmdline_path = format!("/proc/{}/cmdline", pid);
+    let Ok(bytes) = fs::read(&cmdline_path) else {
+        return false;
+    };
+    is_agy_daemon_cmdline(&bytes)
+}
+
+fn read_pid_file(paths: &Paths) -> Option<i32> {
     let raw = fs::read_to_string(&paths.pid_file).ok()?;
     let pid: i32 = raw.trim().parse().ok()?;
-    if pid <= 0 {
-        return None;
-    }
+    (pid > 0).then_some(pid)
+}
+
+fn get_running_pid(paths: &Paths) -> Option<i32> {
+    let pid = read_pid_file(paths)?;
     let alive = unsafe { kill(pid, 0) == 0 };
-    if alive {
+    if alive && is_agy_daemon_pid(pid) {
         Some(pid)
     } else {
         None
@@ -587,15 +656,32 @@ fn execute_task_async(
     }))
 }
 
-fn check_github_repo(paths: &Paths, trigger: &mut BTreeMap<String, Json>, endpoint: &str) -> bool {
-    let Some(repo) = trigger.get("repo").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
-        return false;
-    };
+struct GithubPollSpec {
+    task_id: String,
+    endpoint: &'static str,
+    repo: String,
+    token: Option<String>,
+}
+
+fn build_curl_auth_config(token: &str) -> String {
+    let mut escaped = String::with_capacity(token.len());
+    for ch in token.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            c => escaped.push(c),
+        }
+    }
+    format!("header = \"Authorization: token {}\"\n", escaped)
+}
+
+fn fetch_github_repo_items(
+    repo: &str,
+    endpoint: &str,
+    token: Option<&str>,
+) -> Option<(i64, String)> {
     let url = format!("https://api.github.com/repos/{}/{}?state=open", repo, endpoint);
-    let token = env::var("GITHUB_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| trigger.get("token").and_then(|v| v.as_str()).map(|s| s.to_string()));
 
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -607,34 +693,62 @@ fn check_github_repo(paths: &Paths, trigger: &mut BTreeMap<String, Json>, endpoi
         "-H",
         "Accept: application/vnd.github.v3+json",
     ]);
-    if let Some(tok) = token {
-        cmd.arg("-H").arg(format!("Authorization: token {}", tok));
-    }
-    cmd.arg(&url);
 
-    let Ok(out) = cmd.output() else {
-        return false;
+    let out = if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        cmd.args(["-K", "-"])
+            .arg(&url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg = build_curl_auth_config(tok);
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        child.wait_with_output().ok()?
+    } else {
+        cmd.arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?
     };
+
     if !out.status.success() {
-        return false;
+        return None;
     }
     let body = String::from_utf8_lossy(&out.stdout);
     let Ok(Json::Arr(items)) = json::parse(&body) else {
+        return None;
+    };
+    let cur = items.len() as i64;
+    let title = items
+        .first()
+        .and_then(|x| x.get_str("title"))
+        .unwrap_or("New item")
+        .to_string();
+    Some((cur, title))
+}
+
+fn apply_github_poll_result(
+    paths: &Paths,
+    trigger: &mut BTreeMap<String, Json>,
+    repo: &str,
+    endpoint: &str,
+    poll_result: Option<(i64, String)>,
+    now_ts: f64,
+) -> bool {
+    trigger.insert("last_check_ts".into(), Json::Num(now_ts));
+    let Some((cur, title)) = poll_result else {
         return false;
     };
-
     let count_key = format!("last_{}_count", endpoint);
     let prev = trigger.get(&count_key).and_then(|v| v.as_i64());
-    let cur = items.len() as i64;
     trigger.insert(count_key, Json::Num(cur as f64));
-    trigger.insert("last_check_ts".into(), Json::Num(now_secs_f64()));
 
     if let Some(last) = prev {
         if cur > last {
-            let title = items
-                .first()
-                .and_then(|x| x.get_str("title"))
-                .unwrap_or("New item");
             log_msg(
                 paths,
                 &format!("GitHub trigger fired for {} ({}): '{}'", repo, endpoint, title),
@@ -710,6 +824,64 @@ fn const_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn send_webhook_resp(s: &mut TcpStream, code: u16, status_txt: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        code,
+        status_txt,
+        body.len(),
+        body
+    );
+    let _ = s.write_all(resp.as_bytes());
+}
+
+enum HeaderReadError {
+    TooLarge,
+    Io,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    budget: &mut usize,
+) -> Result<Option<String>, HeaderReadError> {
+    let mut line = String::new();
+    let max_read = budget.saturating_add(1) as u64;
+    let n = reader
+        .by_ref()
+        .take(max_read)
+        .read_line(&mut line)
+        .map_err(|_| HeaderReadError::Io)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > *budget {
+        return Err(HeaderReadError::TooLarge);
+    }
+    *budget -= n;
+    Ok(Some(line))
+}
+
+fn try_acquire_webhook_slot(active: &AtomicUsize, max: usize) -> bool {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn handle_webhook_conn(
     mut stream: TcpStream,
     port: u16,
@@ -717,15 +889,27 @@ fn handle_webhook_conn(
     running: &Arc<Mutex<HashSet<String>>>,
     tasks_lock: &Arc<Mutex<()>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(cloned);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).is_err() {
-        return;
-    }
+    let mut header_budget = WEBHOOK_MAX_HEADER_BYTES;
+
+    let req_line = match read_bounded_line(&mut reader, &mut header_budget) {
+        Ok(Some(l)) => l,
+        Ok(None) | Err(HeaderReadError::Io) => return,
+        Err(HeaderReadError::TooLarge) => {
+            send_webhook_resp(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "{\"status\":\"headers_too_large\"}",
+            );
+            return;
+        }
+    };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return;
@@ -736,10 +920,20 @@ fn handle_webhook_conn(
     let mut content_length: usize = 0;
     let mut provided_token = String::new();
     loop {
-        let mut hline = String::new();
-        if reader.read_line(&mut hline).unwrap_or(0) == 0 {
-            break;
-        }
+        let hline = match read_bounded_line(&mut reader, &mut header_budget) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(HeaderReadError::Io) => return,
+            Err(HeaderReadError::TooLarge) => {
+                send_webhook_resp(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "{\"status\":\"headers_too_large\"}",
+                );
+                return;
+            }
+        };
         let trimmed = hline.trim();
         if trimmed.is_empty() {
             break;
@@ -747,36 +941,41 @@ fn handle_webhook_conn(
         if let Some((k, v)) = trimmed.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             if kl == "content-length" {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => {
+                        send_webhook_resp(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "{\"status\":\"invalid_content_length\"}",
+                        );
+                        return;
+                    }
+                }
             } else if kl == "x-agy-token" {
                 provided_token = v.trim().to_string();
             }
         }
     }
 
-    let send_resp = |s: &mut TcpStream, code: u16, status_txt: &str, body: &str| {
-        let resp = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            code,
-            status_txt,
-            body.len(),
-            body
-        );
-        let _ = s.write_all(resp.as_bytes());
-    };
-
     if method != "POST" || path != "/" {
-        send_resp(&mut stream, 404, "Not Found", "{\"status\":\"not_found\"}");
+        send_webhook_resp(&mut stream, 404, "Not Found", "{\"status\":\"not_found\"}");
         return;
     }
-    if content_length > 64 * 1024 {
-        send_resp(&mut stream, 413, "Payload Too Large", "{\"status\":\"body_too_large\"}");
+    if content_length > WEBHOOK_MAX_BODY_BYTES {
+        send_webhook_resp(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            "{\"status\":\"body_too_large\"}",
+        );
         return;
     }
 
     let mut body_buf = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
-        send_resp(&mut stream, 400, "Bad Request", "{\"status\":\"invalid_body\"}");
+        send_webhook_resp(&mut stream, 400, "Bad Request", "{\"status\":\"invalid_body\"}");
         return;
     }
 
@@ -788,7 +987,7 @@ fn handle_webhook_conn(
             Ok(t) => t,
             Err(e) => {
                 log_msg(paths, &format!("Webhook failed loading tasks: {}", e));
-                send_resp(
+                send_webhook_resp(
                     &mut stream,
                     500,
                     "Internal Server Error",
@@ -815,7 +1014,7 @@ fn handle_webhook_conn(
     }
 
     if authorized.is_empty() {
-        send_resp(&mut stream, 401, "Unauthorized", "{\"status\":\"unauthorized\"}");
+        send_webhook_resp(&mut stream, 401, "Unauthorized", "{\"status\":\"unauthorized\"}");
         return;
     }
 
@@ -834,12 +1033,41 @@ fn handle_webhook_conn(
             Arc::clone(tasks_lock),
         );
     }
-    send_resp(
+    send_webhook_resp(
         &mut stream,
         200,
         "OK",
         &format!("{{\"status\":\"ok\",\"fired\":{}}}", fired),
     );
+}
+
+fn dispatch_webhook_conn(
+    mut stream: TcpStream,
+    port: u16,
+    paths: &Paths,
+    running: &Arc<Mutex<HashSet<String>>>,
+    tasks_lock: &Arc<Mutex<()>>,
+    active: &Arc<AtomicUsize>,
+    max_concurrent: usize,
+) {
+    if !try_acquire_webhook_slot(active, max_concurrent) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        send_webhook_resp(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "{\"status\":\"busy\"}",
+        );
+        return;
+    }
+    let guard = ActiveConnGuard(Arc::clone(active));
+    let paths_c = paths.clone();
+    let running_c = Arc::clone(running);
+    let tasks_lock_c = Arc::clone(tasks_lock);
+    thread::spawn(move || {
+        let _guard = guard;
+        handle_webhook_conn(stream, port, &paths_c, &running_c, &tasks_lock_c);
+    });
 }
 
 fn spawn_webhook_listener(
@@ -848,6 +1076,7 @@ fn spawn_webhook_listener(
     running: Arc<Mutex<HashSet<String>>>,
     tasks_lock: Arc<Mutex<()>>,
 ) {
+    let active = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => {
             log_msg(
@@ -858,7 +1087,15 @@ fn spawn_webhook_listener(
                 if STOP_REQUESTED.load(Ordering::SeqCst) {
                     break;
                 }
-                handle_webhook_conn(stream, port, &paths, &running, &tasks_lock);
+                dispatch_webhook_conn(
+                    stream,
+                    port,
+                    &paths,
+                    &running,
+                    &tasks_lock,
+                    &active,
+                    WEBHOOK_MAX_CONCURRENT,
+                );
             }
         }
         Err(e) => {
@@ -880,6 +1117,7 @@ fn daemon_loop(paths: Paths) {
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let mut to_run = Vec::new();
+        let mut github_polls: Vec<GithubPollSpec> = Vec::new();
         {
             let _lock = tasks_lock.lock().unwrap();
             let locked_tasks = TasksFileLock::acquire(&paths)
@@ -900,6 +1138,7 @@ fn daemon_loop(paths: Paths) {
                         }
                         let mut should_run = false;
                         let executed = task.get_bool("executed").unwrap_or(false);
+                        let task_id = task.get_str("id").unwrap_or("").to_string();
 
                         let ttype = task
                             .get("trigger")
@@ -936,24 +1175,26 @@ fn daemon_loop(paths: Paths) {
                                             changed = true;
                                         }
                                     }
-                                    "github_pr" => {
+                                    "github_pr" | "github_issue" => {
                                         let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
                                         let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                         if (now - last_check) >= interval {
-                                            if check_github_repo(&paths, trig, "pulls") {
-                                                should_run = true;
+                                            if let Some(repo) = trig.get("repo").and_then(|v| v.as_str()) {
+                                                let token = env::var("GITHUB_TOKEN")
+                                                    .ok()
+                                                    .filter(|s| !s.is_empty())
+                                                    .or_else(|| {
+                                                        trig.get("token")
+                                                            .and_then(|v| v.as_str())
+                                                            .map(|s| s.to_string())
+                                                    });
+                                                github_polls.push(GithubPollSpec {
+                                                    task_id: task_id.clone(),
+                                                    endpoint: if ttype == "github_pr" { "pulls" } else { "issues" },
+                                                    repo: repo.to_string(),
+                                                    token,
+                                                });
                                             }
-                                            changed = true;
-                                        }
-                                    }
-                                    "github_issue" => {
-                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
-                                        let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        if (now - last_check) >= interval {
-                                            if check_github_repo(&paths, trig, "issues") {
-                                                should_run = true;
-                                            }
-                                            changed = true;
                                         }
                                     }
                                     "watch_file" => {
@@ -1010,6 +1251,73 @@ fn daemon_loop(paths: Paths) {
                     if changed {
                         if let Err(e) = save_tasks_locked(&paths, &tasks, &flock) {
                             log_msg(&paths, &format!("Daemon loop failed saving tasks: {}", e));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Execute GitHub HTTP polls outside tasks_lock and TasksFileLock so slow network I/O
+        // never blocks CLI commands or webhook handlers.
+        if !github_polls.is_empty() {
+            let mut poll_results = Vec::with_capacity(github_polls.len());
+            for spec in github_polls {
+                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                    break;
+                }
+                let res = fetch_github_repo_items(&spec.repo, spec.endpoint, spec.token.as_deref());
+                poll_results.push((spec, res));
+            }
+
+            if !poll_results.is_empty() {
+                let _lock = tasks_lock.lock().unwrap();
+                match TasksFileLock::acquire(&paths)
+                    .and_then(|flock| load_tasks_locked(&paths, &flock).map(|t| (flock, t)))
+                {
+                    Err(e) => {
+                        log_msg(
+                            &paths,
+                            &format!("Failed updating GitHub poll state: {}", e),
+                        );
+                    }
+                    Ok((flock, mut tasks)) => {
+                        let poll_ts = now_secs_f64();
+                        let mut gh_changed = false;
+                        for (spec, res) in poll_results {
+                            for task in &mut tasks {
+                                if task.get_str("id") != Some(spec.task_id.as_str()) {
+                                    continue;
+                                }
+                                if !task.get_bool("enabled").unwrap_or(true) {
+                                    break;
+                                }
+                                let mut fired = false;
+                                if let Some(obj) = task.as_obj_mut() {
+                                    if let Some(Json::Obj(trig)) = obj.get_mut("trigger") {
+                                        fired = apply_github_poll_result(
+                                            &paths,
+                                            trig,
+                                            &spec.repo,
+                                            spec.endpoint,
+                                            res,
+                                            poll_ts,
+                                        );
+                                        gh_changed = true;
+                                    }
+                                }
+                                if fired {
+                                    to_run.push(task.clone());
+                                }
+                                break;
+                            }
+                        }
+                        if gh_changed {
+                            if let Err(e) = save_tasks_locked(&paths, &tasks, &flock) {
+                                log_msg(
+                                    &paths,
+                                    &format!("Daemon loop failed saving GitHub state: {}", e),
+                                );
+                            }
                         }
                     }
                 }
@@ -1107,11 +1415,26 @@ fn cmd_start(paths: &Paths, foreground: bool) {
 }
 
 fn cmd_stop(paths: &Paths) {
-    let Some(pid) = get_running_pid(paths) else {
+    let Some(pid) = read_pid_file(paths) else {
         let _ = fs::remove_file(&paths.pid_file);
         println!("[agy-daemon] Daemon is not running.");
         return;
     };
+
+    if unsafe { kill(pid, 0) != 0 } {
+        let _ = fs::remove_file(&paths.pid_file);
+        println!("[agy-daemon] Daemon is not running.");
+        return;
+    }
+
+    if !is_agy_daemon_pid(pid) {
+        let _ = fs::remove_file(&paths.pid_file);
+        println!(
+            "[agy-daemon] Stale PID {} does not belong to agy-daemon; refusing to signal.",
+            pid
+        );
+        return;
+    }
 
     println!("[agy-daemon] Stopping daemon (PID: {})...", pid);
     unsafe {
@@ -1120,12 +1443,12 @@ fn cmd_stop(paths: &Paths) {
     let mut alive = true;
     for _ in 0..15 {
         thread::sleep(Duration::from_millis(200));
-        if unsafe { kill(pid, 0) != 0 } {
+        if unsafe { kill(pid, 0) != 0 } || !is_agy_daemon_pid(pid) {
             alive = false;
             break;
         }
     }
-    if alive {
+    if alive && is_agy_daemon_pid(pid) {
         println!("[agy-daemon] Force killing unresponsive daemon...");
         unsafe {
             kill(pid, 9); // SIGKILL
@@ -1634,7 +1957,8 @@ fn print_help() {
            agy-daemon start [--foreground|-f]\n\
            agy-daemon stop | restart | status\n\
            agy-daemon task add|list|remove|pause|resume|run-now|logs [options]\n\
-           agy-daemon add|list|remove|clear [options]"
+           agy-daemon add|list|remove|clear [options]\n\
+           agy-daemon --version | -V | --help | -h"
     );
 }
 
@@ -1647,6 +1971,12 @@ fn main() {
     }
 
     match args[0].as_str() {
+        "--version" | "-V" => {
+            println!("agy-daemon {}", env!("CARGO_PKG_VERSION"));
+        }
+        "--help" | "-h" | "help" => {
+            print_help();
+        }
         "--daemon-child" => {
             let mut daemon_paths = paths;
             daemon_paths.is_daemon_child = true;
@@ -1950,6 +2280,163 @@ mod tests {
             .filter(|l| l.contains("single entry check"))
             .collect();
         assert_eq!(matching.len(), 1, "expected exactly 1 log line, got {:?}", matching);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_rotation_moves_oversized_log_to_dot_1() {
+        let (root, paths) = make_test_paths("log_rotate");
+        let old_data = "x".repeat(128);
+        fs::write(&paths.log_file, &old_data).unwrap();
+
+        assert!(rotate_log_if_needed(&paths.log_file, 64, false));
+        let rotated = paths.config_dir.join("daemon.log.1");
+        assert!(rotated.is_file(), "daemon.log.1 should exist after rotation");
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), old_data);
+        assert!(!paths.log_file.exists());
+
+        log_msg(&paths, "fresh line after rotate");
+        let fresh = fs::read_to_string(&paths.log_file).unwrap();
+        assert!(fresh.contains("fresh line after rotate"));
+        assert!(!fresh.contains(&old_data));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curl_auth_config_escapes_quotes_and_strips_newlines() {
+        assert_eq!(
+            build_curl_auth_config("ghp_abc123"),
+            "header = \"Authorization: token ghp_abc123\"\n"
+        );
+        assert_eq!(
+            build_curl_auth_config("tok\"\\x\r\nurl = http://evil"),
+            "header = \"Authorization: token tok\\\"\\\\xurl = http://evil\"\n"
+        );
+    }
+
+    #[test]
+    fn github_poll_result_updates_state_and_fires_on_increase() {
+        let (root, paths) = make_test_paths("gh_state");
+        let mut trig = BTreeMap::new();
+        // First poll seeds count without firing
+        assert!(!apply_github_poll_result(
+            &paths,
+            &mut trig,
+            "owner/repo",
+            "pulls",
+            Some((2, "PR #2".into())),
+            100.0
+        ));
+        assert_eq!(trig.get("last_pulls_count").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(trig.get("last_check_ts").and_then(|v| v.as_f64()), Some(100.0));
+
+        // Higher count fires trigger
+        assert!(apply_github_poll_result(
+            &paths,
+            &mut trig,
+            "owner/repo",
+            "pulls",
+            Some((3, "PR #3".into())),
+            200.0
+        ));
+        assert_eq!(trig.get("last_pulls_count").and_then(|v| v.as_i64()), Some(3));
+
+        // Failed poll updates last_check_ts without clobbering count
+        assert!(!apply_github_poll_result(
+            &paths,
+            &mut trig,
+            "owner/repo",
+            "pulls",
+            None,
+            300.0
+        ));
+        assert_eq!(trig.get("last_pulls_count").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(trig.get("last_check_ts").and_then(|v| v.as_f64()), Some(300.0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cmdline_check_and_cmd_stop_refuse_unrelated_pid() {
+        assert!(is_agy_daemon_cmdline(
+            b"/data/user/0/com.agy/files/usr/bin/agy-daemon\0--daemon-child\0"
+        ));
+        assert!(is_agy_daemon_cmdline(b"agy-daemon\0start\0--foreground\0"));
+        assert!(!is_agy_daemon_cmdline(b"/system/bin/sh\0-c\0agy-daemon\0"));
+        assert!(!is_agy_daemon_cmdline(b"/usr/bin/bash\0"));
+        assert!(!is_agy_daemon_cmdline(b""));
+
+        // Writing our own test process PID (not named agy-daemon) into daemon.pid must NOT signal us!
+        let (root, paths) = make_test_paths("stop_guard");
+        let my_pid = process::id() as i32;
+        assert!(!is_agy_daemon_pid(my_pid));
+        fs::write(&paths.pid_file, my_pid.to_string()).unwrap();
+        assert_eq!(get_running_pid(&paths), None);
+        cmd_stop(&paths);
+        assert!(!paths.pid_file.exists(), "stale pid file should be removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn webhook_enforces_header_cap_body_cap_and_concurrency_503() {
+        let (root, paths) = make_test_paths("webhook_hardening");
+        let running = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let tasks_lock = Arc::new(Mutex::new(()));
+
+        // 1. Oversized headers (> 16 KiB) -> 431
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let p1 = paths.clone();
+        let r1 = Arc::clone(&running);
+        let l1 = Arc::clone(&tasks_lock);
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_webhook_conn(stream, port, &p1, &r1, &l1);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let huge_hdr = format!("POST / HTTP/1.1\r\nX-Junk: {}\r\n\r\n", "A".repeat(20 * 1024));
+        let _ = client.write_all(huge_hdr.as_bytes());
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        srv.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 431"), "expected 431, got: {}", resp);
+
+        // 2. Oversized body (> 64 KiB Content-Length) -> 413
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let p2 = paths.clone();
+        let r2 = Arc::clone(&running);
+        let l2 = Arc::clone(&tasks_lock);
+        let srv2 = thread::spawn(move || {
+            let (stream, _) = listener2.accept().unwrap();
+            handle_webhook_conn(stream, port2, &p2, &r2, &l2);
+        });
+        let mut client2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        let _ = client2.write_all(b"POST / HTTP/1.1\r\nContent-Length: 999999\r\n\r\n");
+        let mut resp2 = String::new();
+        let _ = client2.read_to_string(&mut resp2);
+        srv2.join().unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 413"), "expected 413, got: {}", resp2);
+
+        // 3. Concurrency saturation (active == max) -> 503
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        let active = Arc::new(AtomicUsize::new(WEBHOOK_MAX_CONCURRENT));
+        let active_c = Arc::clone(&active);
+        let p3 = paths.clone();
+        let r3 = Arc::clone(&running);
+        let l3 = Arc::clone(&tasks_lock);
+        let srv3 = thread::spawn(move || {
+            let (stream, _) = listener3.accept().unwrap();
+            dispatch_webhook_conn(stream, port3, &p3, &r3, &l3, &active_c, WEBHOOK_MAX_CONCURRENT);
+        });
+        let mut client3 = TcpStream::connect(("127.0.0.1", port3)).unwrap();
+        let mut resp3 = String::new();
+        let _ = client3.read_to_string(&mut resp3);
+        srv3.join().unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 503"), "expected 503, got: {}", resp3);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

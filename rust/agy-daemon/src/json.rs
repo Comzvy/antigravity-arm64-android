@@ -166,9 +166,12 @@ fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -304,6 +307,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arr(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded maximum ({})",
+                MAX_JSON_DEPTH
+            ));
+        }
+        self.depth += 1;
+        let res = self.parse_arr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_arr_inner(&mut self) -> Result<Json, String> {
         self.pos += 1;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
@@ -324,6 +340,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_obj(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded maximum ({})",
+                MAX_JSON_DEPTH
+            ));
+        }
+        self.depth += 1;
+        let res = self.parse_obj_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_obj_inner(&mut self) -> Result<Json, String> {
         self.pos += 1;
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
@@ -355,10 +384,45 @@ pub fn parse(input: &str) -> Result<Json, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_val()?;
     if p.peek().is_some() {
         return Err("trailing characters after JSON value".into());
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_max_nesting_depth_without_stack_overflow() {
+        // Depth == MAX_JSON_DEPTH should succeed
+        let ok_arr = format!("{}{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
+        assert!(parse(&ok_arr).is_ok());
+
+        // Depth == MAX_JSON_DEPTH + 1 must fail cleanly
+        let deep_arr = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let err = parse(&deep_arr).unwrap_err();
+        assert!(err.contains("nesting depth"), "unexpected err: {}", err);
+
+        // Deeply nested objects must fail cleanly
+        let deep_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let err_obj = parse(&deep_obj).unwrap_err();
+        assert!(err_obj.contains("nesting depth"), "unexpected err: {}", err_obj);
+
+        // Very deep adversarial input must not overflow stack
+        let huge = "[".repeat(10_000);
+        assert!(parse(&huge).is_err());
+    }
 }

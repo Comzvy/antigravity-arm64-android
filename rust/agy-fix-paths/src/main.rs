@@ -8,6 +8,46 @@ use std::process;
 const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const BINARY_PROBE_BYTES: usize = 8192;
 
+const USAGE: &str = "\
+Usage: agy-fix-paths [OPTIONS] [PATH...]
+
+Rewrites hardcoded Android/Termux prefixes and /usr/bin/env shebangs to $PREFIX.
+Defaults to scanning $PREFIX when no PATH arguments are supplied.
+
+Options:
+  -h, --help     Show this help message
+  -V, --version  Show version information";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Rewrite(Vec<PathBuf>),
+}
+
+fn parse_args(args: &[String]) -> Result<CliAction, String> {
+    let mut targets = Vec::new();
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash {
+            match arg.as_str() {
+                "-h" | "--help" => return Ok(CliAction::Help),
+                "-V" | "--version" => return Ok(CliAction::Version),
+                "--" => {
+                    after_double_dash = true;
+                    continue;
+                }
+                s if s.starts_with('-') => {
+                    return Err(format!("agy-fix-paths: unknown option '{}'\n{}", s, USAGE));
+                }
+                _ => {}
+            }
+        }
+        targets.push(PathBuf::from(arg));
+    }
+    Ok(CliAction::Rewrite(targets))
+}
+
 fn resolve_prefix() -> PathBuf {
     if let Ok(p) = env::var("PREFIX") {
         if !p.is_empty() {
@@ -129,7 +169,9 @@ fn rewrite_android_prefixes(bytes: &[u8], new_prefix: &[u8]) -> Option<Vec<u8>> 
     }
 }
 
-/// Rewrites line 1 `#! */usr/bin/env <prog>` -> `#!<new_prefix>/bin/<prog>`.
+/// Rewrites line 1 `#! */usr/bin/env <prog>` -> `#!<new_prefix>/bin/<prog>`,
+/// preserving `env` when flags (e.g. `-S`), `KEY=VAL` assignments, or absolute
+/// paths follow `/usr/bin/env` (`#!<new_prefix>/bin/env -S ...`).
 fn rewrite_env_shebang(bytes: &[u8], new_prefix: &[u8]) -> Option<Vec<u8>> {
     if !bytes.starts_with(b"#!") {
         return None;
@@ -156,10 +198,22 @@ fn rewrite_env_shebang(bytes: &[u8], new_prefix: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let tail = &after_env[prog_start..];
-    let mut out = Vec::with_capacity(bytes.len() + new_prefix.len());
+    let first_tok_end = tail
+        .iter()
+        .position(|&b| b == b' ' || b == b'\t' || b == b'\r')
+        .unwrap_or(tail.len());
+    let first_tok = &tail[..first_tok_end];
+    let preserve_env = first_tok.starts_with(b"-")
+        || first_tok.contains(&b'=')
+        || first_tok.starts_with(b"/");
+    let mut out = Vec::with_capacity(bytes.len() + new_prefix.len() + 8);
     out.extend_from_slice(b"#!");
     out.extend_from_slice(new_prefix);
-    out.extend_from_slice(b"/bin/");
+    if preserve_env {
+        out.extend_from_slice(b"/bin/env ");
+    } else {
+        out.extend_from_slice(b"/bin/");
+    }
     out.extend_from_slice(tail);
     out.extend_from_slice(&bytes[line_end..]);
     Some(out)
@@ -245,13 +299,29 @@ fn walk_dir(dir: &Path, new_prefix: &[u8], count: &mut usize) {
 }
 
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let targets = match parse_args(&args) {
+        Ok(CliAction::Help) => {
+            println!("{}", USAGE);
+            return;
+        }
+        Ok(CliAction::Version) => {
+            println!("agy-fix-paths {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(CliAction::Rewrite(paths)) => paths,
+        Err(msg) => {
+            eprintln!("{}", msg);
+            process::exit(2);
+        }
+    };
+
     let prefix = resolve_prefix();
     let prefix_str = prefix.to_string_lossy().into_owned();
-    let args: Vec<String> = env::args().skip(1).collect();
-    let targets: Vec<PathBuf> = if args.is_empty() {
+    let targets = if targets.is_empty() {
         vec![prefix.clone()]
     } else {
-        args.into_iter().map(PathBuf::from).collect()
+        targets
     };
 
     let mut count = 0usize;
@@ -304,6 +374,55 @@ mod tests {
             String::from_utf8_lossy(&out),
             "#!/data/user/0/com.agy/files/usr/bin/python3 -u\nprint(1)\n"
         );
+
+        let bash_in = b"#!/usr/bin/env bash\necho hi\n";
+        let bash_out = rewrite_env_shebang(bash_in, target).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&bash_out),
+            "#!/data/user/0/com.agy/files/usr/bin/bash\necho hi\n"
+        );
+    }
+
+    #[test]
+    fn preserves_env_flags_and_assignments_in_shebang() {
+        let target = b"/data/user/0/com.agy/files/usr";
+
+        let split_in = b"#!/usr/bin/env -S python3 -u\nprint(1)\n";
+        let split_out = rewrite_env_shebang(split_in, target).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&split_out),
+            "#!/data/user/0/com.agy/files/usr/bin/env -S python3 -u\nprint(1)\n"
+        );
+
+        let assign_in = b"#!/usr/bin/env FOO=1 bash\n";
+        let assign_out = rewrite_env_shebang(assign_in, target).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&assign_out),
+            "#!/data/user/0/com.agy/files/usr/bin/env FOO=1 bash\n"
+        );
+    }
+
+    #[test]
+    fn parses_cli_flags_and_rejects_unknown_options() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_args(&s(&["--version"])), Ok(CliAction::Version));
+        assert_eq!(parse_args(&s(&["-V"])), Ok(CliAction::Version));
+        assert_eq!(parse_args(&s(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(parse_args(&s(&["-h"])), Ok(CliAction::Help));
+        assert_eq!(parse_args(&s(&[])), Ok(CliAction::Rewrite(vec![])));
+        assert_eq!(
+            parse_args(&s(&["/tmp/a", "/tmp/b"])),
+            Ok(CliAction::Rewrite(vec![
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/b")
+            ]))
+        );
+        assert_eq!(
+            parse_args(&s(&["--", "-weird-dir"])),
+            Ok(CliAction::Rewrite(vec![PathBuf::from("-weird-dir")]))
+        );
+        assert!(parse_args(&s(&["--unknown"])).is_err());
+        assert!(parse_args(&s(&["-x"])).is_err());
     }
 
     #[test]

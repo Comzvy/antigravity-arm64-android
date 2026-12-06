@@ -336,6 +336,17 @@ EOF
     else
         bad "agy-notify cancel forwards its positional tag"
     fi
+    if AGY_LOGO="" PREFIX="$NOTIFY_TMP" "$NOTIFY_TMP/bin/agy-notify" cancel -t "Build Finished" \
+            && grep -Fq "cmd notification cancel 'Build Finished'" "$AGY_NOTIFY_CAPTURE"; then
+        ok "agy-notify cancel supports -t <tag>"
+    else
+        bad "agy-notify cancel supports -t <tag>"
+    fi
+    if AGY_LOGO="" PREFIX="$NOTIFY_TMP" "$NOTIFY_TMP/bin/agy-notify" --version | grep -q '^agy-notify '; then
+        ok "agy-notify --version prints version"
+    else
+        bad "agy-notify --version prints version"
+    fi
     if AGY_LOGO="" PREFIX="$NOTIFY_TMP" "$NOTIFY_TMP/bin/agy-notify" cancel >/dev/null 2>&1; then
         bad "agy-notify rejects missing cancel tag"
     else
@@ -347,10 +358,30 @@ EOF
     else
         bad "agy-notify post falls back cleanly without hardcoded logo"
     fi
+    cp "$SELF/../overlay/bin/agy-fix-paths" "$NOTIFY_TMP/bin/agy-fix-paths"
+    chmod 755 "$NOTIFY_TMP/bin/agy-fix-paths"
+    if "$NOTIFY_TMP/bin/agy-fix-paths" --version | grep -q '^agy-fix-paths '; then
+        ok "agy-fix-paths --version exits 0 cleanly"
+    else
+        bad "agy-fix-paths --version exits 0 cleanly"
+    fi
+    "$NOTIFY_TMP/bin/agy-fix-paths" --unknown-flag >/dev/null 2>&1
+    if [ "$?" -eq 2 ]; then
+        ok "agy-fix-paths rejects unknown flags with exit 2"
+    else
+        bad "agy-fix-paths rejects unknown flags with exit 2"
+    fi
     rm -rf "$NOTIFY_TMP"
     unset AGY_NOTIFY_CAPTURE
 else
     printf 'SKIP  agy-notify ELF checks (non-Android/aarch64 host)\n'
+fi
+
+# ---- 00-env.sh PATH preserves /system/bin -----------------------------------
+if grep -Eq '^export PATH="\$PREFIX/bin:/system/bin"' "$SELF/../overlay/etc/profile.d/00-env.sh"; then
+    ok "00-env.sh preserves :/system/bin in PATH"
+else
+    bad "00-env.sh preserves :/system/bin in PATH"
 fi
 
 # ---- agy-upgrade HOME calculation -----------------------------------------
