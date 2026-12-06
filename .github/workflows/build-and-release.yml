@@ -7,10 +7,13 @@ on:
     branches:
       - main
       - dev
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v2.38.0); empty = v<APP_VERSION_NAME> from config/app.env'
+        description: 'Release tag (e.g. v2.38.2); empty = v<APP_VERSION_NAME> from config/app.env'
         required: false
         default: ''
       draft:
@@ -21,43 +24,208 @@ on:
         description: 'Mark as Pre-release'
         type: boolean
         default: false
-      vendor_url:
-        description: 'Optional direct URL to download vendor inputs archive (core, glibc, certs, seed, shims)'
-        required: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  TERMUX_BOOTSTRAP_TAG: 'bootstrap-2026.12.06-r1+apt.android-7'
+  TERMUX_BOOTSTRAP_URL: 'https://github.com/termux/termux-packages/releases/download/bootstrap-2026.12.06-r1%2Bapt.android-7/bootstrap-aarch64.zip'
+  TERMUX_BOOTSTRAP_SHA256: 'ec8a753279a52b2499a60eaf9845aba34c1e079726ebd5eab0ce6287312b94ba'
+  PLATFORM_34_URL: 'https://dl.google.com/android/repository/platform-34-ext7_r03.zip'
+  PLATFORM_34_SHA1: '1f2e9478d6a7601425ceaa553311dc43191f103d'
+  ANDROID_JAR_SHA256: '6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad'
+  R8_JAR_URL: 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.2.42/r8-8.2.42.jar'
+  R8_JAR_SHA256: 'a1d7f902d56cfa8d1e8cd64aa250e63549359fcd096eb793286787b1a1e76db1'
+  ANDROID_JSON_URL: 'https://repo1.maven.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar'
+  ANDROID_JSON_SHA256: 'dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79'
+  LANGUAGE_SERVER_URL: 'https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/unsigned/language_server-linux-arm64'
+  LANGUAGE_SERVER_SHA256: 'd54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec'
 
 jobs:
-  build:
-    name: Build Release APK
+  test:
+    name: Run Automated Tests
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
-          lfs: true
+          persist-credentials: false
 
       - name: Setup Java JDK (Java 17)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Python 3
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Run Rust Unit Tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Run Web Bundle & Patch Selftests
+        run: PYTHONDONTWRITEBYTECODE=1 bash web/tests/selftest.sh
+
+      - name: Run Python & Shell Unit Tests (modules/)
+        run: |
+          set -euo pipefail
+
+          # AST-check all Python files without emitting __pycache__ bytecode
+          python3 -B -c '
+          import ast, pathlib, sys
+          roots = ["modules", "env", "web"]
+          count = 0
+          for r in roots:
+              for p in sorted(pathlib.Path(r).rglob("*.py")):
+                  ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+                  count += 1
+          print(f"[OK] Python AST syntax check passed ({count} files)")
+          '
+
+          # Bash syntax check on CI, build, web, env, and module shell scripts
+          for shfile in \
+            .github/scripts/release_notes.sh \
+            test_all_modules.sh \
+            web/build.sh \
+            web/tests/selftest.sh \
+            env/build.sh \
+            env/tests/invariant; do
+            bash -n "$shfile"
+          done
+          while IFS= read -r -d '' shfile; do
+            bash -n "$shfile"
+          done < <(find modules -name "*.sh" -print0)
+          echo "[OK] Bash syntax check passed"
+
+          # Run self-contained Python unit test suites (no language_server binary or Android /system/bin/am)
+          for test_file in \
+            modules/io/tests/test_*.py \
+            modules/env/tests/test_*.py \
+            modules/core/tests/test_manifest.py \
+            modules/core/tests/test_shims.py \
+            modules/patches/tests/test_byte_replacer.py \
+            modules/patches/tests/test_elf_scanner.py \
+            modules/patches/tests/test_pclntab_scanner.py \
+            modules/patches/tests/test_pidfd.py \
+            modules/patches/tests/test_plugin_cli.py \
+            modules/patches/tests/test_pty_shell.py; do
+            echo "--> Running $test_file"
+            PYTHONDONTWRITEBYTECODE=1 python3 -B "$test_file"
+          done
+
+          # Pure-Python builder unit tests that do not require aapt/r8.jar
+          PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+          import sys, unittest
+          sys.path.insert(0, "modules/builder/tests")
+          import test_builder
+          suite = unittest.TestSuite([
+              test_builder.TestBuilder("test_python_zipalign"),
+              test_builder.TestBuilder("test_01_gen_config_build_dir"),
+          ])
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if res.wasSuccessful() else 1)
+          '
+
+      - name: Hydrate Pinned Env Bootstrap & Run Env Invariant Tests
+        run: |
+          set -euo pipefail
+          mkdir -p env/bootstrap
+          if [ ! -f "env/bootstrap/bootstrap-aarch64.zip" ]; then
+            echo "[CI] Downloading pinned Termux bootstrap (${TERMUX_BOOTSTRAP_TAG})..."
+            curl -fsSL --retry 5 -o env/bootstrap/bootstrap-aarch64.zip "$TERMUX_BOOTSTRAP_URL"
+          fi
+          echo "${TERMUX_BOOTSTRAP_SHA256}  env/bootstrap/bootstrap-aarch64.zip" | sha256sum -c -
+          bash env/build.sh bootstrap
+          bash env/build.sh assets
+          bash env/tests/invariant
+
+      - name: Run Pure-JVM Java Unit Tests (app/src/test/java/)
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          if [ ! -f "tools/android.jar" ]; then
+            echo "[CI] Fetching pinned android.jar (API 34)..."
+            curl -fsSL --retry 3 -o /tmp/platform-34.zip "$PLATFORM_34_URL"
+            echo "${PLATFORM_34_SHA1}  /tmp/platform-34.zip" | sha1sum -c -
+            python3 -B -c "import zipfile, shutil; z=zipfile.ZipFile('/tmp/platform-34.zip'); n=[x for x in z.namelist() if x.endswith('/android.jar')][0]; shutil.copyfileobj(z.open(n), open('tools/android.jar','wb'))"
+            rm -f /tmp/platform-34.zip
+          fi
+          echo "${ANDROID_JAR_SHA256}  tools/android.jar" | sha256sum -c -
+
+          TMP_JTEST="$(mktemp -d)"
+          trap 'rm -rf "$TMP_JTEST"' EXIT
+          mkdir -p "$TMP_JTEST/build" "$TMP_JTEST/classes"
+
+          curl -fsSL --retry 3 -o "$TMP_JTEST/android-json.jar" "$ANDROID_JSON_URL"
+          echo "${ANDROID_JSON_SHA256}  $TMP_JTEST/android-json.jar" | sha256sum -c -
+
+          python3 -B modules/builder/01_gen_config.py "$TMP_JTEST/build" >/dev/null
+          find app/src/test/java -name "*.java" | sort > "$TMP_JTEST/test_srcs.txt"
+
+          javac -source 11 -target 11 -encoding UTF-8 \
+            -cp "$TMP_JTEST/android-json.jar:tools/android.jar" \
+            -sourcepath "app/src/main/java:$TMP_JTEST/build/gen" \
+            -d "$TMP_JTEST/classes" \
+            @"$TMP_JTEST/test_srcs.txt"
+
+          ran=0
+          while IFS= read -r test_file; do
+            cls="${test_file#app/src/test/java/}"
+            cls="${cls%.java}"
+            cls="${cls//\//.}"
+            echo "--> Running $cls"
+            java -cp "$TMP_JTEST/classes:$TMP_JTEST/android-json.jar:tools/android.jar" "$cls"
+            ran=$((ran + 1))
+          done < <(find app/src/test/java -name "*Test.java" | sort)
+          [ "$ran" -ge 9 ] || { echo "::error::Expected at least 9 Java test suites, ran $ran" >&2; exit 1; }
+          echo "[OK] Ran $ran Java test suites"
+
+  build:
+    name: Build Release APK
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      apk: ${{ steps.version.outputs.apk }}
+      artifact_name: ${{ steps.version.outputs.artifact_name }}
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Java JDK (Java 17)
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Python 3
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
 
       - name: Setup Rust (aarch64-linux-android)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android
 
       - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
         id: setup-ndk
         with:
           ndk-version: r26d
@@ -69,19 +237,17 @@ jobs:
           sudo apt-get install -y aapt zipalign apksigner file zip unzip gzip
 
       - name: Prepare Vendor Inputs & Signing Keystore
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VENDOR_URL: ${{ inputs.vendor_url || secrets.VENDOR_DOWNLOAD_URL }}
         run: |
+          set -euo pipefail
           mkdir -p tools env/bootstrap modules/core/pristine
 
-          # 1. Hydrate Bionic bootstrap from upstream Termux packages if absent
+          # 1. Hydrate pinned Bionic bootstrap from upstream Termux packages if absent
           if [ ! -f "env/bootstrap/bootstrap.tar.gz" ]; then
             if [ ! -f "env/bootstrap/bootstrap-aarch64.zip" ]; then
-              echo "[CI] Downloading upstream Termux bootstrap-aarch64.zip..."
-              gh release download -R termux/termux-packages -p bootstrap-aarch64.zip -D env/bootstrap --clobber || \
-              curl -fsSL --retry 5 -o env/bootstrap/bootstrap-aarch64.zip "https://github.com/termux/termux-packages/releases/latest/download/bootstrap-aarch64.zip"
+              echo "[CI] Downloading pinned Termux bootstrap (${TERMUX_BOOTSTRAP_TAG})..."
+              curl -fsSL --retry 5 -o env/bootstrap/bootstrap-aarch64.zip "$TERMUX_BOOTSTRAP_URL"
             fi
+            echo "${TERMUX_BOOTSTRAP_SHA256}  env/bootstrap/bootstrap-aarch64.zip" | sha256sum -c -
             bash env/build.sh bootstrap
           fi
           bash env/build.sh assets
@@ -89,8 +255,8 @@ jobs:
           # 2. Hydrate pristine Antigravity v2.38.0 Linux ARM64 language_server if absent
           if [ ! -f "modules/core/pristine/language_server.tar.gz" ]; then
             echo "[CI] Downloading Antigravity v2.38.0 Linux ARM64 language_server..."
-            curl -fsSL --retry 3 -o /tmp/language_server "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/unsigned/language_server-linux-arm64"
-            echo "d54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec  /tmp/language_server" | sha256sum -c -
+            curl -fsSL --retry 3 -o /tmp/language_server "$LANGUAGE_SERVER_URL"
+            echo "${LANGUAGE_SERVER_SHA256}  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
             tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
             rm -f /tmp/language_server
@@ -105,31 +271,22 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          # 4. Setup Android API 34 android.jar if absent (required for values-v31 splash attributes)
+          # 4. Setup pinned Android API 34 android.jar (fail closed on download or digest error)
           if [ ! -f "tools/android.jar" ]; then
-            echo "[CI] Fetching android.jar (API 34)..."
-            if curl -fsSL -o /tmp/platform-34.zip "https://dl.google.com/android/repository/platform-34-ext7_r03.zip"; then
-              python3 -c "import zipfile, shutil; z=zipfile.ZipFile('/tmp/platform-34.zip'); n=[x for x in z.namelist() if x.endswith('/android.jar')][0]; shutil.copyfileobj(z.open(n), open('tools/android.jar','wb'))"
-              rm -f /tmp/platform-34.zip
-            else
-              curl -fsSL -o tools/android.jar "https://github.com/Sable/android-platforms/raw/master/android-34/android.jar"
-            fi
+            echo "[CI] Fetching pinned android.jar (API 34)..."
+            curl -fsSL --retry 3 -o /tmp/platform-34.zip "$PLATFORM_34_URL"
+            echo "${PLATFORM_34_SHA1}  /tmp/platform-34.zip" | sha1sum -c -
+            python3 -B -c "import zipfile, shutil; z=zipfile.ZipFile('/tmp/platform-34.zip'); n=[x for x in z.namelist() if x.endswith('/android.jar')][0]; shutil.copyfileobj(z.open(n), open('tools/android.jar','wb'))"
+            rm -f /tmp/platform-34.zip
           fi
+          echo "${ANDROID_JAR_SHA256}  tools/android.jar" | sha256sum -c -
 
-          # 5. Setup R8 / D8 compiler jar if absent
+          # 5. Setup pinned R8 / D8 compiler jar
           if [ ! -f "tools/r8.jar" ]; then
-            echo "[CI] Fetching r8.jar..."
-            curl -fsSL -o tools/r8.jar "https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.2.42/r8-8.2.42.jar"
+            echo "[CI] Fetching pinned r8.jar..."
+            curl -fsSL --retry 3 -o tools/r8.jar "$R8_JAR_URL"
           fi
-
-          # 6. Handle optional external vendor archive override
-          if [ -n "$VENDOR_URL" ]; then
-            echo "[CI] Downloading vendor inputs from $VENDOR_URL..."
-            mkdir -p vendor
-            curl -fsSL -o vendor.tar.gz "$VENDOR_URL"
-            tar -xzf vendor.tar.gz -C vendor
-            export AGY_HOME="$PWD/vendor"
-          fi
+          echo "${R8_JAR_SHA256}  tools/r8.jar" | sha256sum -c -
 
       - name: Build Release APK (dist/antigravity.apk)
         env:
@@ -139,36 +296,119 @@ jobs:
 
       - name: Stage Versioned Release Assets
         id: version
+        env:
+          INPUT_TAG_NAME: ${{ github.event.inputs.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          APP_VER=$(grep '^APP_VERSION_NAME=' config/app.env | cut -d= -f2)
-          TAG="${{ github.event.inputs.tag_name }}"
-          if [ -z "$TAG" ] && [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}"; fi
-          TAG="${TAG:-v$APP_VER}"; VERSION="${TAG#v}"
-          [ "$VERSION" = "$APP_VER" ] || echo "::warning::Tag $TAG does not match APP_VERSION_NAME=$APP_VER"
+          set -euo pipefail
+          APP_VER="$(grep '^APP_VERSION_NAME=' config/app.env | cut -d= -f2)"
+          TAG="$INPUT_TAG_NAME"
+          if [ -z "$TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          fi
+          TAG="${TAG:-v$APP_VER}"
+
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          if [ "$VERSION" != "$APP_VER" ]; then
+            if [ "$REF_TYPE" = "tag" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Tag $TAG does not match APP_VERSION_NAME=$APP_VER in config/app.env" >&2
+              exit 1
+            else
+              echo "::warning::Tag $TAG does not match APP_VERSION_NAME=$APP_VER"
+            fi
+          fi
+
           APK="antigravity-v${VERSION}-arm64.apk"
           mv dist/antigravity.apk "dist/$APK"
           (cd dist && sha256sum "$APK" > SHA256SUMS.txt && cat SHA256SUMS.txt)
           bash .github/scripts/release_notes.sh "$VERSION" dist > dist/RELEASE_BODY.md
-          { echo "tag=$TAG"; echo "version=$VERSION"; echo "apk=$APK"; } >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "apk=$APK"
+            echo "artifact_name=antigravity-${VERSION}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: antigravity-${{ steps.version.outputs.version }}
+          name: ${{ steps.version.outputs.artifact_name }}
           path: |
             dist/${{ steps.version.outputs.apk }}
             dist/SHA256SUMS.txt
+            dist/RELEASE_BODY.md
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: Verify Release Artifacts & Compute Release Flags
+        id: flags
+        env:
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+          APK: ${{ needs.build.outputs.apk }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          test -f "dist/$APK"
+          test -f "dist/SHA256SUMS.txt"
+          test -f "dist/RELEASE_BODY.md"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          IS_DRAFT="false"
+          if [ "$INPUT_DRAFT" = "true" ]; then
+            IS_DRAFT="true"
+          fi
+
+          IS_PRERELEASE="false"
+          if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          MAKE_LATEST="true"
+          if [ "$IS_DRAFT" = "true" ] || [ "$IS_PRERELEASE" = "true" ]; then
+            MAKE_LATEST="false"
+          fi
+
+          {
+            echo "draft=$IS_DRAFT"
+            echo "prerelease=$IS_PRERELEASE"
+            echo "make_latest=$MAKE_LATEST"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: Antigravity for Android ${{ steps.version.outputs.tag }}
-          draft: ${{ github.event.inputs.draft || false }}
-          prerelease: ${{ github.event.inputs.prerelease || false }}
-          make_latest: true
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Antigravity for Android ${{ needs.build.outputs.tag }}
+          draft: ${{ steps.flags.outputs.draft }}
+          prerelease: ${{ steps.flags.outputs.prerelease }}
+          make_latest: ${{ steps.flags.outputs.make_latest }}
           files: |
-            dist/${{ steps.version.outputs.apk }}
+            dist/${{ needs.build.outputs.apk }}
             dist/SHA256SUMS.txt
           body_path: dist/RELEASE_BODY.md

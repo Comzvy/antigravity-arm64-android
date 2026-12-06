@@ -18,7 +18,7 @@ APK="antigravity-v${V}-arm64.apk"
 
 SHA=""
 if [ -n "$DIST_DIR" ] && [ -f "$DIST_DIR/SHA256SUMS.txt" ]; then
-  SHA="$(awk 'NR==1 {print $1; exit}' "$DIST_DIR/SHA256SUMS.txt")"
+  SHA="$(awk -v f="$APK" '$2 == f {print $1; exit}' "$DIST_DIR/SHA256SUMS.txt")"
 fi
 if [ -z "$SHA" ] && [ -n "$ARG_SHA" ]; then
   SHA="$ARG_SHA"

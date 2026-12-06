@@ -20,6 +20,7 @@ env/bootstrap/bootstrap-aarch64.zip
 tools/android.jar
 tools/r8.jar
 web.old_backup/
+web/generated/
 env/dist/
 
 # Python cache
@@ -31,6 +32,7 @@ __pycache__/
 *.log
 *.tmp
 temp/
+.tmp-test/
 standalone_runtime/
 
 # IDE and OS

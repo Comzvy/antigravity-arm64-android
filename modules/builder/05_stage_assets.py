@@ -40,9 +40,14 @@ def stage_assets(staging_dir, no_bypass=False):
             shutil.rmtree(web_dst)
         def web_ignore(directory, files):
             ignored = set()
+            if "__pycache__" in files:
+                ignored.add("__pycache__")
+            for name in files:
+                if name.endswith((".pyc", ".pyo")):
+                    ignored.add(name)
             rel_dir = os.path.relpath(directory, web_src)
             if rel_dir == ".":
-                for name in ("main.js", "src", "tests", "build.sh", "patch_main.py", "patch_main.js", "src.manifest"):
+                for name in ("main.js", "src", "tests", "build.sh", "patch_main.py", "patch_main.js", "src.manifest", "__pycache__", "README.md"):
                     if name in files:
                         ignored.add(name)
             return ignored
