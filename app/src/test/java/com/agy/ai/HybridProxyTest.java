@@ -79,18 +79,20 @@ public final class HybridProxyTest {
                 "/stream/foo",
                 CloudCodeHybridProxy.stripProxyEpochPrefix("/stream/foo"));
 
-        assertEq("rewrite bare project ID",
-                "{\"project\":\"proj-new\",\"model\":\"gemini-2.5-pro\"}",
-                CloudCodeHybridProxy.maybeRewriteProjectInJson(
-                        "{\"project\":\"proj-old\",\"model\":\"gemini-2.5-pro\"}",
-                        "proj-new",
-                        "/v1internal:generateContent"));
+        String rewrittenBare = CloudCodeHybridProxy.maybeRewriteProjectInJson(
+                "{\"project\":\"proj-old\",\"model\":\"gemini-2.5-pro\"}",
+                "proj-new",
+                "/v1internal:generateContent");
+        org.json.JSONObject rewrittenBareJson = new org.json.JSONObject(rewrittenBare);
+        assertEq("rewrite bare project ID", "proj-new", rewrittenBareJson.getString("project"));
+        assertEq("preserve model field on bare rewrite", "gemini-2.5-pro", rewrittenBareJson.getString("model"));
+        String rewrittenPrefixed = CloudCodeHybridProxy.maybeRewriteProjectInJson(
+                "{\"project\":\"projects/proj-old\"}",
+                "proj-new",
+                "/v1internal:generateContent");
         assertEq("preserve projects/ prefix",
-                "{\"project\":\"projects/proj-new\"}",
-                CloudCodeHybridProxy.maybeRewriteProjectInJson(
-                        "{\"project\":\"projects/proj-old\"}",
-                        "proj-new",
-                        "/v1internal:generateContent"));
+                "projects/proj-new",
+                new org.json.JSONObject(rewrittenPrefixed).getString("project"));
         assertEq("bypass loadCodeAssist",
                 "{\"project\":\"proj-old\"}",
                 CloudCodeHybridProxy.maybeRewriteProjectInJson(
@@ -241,6 +243,22 @@ public final class HybridProxyTest {
                 Boolean.FALSE,
                 CloudCodeHybridProxy.isStreamingPath("/v1internal:loadCodeAssist"));
 
+        assertEq("STREAM_READ_TIMEOUT_MS capped at 5 min",
+                300_000,
+                CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS);
+        assertEq("TCP_KEEPIDLE_SEC is 30s",
+                30,
+                CloudCodeHybridProxy.TCP_KEEPIDLE_SEC);
+        assertEq("TCP_KEEPINTVL_SEC is 10s",
+                10,
+                CloudCodeHybridProxy.TCP_KEEPINTVL_SEC);
+        assertEq("TCP_KEEPCNT_PROBES is 3",
+                3,
+                CloudCodeHybridProxy.TCP_KEEPCNT_PROBES);
+        assertEq("TCP_USER_TIMEOUT_MS is 60s",
+                60_000,
+                CloudCodeHybridProxy.TCP_USER_TIMEOUT_MS);
+
         assertEq("streamGenerateContent timeout",
                 CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS,
                 CloudCodeHybridProxy.resolveReadTimeoutMs("/v1internal:streamGenerateContent?alt=sse", false));
@@ -279,29 +297,118 @@ public final class HybridProxyTest {
                 new CloudCodeHybridProxy.KeepAliveSSLSocketFactory(fakeDelegate);
         kaFactory.createSocket();
         assertEq("KeepAliveSSLSocketFactory sets SO_KEEPALIVE", Boolean.TRUE, keepAliveFlag.get());
+
+        // Real TCP socket: verify kernel keepalive parameters are actually tuned and socket remains usable
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0);
+             java.net.Socket realSock = new java.net.Socket("127.0.0.1", ss.getLocalPort());
+             java.net.Socket peerSock = ss.accept()) {
+            kaFactory.createSocket(realSock, "127.0.0.1", ss.getLocalPort(), false);
+            assertEq("real socket SO_KEEPALIVE enabled", Boolean.TRUE, realSock.getKeepAlive());
+            int androidSdk = 0;
+            try {
+                androidSdk = android.os.Build.VERSION.SDK_INT;
+            } catch (Throwable ignored) {
+            }
+            if (androidSdk >= 29) {
+                try (android.os.ParcelFileDescriptor pfd =
+                             android.os.ParcelFileDescriptor.fromSocket(realSock)) {
+                    java.io.FileDescriptor fd = pfd.getFileDescriptor();
+                    java.lang.reflect.Method getsockoptInt = android.system.Os.class.getMethod(
+                            "getsockoptInt", java.io.FileDescriptor.class, int.class, int.class);
+                    assertEq("real socket TCP_KEEPIDLE", 30, getsockoptInt.invoke(null, fd, 6, 4));
+                    assertEq("real socket TCP_KEEPINTVL", 10, getsockoptInt.invoke(null, fd, 6, 5));
+                    assertEq("real socket TCP_KEEPCNT", 3, getsockoptInt.invoke(null, fd, 6, 6));
+                    assertEq("real socket TCP_USER_TIMEOUT", 60_000, getsockoptInt.invoke(null, fd, 6, 18));
+                }
+            } else {
+                Class<?> eso = Class.forName("jdk.net.ExtendedSocketOptions");
+                @SuppressWarnings("unchecked")
+                java.net.SocketOption<Integer> optIdle =
+                        (java.net.SocketOption<Integer>) eso.getField("TCP_KEEPIDLE").get(null);
+                @SuppressWarnings("unchecked")
+                java.net.SocketOption<Integer> optIntvl =
+                        (java.net.SocketOption<Integer>) eso.getField("TCP_KEEPINTERVAL").get(null);
+                @SuppressWarnings("unchecked")
+                java.net.SocketOption<Integer> optCnt =
+                        (java.net.SocketOption<Integer>) eso.getField("TCP_KEEPCOUNT").get(null);
+                assertEq("real socket TCP_KEEPIDLE", 30, realSock.getOption(optIdle));
+                assertEq("real socket TCP_KEEPINTERVAL", 10, realSock.getOption(optIntvl));
+                assertEq("real socket TCP_KEEPCOUNT", 3, realSock.getOption(optCnt));
+            }
+            realSock.getOutputStream().write(0x5A);
+            realSock.getOutputStream().flush();
+            assertEq("real socket stays open after tuning", 0x5A, peerSock.getInputStream().read());
+        }
+
+        // Verify Linux Os.setsockoptInt option tuple sequence (IPPROTO_TCP=6, IDLE=4, INTVL=5, CNT=6, USER_TIMEOUT=18)
+        final java.util.List<String> sockOpts = new java.util.ArrayList<>();
+        boolean linuxOk = CloudCodeHybridProxy.applyLinuxTcpKeepAliveOptions(
+                new CloudCodeHybridProxy.IntSockOptSetter() {
+                    @Override
+                    public void set(int level, int option, int value) {
+                        sockOpts.add(level + ":" + option + "=" + value);
+                    }
+                });
+        assertEq("applyLinuxTcpKeepAliveOptions succeeded", Boolean.TRUE, linuxOk);
+        assertEq("4 Linux TCP options applied", 4, sockOpts.size());
+        assertEq("opt[0] TCP_KEEPIDLE", "6:4=30", sockOpts.get(0));
+        assertEq("opt[1] TCP_KEEPINTVL", "6:5=10", sockOpts.get(1));
+        assertEq("opt[2] TCP_KEEPCNT", "6:6=3", sockOpts.get(2));
+        assertEq("opt[3] TCP_USER_TIMEOUT", "6:18=60000", sockOpts.get(3));
+
+        // Failure on optional TCP_USER_TIMEOUT (18) must not fail core keepalive tuning
+        boolean userTimeoutErrOk = CloudCodeHybridProxy.applyLinuxTcpKeepAliveOptions(
+                new CloudCodeHybridProxy.IntSockOptSetter() {
+                    @Override
+                    public void set(int level, int option, int value) throws Exception {
+                        if (option == 18) throw new java.io.IOException("ENOPROTOOPT");
+                    }
+                });
+        assertEq("TCP_USER_TIMEOUT failure tolerated", Boolean.TRUE, userTimeoutErrOk);
+
+        // Failure on required TCP_KEEPIDLE (4) reports false
+        boolean idleErrOk = CloudCodeHybridProxy.applyLinuxTcpKeepAliveOptions(
+                new CloudCodeHybridProxy.IntSockOptSetter() {
+                    @Override
+                    public void set(int level, int option, int value) throws Exception {
+                        if (option == 4) throw new java.io.IOException("EPERM");
+                    }
+                });
+        assertEq("TCP_KEEPIDLE failure returns false", Boolean.FALSE, idleErrOk);
     }
 
     private static void testChunkedStreamCleanAndMidStreamAbort() throws Exception {
-        // 1. Clean EOF writes Transfer-Encoding: chunked and terminating 0\r\n\r\n
+        // 1. Clean EOF writes Transfer-Encoding: chunked, terminating 0\r\n\r\n, and tracks StreamMetrics
         java.io.ByteArrayOutputStream cleanRaw = new java.io.ByteArrayOutputStream();
         CloudCodeHybridProxy.CommitTrackingOutputStream cleanTracked =
                 new CloudCodeHybridProxy.CommitTrackingOutputStream(cleanRaw);
+        CloudCodeHybridProxy.StreamMetrics cleanMetrics = new CloudCodeHybridProxy.StreamMetrics();
         assertEq("not committed before write", Boolean.FALSE, cleanTracked.isCommitted());
         byte[] sseBody = "data: {\"ok\":true}\n\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         CloudCodeHybridProxy.writeChunkedStreamResponse(
                 200, "text/event-stream", null,
-                new java.io.ByteArrayInputStream(sseBody), cleanTracked);
+                new java.io.ByteArrayInputStream(sseBody), cleanTracked, cleanMetrics);
         assertEq("committed after stream", Boolean.TRUE, cleanTracked.isCommitted());
+        assertEq("clean metrics chunks", 1, cleanMetrics.getChunks());
+        assertEq("clean metrics bytes", (long) sseBody.length, cleanMetrics.getBytes());
+        String cleanSummary = cleanMetrics.formatSummary("/v1internal:streamGenerateContent?alt=sse");
+        assertEq("clean summary has subPath", Boolean.TRUE,
+                cleanSummary.contains("subPath=/v1internal:streamGenerateContent?alt=sse"));
+        assertEq("clean summary has chunks=1", Boolean.TRUE, cleanSummary.contains("chunks=1"));
+        assertEq("clean summary has bytes", Boolean.TRUE, cleanSummary.contains("bytes=" + sseBody.length));
+        assertEq("clean summary has elapsedMs", Boolean.TRUE, cleanSummary.contains("elapsedMs="));
+        assertEq("clean summary has idleMs", Boolean.TRUE, cleanSummary.contains("idleMs="));
         String cleanWire = new String(cleanRaw.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         assertEq("chunked header present", Boolean.TRUE, cleanWire.contains("Transfer-Encoding: chunked\r\n"));
         String expectedChunk = Integer.toHexString(sseBody.length) + "\r\n"
                 + "data: {\"ok\":true}\n\n\r\n0\r\n\r\n";
         assertEq("clean chunked payload + terminator", Boolean.TRUE, cleanWire.endsWith(expectedChunk));
 
-        // 2. Mid-stream IOException omits 0\r\n\r\n and marks committed so no 502 status is appended
+        // 2. Mid-stream IOException omits 0\r\n\r\n, marks committed, and preserves partial StreamMetrics
         java.io.ByteArrayOutputStream abortRaw = new java.io.ByteArrayOutputStream();
         CloudCodeHybridProxy.CommitTrackingOutputStream abortTracked =
                 new CloudCodeHybridProxy.CommitTrackingOutputStream(abortRaw);
+        CloudCodeHybridProxy.StreamMetrics abortMetrics = new CloudCodeHybridProxy.StreamMetrics();
         java.io.InputStream failingIn = new java.io.InputStream() {
             private int calls = 0;
             @Override
@@ -321,12 +428,16 @@ public final class HybridProxyTest {
         boolean threw = false;
         try {
             CloudCodeHybridProxy.writeChunkedStreamResponse(
-                    200, "text/event-stream", "gzip", failingIn, abortTracked);
+                    200, "text/event-stream", "gzip", failingIn, abortTracked, abortMetrics);
         } catch (java.io.IOException expected) {
             threw = true;
         }
         assertEq("mid-stream failure propagated", Boolean.TRUE, threw);
         assertEq("committed before mid-stream failure", Boolean.TRUE, abortTracked.isCommitted());
+        assertEq("abort metrics chunks", 1, abortMetrics.getChunks());
+        assertEq("abort metrics bytes", 13L, abortMetrics.getBytes());
+        String abortSummary = abortMetrics.formatSummary("/v1internal:streamGenerateContent?alt=sse");
+        assertEq("abort summary has partial bytes=13", Boolean.TRUE, abortSummary.contains("bytes=13"));
         String abortWire = new String(abortRaw.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         assertEq("preserves Content-Encoding", Boolean.TRUE, abortWire.contains("Content-Encoding: gzip\r\n"));
         assertEq("omits 0 terminator on mid-stream abort", Boolean.FALSE, abortWire.contains("0\r\n\r\n"));

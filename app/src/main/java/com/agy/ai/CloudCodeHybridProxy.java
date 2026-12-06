@@ -1,7 +1,10 @@
 package com.agy.ai;
 
 import android.content.Context;
+import android.os.Build;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.system.Os;
 import android.util.Log;
 
 import com.agy.core.CoreRuntimeState;
@@ -14,9 +17,11 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.Socket;
@@ -32,6 +37,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
@@ -55,12 +61,27 @@ public final class CloudCodeHybridProxy {
 
     private static final String TAG = "CloudCodeHybridProxy";
     static final int CONNECT_TIMEOUT_MS = 15_000;
-    /** 15-minute read timeout for SSE streams (long XHigh thinking & large buffered tool calls). */
-    static final int STREAM_READ_TIMEOUT_MS = 900_000;
+    /** 5-minute per-read timeout for SSE streams (paired with 30s kernel TCP keepalive probes). */
+    static final int STREAM_READ_TIMEOUT_MS = 300_000;
     /** 5-minute read timeout for non-streaming model inference RPCs. */
     static final int GENERATE_READ_TIMEOUT_MS = 300_000;
     /** 60-second read timeout for metadata/control RPCs (loadCodeAssist, fetchAvailableModels, countTokens). */
     static final int NON_STREAM_READ_TIMEOUT_MS = 60_000;
+    /** Idle seconds before kernel sends first TCP keepalive probe (Android default is 7200s). */
+    static final int TCP_KEEPIDLE_SEC = 30;
+    /** Seconds between unacknowledged TCP keepalive probes. */
+    static final int TCP_KEEPINTVL_SEC = 10;
+    /** Unacknowledged TCP keepalive probes before failing a dead half-open peer (~60s total). */
+    static final int TCP_KEEPCNT_PROBES = 3;
+    /** Linux TCP_USER_TIMEOUT in milliseconds (caps unacked retransmission/probe stall at 60s). */
+    static final int TCP_USER_TIMEOUT_MS = 60_000;
+
+    // Linux ABI socket option constants (identical across arm64/arm/x86/x86_64; not all exposed in OsConstants).
+    private static final int LINUX_IPPROTO_TCP = 6;
+    private static final int LINUX_TCP_KEEPIDLE = 4;
+    private static final int LINUX_TCP_KEEPINTVL = 5;
+    private static final int LINUX_TCP_KEEPCNT = 6;
+    private static final int LINUX_TCP_USER_TIMEOUT = 18;
     private static final String[] CLOUDCODE_HOSTS = new String[]{
             "https://daily-cloudcode-pa.googleapis.com",
             "https://cloudcode-pa.googleapis.com"
@@ -273,23 +294,208 @@ public final class CloudCodeHybridProxy {
     }
 
     /**
-     * Delegating SSLSocketFactory that enables TCP {@code SO_KEEPALIVE} on every upstream
-     * socket so NAT/carrier middleboxes do not silently drop long idle SSE streams.
+     * Tracks chunk count, transferred bytes, total duration, and time since last upstream chunk
+     * so mid-stream aborts and timeouts log actionable diagnostics.
+     */
+    static final class StreamMetrics {
+        private final long startNanos;
+        private volatile long lastActivityNanos;
+        private final AtomicInteger chunks = new AtomicInteger(0);
+        private final AtomicLong bytes = new AtomicLong(0L);
+
+        StreamMetrics() {
+            long now = System.nanoTime();
+            this.startNanos = now;
+            this.lastActivityNanos = now;
+        }
+
+        void markActivity() {
+            this.lastActivityNanos = System.nanoTime();
+        }
+
+        void recordChunk(int byteCount) {
+            if (byteCount > 0) {
+                chunks.incrementAndGet();
+                bytes.addAndGet(byteCount);
+                lastActivityNanos = System.nanoTime();
+            }
+        }
+
+        int getChunks() {
+            return chunks.get();
+        }
+
+        long getBytes() {
+            return bytes.get();
+        }
+
+        long getElapsedMs() {
+            return Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+        }
+
+        long getIdleMs() {
+            return Math.max(0L, (System.nanoTime() - lastActivityNanos) / 1_000_000L);
+        }
+
+        String formatSummary(String subPath) {
+            return "subPath=" + (subPath != null ? subPath : "")
+                    + " chunks=" + chunks.get()
+                    + " bytes=" + bytes.get()
+                    + " elapsedMs=" + getElapsedMs()
+                    + " idleMs=" + getIdleMs();
+        }
+    }
+
+    /** Functional hook for setting integer socket options (unit-testable outside Android). */
+    interface IntSockOptSetter {
+        void set(int level, int option, int value) throws Exception;
+    }
+
+    /**
+     * Applies Linux TCP keepalive & user-timeout options via the supplied {@code setsockoptInt}
+     * callback: {@code TCP_KEEPIDLE=30s}, {@code TCP_KEEPINTVL=10s}, {@code TCP_KEEPCNT=3},
+     * and best-effort {@code TCP_USER_TIMEOUT=60000ms}.
+     *
+     * @return {@code true} if the three core keepalive options were applied successfully.
+     */
+    static boolean applyLinuxTcpKeepAliveOptions(IntSockOptSetter setter) {
+        if (setter == null) {
+            return false;
+        }
+        try {
+            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_KEEPIDLE, TCP_KEEPIDLE_SEC);
+            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_KEEPINTVL, TCP_KEEPINTVL_SEC);
+            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_KEEPCNT, TCP_KEEPCNT_PROBES);
+        } catch (Throwable ignored) {
+            return false;
+        }
+        try {
+            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS);
+        } catch (Throwable ignored) {
+            // Optional on restricted/older kernels; core keepalive probes are already active.
+        }
+        return true;
+    }
+
+    private static int getAndroidSdkInt() {
+        try {
+            return Build.VERSION.SDK_INT;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean applyAndroidOsTcpKeepAlive(Socket s) {
+        int sdk = getAndroidSdkInt();
+        if (sdk <= 0) {
+            return false;
+        }
+        // API 29+ (Android 10+): ParcelFileDescriptor.fromSocket() returns a dup() of the socket FD,
+        // so try-with-resources safely closes only the duplicate while the live Socket remains open.
+        if (sdk >= 29) {
+            try (ParcelFileDescriptor pfd = ParcelFileDescriptor.fromSocket(s)) {
+                if (pfd != null) {
+                    final FileDescriptor fd = pfd.getFileDescriptor();
+                    if (fd != null && fd.valid()) {
+                        return applyLinuxTcpKeepAliveOptions(new IntSockOptSetter() {
+                            @Override
+                            public void set(int level, int option, int value) throws Exception {
+                                Os.setsockoptInt(fd, level, option, value);
+                            }
+                        });
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+        // API 24-28: ParcelFileDescriptor.fromSocket() wraps the Socket's own FileDescriptor
+        // without dup(), so closing or finalizing a PFD would close the live socket. Extract the
+        // FileDescriptor directly without taking ownership.
+        try {
+            Method m = s.getClass().getMethod("getFileDescriptor$");
+            Object obj = m.invoke(s);
+            if (obj instanceof FileDescriptor) {
+                final FileDescriptor fd = (FileDescriptor) obj;
+                if (fd.valid()) {
+                    return applyLinuxTcpKeepAliveOptions(new IntSockOptSetter() {
+                        @Override
+                        public void set(int level, int option, int value) throws Exception {
+                            Os.setsockoptInt(fd, level, option, value);
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean applyJdkExtendedTcpKeepAlive(Socket s) {
+        try {
+            Class<?> eso = Class.forName("jdk.net.ExtendedSocketOptions");
+            Class<?> sockOptClass = Class.forName("java.net.SocketOption");
+            Method setOption = Socket.class.getMethod("setOption", sockOptClass, Object.class);
+            Object optIdle = eso.getField("TCP_KEEPIDLE").get(null);
+            Object optIntvl = eso.getField("TCP_KEEPINTERVAL").get(null);
+            Object optCnt = eso.getField("TCP_KEEPCOUNT").get(null);
+            setOption.invoke(s, optIdle, Integer.valueOf(TCP_KEEPIDLE_SEC));
+            setOption.invoke(s, optIntvl, Integer.valueOf(TCP_KEEPINTVL_SEC));
+            setOption.invoke(s, optCnt, Integer.valueOf(TCP_KEEPCNT_PROBES));
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Delegating SSLSocketFactory that enables TCP {@code SO_KEEPALIVE} and tunes kernel
+     * {@code TCP_KEEPIDLE=30s}, {@code TCP_KEEPINTVL=10s}, {@code TCP_KEEPCNT=3}, and
+     * {@code TCP_USER_TIMEOUT=60s} on every upstream socket so NAT middleboxes keep long
+     * idle SSE streams alive and dead half-open peers fail within ~60s instead of 2 hours.
      */
     static final class KeepAliveSSLSocketFactory extends SSLSocketFactory {
+        private static final AtomicBoolean LOGGED_TUNE_OUTCOME = new AtomicBoolean(false);
         private final SSLSocketFactory delegate;
 
         KeepAliveSSLSocketFactory(SSLSocketFactory delegate) {
             this.delegate = delegate;
         }
 
-        private static Socket configure(Socket s) {
-            if (s != null) {
-                try {
-                    s.setKeepAlive(true);
-                } catch (Exception ignored) {
-                }
+        private static boolean configure(Socket s) {
+            if (s == null) {
+                return false;
             }
+            try {
+                s.setKeepAlive(true);
+            } catch (Exception ignored) {
+            }
+            if (applyAndroidOsTcpKeepAlive(s)) {
+                if (LOGGED_TUNE_OUTCOME.compareAndSet(false, true)) {
+                    logInfo("Upstream TCP keepalive tuned via Os.setsockoptInt (idle="
+                            + TCP_KEEPIDLE_SEC + "s, intvl=" + TCP_KEEPINTVL_SEC
+                            + "s, cnt=" + TCP_KEEPCNT_PROBES
+                            + ", userTimeout=" + TCP_USER_TIMEOUT_MS + "ms)");
+                }
+                return true;
+            }
+            if (applyJdkExtendedTcpKeepAlive(s)) {
+                if (LOGGED_TUNE_OUTCOME.compareAndSet(false, true)) {
+                    logInfo("Upstream TCP keepalive tuned via ExtendedSocketOptions (idle="
+                            + TCP_KEEPIDLE_SEC + "s, intvl=" + TCP_KEEPINTVL_SEC
+                            + "s, cnt=" + TCP_KEEPCNT_PROBES + ")");
+                }
+                return true;
+            }
+            if (getAndroidSdkInt() > 0 && s.isConnected()
+                    && LOGGED_TUNE_OUTCOME.compareAndSet(false, true)) {
+                logWarn("Upstream TCP keepalive kernel tuning unavailable; using SO_KEEPALIVE default only");
+            }
+            return false;
+        }
+
+        private static Socket configureAndReturn(Socket s) {
+            configure(s);
             return s;
         }
 
@@ -305,34 +511,43 @@ public final class CloudCodeHybridProxy {
 
         @Override
         public Socket createSocket() throws IOException {
-            return configure(delegate.createSocket());
+            return configureAndReturn(delegate.createSocket());
         }
 
         @Override
         public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
-            configure(s);
-            return configure(delegate.createSocket(s, host, port, autoClose));
+            boolean tuned = configure(s);
+            Socket ssl = delegate.createSocket(s, host, port, autoClose);
+            if (!tuned) {
+                configure(ssl);
+            } else if (ssl != null) {
+                try {
+                    ssl.setKeepAlive(true);
+                } catch (Exception ignored) {
+                }
+            }
+            return ssl;
         }
 
         @Override
         public Socket createSocket(String host, int port) throws IOException {
-            return configure(delegate.createSocket(host, port));
+            return configureAndReturn(delegate.createSocket(host, port));
         }
 
         @Override
         public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
-            return configure(delegate.createSocket(host, port, localHost, localPort));
+            return configureAndReturn(delegate.createSocket(host, port, localHost, localPort));
         }
 
         @Override
         public Socket createSocket(InetAddress host, int port) throws IOException {
-            return configure(delegate.createSocket(host, port));
+            return configureAndReturn(delegate.createSocket(host, port));
         }
 
         @Override
         public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
                 throws IOException {
-            return configure(delegate.createSocket(address, port, localAddress, localPort));
+            return configureAndReturn(delegate.createSocket(address, port, localAddress, localPort));
         }
     }
 
@@ -450,6 +665,13 @@ public final class CloudCodeHybridProxy {
         }
     }
 
+    private static void logInfo(String msg) {
+        try {
+            Log.i(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void logWarn(String msg) {
         try {
             Log.w(TAG, msg);
@@ -467,10 +689,12 @@ public final class CloudCodeHybridProxy {
         CommitTrackingOutputStream trackedOut = new CommitTrackingOutputStream(clientOut);
         final AtomicReference<HttpURLConnection> activeUpstream = new AtomicReference<>();
         final AtomicBoolean clientCancelled = new AtomicBoolean(false);
+        final StreamMetrics streamMetrics = new StreamMetrics();
+        String subPath = fullPath != null ? fullPath : "/";
         ClientDisconnectWatcher cancelWatcher = null;
         try {
             Context app = context.getApplicationContext();
-            String subPath = fullPath.startsWith("/cloudcode")
+            subPath = fullPath.startsWith("/cloudcode")
                     ? fullPath.substring("/cloudcode".length())
                     : fullPath;
             subPath = stripProxyEpochPrefix(subPath);
@@ -522,16 +746,17 @@ public final class CloudCodeHybridProxy {
             if (subPath.startsWith("/v1internal:streamGenerateContent")
                     || subPath.startsWith("/v1internal:generateContent")
                     || subPath.startsWith("/v1internal:countTokens")) {
-                handleModelInference(app, method, subPath, headers, bodyStr, trackedOut, activeUpstream, clientCancelled);
+                handleModelInference(app, method, subPath, headers, bodyStr, trackedOut, activeUpstream, clientCancelled, streamMetrics);
                 return;
             }
 
-            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, trackedOut, activeUpstream, clientCancelled);
+            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, trackedOut, activeUpstream, clientCancelled, streamMetrics);
         } catch (Exception e) {
             if (clientCancelled.get()) {
-                logWarn("CloudCode stream cancelled by client");
+                logWarn("CloudCode stream cancelled by client (" + streamMetrics.formatSummary(subPath) + ")");
             } else if (!trackedOut.isCommitted()) {
-                logWarn("CloudCode proxy error: " + e.getMessage());
+                logWarn("CloudCode proxy error (" + streamMetrics.formatSummary(subPath) + "): "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
                 try {
                     writeHttpJsonError(trackedOut, 502, "CloudCode proxy error: " + e.getMessage());
                 } catch (Exception ignored) {
@@ -539,7 +764,9 @@ public final class CloudCodeHybridProxy {
             } else {
                 // Headers already sent to language_server; never emit a second HTTP/1.1 502
                 // status line into an open stream. Closing without 0\r\n\r\n signals clean EOF error.
-                logWarn("CloudCode stream aborted after headers committed: " + e.getMessage());
+                logWarn("CloudCode stream aborted after headers committed ("
+                        + streamMetrics.formatSummary(subPath) + "): "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         } finally {
             if (cancelWatcher != null) {
@@ -879,7 +1106,8 @@ public final class CloudCodeHybridProxy {
                                              String bodyStr,
                                              CommitTrackingOutputStream clientOut,
                                              AtomicReference<HttpURLConnection> activeUpstream,
-                                             AtomicBoolean clientCancelled) throws Exception {
+                                             AtomicBoolean clientCancelled,
+                                             StreamMetrics streamMetrics) throws Exception {
         JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
         String model = reqJson.optString("model", "").trim();
 
@@ -905,11 +1133,11 @@ public final class CloudCodeHybridProxy {
                 return;
             }
             boolean isStream = subPath.contains("streamGenerateContent");
-            proxyByokInference(app, model, reqJson, isStream, clientOut, activeUpstream, clientCancelled);
+            proxyByokInference(app, model, reqJson, isStream, clientOut, activeUpstream, clientCancelled, streamMetrics);
             return;
         }
 
-        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut, activeUpstream, clientCancelled);
+        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut, activeUpstream, clientCancelled, streamMetrics);
     }
 
     private static void proxyByokInference(Context app,
@@ -918,7 +1146,8 @@ public final class CloudCodeHybridProxy {
                                            boolean isStream,
                                            CommitTrackingOutputStream clientOut,
                                            AtomicReference<HttpURLConnection> activeUpstream,
-                                           AtomicBoolean clientCancelled) throws Exception {
+                                           AtomicBoolean clientCancelled,
+                                           StreamMetrics streamMetrics) throws Exception {
         AiModelManager.ensureHealthLoaded(app);
         String[] parsed = AiProfileStore.parseByokModelKey(byokModelKey);
         if (parsed == null) {
@@ -973,7 +1202,7 @@ public final class CloudCodeHybridProxy {
 
             ByokAttemptResult res = executeByokAttempt(
                     cand, actualModelId, effectiveEffort, innerGeminiReq, isStream, cooldownMs,
-                    clientOut, activeUpstream, clientCancelled);
+                    clientOut, activeUpstream, clientCancelled, streamMetrics);
             if (res.outcome == AttemptOutcome.SUCCEEDED) {
                 health.recordSuccess(cand.id, System.currentTimeMillis());
                 if (i > 0 || !cand.id.equals(activeProfileId)) {
@@ -1116,7 +1345,8 @@ public final class CloudCodeHybridProxy {
                                                       long cooldownMs,
                                                       CommitTrackingOutputStream clientOut,
                                                       AtomicReference<HttpURLConnection> activeUpstream,
-                                                      AtomicBoolean clientCancelled) {
+                                                      AtomicBoolean clientCancelled,
+                                                      StreamMetrics streamMetrics) {
         HttpURLConnection conn = null;
         try {
             String proto = cand.wireProtocol;
@@ -1272,7 +1502,16 @@ public final class CloudCodeHybridProxy {
             }
             return new ByokAttemptResult(AttemptOutcome.SUCCEEDED, null, 200, "", "");
         } catch (Exception e) {
-            if (clientOut.isCommitted() || (clientCancelled != null && clientCancelled.get())) {
+            long elapsedMs = streamMetrics != null ? streamMetrics.getElapsedMs() : 0L;
+            if (clientCancelled != null && clientCancelled.get()) {
+                logWarn("BYOK stream cancelled by client (profile=" + cand.name
+                        + " model=" + actualModelId + " elapsedMs=" + elapsedMs + ")");
+                return new ByokAttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
+            }
+            if (clientOut.isCommitted()) {
+                logWarn("BYOK stream aborted after headers committed (profile=" + cand.name
+                        + " model=" + actualModelId + " elapsedMs=" + elapsedMs + "): "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
                 return new ByokAttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
             }
             AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
@@ -1413,6 +1652,15 @@ public final class CloudCodeHybridProxy {
                                            String contentEncoding,
                                            InputStream upstreamIn,
                                            OutputStream clientOut) throws IOException {
+        writeChunkedStreamResponse(status, contentType, contentEncoding, upstreamIn, clientOut, null);
+    }
+
+    static void writeChunkedStreamResponse(int status,
+                                           String contentType,
+                                           String contentEncoding,
+                                           InputStream upstreamIn,
+                                           OutputStream clientOut,
+                                           StreamMetrics metrics) throws IOException {
         String ct = (contentType == null || contentType.isEmpty())
                 ? "application/json; charset=utf-8" : contentType;
         String hdr = "HTTP/1.1 " + status + " " + (status < 400 ? "OK" : "Error") + "\r\n"
@@ -1424,6 +1672,9 @@ public final class CloudCodeHybridProxy {
                 + "Connection: close\r\n\r\n";
         clientOut.write(hdr.getBytes(StandardCharsets.UTF_8));
         clientOut.flush();
+        if (metrics != null) {
+            metrics.markActivity();
+        }
         if (upstreamIn != null) {
             byte[] buf = new byte[4096];
             int n;
@@ -1433,6 +1684,9 @@ public final class CloudCodeHybridProxy {
                 clientOut.write(buf, 0, n);
                 clientOut.write("\r\n".getBytes(StandardCharsets.US_ASCII));
                 clientOut.flush();
+                if (metrics != null) {
+                    metrics.recordChunk(n);
+                }
             }
         }
         // Emit terminating chunk strictly on clean EOF so mid-stream upstream aborts
@@ -1449,7 +1703,8 @@ public final class CloudCodeHybridProxy {
                                                 boolean allowStream,
                                                 OutputStream clientOut,
                                                 AtomicReference<HttpURLConnection> activeUpstream,
-                                                AtomicBoolean clientCancelled) throws Exception {
+                                                AtomicBoolean clientCancelled,
+                                                StreamMetrics streamMetrics) throws Exception {
         UpstreamConnectionResult up = openGoogleUpstream(
                 app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
         if (up.conn == null) {
@@ -1473,7 +1728,7 @@ public final class CloudCodeHybridProxy {
                     || subPath.contains("streamProxyCommand"));
 
             if (isStream && !isLoadCodeAssist) {
-                writeChunkedStreamResponse(status, ct, ce, in, clientOut);
+                writeChunkedStreamResponse(status, ct, ce, in, clientOut, streamMetrics);
                 return;
             }
 
