@@ -176,11 +176,23 @@ assert.strictEqual(docked.dispatched.length, 0, 'docked: must not dispatch occlu
 EOF
 fi
 
-# Desktop Mode interior-screen horizontal swipe for Left Sidebar & Right Side Panel (including popover mode).
+# Desktop Mode interior-screen horizontal swipe for Left Sidebar & Right Side Panel (including popover mode & Swarm sidecar relay).
 grep -Fq '__agDesktopSwipePatch' "$TMP/web/generated/main.js" || {
     echo "Desktop swipe patch missing (__agDesktopSwipePatch not found)" >&2; exit 1; }
 grep -Fq 'ob=WZd({left:!y||E||(ca||jb&&ba)&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||U&&k?void 0:{isOpen:ba,setOpen:Ya}})' "$TMP/web/generated/main.js" || {
     echo "Desktop swipe c_d wiring missing (popover right swipe not enabled)" >&2; exit 1; }
+grep -Fq '"__ag_sidecar_swipe"' "$TMP/web/generated/main.js" || {
+    echo "Sidecar swipe message relay missing in WZd" >&2; exit 1; }
+grep -Fq '"data-testid":"side-panel-popover-backdrop"' "$TMP/web/generated/main.js" || {
+    echo "Side panel popover backdrop data-testid missing" >&2; exit 1; }
+
+# Settings hamburger menu drawer horizontal swipe & Android Back backdrop hook.
+grep -Fq '__agSettingsMenuSwipePatch' "$TMP/web/generated/main.js" || {
+    echo "Settings menu swipe patch missing (__agSettingsMenuSwipePatch not found)" >&2; exit 1; }
+grep -Fq '"data-testid":"settings-menu-backdrop"' "$TMP/web/generated/main.js" || {
+    echo "Settings menu backdrop data-testid missing" >&2; exit 1; }
+grep -Fq '"data-testid":"settings-menu-drawer"' "$TMP/web/generated/main.js" || {
+    echo "Settings menu drawer data-testid missing" >&2; exit 1; }
 
 if command -v node >/dev/null 2>&1; then
     node - "$TMP/web/generated/main.js" <<'EOF'
@@ -405,6 +417,164 @@ res = runSwipe({
   endX: 200,
 });
 assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe left opens right side panel');
+
+// 10. Sidecar iframe __ag_sidecar_swipe postMessage closes open right panel only from loopback origin.
+{
+  const winListeners = new Map();
+  const win = {
+    addEventListener(type, fn) { winListeners.set(type, fn); },
+    removeEventListener(type, fn) { if (winListeners.get(type) === fn) winListeners.delete(type); },
+  };
+  const effectCleanups = [];
+  const calls = [];
+  const ctx = {
+    Element: MockElement,
+    HTMLElement: MockElement,
+    window: win,
+    performance: { now: () => 1000 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Pk: (v) => ({ current: v }),
+    F: {
+      useRef: (init) => ({ current: init }),
+      useCallback: (fn) => fn,
+      useEffect: (fn) => { const c = fn(); if (typeof c === 'function') effectCleanups.push(c); },
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(swipeSrc, ctx);
+  ctx.WZd({ right: { isOpen: true, setOpen: (v) => calls.push(['right', v]) } });
+  const onMsg = winListeners.get('message');
+  assert.strictEqual(typeof onMsg, 'function', 'WZd must register window message listener');
+  onMsg({ origin: 'https://evil.example', data: { type: '__ag_sidecar_swipe', direction: 'right' } });
+  assert.deepStrictEqual(calls, [], 'non-loopback origin must be rejected');
+  onMsg({ origin: 'http://localhost:33573', data: { type: '__ag_sidecar_swipe', direction: 'right' } });
+  assert.deepStrictEqual(calls, [['right', false]], 'loopback sidecar swipe right must close right panel');
+  effectCleanups.forEach((c) => c());
+  assert.strictEqual(winListeners.size, 0, 'message listener must be cleaned up on unmount');
+}
+
+// 11. Settings hamburger menu drawer (Dtc) horizontal swipe open/close + edge guard.
+{
+  const dtcStart = code.indexOf('function Dtc(){');
+  assert.ok(dtcStart !== -1, 'function Dtc not found');
+  const dtcEnd = code.indexOf('};function Etc(', dtcStart);
+  assert.ok(dtcEnd !== -1, 'end of function Dtc not found');
+  const dtcSrc = code.slice(dtcStart, dtcEnd + 2);
+
+  function runDtcSwipe({ initiallyOpen, startX, onMenuBtn = false, moves, endX }) {
+    let now = 1000;
+    const winListeners = new Map();
+    const rootListeners = new Map();
+    const win = {
+      addEventListener(type, fn) { winListeners.set(type, fn); },
+      removeEventListener(type, fn) { if (winListeners.get(type) === fn) winListeners.delete(type); },
+      getComputedStyle(el) { return el._style; },
+    };
+    const doc = { defaultView: win, querySelector: () => null };
+    const root = new MockElement();
+    root.ownerDocument = doc;
+    root.addEventListener = (type, fn) => rootListeners.set(type, fn);
+    root.removeEventListener = (type, fn) => { if (rootListeners.get(type) === fn) rootListeners.delete(type); };
+    const header = new MockElement({ parent: root });
+    header.ownerDocument = doc;
+    const target = new MockElement({ parent: root });
+    target.ownerDocument = doc;
+    target.closest = (sel) => (onMenuBtn && sel.includes('Open settings menu') ? target : null);
+
+    let state = initiallyOpen ? '["General",null,null,null]' : null;
+    const stateChanges = [];
+    const refs = [];
+    const effects = [];
+    const ctx = {
+      Element: MockElement,
+      HTMLElement: MockElement,
+      window: win,
+      performance: { now: () => now },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      BF: 'BF', CF: 'CF', DF: 'DF', FF: 'FF',
+      cm: (sel) => (sel === 'BF' ? 'General' : null),
+      Hqc: () => ['Settings', 'General'],
+      dA: () => null,
+      Ctc: () => null,
+      F: {
+        Fragment: 'Fragment',
+        createElement: (_tag, props) => {
+          if (props && props.ref) props.ref.current = header;
+          return null;
+        },
+        useState: () => [state, (v) => { state = v; stateChanges.push(v); }],
+        useRef: (init) => { const r = { current: init }; refs.push(r); return r; },
+        useEffect: (fn) => { effects.push(fn); },
+      },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(dtcSrc, ctx);
+    ctx.Dtc();
+    const cleanups = effects.map((fn) => fn()).filter((c) => typeof c === 'function');
+    const onStart = rootListeners.get('touchstart');
+    assert.strictEqual(typeof onStart, 'function', 'Dtc must register touchstart on Settings root');
+
+    const touch = (x, y) => ({ identifier: 1, target, clientX: x, clientY: y });
+    onStart({ touches: [touch(startX, 200)], target });
+    for (const [dx, dy, dt] of moves) {
+      now += dt;
+      const onMove = winListeners.get('touchmove');
+      if (onMove) {
+        onMove({
+          touches: [touch(startX + dx, 200 + dy)],
+          cancelable: true,
+          defaultPrevented: false,
+          preventDefault() {},
+        });
+      }
+    }
+    now += 16;
+    const onEnd = winListeners.get('touchend');
+    if (onEnd) onEnd({ touches: [], changedTouches: [touch(endX, 200)] });
+    cleanups.forEach((c) => c());
+    return { stateChanges, rootListeners: rootListeners.size, winListeners: winListeners.size };
+  }
+
+  let d = runDtcSwipe({
+    initiallyOpen: false,
+    startX: 18,
+    onMenuBtn: true,
+    moves: [[25, 0, 16], [80, 0, 16]],
+    endX: 98,
+  });
+  assert.deepStrictEqual(d.stateChanges, ['["General",null,null,null]'], 'swipe right on hamburger button opens Settings drawer');
+
+  d = runDtcSwipe({
+    initiallyOpen: false,
+    startX: 180,
+    onMenuBtn: false,
+    moves: [[25, 2, 16], [85, 4, 16]],
+    endX: 265,
+  });
+  assert.deepStrictEqual(d.stateChanges, ['["General",null,null,null]'], 'interior swipe right opens Settings drawer');
+
+  d = runDtcSwipe({
+    initiallyOpen: true,
+    startX: 220,
+    onMenuBtn: false,
+    moves: [[-25, 2, 16], [-85, 4, 16]],
+    endX: 135,
+  });
+  assert.deepStrictEqual(d.stateChanges, [null], 'swipe left closes open Settings drawer');
+
+  d = runDtcSwipe({
+    initiallyOpen: false,
+    startX: 12,
+    onMenuBtn: false,
+    moves: [[25, 0, 16], [80, 0, 16]],
+    endX: 92,
+  });
+  assert.deepStrictEqual(d.stateChanges, [], 'outer 24px edge outside hamburger button must not intercept Android system back');
+  assert.strictEqual(d.rootListeners, 0, 'Dtc root listener cleaned up');
+  assert.strictEqual(d.winListeners, 0, 'Dtc window listeners cleaned up');
+}
 EOF
 fi
 

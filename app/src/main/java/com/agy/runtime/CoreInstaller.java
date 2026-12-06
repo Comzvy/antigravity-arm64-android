@@ -17,44 +17,55 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 
 /** Phase 1: extract + verify the core runtime and the web UI (fail-closed). */
 public final class CoreInstaller {
 
     private static final String TAG = "CoreInstaller";
+    static final String RUNTIME_OLD_PREFIX = ".runtime-old-";
+    static final String RUNTIME_STAGE_PREFIX = ".runtime-stage-";
+    private static final int MAX_DIR_REMOVE_PASSES = 3;
 
     private CoreInstaller() {
     }
 
     public static void installCore(RuntimeManager rm) {
-        Context ctx = rm.appContext();
-        File runtimeDir = rm.getRuntimeDir();
-        String expectedHash = getAssetManifestHash(ctx);
+        final Context ctx = rm.appContext();
+        final File filesDir = ctx.getFilesDir();
+        final File runtimeDir = rm.getRuntimeDir();
+        final String expectedHash = getAssetManifestHash(ctx);
 
-        // Serialize runtime/ wipe, unpack, wrapper and bridge writes against
+        // Serialize runtime/ eviction, staging, swap, wrapper and bridge writes against
         // background EnvInstallThread (ShellBridgeInstaller.install) and any
         // overlapping retry/restart calls across RuntimeManager instances.
         synchronized (ShellBridgeInstaller.class) {
+            cleanupStaleRuntimeDirs(filesDir, ANDROID_FS);
             boolean upToDate = isRuntimeUpToDate(rm, expectedHash);
 
             if (!upToDate) {
                 Log.i(TAG, "extracting assets/runtime (first launch or runtime update)");
                 try {
-                    wipe(rm, runtimeDir);
-                    AssetUnpacker.unpackTree(ctx.getAssets(), RuntimePaths.RUNTIME_ASSET, runtimeDir);
+                    replaceRuntimeDir(filesDir, runtimeDir, new StageInstaller() {
+                        @Override
+                        public void populateStage(File stageDir) throws IOException {
+                            AssetUnpacker.unpackTree(
+                                    ctx.getAssets(), RuntimePaths.RUNTIME_ASSET, stageDir);
+                            FileModeUtil.recursiveSetReadableExecutable(new File(stageDir, "bin"));
+                            FileModeUtil.recursiveSetReadableExecutable(new File(stageDir, "lib"));
+                            String manifestError = ManifestVerifier.verifyError(ctx, stageDir);
+                            if (manifestError != null) {
+                                throw new IllegalStateException(
+                                        "runtime integrity check failed: " + manifestError);
+                            }
+                            writeMarker(stageDir, RuntimePaths.RUNTIME_MARKER, expectedHash);
+                        }
+                    }, ANDROID_FS);
                 } catch (IOException e) {
                     throw new IllegalStateException(
                             "cannot unpack assets/runtime into " + runtimeDir
                                     + ": " + e.getMessage(), e);
                 }
-                FileModeUtil.recursiveSetReadableExecutable(rm.getBinDir());
-                FileModeUtil.recursiveSetReadableExecutable(rm.getLibDir());
-                String manifestError = ManifestVerifier.verifyError(ctx, runtimeDir);
-                if (manifestError != null) {
-                    throw new IllegalStateException(
-                            "runtime integrity check failed: " + manifestError);
-                }
-                writeMarker(rm.getRuntimeDir(), RuntimePaths.RUNTIME_MARKER, expectedHash);
             } else {
                 Log.i(TAG, "runtime up to date (manifest hash matched); skipping extract");
             }
@@ -187,8 +198,8 @@ public final class CoreInstaller {
         if (!marker.isFile() || !core.isFile() || !loader.isFile() || !lseCompat.isFile()) {
             return false;
         }
-        try {
-            String actual = com.agy.util.IoUtil.readAll(new java.io.FileInputStream(marker), "UTF-8").trim();
+        try (java.io.InputStream in = new java.io.FileInputStream(marker)) {
+            String actual = com.agy.util.IoUtil.readAll(in, "UTF-8").trim();
             return expectedHash.equals(actual);
         } catch (Exception e) {
             return false;
@@ -243,28 +254,230 @@ public final class CoreInstaller {
         }
     }
 
-    private static void wipe(RuntimeManager rm, File dir) throws IOException {
-        File files = rm.appContext().getFilesDir();
-        String filesPath = files.getCanonicalPath();
-        String geminiPath = new File(files, RuntimePaths.GEMINI_DIR).getCanonicalPath();
-        wipeRecursive(filesPath, geminiPath, dir);
+    enum EntryKind {
+        MISSING, FILE, DIRECTORY, SYMLINK
     }
 
-    private static void wipeRecursive(String filesPath, String geminiPath, File dir)
-            throws IOException {
-        StructStat st;
-        try {
-            st = Os.lstat(dir.getAbsolutePath());
-        } catch (ErrnoException e) {
-            if (e.errno == OsConstants.ENOENT) {
-                assertSafeToWipe(filesPath, geminiPath, dir, false);
-                return;
+    static final class StatInfo {
+        final EntryKind kind;
+        final int mode;
+
+        StatInfo(EntryKind kind, int mode) {
+            this.kind = kind;
+            this.mode = mode;
+        }
+    }
+
+    interface StageInstaller {
+        void populateStage(File stageDir) throws IOException;
+    }
+
+    interface FsOps {
+        StatInfo lstat(File path) throws IOException;
+        void ensureOwnerRwx(File dir, int currentMode);
+        String[] list(File dir);
+        void remove(File path) throws IOException;
+        boolean rename(File from, File to);
+        void mkdirs(File dir) throws IOException;
+    }
+
+    static final FsOps ANDROID_FS = new FsOps() {
+        @Override
+        public StatInfo lstat(File path) throws IOException {
+            try {
+                StructStat st = Os.lstat(path.getAbsolutePath());
+                if (OsConstants.S_ISLNK(st.st_mode)) {
+                    return new StatInfo(EntryKind.SYMLINK, st.st_mode);
+                }
+                if (OsConstants.S_ISDIR(st.st_mode)) {
+                    return new StatInfo(EntryKind.DIRECTORY, st.st_mode);
+                }
+                return new StatInfo(EntryKind.FILE, st.st_mode);
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.ENOENT) {
+                    return new StatInfo(EntryKind.MISSING, 0);
+                }
+                throw new IOException("cannot stat " + path + ": " + e.getMessage(), e);
             }
-            throw new IOException("cannot stat " + dir + ": " + e.getMessage(), e);
         }
 
-        boolean isSymlink = OsConstants.S_ISLNK(st.st_mode);
-        boolean isDir = OsConstants.S_ISDIR(st.st_mode);
+        @Override
+        public void ensureOwnerRwx(File dir, int currentMode) {
+            if ((currentMode & 0700) != 0700) {
+                try {
+                    Os.chmod(dir.getAbsolutePath(), (currentMode & 0777) | 0700);
+                } catch (ErrnoException e) {
+                    logWarn("cannot chmod directory before wipe " + dir + ": " + e.getMessage());
+                }
+            }
+        }
+
+        @Override
+        public String[] list(File dir) {
+            return dir.list();
+        }
+
+        @Override
+        public void remove(File target) throws IOException {
+            removeEntry(target);
+        }
+
+        @Override
+        public boolean rename(File from, File to) {
+            try {
+                Os.rename(from.getAbsolutePath(), to.getAbsolutePath());
+                return true;
+            } catch (Throwable ignored) {
+                return from.renameTo(to);
+            }
+        }
+
+        @Override
+        public void mkdirs(File dir) throws IOException {
+            if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+                throw new IOException("cannot create " + dir);
+            }
+        }
+    };
+
+    private static void logWarn(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Best-effort cleanup of leftover {@code .runtime-old-*} and {@code .runtime-stage-*}
+     * directories inside {@code filesDir}. Never aborts startup if an evicted directory
+     * is still temporarily busy on Android 10+.
+     */
+    static void cleanupStaleRuntimeDirs(File filesDir, FsOps fs) {
+        if (filesDir == null || fs == null) {
+            return;
+        }
+        String[] names = fs.list(filesDir);
+        if (names == null || names.length == 0) {
+            return;
+        }
+        String filesPath;
+        String geminiPath;
+        try {
+            filesPath = filesDir.getCanonicalPath();
+            geminiPath = new File(filesDir, RuntimePaths.GEMINI_DIR).getCanonicalPath();
+        } catch (IOException e) {
+            logWarn("cannot canonicalize filesDir for stale runtime cleanup: " + e.getMessage());
+            return;
+        }
+        for (String name : names) {
+            if (name == null) {
+                continue;
+            }
+            if (name.startsWith(RUNTIME_OLD_PREFIX) || name.startsWith(RUNTIME_STAGE_PREFIX)) {
+                wipeQuietly(filesPath, geminiPath, new File(filesDir, name), fs);
+            }
+        }
+    }
+
+    /**
+     * Stages a fresh runtime into {@code filesDir/.runtime-stage-<uuid>}, verifies/populates
+     * it via {@code installer}, evicts any existing {@code runtimeDir} out of the way via O(1)
+     * {@code rename()} to {@code filesDir/.runtime-old-<uuid>} (falling back to in-place wipe
+     * only if rename fails), swaps the staged directory into {@code runtimeDir}, and deletes
+     * the evicted old directory best-effort.
+     *
+     * <p>Evicting via {@code rename()} avoids Issue #3 ({@code cannot delete existing runtime dir}
+     * on Android 10 when old runtime entries are stubborn or transiently busy) and guarantees
+     * that a failed unpack/verification never destroys the previous working runtime.
+     */
+    static void replaceRuntimeDir(File filesDir, File runtimeDir, StageInstaller installer, FsOps fs)
+            throws IOException {
+        if (filesDir == null || runtimeDir == null || installer == null || fs == null) {
+            throw new IOException("invalid runtime replacement arguments");
+        }
+        fs.mkdirs(filesDir);
+        String filesPath = filesDir.getCanonicalPath();
+        String geminiPath = new File(filesDir, RuntimePaths.GEMINI_DIR).getCanonicalPath();
+
+        String token = UUID.randomUUID().toString();
+        File stageDir = new File(filesDir, RUNTIME_STAGE_PREFIX + token);
+        assertSafeToWipe(filesPath, geminiPath, stageDir, false);
+        fs.mkdirs(stageDir);
+
+        boolean stageCommitted = false;
+        File evictedOldDir = null;
+        try {
+            installer.populateStage(stageDir);
+
+            StatInfo existing = fs.lstat(runtimeDir);
+            if (existing.kind != EntryKind.MISSING) {
+                assertSafeToWipe(filesPath, geminiPath, runtimeDir, existing.kind == EntryKind.SYMLINK);
+                File candidateOld = new File(filesDir, RUNTIME_OLD_PREFIX + token);
+                assertSafeToWipe(filesPath, geminiPath, candidateOld, false);
+                if (fs.rename(runtimeDir, candidateOld)) {
+                    evictedOldDir = candidateOld;
+                } else {
+                    logWarn("cannot rename existing runtime " + runtimeDir + " to " + candidateOld
+                            + "; falling back to multi-pass in-place wipe");
+                    wipeRecursiveMultiPass(filesPath, geminiPath, runtimeDir, fs);
+                }
+            }
+
+            if (!fs.rename(stageDir, runtimeDir)) {
+                if (evictedOldDir != null) {
+                    if (!fs.rename(evictedOldDir, runtimeDir)) {
+                        logWarn("rollback rename failed from " + evictedOldDir + " to " + runtimeDir);
+                    } else {
+                        evictedOldDir = null;
+                    }
+                }
+                throw new IOException("cannot move staged runtime " + stageDir + " into " + runtimeDir);
+            }
+            stageCommitted = true;
+        } finally {
+            if (!stageCommitted) {
+                wipeQuietly(filesPath, geminiPath, stageDir, fs);
+            }
+            if (stageCommitted && evictedOldDir != null) {
+                wipeQuietly(filesPath, geminiPath, evictedOldDir, fs);
+            }
+        }
+    }
+
+    private static void wipeQuietly(String filesPath, String geminiPath, File target, FsOps fs) {
+        try {
+            wipeRecursiveMultiPass(filesPath, geminiPath, target, fs);
+        } catch (IOException e) {
+            logWarn("deferred cleanup of " + target + " (" + e.getMessage() + ")");
+        }
+    }
+
+    static void wipeRecursiveMultiPass(String filesPath, String geminiPath, File dir, FsOps fs)
+            throws IOException {
+        IOException lastErr = null;
+        for (int pass = 0; pass < MAX_DIR_REMOVE_PASSES; pass++) {
+            try {
+                wipeRecursive(filesPath, geminiPath, dir, fs);
+                return;
+            } catch (IOException e) {
+                lastErr = e;
+            }
+        }
+        if (lastErr != null) {
+            throw lastErr;
+        }
+    }
+
+    private static void wipeRecursive(String filesPath, String geminiPath, File dir, FsOps fs)
+            throws IOException {
+        StatInfo st = fs.lstat(dir);
+        if (st.kind == EntryKind.MISSING) {
+            assertSafeToWipe(filesPath, geminiPath, dir, false);
+            return;
+        }
+
+        boolean isSymlink = st.kind == EntryKind.SYMLINK;
+        boolean isDir = st.kind == EntryKind.DIRECTORY;
         assertSafeToWipe(filesPath, geminiPath, dir, isSymlink);
 
         // Never follow symlinks (live or dangling, such as runtime/agy-ex after
@@ -272,23 +485,17 @@ public final class CoreInstaller {
         // into list().
         if (isDir) {
             // Ensure owner rwx so read-only subdirs inside runtime/ can be listed and deleted.
-            if ((st.st_mode & 0700) != 0700) {
-                try {
-                    Os.chmod(dir.getAbsolutePath(), (st.st_mode & 0777) | 0700);
-                } catch (ErrnoException e) {
-                    Log.w(TAG, "cannot chmod directory before wipe " + dir + ": " + e.getMessage());
-                }
-            }
-            String[] childNames = dir.list();
+            fs.ensureOwnerRwx(dir, st.mode);
+            String[] childNames = fs.list(dir);
             if (childNames == null) {
                 throw new IOException("cannot list " + dir);
             }
             for (String childName : childNames) {
-                wipeRecursive(filesPath, geminiPath, new File(dir, childName));
+                wipeRecursive(filesPath, geminiPath, new File(dir, childName), fs);
             }
         }
 
-        removeEntry(dir);
+        fs.remove(dir);
     }
 
     private static void removeEntry(File target) throws IOException {

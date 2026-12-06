@@ -1305,6 +1305,11 @@ def patch_desktop_swipe(content):
         'f=(0,F.useCallback)(()=>{d.current!==null&&(clearTimeout(d.current),d.current=null)},[]),'
         'g=(0,F.useCallback)(()=>{f();c.current?.();c.current=null},[f]);'
         '(0,F.useEffect)(()=>()=>{g()},[g]);'
+        '(0,F.useEffect)(()=>{if(typeof window==="undefined"||typeof window.addEventListener!=="function")return;'
+        'var _om=k=>{if(k?.data?.type==="__ag_sidecar_swipe"&&k.data.direction==="right"&&'
+        'typeof k.origin==="string"&&/^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?$/i.test(k.origin)){'
+        'var _r=b.current.right;_r&&_r.isOpen&&_r.setOpen(!1)}};'
+        'window.addEventListener("message",_om);return()=>{window.removeEventListener("message",_om)}},[b]);'
         'var h=(0,F.useCallback)(k=>{g();if(k.touches.length===1){var l=k.touches[0],m=k.currentTarget,n=l.target??k.target;'
         'n instanceof Element||(n=n?.parentElement);'
         'if(n instanceof Element&&m.contains(n)&&(k=m.getBoundingClientRect(),!(k.width<=0))){'
@@ -1350,16 +1355,130 @@ def patch_desktop_swipe(content):
     cd_target = 'ob=WZd({left:!y||E||ca&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||jb||U&&k?void 0:{isOpen:ba,setOpen:Ya}})'
     cd_repl = 'ob=WZd({left:!y||E||(ca||jb&&ba)&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||U&&k?void 0:{isOpen:ba,setOpen:Ya}})'
 
-    if wzd_target not in content or cd_target not in content:
+    kd_target = (
+        'F.createElement("div",{className:"absolute inset-0 bg-black/25 z-[5999] transition-opacity duration-300 motion-reduce:transition-none",'
+        'style:{opacity:c?0:1,pointerEvents:c?"none":"auto"},onClick:()=>{var g=f();g&&d(Mt({panelScope:g,isOpen:!1}))}})'
+    )
+    kd_repl = (
+        'F.createElement("div",{"data-testid":"side-panel-popover-backdrop",'
+        'className:"absolute inset-0 bg-black/25 z-[5999] transition-opacity duration-300 motion-reduce:transition-none",'
+        'style:{opacity:c?0:1,pointerEvents:c?"none":"auto"},onClick:()=>{var g=f();g&&d(Mt({panelScope:g,isOpen:!1}))}})'
+    )
+
+    if wzd_target not in content or cd_target not in content or kd_target not in content:
         print(
-            f"[web-patch] WARNING: Desktop swipe patterns did not match in main.js (wzd={wzd_target in content}, cd={cd_target in content})",
+            f"[web-patch] WARNING: Desktop swipe patterns did not match in main.js "
+            f"(wzd={wzd_target in content}, cd={cd_target in content}, kd={kd_target in content})",
             file=sys.stderr,
         )
         return content, False
 
     content = content.replace(wzd_target, wzd_repl, 1)
     content = content.replace(cd_target, cd_repl, 1)
+    content = content.replace(kd_target, kd_repl, 1)
     print("[web-patch] Successfully patched Desktop Mode full-screen horizontal swipe (__agDesktopSwipePatch)")
+    return content, True
+
+
+def patch_settings_menu_swipe(content):
+    """Enable horizontal swipe gesture (and Android Back testid) for the Settings hamburger navigation drawer (Dtc)."""
+    if "__agSettingsMenuSwipePatch" in content:
+        print("[web-patch] Settings menu swipe patch already present in main.js")
+        return content, False
+
+    dtc_target = (
+        'function Dtc(){var a=cm(BF),b=cm(CF),c=cm(DF),d=cm(FF),f=JSON.stringify([a,b,c,d]),[g,h]=(0,F.useState)(null);'
+        'a=g===f;b=Hqc();return F.createElement(F.Fragment,null,'
+        'F.createElement("div",{className:"h-12 w-full bg-background flex items-center px-16 shrink-0 z-20"},'
+        'F.createElement("div",{className:"flex items-center gap-1.5 select-none"},'
+        'b.map((k,l,m)=>F.createElement(F.Fragment,{key:k},'
+        'F.createElement("span",{className:"text-sm font-medium text-muted-foreground"},k),'
+        'l<m.length-1&&F.createElement(dA,\n{name:"chevron_right",size:14,className:"text-muted-foreground/60 shrink-0"}))))),'
+        'F.createElement("button",{onClick:()=>{h(f)},className:"absolute top-2 left-4 z-30 p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors","aria-label":"Open settings menu"},'
+        'F.createElement(dA,{name:"menu",size:20})),'
+        'a&&F.createElement(F.Fragment,null,'
+        'F.createElement("div",{className:"absolute inset-0 bg-black/45 z-40 transition-opacity animate-in fade-in",onClick:()=>{h(null)}}),\n'
+        'F.createElement("div",{className:"surface-opaque absolute left-0 top-0 bottom-0 w-[240px] bg-sidebar z-50 shadow-2xl flex flex-col animate-in slide-in-from-left duration-200"},'
+        'F.createElement("div",{className:"flex justify-end items-center px-4 py-2"},'
+        'F.createElement("button",{onClick:()=>{h(null)},className:"p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"},'
+        'F.createElement(dA,{name:"close",size:16}))),'
+        'F.createElement("div",{className:"flex-1 overflow-hidden min-h-0"},F.createElement(Ctc,\nnull)))))};'
+    )
+
+    dtc_repl = (
+        'function Dtc(){/*__agSettingsMenuSwipePatch*/var a=cm(BF),b=cm(CF),c=cm(DF),d=cm(FF),f=JSON.stringify([a,b,c,d]),[g,h]=(0,F.useState)(null);'
+        'a=g===f;b=Hqc();'
+        'var _hr=(0,F.useRef)(null),_sr=(0,F.useRef)({open:a,key:f});_sr.current={open:a,key:f};'
+        '(0,F.useEffect)(()=>{var _root=_hr.current?.parentElement;if(!_root)return;'
+        'var _cl=null,_tm=null,'
+        '_ct=()=>{_tm!==null&&(clearTimeout(_tm),_tm=null)},'
+        '_rst=()=>{_ct();_cl?.();_cl=null},'
+        '_onS=k=>{_rst();if(!k.touches||k.touches.length!==1)return;'
+        'var l=k.touches[0],n=l.target??k.target;n instanceof Element||(n=n?.parentElement);'
+        'if(!(n instanceof Element&&_root.contains(n)))return;'
+        'var _rc=_root.getBoundingClientRect();if(_rc.width<=0)return;'
+        'var _onBtn=!!n.closest(\'[aria-label="Open settings menu"]\');'
+        'if(!_onBtn&&(l.clientX<_rc.left+24||l.clientX>_rc.right-24))return;'
+        'if(n.closest(\'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="slider"]\'))return;'
+        'var _doc=_root.ownerDocument;'
+        'if(_doc&&_doc.querySelector(\'.agy-picker-backdrop,.agy-remote-backdrop,.agy-ga-backdrop,.agy-cat-backdrop,.agy-ai-backdrop,[role="alertdialog"][data-state="open"],[role="alertdialog"][data-open],[role="menu"][data-open],[data-radix-popper-content-wrapper],[data-bottom-sheet-popup]\'))return;'
+        'var q=_sr.current.open,r=q?"left":"right",t=q?-1:1,'
+        'v=_doc?.defaultView??window,w=performance.now(),'
+        'x=l.clientX,y=l.clientY,z=x,A=0,B=0,C=!1,D=!1,E=[{x,time:w}],'
+        'G=R=>{for(let S=0;S<R.length;S++){let T=R[S];if(T.identifier===l.identifier)return T}},'
+        'I=()=>{var R=(z-x)*t;if(R>=64&&B-R<=24)return!0;if(A!==t)return!1;'
+        'for(var S=performance.now();E.length>1&&S-E[0].time>120;)E.shift();'
+        'var T=E[0];S-=T.time;T=(z-T.x)*t;return R>=48&&T>=48&&S>=16&&T/S>=.5},'
+        'J=()=>{_sr.current.open===q&&h(q?null:_sr.current.key)},'
+        'K=()=>{D=!0;_tm=null;J()},'
+        'L=R=>{var S=performance.now(),T=R-z;T!==0&&(A=T>0?1:-1);z=R;'
+        'E.length===1&&Math.abs(R-x)<=22&&(E[0].time=Math.max(E[0].time,S-16));'
+        'for(E.push({x:R,time:S});E.length>2&&S-E[0].time>120;)E.shift();B=Math.max(B,(R-x)*t)},'
+        'N=R=>{var S=R.touches.length===1?G(R.touches):void 0;if(S)if(D)R.cancelable&&R.preventDefault();'
+        'else{if(!C){var T=S.clientX-x,V=S.clientY-y;'
+        'if(Math.hypot(T,V)<11){performance.now()-w>450&&_rst();return}'
+        'if(performance.now()-w>450||Math.abs(T)<=1.5*Math.abs(V)||(T<0?"left":"right")!==r||R.defaultPrevented){_rst();return}'
+        'var _blk=!1;'
+        'if(!_onBtn)a:{for(T=n;T&&T!==_root;T=T.parentElement){var W=v.getComputedStyle(T);'
+        'if(W.touchAction!=="auto"&&W.touchAction!=="manipulation"&&!/pan-(x|left|right)/.test(W.touchAction)){_blk=!0;break a}'
+        'if(T instanceof HTMLElement&&(W.overflowX==="auto"||W.overflowX==="scroll")){V=T.scrollWidth-T.clientWidth;'
+        'var X=W.direction==="rtl";W=X?-V:0;X=X?0:V;'
+        'if(V>1&&(r==="left"?T.scrollLeft<X-1:T.scrollLeft>W+1)){_blk=!0;break a}}}}'
+        'if(_blk){_rst();return}C=!0}'
+        'R.cancelable&&R.preventDefault();L(S.clientX);R=(z-x)*t;'
+        'R>=64&&B-R<=24?_tm===null&&(_tm=setTimeout(K,220)):_ct()}else _rst()},'
+        'O=R=>{if(!G(R.touches)&&(_rst(),!D&&C)){var S=G(R.changedTouches);'
+        '!S&&R.changedTouches.length>0||(S&&(S.clientX-z)*t>0&&L(S.clientX),I()&&J())}},'
+        'P=R=>{G(R.touches)||_rst()},Q=()=>{D||_rst()};'
+        'v.addEventListener("touchmove",N,{passive:!1});v.addEventListener("touchend",O);'
+        'v.addEventListener("touchcancel",P);v.addEventListener("contextmenu",Q,!0);'
+        '_cl=()=>{v.removeEventListener("touchmove",N);v.removeEventListener("touchend",O);'
+        'v.removeEventListener("touchcancel",P);v.removeEventListener("contextmenu",Q,!0)}};'
+        '_root.addEventListener("touchstart",_onS,{capture:!0,passive:!0});'
+        'return()=>{_rst();_root.removeEventListener("touchstart",_onS,{capture:!0})}},[]);'
+        'return F.createElement(F.Fragment,null,'
+        'F.createElement("div",{ref:_hr,className:"h-12 w-full bg-background flex items-center px-16 shrink-0 z-20"},'
+        'F.createElement("div",{className:"flex items-center gap-1.5 select-none"},'
+        'b.map((k,l,m)=>F.createElement(F.Fragment,{key:k},'
+        'F.createElement("span",{className:"text-sm font-medium text-muted-foreground"},k),'
+        'l<m.length-1&&F.createElement(dA,\n{name:"chevron_right",size:14,className:"text-muted-foreground/60 shrink-0"}))))),'
+        'F.createElement("button",{onClick:()=>{h(f)},className:"absolute top-2 left-4 z-30 p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors","aria-label":"Open settings menu"},'
+        'F.createElement(dA,{name:"menu",size:20})),'
+        'a&&F.createElement(F.Fragment,null,'
+        'F.createElement("div",{"data-testid":"settings-menu-backdrop",className:"absolute inset-0 bg-black/45 z-40 transition-opacity animate-in fade-in",onClick:()=>{h(null)}}),\n'
+        'F.createElement("div",{"data-testid":"settings-menu-drawer",className:"surface-opaque absolute left-0 top-0 bottom-0 w-[240px] bg-sidebar z-50 shadow-2xl flex flex-col animate-in slide-in-from-left duration-200"},'
+        'F.createElement("div",{className:"flex justify-end items-center px-4 py-2"},'
+        'F.createElement("button",{onClick:()=>{h(null)},className:"p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"},'
+        'F.createElement(dA,{name:"close",size:16}))),'
+        'F.createElement("div",{className:"flex-1 overflow-hidden min-h-0"},F.createElement(Ctc,\nnull)))))};'
+    )
+
+    if dtc_target not in content:
+        print("[web-patch] WARNING: Settings menu pattern (Dtc) did not match in main.js", file=sys.stderr)
+        return content, False
+
+    content = content.replace(dtc_target, dtc_repl, 1)
+    print("[web-patch] Successfully patched Settings menu drawer swipe (__agSettingsMenuSwipePatch)")
     return content, True
 
 
@@ -1391,8 +1510,9 @@ def patch_main(file_path):
     content, mod18 = patch_hybrid_orchestrator(content)
     content, mod19 = patch_side_question_insert(content)
     content, mod20 = patch_desktop_swipe(content)
+    content, mod21 = patch_settings_menu_swipe(content)
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -1420,6 +1540,7 @@ def patch_main(file_path):
         and "__agHybridOrchestratorPatch" in content
         and "__agSideQuestionInsertPatch" in content
         and "__agDesktopSwipePatch" in content
+        and "__agSettingsMenuSwipePatch" in content
         and "_agPid=" in content
         and "__agDragFoldersPatch" not in content
         and "moveConversationToProject:{feature:{enabled:!1}" in content

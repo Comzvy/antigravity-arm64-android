@@ -1400,7 +1400,8 @@ public final class AiModelManager {
     private enum AttemptOutcome {
         SUCCEEDED,
         FAILOVER_RETRYABLE,
-        TERMINAL_ERROR
+        TERMINAL_ERROR,
+        COMMITTED_ERROR
     }
 
     private static final class AttemptResult {
@@ -1430,6 +1431,10 @@ public final class AiModelManager {
         static AttemptResult terminal(int status, String contentType, String body) {
             return new AttemptResult(AttemptOutcome.TERMINAL_ERROR, null, status, contentType, body);
         }
+
+        static AttemptResult committedError() {
+            return new AttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
+        }
     }
 
     /**
@@ -1438,6 +1443,8 @@ public final class AiModelManager {
      * transient/auth errors occur, and transparently translates OpenAI <-> Anthropic /v1/messages.
      */
     public static void proxyChatCompletions(Context context, String requestBody, OutputStream clientOut) {
+        CloudCodeHybridProxy.CommitTrackingOutputStream trackedOut =
+                new CloudCodeHybridProxy.CommitTrackingOutputStream(clientOut);
         try {
             ensureHealthLoaded(context);
             JSONObject baseReq = new JSONObject(requestBody);
@@ -1447,7 +1454,7 @@ public final class AiModelManager {
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
             if (!cfg.optBoolean("enabled", false) || BYOK_SETUP_MODEL_ID.equals(requestedModel)
                     || allSpecs.isEmpty()) {
-                writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
                 return;
             }
 
@@ -1462,7 +1469,7 @@ public final class AiModelManager {
                 if (orchSpec != null && !orchSpec.enabledModelIds.isEmpty()) {
                     baseModelId = orchSpec.enabledModelIds.get(0);
                 } else {
-                    writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                    writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
                     return;
                 }
             }
@@ -1492,7 +1499,7 @@ public final class AiModelManager {
 
             if (chain.isEmpty()) {
                 int errStatus = usable.isEmpty() ? 400 : 429;
-                writeHttpJsonError(clientOut, errStatus,
+                writeHttpJsonError(trackedOut, errStatus,
                         buildExhaustedPoolErrorMessage(usable, health, nowMs));
                 return;
             }
@@ -1516,9 +1523,9 @@ public final class AiModelManager {
 
                 AttemptResult res;
                 if ("anthropic".equals(cand.wireProtocol)) {
-                    res = attemptAnthropicChatViaOpenAi(cand, actualModelId, attemptReq, cooldownMs, clientOut);
+                    res = attemptAnthropicChatViaOpenAi(cand, actualModelId, attemptReq, cooldownMs, trackedOut);
                 } else {
-                    res = attemptOpenAiChat(cand, attemptReq, cooldownMs, clientOut);
+                    res = attemptOpenAiChat(cand, attemptReq, cooldownMs, trackedOut);
                 }
 
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
@@ -1532,8 +1539,13 @@ public final class AiModelManager {
                     }
                     return;
                 }
+                if (res.outcome == AttemptOutcome.COMMITTED_ERROR) {
+                    return;
+                }
                 if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
-                    writeRawHttpResponse(clientOut, res.httpStatus, res.contentType, res.errorBody);
+                    if (!trackedOut.isCommitted()) {
+                        writeRawHttpResponse(trackedOut, res.httpStatus, res.contentType, res.errorBody);
+                    }
                     return;
                 }
 
@@ -1554,13 +1566,17 @@ public final class AiModelManager {
                 Log.w(TAG, "BYOK profile '" + cand.name + "' failed (" + lastReason + "), trying next...");
             }
 
-            writeHttpJsonError(clientOut, lastStatus,
-                    "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+            if (!trackedOut.isCommitted()) {
+                writeHttpJsonError(trackedOut, lastStatus,
+                        "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+            }
         } catch (Exception e) {
             Log.w(TAG, "proxyChatCompletions error: " + e.getMessage());
-            try {
-                writeHttpJsonError(clientOut, 502, "Gateway proxy error: " + e.getMessage());
-            } catch (Exception ignored) {
+            if (!trackedOut.isCommitted()) {
+                try {
+                    writeHttpJsonError(trackedOut, 502, "Gateway proxy error: " + e.getMessage());
+                } catch (Exception ignored) {
+                }
             }
         }
     }
@@ -1568,21 +1584,24 @@ public final class AiModelManager {
     private static AttemptResult attemptOpenAiChat(AiProfileStore.ProfileSpec cand,
                                                    JSONObject reqJson,
                                                    long cooldownMs,
-                                                   OutputStream clientOut) {
+                                                   CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
             String targetEndpoint = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, cand.wireProtocol);
             byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
+            boolean isStream = reqJson.optBoolean("stream", false);
 
             conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
+            CloudCodeHybridProxy.applyKeepAliveSslFactory(conn);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(180000);
+            conn.setConnectTimeout(CloudCodeHybridProxy.CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(isStream
+                    ? CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS
+                    : CloudCodeHybridProxy.GENERATE_READ_TIMEOUT_MS);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
-            conn.setRequestProperty("Accept", reqJson.optBoolean("stream", false)
-                    ? "text/event-stream" : "application/json");
+            conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
 
             if (!cand.apiKey.isEmpty()) {
                 if ("anthropic".equals(cand.providerId) || "custom_anthropic".equals(cand.providerId)) {
@@ -1643,6 +1662,9 @@ public final class AiModelManager {
             }
             return AttemptResult.success();
         } catch (Exception e) {
+            if (clientOut.isCommitted()) {
+                return AttemptResult.committedError();
+            }
             AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
             return AttemptResult.retryable(decision, 502, "");
         } finally {
@@ -1657,12 +1679,14 @@ public final class AiModelManager {
      * with automatic failover across enabled Anthropic-protocol profiles.
      */
     public static void proxyNativeAnthropicMessages(Context context, String requestBody, OutputStream clientOut) {
+        CloudCodeHybridProxy.CommitTrackingOutputStream trackedOut =
+                new CloudCodeHybridProxy.CommitTrackingOutputStream(clientOut);
         try {
             ensureHealthLoaded(context);
             JSONObject baseReq = new JSONObject(requestBody);
             JSONObject cfg = getConfig(context);
             if (!cfg.optBoolean("enabled", false)) {
-                writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
                 return;
             }
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
@@ -1686,7 +1710,7 @@ public final class AiModelManager {
 
             if (chain.isEmpty()) {
                 int errStatus = anthUsable.isEmpty() ? 400 : 429;
-                writeHttpJsonError(clientOut, errStatus,
+                writeHttpJsonError(trackedOut, errStatus,
                         anthUsable.isEmpty()
                                 ? "No Anthropic profile configured"
                                 : buildExhaustedPoolErrorMessage(anthUsable, health, nowMs));
@@ -1710,7 +1734,7 @@ public final class AiModelManager {
                     attemptReq.put("model", targetModel);
                 }
 
-                AttemptResult res = attemptNativeAnthropic(cand, attemptReq, cooldownMs, clientOut);
+                AttemptResult res = attemptNativeAnthropic(cand, attemptReq, cooldownMs, trackedOut);
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
                     health.recordSuccess(cand.id, System.currentTimeMillis());
                     if (i > 0 || !cand.id.equals(activeProfileId)) {
@@ -1722,8 +1746,13 @@ public final class AiModelManager {
                     }
                     return;
                 }
+                if (res.outcome == AttemptOutcome.COMMITTED_ERROR) {
+                    return;
+                }
                 if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
-                    writeRawHttpResponse(clientOut, res.httpStatus, res.contentType, res.errorBody);
+                    if (!trackedOut.isCommitted()) {
+                        writeRawHttpResponse(trackedOut, res.httpStatus, res.contentType, res.errorBody);
+                    }
                     return;
                 }
                 if (res.decision != null) {
@@ -1737,12 +1766,16 @@ public final class AiModelManager {
                 failureSummary.append(cand.name).append(": ").append(lastReason);
             }
 
-            writeHttpJsonError(clientOut, lastStatus,
-                    "All Anthropic profile(s) failed: " + failureSummary);
+            if (!trackedOut.isCommitted()) {
+                writeHttpJsonError(trackedOut, lastStatus,
+                        "All Anthropic profile(s) failed: " + failureSummary);
+            }
         } catch (Exception e) {
-            try {
-                writeHttpJsonError(clientOut, 502, "Anthropic proxy error: " + e.getMessage());
-            } catch (Exception ignored) {
+            if (!trackedOut.isCommitted()) {
+                try {
+                    writeHttpJsonError(trackedOut, 502, "Anthropic proxy error: " + e.getMessage());
+                } catch (Exception ignored) {
+                }
             }
         }
     }
@@ -1750,23 +1783,26 @@ public final class AiModelManager {
     private static AttemptResult attemptNativeAnthropic(AiProfileStore.ProfileSpec cand,
                                                         JSONObject reqJson,
                                                         long cooldownMs,
-                                                        OutputStream clientOut) {
+                                                        CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
             String baseUrl = cand.baseUrl.isEmpty() ? "https://api.anthropic.com/v1" : cand.baseUrl;
             String targetEndpoint = resolveAnthropicMessagesUrl(baseUrl);
             byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
+            boolean isStream = reqJson.optBoolean("stream", false);
 
             conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
+            CloudCodeHybridProxy.applyKeepAliveSslFactory(conn);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(180000);
+            conn.setConnectTimeout(CloudCodeHybridProxy.CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(isStream
+                    ? CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS
+                    : CloudCodeHybridProxy.GENERATE_READ_TIMEOUT_MS);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
             conn.setRequestProperty("anthropic-version", "2023-06-01");
-            conn.setRequestProperty("Accept", reqJson.optBoolean("stream", false)
-                    ? "text/event-stream" : "application/json");
+            conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
             if (!cand.apiKey.isEmpty()) {
                 conn.setRequestProperty("x-api-key", cand.apiKey);
                 conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
@@ -1815,6 +1851,9 @@ public final class AiModelManager {
             }
             return AttemptResult.success();
         } catch (Exception e) {
+            if (clientOut.isCommitted()) {
+                return AttemptResult.committedError();
+            }
             AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
             return AttemptResult.retryable(decision, 502, "");
         } finally {
@@ -1827,11 +1866,13 @@ public final class AiModelManager {
      */
     public static void proxyNativeGenAi(Context context, String requestPath,
                                         String requestBody, OutputStream clientOut) {
+        CloudCodeHybridProxy.CommitTrackingOutputStream trackedOut =
+                new CloudCodeHybridProxy.CommitTrackingOutputStream(clientOut);
         try {
             ensureHealthLoaded(context);
             JSONObject cfg = getConfig(context);
             if (!cfg.optBoolean("enabled", false)) {
-                writeHttpJsonError(clientOut, 400, BYOK_SETUP_ERROR);
+                writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
                 return;
             }
             List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
@@ -1856,7 +1897,7 @@ public final class AiModelManager {
 
             if (chain.isEmpty()) {
                 int errStatus = genAiUsable.isEmpty() ? 400 : 429;
-                writeHttpJsonError(clientOut, errStatus,
+                writeHttpJsonError(trackedOut, errStatus,
                         genAiUsable.isEmpty()
                                 ? "No Gemini (GenAI) profile configured"
                                 : buildExhaustedPoolErrorMessage(genAiUsable, health, nowMs));
@@ -1885,7 +1926,7 @@ public final class AiModelManager {
                     }
                 }
 
-                AttemptResult res = attemptNativeGenAi(cand, candPath, requestBody, cooldownMs, clientOut);
+                AttemptResult res = attemptNativeGenAi(cand, candPath, requestBody, cooldownMs, trackedOut);
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
                     health.recordSuccess(cand.id, System.currentTimeMillis());
                     if (i > 0 || !cand.id.equals(activeProfileId)) {
@@ -1897,8 +1938,13 @@ public final class AiModelManager {
                     }
                     return;
                 }
+                if (res.outcome == AttemptOutcome.COMMITTED_ERROR) {
+                    return;
+                }
                 if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
-                    writeRawHttpResponse(clientOut, res.httpStatus, res.contentType, res.errorBody);
+                    if (!trackedOut.isCommitted()) {
+                        writeRawHttpResponse(trackedOut, res.httpStatus, res.contentType, res.errorBody);
+                    }
                     return;
                 }
                 if (res.decision != null) {
@@ -1913,12 +1959,16 @@ public final class AiModelManager {
                 Log.w(TAG, "GenAI profile '" + cand.name + "' failed (" + lastReason + "), trying next...");
             }
 
-            writeHttpJsonError(clientOut, lastStatus,
-                    "All Gemini profile(s) failed: " + failureSummary);
+            if (!trackedOut.isCommitted()) {
+                writeHttpJsonError(trackedOut, lastStatus,
+                        "All Gemini profile(s) failed: " + failureSummary);
+            }
         } catch (Exception e) {
-            try {
-                writeHttpJsonError(clientOut, 502, "GenAI proxy error: " + e.getMessage());
-            } catch (Exception ignored) {
+            if (!trackedOut.isCommitted()) {
+                try {
+                    writeHttpJsonError(trackedOut, 502, "GenAI proxy error: " + e.getMessage());
+                } catch (Exception ignored) {
+                }
             }
         }
     }
@@ -1927,7 +1977,7 @@ public final class AiModelManager {
                                                     String cleanPath,
                                                     String requestBody,
                                                     long cooldownMs,
-                                                    OutputStream clientOut) {
+                                                    CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
             String baseUrl = cand.baseUrl.isEmpty()
@@ -1940,10 +1990,11 @@ public final class AiModelManager {
             byte[] outBytes = (requestBody != null ? requestBody : "").getBytes(StandardCharsets.UTF_8);
 
             conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            CloudCodeHybridProxy.applyKeepAliveSslFactory(conn);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(180000);
+            conn.setConnectTimeout(CloudCodeHybridProxy.CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(CloudCodeHybridProxy.resolveReadTimeoutMs(cleanPath, false));
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
             if (!cand.apiKey.isEmpty()) {
@@ -1994,6 +2045,9 @@ public final class AiModelManager {
             }
             return AttemptResult.success();
         } catch (Exception e) {
+            if (clientOut.isCommitted()) {
+                return AttemptResult.committedError();
+            }
             AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
             return AttemptResult.retryable(decision, 502, "");
         } finally {
@@ -2010,7 +2064,7 @@ public final class AiModelManager {
                                                                String actualModelId,
                                                                JSONObject openAiReq,
                                                                long cooldownMs,
-                                                               OutputStream clientOut) {
+                                                               CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
             boolean isStream = openAiReq.optBoolean("stream", false);
@@ -2021,10 +2075,13 @@ public final class AiModelManager {
 
             byte[] outBytes = anthropicReq.toString().getBytes(StandardCharsets.UTF_8);
             conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
+            CloudCodeHybridProxy.applyKeepAliveSslFactory(conn);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(180000);
+            conn.setConnectTimeout(CloudCodeHybridProxy.CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(isStream
+                    ? CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS
+                    : CloudCodeHybridProxy.GENERATE_READ_TIMEOUT_MS);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
             conn.setRequestProperty("anthropic-version", "2023-06-01");
@@ -2087,6 +2144,9 @@ public final class AiModelManager {
             return AttemptResult.success();
         } catch (Exception e) {
             Log.w(TAG, "attemptAnthropicChatViaOpenAi error (" + cand.providerId + "): " + e.getMessage());
+            if (clientOut.isCommitted()) {
+                return AttemptResult.committedError();
+            }
             AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
             return AttemptResult.retryable(decision, 502, "");
         } finally {

@@ -230,6 +230,194 @@ public final class HybridProxyTest {
                         .getJSONObject("function").optString("name"));
     }
 
+    private static void testStreamingTimeoutAndKeepAliveHelpers() throws Exception {
+        assertEq("streamGenerateContent is streaming",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.isStreamingPath("/v1internal:streamGenerateContent?alt=sse"));
+        assertEq("streamProxyCommand is streaming",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.isStreamingPath("/v1internal:streamProxyCommand"));
+        assertEq("loadCodeAssist is non-streaming",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.isStreamingPath("/v1internal:loadCodeAssist"));
+
+        assertEq("streamGenerateContent timeout",
+                CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS,
+                CloudCodeHybridProxy.resolveReadTimeoutMs("/v1internal:streamGenerateContent?alt=sse", false));
+        assertEq("forceStream overrides path",
+                CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS,
+                CloudCodeHybridProxy.resolveReadTimeoutMs("/v1internal:generateContent", true));
+        assertEq("non-streaming generateContent timeout",
+                CloudCodeHybridProxy.GENERATE_READ_TIMEOUT_MS,
+                CloudCodeHybridProxy.resolveReadTimeoutMs("/v1internal:generateContent", false));
+        assertEq("metadata RPC timeout",
+                CloudCodeHybridProxy.NON_STREAM_READ_TIMEOUT_MS,
+                CloudCodeHybridProxy.resolveReadTimeoutMs("/v1internal:fetchAvailableModels", false));
+        assertEq("loadCodeAssist timeout",
+                CloudCodeHybridProxy.NON_STREAM_READ_TIMEOUT_MS,
+                CloudCodeHybridProxy.resolveReadTimeoutMs("/v1internal:loadCodeAssist", false));
+
+        final java.util.concurrent.atomic.AtomicBoolean keepAliveFlag =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.net.Socket fakeSock = new java.net.Socket() {
+            @Override
+            public void setKeepAlive(boolean on) {
+                keepAliveFlag.set(on);
+            }
+        };
+        javax.net.ssl.SSLSocketFactory fakeDelegate = new javax.net.ssl.SSLSocketFactory() {
+            @Override public String[] getDefaultCipherSuites() { return new String[0]; }
+            @Override public String[] getSupportedCipherSuites() { return new String[0]; }
+            @Override public java.net.Socket createSocket() { return fakeSock; }
+            @Override public java.net.Socket createSocket(java.net.Socket s, String h, int p, boolean a) { return fakeSock; }
+            @Override public java.net.Socket createSocket(String h, int p) { return fakeSock; }
+            @Override public java.net.Socket createSocket(String h, int p, java.net.InetAddress lh, int lp) { return fakeSock; }
+            @Override public java.net.Socket createSocket(java.net.InetAddress h, int p) { return fakeSock; }
+            @Override public java.net.Socket createSocket(java.net.InetAddress a, int p, java.net.InetAddress la, int lp) { return fakeSock; }
+        };
+        CloudCodeHybridProxy.KeepAliveSSLSocketFactory kaFactory =
+                new CloudCodeHybridProxy.KeepAliveSSLSocketFactory(fakeDelegate);
+        kaFactory.createSocket();
+        assertEq("KeepAliveSSLSocketFactory sets SO_KEEPALIVE", Boolean.TRUE, keepAliveFlag.get());
+    }
+
+    private static void testChunkedStreamCleanAndMidStreamAbort() throws Exception {
+        // 1. Clean EOF writes Transfer-Encoding: chunked and terminating 0\r\n\r\n
+        java.io.ByteArrayOutputStream cleanRaw = new java.io.ByteArrayOutputStream();
+        CloudCodeHybridProxy.CommitTrackingOutputStream cleanTracked =
+                new CloudCodeHybridProxy.CommitTrackingOutputStream(cleanRaw);
+        assertEq("not committed before write", Boolean.FALSE, cleanTracked.isCommitted());
+        byte[] sseBody = "data: {\"ok\":true}\n\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        CloudCodeHybridProxy.writeChunkedStreamResponse(
+                200, "text/event-stream", null,
+                new java.io.ByteArrayInputStream(sseBody), cleanTracked);
+        assertEq("committed after stream", Boolean.TRUE, cleanTracked.isCommitted());
+        String cleanWire = new String(cleanRaw.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("chunked header present", Boolean.TRUE, cleanWire.contains("Transfer-Encoding: chunked\r\n"));
+        String expectedChunk = Integer.toHexString(sseBody.length) + "\r\n"
+                + "data: {\"ok\":true}\n\n\r\n0\r\n\r\n";
+        assertEq("clean chunked payload + terminator", Boolean.TRUE, cleanWire.endsWith(expectedChunk));
+
+        // 2. Mid-stream IOException omits 0\r\n\r\n and marks committed so no 502 status is appended
+        java.io.ByteArrayOutputStream abortRaw = new java.io.ByteArrayOutputStream();
+        CloudCodeHybridProxy.CommitTrackingOutputStream abortTracked =
+                new CloudCodeHybridProxy.CommitTrackingOutputStream(abortRaw);
+        java.io.InputStream failingIn = new java.io.InputStream() {
+            private int calls = 0;
+            @Override
+            public int read() throws java.io.IOException {
+                throw new java.io.IOException("timeout");
+            }
+            @Override
+            public int read(byte[] b, int off, int len) throws java.io.IOException {
+                if (calls++ == 0) {
+                    byte[] first = "data: part1\n\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    System.arraycopy(first, 0, b, off, first.length);
+                    return first.length;
+                }
+                throw new java.net.SocketTimeoutException("Read timed out");
+            }
+        };
+        boolean threw = false;
+        try {
+            CloudCodeHybridProxy.writeChunkedStreamResponse(
+                    200, "text/event-stream", "gzip", failingIn, abortTracked);
+        } catch (java.io.IOException expected) {
+            threw = true;
+        }
+        assertEq("mid-stream failure propagated", Boolean.TRUE, threw);
+        assertEq("committed before mid-stream failure", Boolean.TRUE, abortTracked.isCommitted());
+        String abortWire = new String(abortRaw.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("preserves Content-Encoding", Boolean.TRUE, abortWire.contains("Content-Encoding: gzip\r\n"));
+        assertEq("omits 0 terminator on mid-stream abort", Boolean.FALSE, abortWire.contains("0\r\n\r\n"));
+        assertEq("no duplicate HTTP/1.1 502 injected", Boolean.FALSE, abortWire.contains("HTTP/1.1 502"));
+    }
+
+    private static void testPreHeaderRetryAndCancelWatcher() throws Exception {
+        assertEq("Connection reset retryable", Boolean.TRUE,
+                CloudCodeHybridProxy.isRetryablePreHeaderIoException(
+                        new java.net.SocketException("Connection reset")));
+        assertEq("EOFException retryable", Boolean.TRUE,
+                CloudCodeHybridProxy.isRetryablePreHeaderIoException(
+                        new java.io.EOFException("unexpected end of stream")));
+        assertEq("SocketTimeoutException not retried", Boolean.FALSE,
+                CloudCodeHybridProxy.isRetryablePreHeaderIoException(
+                        new java.net.SocketTimeoutException("timeout")));
+
+        final java.util.List<Boolean> freshFlags = new java.util.ArrayList<>();
+        String ok = CloudCodeHybridProxy.openWithPreHeaderRetry(
+                new CloudCodeHybridProxy.UpstreamAttemptOpener<String>() {
+                    @Override
+                    public String open(boolean forceFreshConnection) throws java.io.IOException {
+                        freshFlags.add(forceFreshConnection);
+                        if (!forceFreshConnection) {
+                            throw new java.net.SocketException("Connection reset");
+                        }
+                        return "recovered";
+                    }
+                },
+                new java.util.concurrent.atomic.AtomicBoolean(false));
+        assertEq("recovered on fresh retry", "recovered", ok);
+        assertEq("two attempts made", 2, freshFlags.size());
+        assertEq("first attempt pooled", Boolean.FALSE, freshFlags.get(0));
+        assertEq("second attempt Connection: close", Boolean.TRUE, freshFlags.get(1));
+
+        // Do not retry when client already cancelled
+        final java.util.concurrent.atomic.AtomicInteger cancelAttempts =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        boolean cancelThrew = false;
+        try {
+            CloudCodeHybridProxy.openWithPreHeaderRetry(
+                    new CloudCodeHybridProxy.UpstreamAttemptOpener<String>() {
+                        @Override
+                        public String open(boolean forceFreshConnection) throws java.io.IOException {
+                            cancelAttempts.incrementAndGet();
+                            throw new java.net.SocketException("Connection reset");
+                        }
+                    },
+                    new java.util.concurrent.atomic.AtomicBoolean(true));
+        } catch (java.io.IOException expected) {
+            cancelThrew = true;
+        }
+        assertEq("cancelled error propagated", Boolean.TRUE, cancelThrew);
+        assertEq("no retry after cancel", 1, cancelAttempts.get());
+
+        // ClientDisconnectWatcher fires upstream disconnect immediately when client closes socket
+        java.io.PipedOutputStream peerWrite = new java.io.PipedOutputStream();
+        java.io.PipedInputStream localRead = new java.io.PipedInputStream(peerWrite);
+        final java.util.concurrent.CountDownLatch disconnectLatch = new java.util.concurrent.CountDownLatch(1);
+        CloudCodeHybridProxy.ClientDisconnectWatcher watcher =
+                new CloudCodeHybridProxy.ClientDisconnectWatcher(localRead, new Runnable() {
+                    @Override
+                    public void run() {
+                        disconnectLatch.countDown();
+                    }
+                });
+        peerWrite.close();
+        boolean fired = disconnectLatch.await(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEq("disconnect watcher triggered on peer EOF", Boolean.TRUE, fired);
+        assertEq("watcher recorded disconnect", Boolean.TRUE, watcher.wasDisconnected());
+        localRead.close();
+
+        // Stopped watcher does not trigger onDisconnect after clean completion
+        java.io.PipedOutputStream cleanPeerWrite = new java.io.PipedOutputStream();
+        java.io.PipedInputStream cleanLocalRead = new java.io.PipedInputStream(cleanPeerWrite);
+        final java.util.concurrent.atomic.AtomicBoolean cleanFired =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        CloudCodeHybridProxy.ClientDisconnectWatcher cleanWatcher =
+                new CloudCodeHybridProxy.ClientDisconnectWatcher(cleanLocalRead, new Runnable() {
+                    @Override
+                    public void run() {
+                        cleanFired.set(true);
+                    }
+                });
+        cleanWatcher.stop();
+        cleanPeerWrite.close();
+        cleanLocalRead.close();
+        Thread.sleep(50);
+        assertEq("stopped watcher ignores close", Boolean.FALSE, cleanFired.get());
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -237,6 +425,9 @@ public final class HybridProxyTest {
         testProxyEpochAndProjectHelpers();
         testExtractedWebBundleCheck();
         testOpenAiFunctionResponseUnderModelRole();
+        testStreamingTimeoutAndKeepAliveHelpers();
+        testChunkedStreamCleanAndMidStreamAbort();
+        testPreHeaderRetryAndCancelWatcher();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

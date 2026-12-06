@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.png" alt="Antigravity for Android" width="80" />
   <h1>Antigravity for Android</h1>
   <p>
-    <strong>Native ARM64 Android port of Antigravity v2.38.1</strong><br />
+    <strong>Native ARM64 Android port of Antigravity v2.38.2</strong><br />
     Runs the Linux AArch64 <code>language_server</code> (v2.38.0) directly on Android Bionic — no PRoot, chroot, or root required.
   </p>
   <p>
@@ -36,7 +36,7 @@
 </p>
 
 > [!NOTE]
-> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.1** (App `v2.38.1` / `versionCode 39`, upstream `language_server` `v2.38.0`).
+> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.2** (App `v2.38.2` / `versionCode 40`, upstream `language_server` `v2.38.0`).
 
 ---
 
@@ -45,7 +45,7 @@
 | Feature | Capabilities | Where to Find It | Status |
 | :--- | :--- | :--- | :--- |
 | **No Google Login Required (BYOK)** | Boots straight into local Gateway mode with a `byok-setup-required` placeholder; `Without Account` on the welcome screen, and 1-tap `Use BYOK Only` / `Sign in with Google` switching | **Settings ➔ Account ➔ AI Models & API Keys** | `v2.38.1` |
-| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.38.0) via bundled glibc loader, ARMv8.0-A emulation, and Android 10 `pidfd_open` `SIGSYS` fix (#2) | Starts automatically | `v2.38.1` |
+| **Native Antigravity Core** | Official Linux ARM64 `language_server` (v2.38.0) via bundled glibc loader, ARMv8.0-A emulation, Android 10 `pidfd_open` fix (#2), and atomic runtime swap (#3) | Starts automatically | `v2.38.2` |
 | **Multi-Provider BYOK & Failover** | 10 provider types (Gemini, OpenRouter, OpenAI, Claude, Custom Anthropic, DeepSeek, Groq, xAI, Mistral, Custom/Local) with priority failover & cooldowns | **Settings ➔ Models & Usage** ➔ **AI Models & API Keys** | `v2.38.0` |
 | **Hybrid Orchestrator** | Pair **Google Account ⇄ Custom API Key** as Planner & Executor across all account plans, including **BYOK-only** (no Google login) setups | **AI Models & API Keys ➔ Orchestrator** | `v2.38.1` |
 | **Multi-Account Google OAuth** | Save multiple Google sign-ins in a `0600` vault, view Weekly & 5-Hour quotas, and switch accounts seamlessly without core restarts | **Settings ➔ Account ➔ Google Accounts** or **Saved Accounts** | `v2.38.1` |
@@ -54,7 +54,7 @@
 | **Native Rust Tools & JNI** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`) | Terminal & background service | `v2.38.0` |
 | **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (bi-directionally synced with **Installed**), plus Loopback DNS proxy & `agy-core`/`runtime/agy-ex` plugin CLI support | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.38.1` |
 | **Voice Mode** | On-device `SpeechRecognizer` or cloud Whisper/Gemini transcription + native Android TTS | Composer mic button | `v2.38.0` |
-| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode**, large local APK/file opener (`> 20 MB`), and Swarm/sidecar cookie/token proxy | Workbench UI, **Appearance**, sidecar plugins | `v2.38.1` |
+| **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode** full-screen & Settings drawer swipe, Swarm/sidecar swipe-to-close & cookie/token proxy, and large local APK/file opener (`> 20 MB`) | Workbench UI, **Appearance**, sidecar plugins | `v2.38.2` |
 | **Shizuku Elevated Shell** | Optional `uid=2000` ADB shell (`rish`) for `pm`, `logcat`, `dumpsys`, and `Android/data` | Terminal: `rish -c "..."` | `v2.38.0` |
 
 ---

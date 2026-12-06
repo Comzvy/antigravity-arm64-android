@@ -14,6 +14,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -37,6 +39,145 @@ public final class SidecarAuthProxy {
     private static final int MAX_TRACKED_PORTS = 64;
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 15000;
+    static final String SWIPE_BRIDGE_PATH = "/__ag_sidecar_swipe.js";
+    static final String SWIPE_BRIDGE_SCRIPT_TAG = "<script src=\"" + SWIPE_BRIDGE_PATH + "\"></script>";
+
+    /**
+     * Self-contained same-origin script injected into loopback sidecar HTML documents
+     * (Swarm, Device Hub, Compose Preview, etc.) so horizontal rightward swipes inside
+     * cross-origin plugin iframes cleanly close the enclosing right side panel without
+     * interfering with inputs, sliders, or horizontally scrollable regions.
+     */
+    static final String SIDECAR_SWIPE_BRIDGE_JS = "(function(){\n"
+            + "  if (window.__agSidecarSwipeInstalled || window.parent === window) return;\n"
+            + "  window.__agSidecarSwipeInstalled = true;\n"
+            + "  var cleanup = null;\n"
+            + "  var holdTimer = null;\n"
+            + "  function clearHold() { if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; } }\n"
+            + "  function reset() { clearHold(); if (cleanup) { cleanup(); cleanup = null; } }\n"
+            + "  function closePanel() {\n"
+            + "    try { window.parent.postMessage({ type: 'toggle-aux-pane', payload: { open: false } }, '*'); } catch (_) {}\n"
+            + "    try { window.parent.postMessage({ type: '__ag_sidecar_swipe', direction: 'right' }, '*'); } catch (_) {}\n"
+            + "  }\n"
+            + "  window.addEventListener('touchstart', function(ev) {\n"
+            + "    reset();\n"
+            + "    if (!ev.touches || ev.touches.length !== 1) return;\n"
+            + "    var touch = ev.touches[0];\n"
+            + "    var target = touch.target || ev.target;\n"
+            + "    if (!(target instanceof Element)) target = target && target.parentElement;\n"
+            + "    if (!(target instanceof Element)) return;\n"
+            + "    var vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0);\n"
+            + "    if (vw <= 0) return;\n"
+            + "    if (touch.clientX < 8 || touch.clientX > vw - 24) return;\n"
+            + "    if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable=\"false\"]), [role=\"textbox\"], [role=\"slider\"]')) return;\n"
+            + "    var id = touch.identifier;\n"
+            + "    var startTime = performance.now();\n"
+            + "    var startX = touch.clientX;\n"
+            + "    var startY = touch.clientY;\n"
+            + "    var lastX = startX;\n"
+            + "    var lastDir = 0;\n"
+            + "    var maxDist = 0;\n"
+            + "    var locked = false;\n"
+            + "    var fired = false;\n"
+            + "    var samples = [{ x: startX, t: startTime }];\n"
+            + "    function findTouch(list) {\n"
+            + "      if (!list) return null;\n"
+            + "      for (var i = 0; i < list.length; i++) {\n"
+            + "        if (list[i].identifier === id) return list[i];\n"
+            + "      }\n"
+            + "      return null;\n"
+            + "    }\n"
+            + "    function record(x) {\n"
+            + "      var now = performance.now();\n"
+            + "      var step = x - lastX;\n"
+            + "      if (step !== 0) lastDir = step > 0 ? 1 : -1;\n"
+            + "      lastX = x;\n"
+            + "      if (samples.length === 1 && Math.abs(x - startX) <= 22) {\n"
+            + "        samples[0].t = Math.max(samples[0].t, now - 16);\n"
+            + "      }\n"
+            + "      samples.push({ x: x, t: now });\n"
+            + "      while (samples.length > 2 && now - samples[0].t > 120) samples.shift();\n"
+            + "      var d = x - startX;\n"
+            + "      if (d > maxDist) maxDist = d;\n"
+            + "    }\n"
+            + "    function shouldTrigger() {\n"
+            + "      var dist = lastX - startX;\n"
+            + "      if (dist >= 64 && maxDist - dist <= 24) return true;\n"
+            + "      if (lastDir !== 1) return false;\n"
+            + "      var now = performance.now();\n"
+            + "      while (samples.length > 1 && now - samples[0].t > 120) samples.shift();\n"
+            + "      var s0 = samples[0];\n"
+            + "      var dt = now - s0.t;\n"
+            + "      var recent = lastX - s0.x;\n"
+            + "      return dist >= 48 && recent >= 48 && dt >= 16 && (recent / dt) >= 0.5;\n"
+            + "    }\n"
+            + "    function trigger() { fired = true; holdTimer = null; closePanel(); }\n"
+            + "    function isBlockedByScrollOrTouchAction(el) {\n"
+            + "      for (var cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {\n"
+            + "        var st = window.getComputedStyle(cur);\n"
+            + "        if (st.touchAction && st.touchAction !== 'auto' && st.touchAction !== 'manipulation' && !/pan-(x|left|right)/.test(st.touchAction)) {\n"
+            + "          return true;\n"
+            + "        }\n"
+            + "        if (cur instanceof HTMLElement && (st.overflowX === 'auto' || st.overflowX === 'scroll')) {\n"
+            + "          var maxScroll = cur.scrollWidth - cur.clientWidth;\n"
+            + "          if (maxScroll > 1) {\n"
+            + "            var isRtl = st.direction === 'rtl';\n"
+            + "            var minLeft = isRtl ? -maxScroll : 0;\n"
+            + "            if (cur.scrollLeft > minLeft + 1) return true;\n"
+            + "          }\n"
+            + "        }\n"
+            + "      }\n"
+            + "      return false;\n"
+            + "    }\n"
+            + "    function onMove(e) {\n"
+            + "      var pt = e.touches && e.touches.length === 1 ? findTouch(e.touches) : null;\n"
+            + "      if (!pt) { reset(); return; }\n"
+            + "      if (fired) { if (e.cancelable) e.preventDefault(); return; }\n"
+            + "      if (!locked) {\n"
+            + "        var dx = pt.clientX - startX;\n"
+            + "        var dy = pt.clientY - startY;\n"
+            + "        if (Math.hypot(dx, dy) < 11) {\n"
+            + "          if (performance.now() - startTime > 450) reset();\n"
+            + "          return;\n"
+            + "        }\n"
+            + "        if (performance.now() - startTime > 450 || dx <= 0 || Math.abs(dx) <= 1.5 * Math.abs(dy) || e.defaultPrevented || isBlockedByScrollOrTouchAction(target)) {\n"
+            + "          reset();\n"
+            + "          return;\n"
+            + "        }\n"
+            + "        locked = true;\n"
+            + "      }\n"
+            + "      if (e.cancelable) e.preventDefault();\n"
+            + "      record(pt.clientX);\n"
+            + "      var dist = lastX - startX;\n"
+            + "      if (dist >= 64 && maxDist - dist <= 24) {\n"
+            + "        if (holdTimer === null) holdTimer = setTimeout(trigger, 220);\n"
+            + "      } else {\n"
+            + "        clearHold();\n"
+            + "      }\n"
+            + "    }\n"
+            + "    function onEnd(e) {\n"
+            + "      if (findTouch(e.touches)) return;\n"
+            + "      reset();\n"
+            + "      if (!fired && locked) {\n"
+            + "        var pt = findTouch(e.changedTouches);\n"
+            + "        if (pt && pt.clientX - lastX > 0) record(pt.clientX);\n"
+            + "        if (shouldTrigger()) closePanel();\n"
+            + "      }\n"
+            + "    }\n"
+            + "    function onCancel(e) { if (!findTouch(e.touches)) reset(); }\n"
+            + "    function onContextMenu() { if (!fired) reset(); }\n"
+            + "    window.addEventListener('touchmove', onMove, { passive: false });\n"
+            + "    window.addEventListener('touchend', onEnd);\n"
+            + "    window.addEventListener('touchcancel', onCancel);\n"
+            + "    window.addEventListener('contextmenu', onContextMenu, true);\n"
+            + "    cleanup = function() {\n"
+            + "      window.removeEventListener('touchmove', onMove);\n"
+            + "      window.removeEventListener('touchend', onEnd);\n"
+            + "      window.removeEventListener('touchcancel', onCancel);\n"
+            + "      window.removeEventListener('contextmenu', onContextMenu, true);\n"
+            + "    };\n"
+            + "  }, { capture: true, passive: true });\n"
+            + "})();\n";
 
     private final ConcurrentHashMap<Integer, String> tokenByPort = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, String> cookieByPort = new ConcurrentHashMap<>();
@@ -78,6 +219,17 @@ public final class SidecarAuthProxy {
             return null;
         }
 
+        if (isSwipeBridgePath(uri.getPath())) {
+            byte[] jsBytes = "HEAD".equals(method)
+                    ? new byte[0]
+                    : SIDECAR_SWIPE_BRIDGE_JS.getBytes(StandardCharsets.UTF_8);
+            Map<String, String> jsHeaders = new LinkedHashMap<>();
+            jsHeaders.put("Cache-Control", "no-store");
+            jsHeaders.put("Content-Length", String.valueOf(jsBytes.length));
+            return new WebResourceResponse("application/javascript", "UTF-8", 200, "OK",
+                    jsHeaders, new ByteArrayInputStream(jsBytes));
+        }
+
         String knownToken = tokenByPort.get(port);
         if (knownToken == null || knownToken.isEmpty()) {
             return null;
@@ -98,7 +250,8 @@ public final class SidecarAuthProxy {
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
 
-            copySafeRequestHeaders(reqHeaders, conn);
+            boolean likelyHtmlNav = isLikelyHtmlNavigation(reqHeaders, uri.getPath());
+            copySafeRequestHeaders(reqHeaders, conn, !likelyHtmlNav);
             conn.setRequestProperty("Accept-Encoding", "identity");
             conn.setRequestProperty("X-Sidecar-Token", knownToken);
             conn.setRequestProperty("Sec-Fetch-Site", "same-origin");
@@ -144,6 +297,15 @@ public final class SidecarAuthProxy {
                         ? conn.getInputStream()
                         : conn.getErrorStream();
                 body = readAllBytes(in);
+                String ce = conn.getContentEncoding();
+                boolean plainEncoding = ce == null || ce.trim().isEmpty()
+                        || "identity".equalsIgnoreCase(ce.trim());
+                if (status >= 200 && status < 300 && plainEncoding && "text/html".equalsIgnoreCase(mime)) {
+                    body = injectSwipeBridgeIntoHtml(body, encoding);
+                    removeHeaderIgnoreCase(respHeaders, "etag");
+                    removeHeaderIgnoreCase(respHeaders, "last-modified");
+                    respHeaders.put("Cache-Control", "no-store");
+                }
             }
 
             respHeaders.put("Content-Length", String.valueOf(body.length));
@@ -193,7 +355,33 @@ public final class SidecarAuthProxy {
         map.put(port, val);
     }
 
-    private static void copySafeRequestHeaders(Map<String, String> reqHeaders, HttpURLConnection conn) {
+    private static boolean isLikelyHtmlNavigation(Map<String, String> reqHeaders, String path) {
+        String accept = findHeaderCaseInsensitive(reqHeaders, "Accept");
+        if (accept != null && accept.toLowerCase(Locale.US).contains("text/html")) {
+            return true;
+        }
+        if (path == null || path.isEmpty() || "/".equals(path) || path.endsWith("/")) {
+            return true;
+        }
+        String lower = path.toLowerCase(Locale.US);
+        return lower.endsWith(".html") || lower.endsWith(".htm");
+    }
+
+    private static void removeHeaderIgnoreCase(Map<String, String> headers, String target) {
+        if (headers == null || target == null) {
+            return;
+        }
+        java.util.Iterator<String> it = headers.keySet().iterator();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (k != null && target.equalsIgnoreCase(k)) {
+                it.remove();
+            }
+        }
+    }
+
+    private static void copySafeRequestHeaders(Map<String, String> reqHeaders, HttpURLConnection conn,
+                                               boolean allowConditionalCache) {
         if (reqHeaders == null) {
             return;
         }
@@ -205,9 +393,11 @@ public final class SidecarAuthProxy {
             }
             String kl = k.toLowerCase(Locale.US);
             if ("accept".equals(kl) || "accept-language".equals(kl)
-                    || "if-none-match".equals(kl) || "if-modified-since".equals(kl)
                     || "range".equals(kl) || "cache-control".equals(kl)
                     || "pragma".equals(kl)) {
+                conn.setRequestProperty(k, v);
+            } else if (allowConditionalCache
+                    && ("if-none-match".equals(kl) || "if-modified-since".equals(kl))) {
                 conn.setRequestProperty(k, v);
             }
         }
@@ -375,6 +565,40 @@ public final class SidecarAuthProxy {
             sb.append(val);
         }
         return sb.toString();
+    }
+
+    public static boolean isSwipeBridgePath(String path) {
+        return SWIPE_BRIDGE_PATH.equals(path);
+    }
+
+    /**
+     * Injects the same-origin {@code /__ag_sidecar_swipe.js} script tag into a sidecar HTML
+     * response before {@code </head>} (or {@code </body>} / EOF). Idempotent if already present.
+     */
+    public static byte[] injectSwipeBridgeIntoHtml(byte[] htmlBytes, String charsetName) {
+        if (htmlBytes == null || htmlBytes.length == 0) {
+            return htmlBytes;
+        }
+        Charset cs = StandardCharsets.UTF_8;
+        if (charsetName != null && !charsetName.trim().isEmpty()) {
+            try {
+                cs = Charset.forName(charsetName.trim());
+            } catch (Exception ignored) {
+            }
+        }
+        String html = new String(htmlBytes, cs);
+        if (html.contains(SWIPE_BRIDGE_PATH)) {
+            return htmlBytes;
+        }
+        String lower = html.toLowerCase(Locale.US);
+        int pos = lower.indexOf("</head>");
+        if (pos < 0) {
+            pos = lower.indexOf("</body>");
+        }
+        String injected = pos >= 0
+                ? (html.substring(0, pos) + SWIPE_BRIDGE_SCRIPT_TAG + html.substring(pos))
+                : (html + SWIPE_BRIDGE_SCRIPT_TAG);
+        return injected.getBytes(cs);
     }
 
     public static String sanitizeReasonPhrase(int status, String rawReason) {

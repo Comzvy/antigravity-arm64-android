@@ -139,7 +139,9 @@ public final class ShellBridgeInstaller {
             for (File toolFile : prefixTools) {
                 if (toolFile.isFile()) {
                     String name = toolFile.getName();
-                    if ("rish".equals(name) || isOpenUrlShim(name)) {
+                    if ("rish".equals(name)
+                            || isOpenUrlShim(name)
+                            || isProtectedRuntimeBinary(name)) {
                         continue;
                     }
                     writeBridge(new File(bin, name), prefix, name, appId);
@@ -186,6 +188,22 @@ public final class ShellBridgeInstaller {
     /** Version + prefix + tool count: any of these changing forces a rebuild. */
     private static String markerContent(File prefix, int toolCount) {
         return BRIDGE_FORMAT + "\n" + prefix.getAbsolutePath() + "\n" + toolCount + "\n";
+    }
+
+    static boolean isProtectedRuntimeBinary(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        return RuntimePaths.CORE_NAME.equals(name)
+                || RuntimePaths.LOADER_NAME.equals(name)
+                || "agy-core".equals(name)
+                || "agy-core.tmp".equals(name)
+                || "bash".equals(name)
+                || "sh".equals(name)
+                || "torch".equals(name)
+                || "termux-torch".equals(name)
+                || "termux-camera-torch".equals(name)
+                || BRIDGE_MARKER.equals(name);
     }
 
     private static boolean isOpenUrlShim(String name) {

@@ -203,6 +203,11 @@ public final class SystemGatewayServer {
                     || path.startsWith("/v1beta/"))) {
                 sock.setSoTimeout(180000);
                 String bodyStr = readRequestBody(in, contentLength, isChunked);
+                try {
+                    sock.setSoTimeout(0);
+                    sock.setKeepAlive(true);
+                } catch (Exception ignored) {
+                }
                 if (path.startsWith("/v1beta/")) {
                     com.agy.ai.AiModelManager.proxyNativeGenAi(context, path, bodyStr, out);
                 } else if (path.startsWith("/v1/messages") || path.startsWith("/messages")) {

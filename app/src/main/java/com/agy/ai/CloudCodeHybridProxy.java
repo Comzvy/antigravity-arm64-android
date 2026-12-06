@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -29,7 +30,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
 import javax.net.ssl.HostnameVerifier;
@@ -51,6 +54,13 @@ import javax.net.ssl.X509TrustManager;
 public final class CloudCodeHybridProxy {
 
     private static final String TAG = "CloudCodeHybridProxy";
+    static final int CONNECT_TIMEOUT_MS = 15_000;
+    /** 15-minute read timeout for SSE streams (long XHigh thinking & large buffered tool calls). */
+    static final int STREAM_READ_TIMEOUT_MS = 900_000;
+    /** 5-minute read timeout for non-streaming model inference RPCs. */
+    static final int GENERATE_READ_TIMEOUT_MS = 300_000;
+    /** 60-second read timeout for metadata/control RPCs (loadCodeAssist, fetchAvailableModels, countTokens). */
+    static final int NON_STREAM_READ_TIMEOUT_MS = 60_000;
     private static final String[] CLOUDCODE_HOSTS = new String[]{
             "https://daily-cloudcode-pa.googleapis.com",
             "https://cloudcode-pa.googleapis.com"
@@ -72,6 +82,7 @@ public final class CloudCodeHybridProxy {
                 || (k != null && k.startsWith("gemini-pro-orchestrator-"));
     }
     private static volatile SSLSocketFactory loopbackSslFactory;
+    private static volatile SSLSocketFactory keepAliveSslFactory;
     private static volatile long lastCatalogInvalidationMs = 0L;
 
     private static final class CachedAccountAuth {
@@ -195,6 +206,257 @@ public final class CloudCodeHybridProxy {
         }
     }
 
+    static boolean isStreamingPath(String subPath) {
+        if (subPath == null) {
+            return false;
+        }
+        return subPath.contains("streamGenerateContent") || subPath.contains("streamProxyCommand");
+    }
+
+    static int resolveReadTimeoutMs(String subPath, boolean forceStream) {
+        if (forceStream || isStreamingPath(subPath)) {
+            return STREAM_READ_TIMEOUT_MS;
+        }
+        if (subPath != null && subPath.contains("generateContent")) {
+            return GENERATE_READ_TIMEOUT_MS;
+        }
+        return NON_STREAM_READ_TIMEOUT_MS;
+    }
+
+    /**
+     * OutputStream wrapper tracking whether response status/headers have started hitting
+     * the client socket, preventing illegal mid-stream 502 injection or post-header failover.
+     */
+    static final class CommitTrackingOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        private final AtomicBoolean committed = new AtomicBoolean(false);
+
+        CommitTrackingOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        boolean isCommitted() {
+            return committed.get();
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            committed.set(true);
+            delegate.write(b);
+        }
+
+        @Override
+        public void write(byte[] b) throws IOException {
+            if (b != null && b.length > 0) {
+                committed.set(true);
+            }
+            delegate.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (len > 0) {
+                committed.set(true);
+            }
+            delegate.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
+    }
+
+    /**
+     * Delegating SSLSocketFactory that enables TCP {@code SO_KEEPALIVE} on every upstream
+     * socket so NAT/carrier middleboxes do not silently drop long idle SSE streams.
+     */
+    static final class KeepAliveSSLSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+
+        KeepAliveSSLSocketFactory(SSLSocketFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        private static Socket configure(Socket s) {
+            if (s != null) {
+                try {
+                    s.setKeepAlive(true);
+                } catch (Exception ignored) {
+                }
+            }
+            return s;
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return configure(delegate.createSocket());
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            configure(s);
+            return configure(delegate.createSocket(s, host, port, autoClose));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return configure(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return configure(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            return configure(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
+                throws IOException {
+            return configure(delegate.createSocket(address, port, localAddress, localPort));
+        }
+    }
+
+    static SSLSocketFactory getKeepAliveSslFactory() {
+        SSLSocketFactory cached = keepAliveSslFactory;
+        if (cached != null) return cached;
+        synchronized (CloudCodeHybridProxy.class) {
+            if (keepAliveSslFactory != null) return keepAliveSslFactory;
+            keepAliveSslFactory = new KeepAliveSSLSocketFactory(HttpsURLConnection.getDefaultSSLSocketFactory());
+            return keepAliveSslFactory;
+        }
+    }
+
+    static void applyKeepAliveSslFactory(HttpURLConnection conn) {
+        if (conn instanceof HttpsURLConnection) {
+            ((HttpsURLConnection) conn).setSSLSocketFactory(getKeepAliveSslFactory());
+        }
+    }
+
+    /**
+     * Watches the local client socket input stream for peer EOF/reset (e.g. when
+     * {@code language_server} cancels an active stream) and invokes {@code onDisconnect}
+     * to immediately abort the blocked upstream connection.
+     */
+    static final class ClientDisconnectWatcher {
+        private final AtomicBoolean active = new AtomicBoolean(true);
+        private final AtomicBoolean disconnected = new AtomicBoolean(false);
+        private final Thread thread;
+
+        ClientDisconnectWatcher(final InputStream clientIn, final Runnable onDisconnect) {
+            this.thread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        while (active.get()) {
+                            int b = clientIn.read();
+                            if (b == -1) {
+                                break;
+                            }
+                        }
+                    } catch (IOException ignored) {
+                    }
+                    if (active.compareAndSet(true, false)) {
+                        disconnected.set(true);
+                        if (onDisconnect != null) {
+                            try {
+                                onDisconnect.run();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            }, "AgyProxyCancelWatch");
+            this.thread.setDaemon(true);
+            this.thread.start();
+        }
+
+        boolean wasDisconnected() {
+            return disconnected.get();
+        }
+
+        void stop() {
+            active.set(false);
+            thread.interrupt();
+        }
+    }
+
+    interface UpstreamAttemptOpener<T> {
+        T open(boolean forceFreshConnection) throws IOException;
+    }
+
+    static boolean isRetryablePreHeaderIoException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 8) {
+            if (cur instanceof java.io.EOFException || cur instanceof java.net.SocketException) {
+                return true;
+            }
+            if (cur instanceof javax.net.ssl.SSLException) {
+                String msg = cur.getMessage();
+                if (msg != null) {
+                    String lower = msg.toLowerCase(Locale.US);
+                    if (lower.contains("reset") || lower.contains("closed") || lower.contains("eof")
+                            || lower.contains("broken pipe") || lower.contains("abort")) {
+                        return true;
+                    }
+                }
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.US);
+                if (lower.contains("connection reset") || lower.contains("unexpected end of stream")
+                        || lower.contains("broken pipe") || lower.contains("connection abort")
+                        || lower.contains("eof")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    static <T> T openWithPreHeaderRetry(UpstreamAttemptOpener<T> opener,
+                                        AtomicBoolean cancelledFlag) throws IOException {
+        try {
+            return opener.open(false);
+        } catch (IOException firstErr) {
+            if ((cancelledFlag != null && cancelledFlag.get())
+                    || !isRetryablePreHeaderIoException(firstErr)) {
+                throw firstErr;
+            }
+            logWarn("Pre-header upstream I/O error (" + firstErr.getMessage()
+                    + "); retrying once on a fresh connection");
+            return opener.open(true);
+        }
+    }
+
+    private static void logWarn(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void handle(Context context,
                               String method,
                               String fullPath,
@@ -202,6 +464,10 @@ public final class CloudCodeHybridProxy {
                               byte[] rawBody,
                               Socket clientSock,
                               OutputStream clientOut) {
+        CommitTrackingOutputStream trackedOut = new CommitTrackingOutputStream(clientOut);
+        final AtomicReference<HttpURLConnection> activeUpstream = new AtomicReference<>();
+        final AtomicBoolean clientCancelled = new AtomicBoolean(false);
+        ClientDisconnectWatcher cancelWatcher = null;
         try {
             Context app = context.getApplicationContext();
             String subPath = fullPath.startsWith("/cloudcode")
@@ -212,9 +478,33 @@ public final class CloudCodeHybridProxy {
                 subPath = "/";
             }
 
-            if (subPath.contains("streamProxyCommand") || subPath.contains("streamGenerateContent")) {
+            if (isStreamingPath(subPath)) {
+                if (clientSock != null) {
+                    try {
+                        clientSock.setSoTimeout(0);
+                        clientSock.setKeepAlive(true);
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        cancelWatcher = new ClientDisconnectWatcher(clientSock.getInputStream(), new Runnable() {
+                            @Override
+                            public void run() {
+                                clientCancelled.set(true);
+                                HttpURLConnection c = activeUpstream.getAndSet(null);
+                                if (c != null) {
+                                    try {
+                                        c.disconnect();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        });
+                    } catch (Exception ignored) {
+                    }
+                }
+            } else if (subPath.contains("generateContent") && clientSock != null) {
                 try {
-                    clientSock.setSoTimeout(300000);
+                    clientSock.setSoTimeout(GENERATE_READ_TIMEOUT_MS);
                 } catch (Exception ignored) {
                 }
             }
@@ -225,24 +515,37 @@ public final class CloudCodeHybridProxy {
                     : "";
 
             if (subPath.startsWith("/v1internal:fetchAvailableModels")) {
-                handleFetchAvailableModels(app, method, subPath, headers, bodyStr, clientOut);
+                handleFetchAvailableModels(app, method, subPath, headers, bodyStr, trackedOut, activeUpstream, clientCancelled);
                 return;
             }
 
             if (subPath.startsWith("/v1internal:streamGenerateContent")
                     || subPath.startsWith("/v1internal:generateContent")
                     || subPath.startsWith("/v1internal:countTokens")) {
-                handleModelInference(app, method, subPath, headers, bodyStr, clientOut);
+                handleModelInference(app, method, subPath, headers, bodyStr, trackedOut, activeUpstream, clientCancelled);
                 return;
             }
 
-            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut);
+            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, trackedOut, activeUpstream, clientCancelled);
         } catch (Exception e) {
-            Log.w(TAG, "CloudCode proxy error: " + e.getMessage());
-            try {
-                writeHttpJsonError(clientOut, 502, "CloudCode proxy error: " + e.getMessage());
-            } catch (Exception ignored) {
+            if (clientCancelled.get()) {
+                logWarn("CloudCode stream cancelled by client");
+            } else if (!trackedOut.isCommitted()) {
+                logWarn("CloudCode proxy error: " + e.getMessage());
+                try {
+                    writeHttpJsonError(trackedOut, 502, "CloudCode proxy error: " + e.getMessage());
+                } catch (Exception ignored) {
+                }
+            } else {
+                // Headers already sent to language_server; never emit a second HTTP/1.1 502
+                // status line into an open stream. Closing without 0\r\n\r\n signals clean EOF error.
+                logWarn("CloudCode stream aborted after headers committed: " + e.getMessage());
             }
+        } finally {
+            if (cancelWatcher != null) {
+                cancelWatcher.stop();
+            }
+            activeUpstream.set(null);
         }
     }
 
@@ -251,8 +554,10 @@ public final class CloudCodeHybridProxy {
                                                    String subPath,
                                                    Map<String, String> headers,
                                                    String bodyStr,
-                                                   OutputStream clientOut) throws Exception {
-        UpstreamResponse resp = executeGoogleRequestWithRetry(app, method, subPath, headers, bodyStr);
+                                                   OutputStream clientOut,
+                                                   AtomicReference<HttpURLConnection> activeUpstream,
+                                                   AtomicBoolean clientCancelled) throws Exception {
+        UpstreamResponse resp = executeGoogleRequestWithRetry(app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
         if (resp.status < 200 || resp.status >= 300) {
             writeRawResponseWithEncoding(clientOut, resp.status, resp.contentType, resp.contentEncoding, resp.bodyBytes);
             return;
@@ -572,7 +877,9 @@ public final class CloudCodeHybridProxy {
                                              String subPath,
                                              Map<String, String> headers,
                                              String bodyStr,
-                                             OutputStream clientOut) throws Exception {
+                                             CommitTrackingOutputStream clientOut,
+                                             AtomicReference<HttpURLConnection> activeUpstream,
+                                             AtomicBoolean clientCancelled) throws Exception {
         JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
         String model = reqJson.optString("model", "").trim();
 
@@ -598,18 +905,20 @@ public final class CloudCodeHybridProxy {
                 return;
             }
             boolean isStream = subPath.contains("streamGenerateContent");
-            proxyByokInference(app, model, reqJson, isStream, clientOut);
+            proxyByokInference(app, model, reqJson, isStream, clientOut, activeUpstream, clientCancelled);
             return;
         }
 
-        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut);
+        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut, activeUpstream, clientCancelled);
     }
 
     private static void proxyByokInference(Context app,
                                            String byokModelKey,
                                            JSONObject cloudCodeReq,
                                            boolean isStream,
-                                           OutputStream clientOut) throws Exception {
+                                           CommitTrackingOutputStream clientOut,
+                                           AtomicReference<HttpURLConnection> activeUpstream,
+                                           AtomicBoolean clientCancelled) throws Exception {
         AiModelManager.ensureHealthLoaded(app);
         String[] parsed = AiProfileStore.parseByokModelKey(byokModelKey);
         if (parsed == null) {
@@ -663,7 +972,8 @@ public final class CloudCodeHybridProxy {
             String effectiveEffort = AiProfileStore.clampEffortForSupported(requestedEffort, candEfforts);
 
             ByokAttemptResult res = executeByokAttempt(
-                    cand, actualModelId, effectiveEffort, innerGeminiReq, isStream, cooldownMs, clientOut);
+                    cand, actualModelId, effectiveEffort, innerGeminiReq, isStream, cooldownMs,
+                    clientOut, activeUpstream, clientCancelled);
             if (res.outcome == AttemptOutcome.SUCCEEDED) {
                 health.recordSuccess(cand.id, System.currentTimeMillis());
                 if (i > 0 || !cand.id.equals(activeProfileId)) {
@@ -678,9 +988,16 @@ public final class CloudCodeHybridProxy {
                 }
                 return;
             }
+            if (res.outcome == AttemptOutcome.COMMITTED_ERROR) {
+                // Response headers already hit the wire (or client cancelled); never fail over
+                // to a second profile or append a second HTTP response to the open stream.
+                return;
+            }
             if (res.outcome == AttemptOutcome.TERMINAL_ERROR) {
-                writeRawResponse(clientOut, res.httpStatus, res.contentType,
-                        res.errorBody.getBytes(StandardCharsets.UTF_8));
+                if (!clientOut.isCommitted()) {
+                    writeRawResponse(clientOut, res.httpStatus, res.contentType,
+                            res.errorBody.getBytes(StandardCharsets.UTF_8));
+                }
                 return;
             }
             if (res.decision != null) {
@@ -701,8 +1018,10 @@ public final class CloudCodeHybridProxy {
         if (hardBlockedAny) {
             scheduleDebouncedCatalogInvalidation(app);
         }
-        writeHttpJsonError(clientOut, lastStatus,
-                "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+        if (!clientOut.isCommitted()) {
+            writeHttpJsonError(clientOut, lastStatus,
+                    "All " + chain.size() + " BYOK profile(s) failed: " + failureSummary);
+        }
     }
 
     private static AiProfileStore.ProfileSpec findSpecById(List<AiProfileStore.ProfileSpec> list, String id) {
@@ -733,7 +1052,7 @@ public final class CloudCodeHybridProxy {
     }
 
     private enum AttemptOutcome {
-        SUCCEEDED, FAILOVER_RETRYABLE, TERMINAL_ERROR
+        SUCCEEDED, FAILOVER_RETRYABLE, TERMINAL_ERROR, COMMITTED_ERROR
     }
 
     private static final class ByokAttemptResult {
@@ -795,7 +1114,9 @@ public final class CloudCodeHybridProxy {
                                                       JSONObject innerGeminiReq,
                                                       boolean isStream,
                                                       long cooldownMs,
-                                                      OutputStream clientOut) {
+                                                      CommitTrackingOutputStream clientOut,
+                                                      AtomicReference<HttpURLConnection> activeUpstream,
+                                                      AtomicBoolean clientCancelled) {
         HttpURLConnection conn = null;
         try {
             String proto = cand.wireProtocol;
@@ -850,10 +1171,17 @@ public final class CloudCodeHybridProxy {
             }
 
             conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            applyKeepAliveSslFactory(conn);
+            if (activeUpstream != null) {
+                activeUpstream.set(conn);
+            }
+            if (clientCancelled != null && clientCancelled.get()) {
+                return new ByokAttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
+            }
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(180000);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(isStream ? STREAM_READ_TIMEOUT_MS : GENERATE_READ_TIMEOUT_MS);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
             conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
@@ -944,10 +1272,16 @@ public final class CloudCodeHybridProxy {
             }
             return new ByokAttemptResult(AttemptOutcome.SUCCEEDED, null, 200, "", "");
         } catch (Exception e) {
+            if (clientOut.isCommitted() || (clientCancelled != null && clientCancelled.get())) {
+                return new ByokAttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
+            }
             AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyNetworkFailure(e, cooldownMs);
             return new ByokAttemptResult(AttemptOutcome.FAILOVER_RETRYABLE, decision, 502,
                     "application/json; charset=utf-8", "");
         } finally {
+            if (activeUpstream != null) {
+                activeUpstream.compareAndSet(conn, null);
+            }
             if (conn != null) conn.disconnect();
         }
     }
@@ -975,17 +1309,58 @@ public final class CloudCodeHybridProxy {
         }
     }
 
+    private static final class OpenedGoogleConn {
+        final HttpURLConnection conn;
+        final int status;
+
+        OpenedGoogleConn(HttpURLConnection conn, int status) {
+            this.conn = conn;
+            this.status = status;
+        }
+    }
+
+    private static OpenedGoogleConn openGoogleHostAndReadStatus(
+            final String host,
+            final String method,
+            final String subPath,
+            final Map<String, String> headers,
+            final String bodyStr,
+            final String accessToken,
+            final AtomicReference<HttpURLConnection> activeUpstream,
+            final AtomicBoolean clientCancelled) throws IOException {
+        return openWithPreHeaderRetry(new UpstreamAttemptOpener<OpenedGoogleConn>() {
+            @Override
+            public OpenedGoogleConn open(boolean forceFreshConnection) throws IOException {
+                HttpURLConnection c = openGoogleConnectionToHost(
+                        host, method, subPath, headers, bodyStr, accessToken,
+                        forceFreshConnection, activeUpstream, clientCancelled);
+                try {
+                    int code = c.getResponseCode();
+                    return new OpenedGoogleConn(c, code);
+                } catch (IOException e) {
+                    if (activeUpstream != null) {
+                        activeUpstream.compareAndSet(c, null);
+                    }
+                    c.disconnect();
+                    throw e;
+                }
+            }
+        }, clientCancelled);
+    }
+
     private static UpstreamConnectionResult openGoogleUpstream(Context app,
                                                              String method,
                                                              String subPath,
                                                              Map<String, String> headers,
-                                                             String bodyStr) throws IOException {
+                                                             String bodyStr,
+                                                             AtomicReference<HttpURLConnection> activeUpstream,
+                                                             AtomicBoolean clientCancelled) throws IOException {
         String overrideId = switchedAccountOverrideId;
         boolean hasOverride = overrideId != null && !overrideId.isEmpty();
         GoogleAccountPool.AccountEntry active = hasOverride ? GoogleAccountManager.getActiveAccountCopy(app) : null;
         String token = (hasOverride && active != null) ? resolveAccessToken(app, active, false) : "";
         if (shouldRejectMissingOverrideToken(hasOverride, token)) {
-            Log.w(TAG, "Refusing upstream call without active override token (account="
+            logWarn("Refusing upstream call without active override token (account="
                     + (active != null ? active.id : overrideId) + ") for " + subPath);
             return new UpstreamConnectionResult(null, 401, active,
                     "Active Google account OAuth token unavailable; please sign in again");
@@ -997,9 +1372,13 @@ public final class CloudCodeHybridProxy {
         }
         String preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath);
 
-        HttpURLConnection conn = openGoogleConnection(method, subPath, headers, preparedBody, token);
-        int status = conn.getResponseCode();
+        OpenedGoogleConn opened = openGoogleHostAndReadStatus(
+                CLOUDCODE_HOSTS[0], method, subPath, headers, preparedBody, token,
+                activeUpstream, clientCancelled);
+        HttpURLConnection conn = opened.conn;
+        int status = opened.status;
         if (status == 401 && hasOverride && active != null) {
+            if (activeUpstream != null) activeUpstream.compareAndSet(conn, null);
             conn.disconnect();
             token = resolveAccessToken(app, active, true);
             if (shouldRejectMissingOverrideToken(true, token)) {
@@ -1010,15 +1389,56 @@ public final class CloudCodeHybridProxy {
                 projectId = resolveProjectId(app, active.id, token);
                 preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath);
             }
-            conn = openGoogleConnection(method, subPath, headers, preparedBody, token);
-            status = conn.getResponseCode();
+            opened = openGoogleHostAndReadStatus(
+                    CLOUDCODE_HOSTS[0], method, subPath, headers, preparedBody, token,
+                    activeUpstream, clientCancelled);
+            conn = opened.conn;
+            status = opened.status;
         }
-        if ((status == 404 || status >= 500) && CLOUDCODE_HOSTS.length > 1) {
+        if ((status == 404 || status >= 500) && CLOUDCODE_HOSTS.length > 1
+                && (clientCancelled == null || !clientCancelled.get())) {
+            if (activeUpstream != null) activeUpstream.compareAndSet(conn, null);
             conn.disconnect();
-            conn = openGoogleConnectionToHost(CLOUDCODE_HOSTS[1], method, subPath, headers, preparedBody, token);
-            status = conn.getResponseCode();
+            opened = openGoogleHostAndReadStatus(
+                    CLOUDCODE_HOSTS[1], method, subPath, headers, preparedBody, token,
+                    activeUpstream, clientCancelled);
+            conn = opened.conn;
+            status = opened.status;
         }
         return new UpstreamConnectionResult(conn, status, active, "");
+    }
+
+    static void writeChunkedStreamResponse(int status,
+                                           String contentType,
+                                           String contentEncoding,
+                                           InputStream upstreamIn,
+                                           OutputStream clientOut) throws IOException {
+        String ct = (contentType == null || contentType.isEmpty())
+                ? "application/json; charset=utf-8" : contentType;
+        String hdr = "HTTP/1.1 " + status + " " + (status < 400 ? "OK" : "Error") + "\r\n"
+                + "Content-Type: " + ct + "\r\n"
+                + (contentEncoding != null && !contentEncoding.isEmpty()
+                        ? ("Content-Encoding: " + contentEncoding + "\r\n") : "")
+                + "Transfer-Encoding: chunked\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "Connection: close\r\n\r\n";
+        clientOut.write(hdr.getBytes(StandardCharsets.UTF_8));
+        clientOut.flush();
+        if (upstreamIn != null) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = upstreamIn.read(buf)) != -1) {
+                if (n == 0) continue;
+                clientOut.write((Integer.toHexString(n) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                clientOut.write(buf, 0, n);
+                clientOut.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                clientOut.flush();
+            }
+        }
+        // Emit terminating chunk strictly on clean EOF so mid-stream upstream aborts
+        // surface as io.ErrUnexpectedEOF rather than truncated-but-200-complete SSE.
+        clientOut.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        clientOut.flush();
     }
 
     private static void forwardToGoogleUpstream(Context app,
@@ -1027,8 +1447,11 @@ public final class CloudCodeHybridProxy {
                                                 Map<String, String> headers,
                                                 String bodyStr,
                                                 boolean allowStream,
-                                                OutputStream clientOut) throws Exception {
-        UpstreamConnectionResult up = openGoogleUpstream(app, method, subPath, headers, bodyStr);
+                                                OutputStream clientOut,
+                                                AtomicReference<HttpURLConnection> activeUpstream,
+                                                AtomicBoolean clientCancelled) throws Exception {
+        UpstreamConnectionResult up = openGoogleUpstream(
+                app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
         if (up.conn == null) {
             writeHttpJsonError(clientOut, up.status, up.errorMessage);
             return;
@@ -1044,26 +1467,13 @@ public final class CloudCodeHybridProxy {
 
             InputStream in = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
             boolean isLoadCodeAssist = subPath.contains("loadCodeAssist") && status >= 200 && status < 300;
-            boolean isStream = allowStream && (ct.toLowerCase(Locale.US).contains("text/event-stream")
+            boolean bodyless = "HEAD".equalsIgnoreCase(method) || status == 204 || status == 304;
+            boolean isStream = allowStream && !bodyless && (ct.toLowerCase(Locale.US).contains("text/event-stream")
                     || subPath.contains("streamGenerateContent")
                     || subPath.contains("streamProxyCommand"));
 
             if (isStream && !isLoadCodeAssist) {
-                String hdr = "HTTP/1.1 " + status + " " + (status < 400 ? "OK" : "Error") + "\r\n"
-                        + "Content-Type: " + ct + "\r\n"
-                        + (ce != null && !ce.isEmpty() ? ("Content-Encoding: " + ce + "\r\n") : "")
-                        + "Cache-Control: no-cache\r\n"
-                        + "Connection: close\r\n\r\n";
-                clientOut.write(hdr.getBytes(StandardCharsets.UTF_8));
-                clientOut.flush();
-                if (in != null) {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        clientOut.write(buf, 0, n);
-                        clientOut.flush();
-                    }
-                }
+                writeChunkedStreamResponse(status, ct, ce, in, clientOut);
                 return;
             }
 
@@ -1087,6 +1497,9 @@ public final class CloudCodeHybridProxy {
             }
             writeRawResponseWithEncoding(clientOut, status, ct, ce, respBytes);
         } finally {
+            if (activeUpstream != null) {
+                activeUpstream.compareAndSet(conn, null);
+            }
             conn.disconnect();
         }
     }
@@ -1109,8 +1522,11 @@ public final class CloudCodeHybridProxy {
                                                                     String method,
                                                                     String subPath,
                                                                     Map<String, String> headers,
-                                                                    String bodyStr) throws Exception {
-        UpstreamConnectionResult up = openGoogleUpstream(app, method, subPath, headers, bodyStr);
+                                                                    String bodyStr,
+                                                                    AtomicReference<HttpURLConnection> activeUpstream,
+                                                                    AtomicBoolean clientCancelled) throws Exception {
+        UpstreamConnectionResult up = openGoogleUpstream(
+                app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
         if (up.conn == null) {
             JSONObject err = new JSONObject();
             JSONObject inner = new JSONObject();
@@ -1129,6 +1545,9 @@ public final class CloudCodeHybridProxy {
             InputStream in = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
             return new UpstreamResponse(status, ct, ce, readAllBytes(in));
         } finally {
+            if (activeUpstream != null) {
+                activeUpstream.compareAndSet(conn, null);
+            }
             conn.disconnect();
         }
     }
@@ -1138,7 +1557,8 @@ public final class CloudCodeHybridProxy {
                                                           Map<String, String> headers,
                                                           String bodyStr,
                                                           String accessToken) throws IOException {
-        return openGoogleConnectionToHost(CLOUDCODE_HOSTS[0], method, subPath, headers, bodyStr, accessToken);
+        return openGoogleConnectionToHost(
+                CLOUDCODE_HOSTS[0], method, subPath, headers, bodyStr, accessToken, false, null, null);
     }
 
     private static HttpURLConnection openGoogleConnectionToHost(String host,
@@ -1147,11 +1567,36 @@ public final class CloudCodeHybridProxy {
                                                                 Map<String, String> headers,
                                                                 String bodyStr,
                                                                 String accessToken) throws IOException {
+        return openGoogleConnectionToHost(
+                host, method, subPath, headers, bodyStr, accessToken, false, null, null);
+    }
+
+    private static HttpURLConnection openGoogleConnectionToHost(String host,
+                                                                String method,
+                                                                String subPath,
+                                                                Map<String, String> headers,
+                                                                String bodyStr,
+                                                                String accessToken,
+                                                                boolean forceClose,
+                                                                AtomicReference<HttpURLConnection> activeUpstream,
+                                                                AtomicBoolean clientCancelled) throws IOException {
         String targetUrl = host + (subPath.startsWith("/") ? subPath : ("/" + subPath));
         HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+        applyKeepAliveSslFactory(conn);
+        if (activeUpstream != null) {
+            activeUpstream.set(conn);
+        }
+        if (clientCancelled != null && clientCancelled.get()) {
+            if (activeUpstream != null) activeUpstream.compareAndSet(conn, null);
+            conn.disconnect();
+            throw new IOException("Client cancelled request");
+        }
         conn.setRequestMethod(method);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(180000);
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(resolveReadTimeoutMs(subPath, false));
+        if (forceClose) {
+            conn.setRequestProperty("Connection", "close");
+        }
         String incomingAuth = "";
         boolean hasContentType = false;
         if (headers != null) {
@@ -1188,6 +1633,10 @@ public final class CloudCodeHybridProxy {
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(bytes);
                     os.flush();
+                } catch (IOException e) {
+                    if (activeUpstream != null) activeUpstream.compareAndSet(conn, null);
+                    conn.disconnect();
+                    throw e;
                 }
             }
         }

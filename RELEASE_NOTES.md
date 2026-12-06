@@ -1,5 +1,25 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## v2.38.2
+
+App release `v2.38.2` (`versionCode 40`), targeting upstream Antigravity `language_server` `v2.38.0`.
+
+### CloudCode & BYOK Streaming Proxy Stability
+- **Eliminated 180s Streaming Timeouts & Silent NAT Drops (`CloudCodeHybridProxy`, `AiModelManager`, `SystemGatewayServer`):** Separated upstream read timeouts into `STREAM_READ_TIMEOUT_MS` (15 minutes for `streamGenerateContent` / `streamProxyCommand` and streaming BYOK), `GENERATE_READ_TIMEOUT_MS` (5 minutes for non-streaming inference), and `NON_STREAM_READ_TIMEOUT_MS` (60 seconds for metadata RPCs), and attached a delegating `KeepAliveSSLSocketFactory` enabling TCP `SO_KEEPALIVE` on upstream HTTPS connections so long thinking / large buffered tool-call turns no longer terminate with `HTTP 502: CloudCode proxy error: timeout`.
+- **Clean Chunked Framing & Post-Header Guard:** Switched upstream SSE forwarding to RFC 7230 `Transfer-Encoding: chunked` emitting `0\r\n\r\n` strictly on clean EOF, and wrapped client streams in `CommitTrackingOutputStream` across `CloudCodeHybridProxy` and `AiModelManager` so mid-stream upstream aborts never inject an illegal second `HTTP/1.1 502` status line or trigger post-header BYOK profile failover.
+- **Pre-Header Stale-Socket Retry & Instant Cancel Cleanup:** Added single pre-header retry (`openWithPreHeaderRetry`) on a fresh `Connection: close` socket when pooled connections hit `Connection reset` / `EOFException` / connection abort, and added `ClientDisconnectWatcher` to detect loopback peer EOF and immediately disconnect upstream `HttpURLConnection` instances when a user cancels an active turn.
+
+### Android 10 Runtime Unpack Fix (Fixes #3)
+- **Atomic Runtime Staging & O(1) Rename Eviction (`CoreInstaller`):** Replaced destructive in-place wiping with staging into `.runtime-stage-<uuid>`, verifying manifest hashes and writing the marker before evicting any existing `runtime/` via `Os.rename` to `.runtime-old-<uuid>` and swapping the staged directory into place (with automatic rollback on swap failure and best-effort deferred cleanup in `cleanupStaleRuntimeDirs`). This prevents `cannot unpack assets/runtime ... cannot delete existing runtime dir` startup failures on Android 10 (e.g. OPPO CPH2185) even when lingering entries or dangling symlinks exist in the previous runtime directory.
+- **Protected Runtime Binaries (`ShellBridgeInstaller`):** Added `isProtectedRuntimeBinary()` so `$PREFIX/bin` bridge generation never overwrites `language_server`, `ld-linux-aarch64.so.1`, `agy-core`, `bash`/`sh`, torch shims, or `.agy-bridges`.
+
+### Settings Menu Swipe, Swarm Plugin Swipe-to-Close & Mobile/Desktop UX
+- **Settings Navigation Drawer Horizontal Swipe (`__agSettingsMenuSwipePatch`):** Added horizontal swipe gesture support for the Settings hamburger menu drawer (`☰` in narrow/portrait Settings): swipe right starting on the `☰` button or anywhere across the screen interior to open, swipe left anywhere on the open drawer or backdrop to close, and dismiss via Android hardware Back (`data-testid="settings-menu-backdrop"`).
+- **Swarm & Sidecar Plugin Swipe-to-Close (`SidecarAuthProxy`, `__agDesktopSwipePatch`):** Served a same-origin `/__ag_sidecar_swipe.js` bridge from `SidecarAuthProxy` and injected it into loopback sidecar HTML responses (e.g., Swarm, Device Hub, Compose Preview), relaying rightward swipes across cross-origin iframes to `toggle-aux-pane` and `WZd` (`__ag_sidecar_swipe`) while respecting inputs, sliders, and horizontally scrollable containers. Added `data-testid="side-panel-popover-backdrop"` for Android hardware Back dismissal.
+- **Desktop Mode Full-Screen Horizontal Swipe & Side Question Fix:** Included interior-screen horizontal swipe for Left Sidebar & Right Side Panel in Desktop Mode (`__agDesktopSwipePatch`), persistent Side Question insert-to-main draft sync when occluded (`__agSideQuestionInsertPatch`), and isolated `:browser` Chrome DevTools MCP CDP router (`AgentBrowserCdpRouter`).
+
+---
+
 ## v2.38.1
 
 App release `v2.38.1` (`versionCode 39`), targeting upstream Antigravity `language_server` `v2.38.0`.

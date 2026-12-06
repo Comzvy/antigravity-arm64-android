@@ -77,10 +77,44 @@ public final class SidecarAuthProxyTest {
         assertEq("preserve custom reason", "Unauthorized", SidecarAuthProxy.sanitizeReasonPhrase(401, "Unauthorized"));
     }
 
+    private static void testSwipeBridgeHtmlInjection() {
+        assertTrue("swipe bridge route matches",
+                SidecarAuthProxy.isSwipeBridgePath(SidecarAuthProxy.SWIPE_BRIDGE_PATH));
+        assertFalse("normal route rejected", SidecarAuthProxy.isSwipeBridgePath("/app.js"));
+        assertFalse("null route rejected", SidecarAuthProxy.isSwipeBridgePath(null));
+
+        byte[] sample = "<!DOCTYPE html><html><head><title>Swarm</title></head><body>ok</body></html>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] injected = SidecarAuthProxy.injectSwipeBridgeIntoHtml(sample, "UTF-8");
+        String out = new String(injected, java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("script tag inserted before </head>",
+                out.contains("<title>Swarm</title>" + SidecarAuthProxy.SWIPE_BRIDGE_SCRIPT_TAG + "</head>"));
+
+        // Idempotent: calling twice does not duplicate the script tag
+        byte[] twice = SidecarAuthProxy.injectSwipeBridgeIntoHtml(injected, "UTF-8");
+        String outTwice = new String(twice, java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("idempotent injection", out, outTwice);
+
+        // Fallback when no </head> exists
+        byte[] bodyOnly = "<html><body>hello</body></html>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String bodyOut = new String(SidecarAuthProxy.injectSwipeBridgeIntoHtml(bodyOnly, "UTF-8"),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("fallback before </body>",
+                bodyOut.contains("hello" + SidecarAuthProxy.SWIPE_BRIDGE_SCRIPT_TAG + "</body>"));
+
+        // Verify bridge script posts both toggle-aux-pane and __ag_sidecar_swipe messages
+        assertTrue("bridge posts toggle-aux-pane",
+                SidecarAuthProxy.SIDECAR_SWIPE_BRIDGE_JS.contains("toggle-aux-pane"));
+        assertTrue("bridge posts __ag_sidecar_swipe",
+                SidecarAuthProxy.SIDECAR_SWIPE_BRIDGE_JS.contains("__ag_sidecar_swipe"));
+    }
+
     public static void main(String[] args) {
         testHostAndPortGuards();
         testContentTypeParsing();
         testCookieAndReasonHelpers();
+        testSwipeBridgeHtmlInjection();
         System.out.println("SidecarAuthProxyTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

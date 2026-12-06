@@ -363,7 +363,13 @@ function installAndroidBackHandler(global, doc) {
         return true;
       }
 
-      // 2. Close open responsive sidebar drawer if open
+      // 2. Close open Settings navigation drawer, responsive sidebar drawer, or right side-panel popover if open
+      var settingsMenuBackdrop = doc.querySelector('[data-testid="settings-menu-backdrop"]');
+      if (settingsMenuBackdrop) {
+        settingsMenuBackdrop.click();
+        return true;
+      }
+
       var sidebarBackdrop = doc.querySelector('[data-testid="sidebar-popover-backdrop"]');
       if (sidebarBackdrop) {
         var sbPointerEvents = sidebarBackdrop.style ? sidebarBackdrop.style.pointerEvents : '';
@@ -372,6 +378,18 @@ function installAndroidBackHandler(global, doc) {
         }
         if (sbPointerEvents === 'auto') {
           sidebarBackdrop.click();
+          return true;
+        }
+      }
+
+      var sidePanelBackdrop = doc.querySelector('[data-testid="side-panel-popover-backdrop"]');
+      if (sidePanelBackdrop) {
+        var spPointerEvents = sidePanelBackdrop.style ? sidePanelBackdrop.style.pointerEvents : '';
+        if (spPointerEvents !== 'auto' && global.getComputedStyle) {
+          try { spPointerEvents = global.getComputedStyle(sidePanelBackdrop).pointerEvents; } catch (_) {}
+        }
+        if (spPointerEvents === 'auto') {
+          sidePanelBackdrop.click();
           return true;
         }
       }
