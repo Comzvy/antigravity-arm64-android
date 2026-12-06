@@ -1182,6 +1182,773 @@ function runBridgeCore({ search = '', hash = '', pathname = '/', injectedEndpoin
   process.exit(1);
 });
 EOF
+
+    node - \
+        "$TMP/web/generated/boot/theme-bootstrap.js" \
+        "$TMP/web/generated/patches/ai_models_menu.js" \
+        "$TMP/web/generated/patches/catalogue.js" \
+        "$TMP/web/generated/patches/remote_desktop.js" \
+        "$TMP/web/generated/patches/google_accounts.js" \
+        "$TMP/web/generated/patches/theme_sync.js" \
+        "$TMP/web/generated/patches/startup_ready.js" <<'EOF'
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const themeBootCode = fs.readFileSync(process.argv[2], 'utf8');
+const aiModelsCode = fs.readFileSync(process.argv[3], 'utf8');
+const catalogueCode = fs.readFileSync(process.argv[4], 'utf8');
+const remoteDesktopCode = fs.readFileSync(process.argv[5], 'utf8');
+const googleAccountsCode = fs.readFileSync(process.argv[6], 'utf8');
+const themeSyncCode = fs.readFileSync(process.argv[7], 'utf8');
+const startupReadyCode = fs.readFileSync(process.argv[8], 'utf8');
+
+function createFakeClock(startMs = 10000) {
+  let now = startMs;
+  let nextId = 1;
+  const timers = new Map();
+  class FakeDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(now);
+      else super(...args);
+    }
+    static now() { return now; }
+  }
+  function fakeSetTimeout(fn, delay) {
+    const id = nextId++;
+    timers.set(id, { id, fn, delay: Number(delay) || 0, due: now + (Number(delay) || 0) });
+    return id;
+  }
+  function fakeClearTimeout(id) {
+    timers.delete(id);
+  }
+  function advance(ms) {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const t of timers.values()) {
+        if (t.due <= target && (!earliest || t.due < earliest.due || (t.due === earliest.due && t.id < earliest.id))) {
+          earliest = t;
+        }
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      now = earliest.due;
+      earliest.fn();
+    }
+    now = target;
+  }
+  return {
+    get now() { return now; },
+    set now(v) { now = v; },
+    timers,
+    Date: FakeDate,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    advance,
+  };
+}
+
+// 8. theme-bootstrap.js: matchMedia('(prefers-color-scheme: light)') vs dark initial values & live switch events (#39)
+{
+  let sysTheme = 'light';
+  let syncCalls = 0;
+  const doc = {
+    documentElement: {
+      style: {},
+      classList: { remove: () => {}, add: () => {} },
+    },
+  };
+  const win = {
+    Android: { getSystemTheme: () => sysTheme },
+    location: { search: '' },
+    __agThemeSync: { sync: () => { syncCalls++; } },
+  };
+  const ctx = { window: win, document: doc, URLSearchParams, console };
+  vm.createContext(ctx);
+  vm.runInContext(themeBootCode, ctx);
+
+  const darkMql = win.matchMedia('(prefers-color-scheme: dark)');
+  const lightMql = win.matchMedia('(prefers-color-scheme: light)');
+  assert.strictEqual(darkMql.matches, false, 'initial dark matches must be false in light OS theme');
+  assert.strictEqual(lightMql.matches, true, 'initial light matches must be true in light OS theme');
+
+  const darkEvents = [];
+  const lightEvents = [];
+  const lightOnchange = [];
+  const sharedEvents = [];
+  const sharedCb = function (ev) { sharedEvents.push({ matches: ev.matches, media: ev.media, selfMedia: this.media }); };
+
+  darkMql.addEventListener('change', (ev) => darkEvents.push(ev));
+  lightMql.addEventListener('change', (ev) => lightEvents.push(ev));
+  darkMql.addEventListener('change', sharedCb);
+  lightMql.addEventListener('change', sharedCb);
+  lightMql.onchange = (ev) => lightOnchange.push(ev);
+
+  // Switch OS to dark
+  sysTheme = 'dark';
+  win.__agOnSystemThemeChanged();
+  assert.strictEqual(darkMql.matches, true, 'dark MQL matches must update to true');
+  assert.strictEqual(lightMql.matches, false, 'light MQL matches must update to false');
+  assert.strictEqual(darkEvents.length, 1);
+  assert.strictEqual(darkEvents[0].matches, true, 'dark change event must report matches=true');
+  assert.strictEqual(darkEvents[0].media, '(prefers-color-scheme: dark)');
+  assert.strictEqual(lightEvents.length, 1);
+  assert.strictEqual(lightEvents[0].matches, false, 'light change event must report matches=false (not inverted dark)');
+  assert.strictEqual(lightEvents[0].media, '(prefers-color-scheme: light)');
+  assert.strictEqual(lightOnchange.length, 1);
+  assert.strictEqual(lightOnchange[0].matches, false, 'light onchange must report matches=false');
+  assert.strictEqual(sharedEvents.length, 2, 'same callback on dark & light MQL must fire for both');
+  assert.strictEqual(sharedEvents[0].matches, true);
+  assert.strictEqual(sharedEvents[1].matches, false);
+  assert.strictEqual(syncCalls, 1);
+
+  // Switch OS back to light
+  sysTheme = 'light';
+  win.__agOnSystemThemeChanged();
+  assert.strictEqual(darkMql.matches, false);
+  assert.strictEqual(lightMql.matches, true);
+  assert.strictEqual(darkEvents.length, 2);
+  assert.strictEqual(darkEvents[1].matches, false);
+  assert.strictEqual(lightEvents.length, 2);
+  assert.strictEqual(lightEvents[1].matches, true);
+  assert.strictEqual(lightOnchange.length, 2);
+  assert.strictEqual(lightOnchange[1].matches, true);
+
+  // Removing sharedCb from darkMql must not detach it from lightMql
+  darkMql.removeEventListener('change', sharedCb);
+  sharedEvents.length = 0;
+  sysTheme = 'dark';
+  win.__agOnSystemThemeChanged();
+  assert.strictEqual(sharedEvents.length, 1, 'only lightMql sharedCb should remain');
+  assert.strictEqual(sharedEvents[0].media, '(prefers-color-scheme: light)');
+  assert.strictEqual(sharedEvents[0].matches, false);
+}
+
+// 9. MutationObserver debouncing across DOM-injection patches & theme_sync/startup_ready (#39)
+{
+  function testInjectorDebounce(name, code, extraWin = {}) {
+    const clock = createFakeClock();
+    const observerCbs = [];
+    let qsaCount = 0;
+    const doc = {
+      readyState: 'complete',
+      body: { appendChild: () => {}, removeChild: () => {} },
+      head: { appendChild: () => {} },
+      documentElement: {},
+      addEventListener: () => {},
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => { qsaCount++; return []; },
+      createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {} }),
+    };
+    const win = {
+      __APP_CONFIG__: {},
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-deb',
+      document: doc,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      ...extraWin,
+    };
+    const ctx = {
+      window: win,
+      document: doc,
+      localStorage: win.localStorage,
+      URL,
+      Date: clock.Date,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      requestAnimationFrame: () => { throw new Error(`${name} should debounce with timer instead of per-frame rAF`); },
+      MutationObserver: function (cb) {
+        observerCbs.push(cb);
+        this.observe = () => {};
+        this.disconnect = () => {};
+      },
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(code, ctx);
+    assert.strictEqual(observerCbs.length, 1, `${name}: expected 1 MutationObserver`);
+    assert.ok(qsaCount > 0, `${name}: initial scan should run on boot`);
+
+    // Measure 1 single debounced scan pass
+    qsaCount = 0;
+    observerCbs[0]([]);
+    clock.advance(110);
+    const singlePassCalls = qsaCount;
+    assert.ok(singlePassCalls > 0, `${name}: single mutation should trigger 1 scan pass`);
+
+    // Rapid synchronous burst (50 mutations) + staggered burst within debounce window
+    qsaCount = 0;
+    for (let i = 0; i < 50; i++) observerCbs[0]([]);
+    clock.advance(40);
+    observerCbs[0]([]);
+    clock.advance(40);
+    observerCbs[0]([]);
+    assert.strictEqual(qsaCount, 0, `${name}: rapid burst must not scan before trailing debounce settles`);
+    assert.strictEqual(clock.timers.size, 1, `${name}: rapid burst must coalesce into a single pending timer`);
+
+    clock.advance(110);
+    assert.strictEqual(qsaCount, singlePassCalls, `${name}: coalesced burst must trigger exactly 1 scan pass`);
+  }
+
+  testInjectorDebounce('ai_models_menu', aiModelsCode);
+  testInjectorDebounce('catalogue', catalogueCode);
+  testInjectorDebounce('remote_desktop', remoteDesktopCode);
+  testInjectorDebounce('google_accounts', googleAccountsCode, {
+    Android: { getGoogleAccounts: () => JSON.stringify({ ok: true, accounts: [] }) },
+  });
+
+  // theme_sync MutationObserver debounce
+  {
+    const clock = createFakeClock();
+    const observerCbs = [];
+    const visualCalls = [];
+    let bodyTheme = 'theme-dark';
+    const doc = {
+      readyState: 'complete',
+      documentElement: { classList: { contains: () => false, toggle: () => {} }, style: {} },
+      body: { classList: { contains: (c) => c === bodyTheme } },
+    };
+    const win = {
+      document: doc,
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-ts',
+      __AG_HOST_THEME__: 'system',
+      Android: {
+        getSystemTheme: () => 'dark',
+        onVisualThemeChanged: (tok, t) => visualCalls.push([tok, t]),
+      },
+      MutationObserver: function (cb) {
+        observerCbs.push(cb);
+        this.observe = () => {};
+        this.disconnect = () => {};
+      },
+      addEventListener: () => {},
+    };
+    const ctx = {
+      window: win,
+      document: doc,
+      MutationObserver: win.MutationObserver,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      console: { log: () => {}, warn: () => {} },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(themeSyncCode, ctx);
+    assert.strictEqual(visualCalls.length, 1, 'theme_sync initial notify runs synchronously');
+    bodyTheme = 'theme-light';
+    for (let i = 0; i < 20; i++) observerCbs[0]([]);
+    assert.strictEqual(visualCalls.length, 1, 'theme_sync observer burst must be debounced');
+    clock.advance(90);
+    assert.strictEqual(visualCalls.length, 2, 'theme_sync debounced burst triggers 1 notify');
+    assert.deepStrictEqual(visualCalls[1], ['tok-ts', 'light']);
+  }
+
+  // startup_ready remains fast (1 rAF coalesce) and disconnects observer cleanly once rendered
+  {
+    let readyCount = 0;
+    let disconnected = false;
+    let hasContent = false;
+    let rafQueue = [];
+    const observerCbs = [];
+    const rootEl = {
+      get firstElementChild() { return hasContent ? {} : null; },
+      querySelector: () => null,
+    };
+    const doc = {
+      readyState: 'complete',
+      getElementById: (id) => (id === 'root' ? rootEl : null),
+      body: rootEl,
+      documentElement: rootEl,
+      addEventListener: () => {},
+    };
+    const win = {
+      document: doc,
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-sr',
+      Android: { onUiReady: (tok) => { assert.strictEqual(tok, 'tok-sr'); readyCount++; } },
+      MutationObserver: function (cb) {
+        observerCbs.push(cb);
+        this.observe = () => {};
+        this.disconnect = () => { disconnected = true; };
+      },
+      requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout: () => 2,
+      clearTimeout: () => {},
+      addEventListener: () => {},
+    };
+    const ctx = { window: win, document: doc, console: { log: () => {}, warn: () => {}, error: () => {} } };
+    vm.createContext(ctx);
+    vm.runInContext(startupReadyCode, ctx);
+    assert.strictEqual(observerCbs.length, 1);
+    for (let i = 0; i < 15; i++) observerCbs[0]([]);
+    assert.strictEqual(rafQueue.length, 1, 'startup_ready must coalesce rapid mutations to 1 rAF check');
+    hasContent = true;
+    rafQueue.shift()();
+    assert.strictEqual(readyCount, 1, 'startup_ready signals onUiReady on first paint');
+    assert.strictEqual(disconnected, true, 'startup_ready disconnects observer after signalling');
+  }
+}
+
+// 10. google_accounts: JNI getGoogleAccounts() short-TTL caching & invalidation on mutations (#39)
+{
+  const clock = createFakeClock(20000);
+  let bridgeGetCalls = 0;
+  let activeEmail = 'alpha@example.com';
+  let accountsList = [
+    { id: 'acc-1', email: 'alpha@example.com', active: true, quotaModels: [] },
+    { id: 'acc-2', email: 'beta@example.com', active: false, quotaModels: [] },
+  ];
+  const winListeners = {};
+  const docListeners = {};
+  const removedIds = [];
+  const docElements = [];
+  let customGetResponse = undefined;
+  function makeMockEl(tag) {
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id: '',
+      className: '',
+      style: {},
+      children: [],
+      listeners: {},
+      parentNode: null,
+      textContent: '',
+      set innerHTML(_v) { this.children = []; },
+      setAttribute(k, v) { this[k] = v; },
+      getAttribute(k) { return this[k] || null; },
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      removeChild(c) {
+        const i = this.children.indexOf(c);
+        if (i !== -1) this.children.splice(i, 1);
+        c.parentNode = null;
+      },
+      addEventListener(t, fn) { this.listeners[t] = fn; },
+      querySelector(sel) {
+        const cls = sel.startsWith('.') ? sel.slice(1) : null;
+        for (const c of this.children) {
+          if (cls && String(c.className || '').split(/\s+/).includes(cls)) return c;
+          const nested = c.querySelector(sel);
+          if (nested) return nested;
+        }
+        return null;
+      },
+    };
+    docElements.push(el);
+    return el;
+  }
+  const bodyEl = makeMockEl('body');
+  const headEl = makeMockEl('head');
+  const doc = {
+    readyState: 'complete',
+    body: bodyEl,
+    head: headEl,
+    visibilityState: 'visible',
+    addEventListener: (t, fn) => {
+      if (!docListeners[t]) docListeners[t] = [];
+      docListeners[t].push(fn);
+    },
+    getElementById: (id) => docElements.find((e) => e.id === id && e.parentNode) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: makeMockEl,
+  };
+  const win = {
+    __APP_CONFIG__: {},
+    __AG_NATIVE_BRIDGE_TOKEN__: 'tok-ga',
+    document: doc,
+    Android: {
+      getGoogleAccounts: (tok) => {
+        assert.strictEqual(tok, 'tok-ga');
+        bridgeGetCalls++;
+        if (customGetResponse !== undefined) return customGetResponse;
+        return JSON.stringify({
+          ok: true,
+          hasDiskToken: true,
+          activeAccountId: accountsList.find((a) => a.active)?.id || '',
+          pendingAddAccount: false,
+          accounts: accountsList,
+        });
+      },
+      removeGoogleAccount: (tok, id) => {
+        assert.strictEqual(tok, 'tok-ga');
+        removedIds.push(id);
+        accountsList = accountsList.filter((a) => a.id !== id);
+        return '{"ok":true}';
+      },
+      syncGoogleAccountQuotaDetails: () => '{"ok":true}',
+    },
+    addEventListener: (t, fn) => {
+      if (!winListeners[t]) winListeners[t] = [];
+      winListeners[t].push(fn);
+    },
+    removeEventListener: () => {},
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: () => 1,
+    MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(googleAccountsCode, ctx);
+
+  // Boot scan populates cache once AND boot installs visibilitychange & agy:host-resume listeners before onUserStatus
+  assert.strictEqual(bridgeGetCalls, 1, 'boot scan must call getGoogleAccounts once');
+  assert.ok((docListeners.visibilitychange || []).length >= 1, 'visibilitychange listener must be registered on boot before onUserStatus');
+  assert.ok((winListeners['agy:host-resume'] || []).length >= 1, 'agy:host-resume listener must be registered on boot before onUserStatus');
+
+  // Repeated streaming reads within 2.5s TTL must hit cache without calling JNI
+  for (let i = 0; i < 10; i++) {
+    const us = { email: 'stale@example.com' };
+    win.__agGoogleAccounts.patchUserStatus(us);
+    assert.strictEqual(us.email, activeEmail);
+    clock.now += 150;
+  }
+  win.__agGoogleAccounts.refresh(false);
+  assert.strictEqual(bridgeGetCalls, 1, 'reads within TTL must hit cache');
+
+  // visibilitychange while hidden must NOT invalidate; visibilitychange when visible MUST invalidate on login screen
+  doc.visibilityState = 'hidden';
+  docListeners.visibilitychange.forEach((fn) => fn());
+  win.__agGoogleAccounts.patchUserStatus({ email: 'stale@example.com' });
+  assert.strictEqual(bridgeGetCalls, 1, 'visibilitychange(hidden) must keep cache warm');
+
+  doc.visibilityState = 'visible';
+  docListeners.visibilitychange.forEach((fn) => fn());
+  win.__agGoogleAccounts.patchUserStatus({ email: 'stale@example.com' });
+  assert.strictEqual(bridgeGetCalls, 2, 'visibilitychange(visible) must invalidate cache before onUserStatus');
+
+  // agy:host-resume MUST invalidate cache on boot/login screen before onUserStatus
+  winListeners['agy:host-resume'].forEach((fn) => fn());
+  win.__agGoogleAccounts.patchUserStatus({ email: 'stale@example.com' });
+  assert.strictEqual(bridgeGetCalls, 3, 'agy:host-resume must invalidate cache before onUserStatus');
+
+  // Backward clock skew must bypass stale cache
+  clock.now -= 5000;
+  win.__agGoogleAccounts.patchUserStatus({ email: 'stale@example.com' });
+  assert.strictEqual(bridgeGetCalls, 4, 'backward clock skew must refresh from JNI');
+
+  // After TTL (>2500ms), cache expires and refreshes from JNI
+  clock.now += 3000;
+  activeEmail = 'beta@example.com';
+  accountsList[0].active = false;
+  accountsList[1].active = true;
+  const us2 = { email: 'stale@example.com' };
+  win.__agGoogleAccounts.patchUserStatus(us2);
+  assert.strictEqual(bridgeGetCalls, 5, 'expired TTL must trigger fresh JNI call');
+  assert.strictEqual(us2.email, 'beta@example.com');
+
+  // Error response ({ok:false}) must NOT be cached
+  customGetResponse = JSON.stringify({ ok: false, error: 'bridge busy', accounts: [] });
+  win.__agGoogleAccounts.refresh();
+  assert.strictEqual(bridgeGetCalls, 6, 'refresh() fetches error response');
+  customGetResponse = undefined;
+  win.__agGoogleAccounts.patchUserStatus({ email: 'stale@example.com' });
+  assert.strictEqual(bridgeGetCalls, 7, 'ok:false response must not be cached');
+
+  // Null/bad JSON during forceRefresh must clear previously cached valid state (no stale fallback)
+  customGetResponse = null;
+  win.__agGoogleAccounts.refresh();
+  assert.strictEqual(bridgeGetCalls, 8, 'forceRefresh() calls JNI even when bridge returns null');
+  customGetResponse = undefined;
+  win.__agGoogleAccounts.patchUserStatus({ email: 'stale@example.com' });
+  assert.strictEqual(bridgeGetCalls, 9, 'null response on forceRefresh must clear cache instead of retaining stale entry');
+
+  // Explicit refresh() forces fresh JNI read even inside TTL
+  win.__agGoogleAccounts.refresh();
+  assert.strictEqual(bridgeGetCalls, 10, 'explicit refresh() must invalidate cache');
+
+  // refreshAfterSwitch() invalidates cache immediately
+  win.__agGoogleAccounts.refreshAfterSwitch('beta@example.com', 'Beta');
+  assert.strictEqual(bridgeGetCalls, 11, 'refreshAfterSwitch() must invalidate cache');
+
+  // refreshCatalog() invalidates cache so next read hits JNI
+  win.__agGoogleAccounts.refreshCatalog();
+  win.__agGoogleAccounts.patchUserStatus({ email: 'x@example.com' });
+  assert.strictEqual(bridgeGetCalls, 12, 'refreshCatalog() must invalidate cache');
+
+  // Account mutation via UI (openModal -> Remove button) invalidates cache automatically
+  win.__agGoogleAccounts.openModal();
+  assert.strictEqual(bridgeGetCalls, 13, 'openModal() must fetch fresh accounts');
+  function findButtonByText(node, txt) {
+    if (!node) return null;
+    if (node.tagName === 'BUTTON' && node.textContent === txt) return node;
+    for (const c of (node.children || [])) {
+      const found = findButtonByText(c, txt);
+      if (found) return found;
+    }
+    return null;
+  }
+  const rmBtn = findButtonByText(bodyEl, 'Remove');
+  assert.ok(rmBtn && typeof rmBtn.listeners.click === 'function', 'Remove button should exist in modal');
+  rmBtn.listeners.click();
+  assert.deepStrictEqual(removedIds, ['acc-1']);
+  assert.strictEqual(bridgeGetCalls, 14, 'removeGoogleAccount mutation must invalidate cache and re-read JNI');
+
+  // Cross-patch saveAiConfigToBridge (ai_models_menu.js) must invalidate google_accounts cache
+  {
+    const aiElements = [];
+    function makeAiEl(tag) {
+      const el = {
+        tagName: String(tag || 'div').toUpperCase(),
+        id: '',
+        className: '',
+        style: {},
+        children: [],
+        listeners: {},
+        parentNode: null,
+        textContent: '',
+        value: '',
+        checked: false,
+        disabled: false,
+        scrollTop: 0,
+        set innerHTML(_v) { this.children = []; },
+        setAttribute(k, v) { this[k] = v; },
+        getAttribute(k) { return this[k] || null; },
+        appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+        removeChild(c) {
+          const i = this.children.indexOf(c);
+          if (i !== -1) this.children.splice(i, 1);
+          c.parentNode = null;
+        },
+        addEventListener(t, fn) { this.listeners[t] = fn; },
+        querySelector(sel) {
+          const cls = sel.startsWith('.') ? sel.slice(1) : null;
+          for (const c of this.children) {
+            if (cls && String(c.className || '').split(/\s+/).includes(cls)) return c;
+            const nested = c.querySelector(sel);
+            if (nested) return nested;
+          }
+          return null;
+        },
+        querySelectorAll: () => [],
+      };
+      aiElements.push(el);
+      return el;
+    }
+    const aiBody = makeAiEl('body');
+    const aiHead = makeAiEl('head');
+    const aiDoc = {
+      readyState: 'loading',
+      body: aiBody,
+      head: aiHead,
+      addEventListener: () => {},
+      getElementById: (id) => aiElements.find((e) => e.id === id && e.parentNode) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: makeAiEl,
+    };
+    let saveAiCalls = 0;
+    let gaInvalidateCalls = 0;
+    const aiWin = {
+      __APP_CONFIG__: {},
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-ai-save',
+      __agGoogleAccounts: {
+        invalidateCache: () => { gaInvalidateCalls++; },
+        refreshCatalog: () => {},
+      },
+      document: aiDoc,
+      location: { reload: () => {} },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      Android: {
+        getAiConfig: () => JSON.stringify({
+          enabled: true,
+          activeProfileId: 'p1',
+          profiles: [{
+            id: 'p1',
+            name: 'OpenAI #1',
+            providerId: 'openai',
+            apiKey: 'sk-test-123456',
+            baseUrl: 'https://api.openai.com/v1',
+            wireProtocol: 'openai',
+            enabled: true,
+            models: [{ id: 'gpt-4o', label: 'GPT-4o', enabled: true }],
+          }],
+          providers: {},
+        }),
+        saveAiConfig: (tok) => {
+          assert.strictEqual(tok, 'tok-ai-save');
+          saveAiCalls++;
+          return true;
+        },
+        getAiProfileHealth: () => '{"ok":true,"profiles":{}}',
+        isHybridAiMode: () => false,
+        checkEngineReady: () => true,
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const aiCtx = {
+      window: aiWin,
+      document: aiDoc,
+      localStorage: aiWin.localStorage,
+      Date: clock.Date,
+      Promise,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    vm.createContext(aiCtx);
+    vm.runInContext(aiModelsCode, aiCtx);
+    aiWin.__agAiModels.openModal();
+    const saveBtn = findButtonByText(aiBody, 'Save & Apply');
+    assert.ok(saveBtn && typeof saveBtn.listeners.click === 'function', 'Save & Apply button should exist in AI Models modal');
+    saveBtn.listeners.click();
+    assert.strictEqual(saveAiCalls, 1, 'clicking Save & Apply must call Android.saveAiConfig');
+    assert.strictEqual(gaInvalidateCalls, 1, 'saveAiConfigToBridge must invalidate google_accounts cache');
+  }
+}
+
+// 11. remote_desktop/transport.js: pendingQueue cap (256) & exponential reconnect backoff with jitter (#39)
+{
+  const clock = createFakeClock(50000);
+  const sockets = [];
+  const hostPosted = [];
+  let hostPortRef = null;
+  let throwOnConnect = false;
+
+  function MockWS(url) {
+    if (throwOnConnect) throw new Error('connect boom');
+    this.url = url;
+    this.readyState = 0; // CONNECTING
+    this.sent = [];
+    this.send = (data) => { this.sent.push(data); };
+    sockets.push(this);
+  }
+  MockWS.CONNECTING = 0;
+  MockWS.OPEN = 1;
+  MockWS.CLOSED = 3;
+
+  const win = {
+    __APP_CONFIG__: { isRemoteControl: true },
+    __AG_REMOTE_TARGET__: { wsUrl: 'ws://127.0.0.1:45162/ws', uuid: '12345678-abcd-ef01', sessionId: 'sess-1' },
+    location: { origin: 'http://127.0.0.1:45162' },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    postMessage: () => {},
+    MessageChannel: function () {
+      this.port1 = { postMessage: (msg) => hostPosted.push(msg) };
+      this.port2 = {};
+      hostPortRef = this.port1;
+    },
+    WebSocket: MockWS,
+  };
+  const doc = {
+    readyState: 'loading',
+    documentElement: {},
+    body: {},
+    addEventListener: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    MessageChannel: win.MessageChannel,
+    WebSocket: MockWS,
+    MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+    URL,
+    Uint8Array,
+    Promise,
+    Date: clock.Date,
+    Math,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(remoteDesktopCode, ctx);
+
+  assert.strictEqual(sockets.length, 1);
+  assert.strictEqual(typeof hostPortRef.onmessage, 'function');
+  // Clear the 1500ms INITIAL_CONFIG fallback timer so clock.timers tracks only reconnect timers
+  clock.timers.clear();
+
+  // 11a. Queue 300 unary requests while CONNECTING -> cap at 256, oldest 44 errored with 503/14
+  for (let id = 1; id <= 300; id++) {
+    hostPortRef.onmessage({
+      data: { sessionId: 'sess-1', id, kind: 'unary', path: '/rpc', body: new Uint8Array([1]) },
+    });
+  }
+  assert.strictEqual(hostPosted.length, 44, 'overflow above 256 must drop oldest 44 with error callbacks');
+  assert.strictEqual(hostPosted[0].id, 1);
+  assert.strictEqual(hostPosted[0].kind, 'error');
+  assert.strictEqual(hostPosted[0].status, 503);
+  assert.strictEqual(hostPosted[0].canonicalCode, 14);
+  assert.strictEqual(hostPosted[43].id, 44);
+
+  // Opening socket flushes exactly the 256 retained requests (ids 45..300)
+  sockets[0].readyState = MockWS.OPEN;
+  sockets[0].onopen();
+  assert.strictEqual(sockets[0].sent.length, 256, 'flush must send capped 256 requests');
+  assert.strictEqual(JSON.parse(sockets[0].sent[0]).id, 45);
+  assert.strictEqual(JSON.parse(sockets[0].sent[255]).id, 300);
+
+  // 11b. Exponential reconnect backoff with jitter (1s -> 2s -> 4s -> 8s -> 16s -> capped 30s)
+  const expectedRanges = [
+    [800, 1200],
+    [1600, 2400],
+    [3200, 4800],
+    [6400, 9600],
+    [12800, 19200],
+    [24000, 30000],
+    [24000, 30000],
+  ];
+  for (let i = 0; i < expectedRanges.length; i++) {
+    const curSock = sockets[sockets.length - 1];
+    curSock.readyState = MockWS.CLOSED;
+    curSock.onclose();
+    assert.strictEqual(clock.timers.size, 1, `drop ${i}: exactly 1 reconnect timer must be pending`);
+    const timer = Array.from(clock.timers.values())[0];
+    const [lo, hi] = expectedRanges[i];
+    assert.ok(timer.delay >= lo && timer.delay <= hi,
+      `drop ${i}: expected backoff delay in [${lo}, ${hi}], got ${timer.delay}`);
+
+    // Sending a request while reconnect timer is pending must NOT bypass backoff
+    if (i === 1) {
+      const sockCountBefore = sockets.length;
+      hostPortRef.onmessage({
+        data: { sessionId: 'sess-1', id: 999, kind: 'unary', path: '/rpc', body: new Uint8Array([2]) },
+      });
+      assert.strictEqual(sockets.length, sockCountBefore, 'sendOverWs must respect active reconnect backoff timer');
+    }
+
+    clock.advance(timer.delay + 1);
+    assert.strictEqual(sockets.length, i + 2, `drop ${i}: reconnect timer should open next socket`);
+  }
+
+  // Successful onopen resets backoff back to base (~1s)
+  const recovered = sockets[sockets.length - 1];
+  recovered.readyState = MockWS.OPEN;
+  recovered.onopen();
+  recovered.readyState = MockWS.CLOSED;
+  recovered.onclose();
+  assert.strictEqual(clock.timers.size, 1);
+  const resetTimer = Array.from(clock.timers.values())[0];
+  assert.ok(resetTimer.delay >= 800 && resetTimer.delay <= 1200,
+    `onopen must reset reconnect backoff to base [800, 1200], got ${resetTimer.delay}`);
+
+  // Constructor throw also uses exponential backoff (next attempt is attempt 1 -> [1600, 2400])
+  throwOnConnect = true;
+  clock.advance(resetTimer.delay + 1);
+  assert.strictEqual(clock.timers.size, 1);
+  const throwTimer = Array.from(clock.timers.values())[0];
+  assert.ok(throwTimer.delay >= 1600 && throwTimer.delay <= 2400,
+    `WebSocket constructor throw must back off exponentially [1600, 2400], got ${throwTimer.delay}`);
+}
+EOF
 fi
 
 # patch_main.py determinism, idempotency, and fail-closed verification (on disposable copies).

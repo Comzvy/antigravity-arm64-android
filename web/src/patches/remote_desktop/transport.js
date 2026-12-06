@@ -53,9 +53,14 @@ function installNativeRemoteTransport() {
   var clientPort = channel.port2;
   var handshakeSent = false;
 
+  var MAX_PENDING_QUEUE = 256;
+  var RECONNECT_BASE_MS = 1000;
+  var RECONNECT_MAX_MS = 30000;
+
   var ws = null;
   var wsConnecting = false;
-  var reconnectDelayMs = 500;
+  var reconnectAttempt = 0;
+  var reconnectTimer = null;
   var pendingQueue = [];
   var inflightIds = {};
   var hasReceivedData = false;
@@ -119,7 +124,7 @@ function installNativeRemoteTransport() {
     while (pendingQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
       var item = pendingQueue.shift();
       try {
-        ws.send(item);
+        ws.send(item.serialized);
       } catch (_) {
         pendingQueue.unshift(item);
         break;
@@ -127,11 +132,22 @@ function installNativeRemoteTransport() {
     }
   }
 
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    var exp = Math.min(RECONNECT_BASE_MS * Math.pow(2, Math.min(reconnectAttempt, 10)), RECONNECT_MAX_MS);
+    reconnectAttempt++;
+    var delay = Math.min(RECONNECT_MAX_MS, Math.max(1, Math.round(exp * (0.8 + Math.random() * 0.4))));
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      ensureWebSocket();
+    }, delay);
+  }
+
   function ensureWebSocket() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    if (wsConnecting) return;
+    if (wsConnecting || reconnectTimer) return;
     if (!isLoopbackWsUrl(validatedWsUrl)) {
       console.error('[AgyRemoteTransport] Blocked non-loopback relay WebSocket URL');
       failAllInflight('Blocked non-loopback relay WebSocket URL');
@@ -144,7 +160,11 @@ function installNativeRemoteTransport() {
 
       socket.onopen = function () {
         wsConnecting = false;
-        reconnectDelayMs = 500;
+        reconnectAttempt = 0;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         consecutiveWsDrops = 0;
         flushPendingQueue();
       };
@@ -235,13 +255,11 @@ function installNativeRemoteTransport() {
           } catch (_) {}
         }
         failAllInflight('Remote Desktop relay connection interrupted; reconnecting...');
-        var delay = reconnectDelayMs;
-        reconnectDelayMs = Math.min(reconnectDelayMs * 2, 3000);
-        setTimeout(ensureWebSocket, delay);
+        scheduleReconnect();
       };
     } catch (_) {
       wsConnecting = false;
-      setTimeout(ensureWebSocket, 1000);
+      scheduleReconnect();
     }
   }
 
@@ -253,7 +271,27 @@ function installNativeRemoteTransport() {
         return;
       } catch (_) {}
     }
-    pendingQueue.push(serialized);
+    while (pendingQueue.length >= MAX_PENDING_QUEUE) {
+      var dropped = pendingQueue.shift();
+      if (dropped && typeof dropped.id === 'number') {
+        delete inflightIds[dropped.id];
+        if (dropped.type !== 'cancel') {
+          postToMainJs({
+            sessionId: sessionId,
+            id: dropped.id,
+            kind: 'error',
+            status: 503,
+            canonicalCode: 14,
+            errorText: 'Remote relay send queue full; oldest request dropped'
+          });
+        }
+      }
+    }
+    pendingQueue.push({
+      id: payloadObj && payloadObj.id,
+      type: payloadObj && payloadObj.type,
+      serialized: serialized
+    });
     ensureWebSocket();
   }
 

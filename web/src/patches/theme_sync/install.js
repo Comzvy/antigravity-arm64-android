@@ -7,7 +7,20 @@ function install() {
 
   if (window.MutationObserver && doc.documentElement) {
     try {
-      state.observer = new MutationObserver(function () { notify(); });
+      var NOTIFY_DEBOUNCE_MS = 80;
+      var notifyTimer = 0;
+      var scheduleNotify = function () {
+        if (typeof setTimeout !== 'function') {
+          notify();
+          return;
+        }
+        if (notifyTimer) clearTimeout(notifyTimer);
+        notifyTimer = setTimeout(function () {
+          notifyTimer = 0;
+          notify();
+        }, NOTIFY_DEBOUNCE_MS);
+      };
+      state.observer = new MutationObserver(scheduleNotify);
       state.observer.observe(doc.documentElement, {
         attributes: true, attributeFilter: ['class']
       });

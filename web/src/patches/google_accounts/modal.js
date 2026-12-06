@@ -81,6 +81,7 @@ function openGoogleAccountsModal() {
     });
   }
 
+  invalidateAccountsCache();
   renderModalContent(body, footer);
   refreshLiveQuota(true);
 }

@@ -623,7 +623,11 @@ function saveAiConfigToBridge(cfg) {
     purgeLegacyLocalStorage();
     try {
       var jsonStr = JSON.stringify(cfg);
-      return Boolean(window.Android.saveAiConfig(getBridgeToken(), jsonStr));
+      var ok = Boolean(window.Android.saveAiConfig(getBridgeToken(), jsonStr));
+      if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.invalidateCache === 'function') {
+        window.__agGoogleAccounts.invalidateCache();
+      }
+      return ok;
     } catch (e) {
       console.error('[AGY AI Models] saveAiConfig error:', e);
       return false;
@@ -804,6 +808,9 @@ function isHybridModeViaBridge() {
 function beginGoogleSignInViaBridge() {
   try {
     if (window.Android && typeof window.Android.beginAddGoogleAccount === 'function') {
+      if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.invalidateCache === 'function') {
+        window.__agGoogleAccounts.invalidateCache();
+      }
       window.Android.beginAddGoogleAccount(getBridgeToken());
       return true;
     }
@@ -814,6 +821,9 @@ function beginGoogleSignInViaBridge() {
 function enterLocalByokModeViaBridge() {
   try {
     if (window.Android && typeof window.Android.enterLocalByokMode === 'function') {
+      if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.invalidateCache === 'function') {
+        window.__agGoogleAccounts.invalidateCache();
+      }
       return Boolean(window.Android.enterLocalByokMode(getBridgeToken()));
     }
   } catch (_) {}

@@ -127,9 +127,9 @@ function updateFloatingBanner(data) {
   existing.appendChild(cancelBtn);
 }
 
-function refreshGoogleAccountsUi() {
+function refreshGoogleAccountsUi(forceRefresh) {
   try {
-    var data = fetchAccountsState();
+    var data = fetchAccountsState(!!forceRefresh);
     var summaryEls = document.querySelectorAll('[data-agy-ga-summary]');
     var text = getSummaryText(data);
     for (var i = 0; i < summaryEls.length; i++) {
@@ -208,14 +208,24 @@ function scanAndInjectGoogleAccounts() {
 }
 
 function installGoogleAccountsMenu() {
-  var scheduled = false;
+  var DEBOUNCE_MS = 100;
+  var MAX_WAIT_MS = 500;
+  var debounceTimer = 0;
+  var burstStartedAt = 0;
   var observer = new MutationObserver(function () {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(function () {
-      scheduled = false;
+    var now = Date.now();
+    if (!burstStartedAt) burstStartedAt = now;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = 0;
+    }
+    var elapsed = now - burstStartedAt;
+    var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
+    debounceTimer = setTimeout(function () {
+      debounceTimer = 0;
+      burstStartedAt = 0;
       scanAndInjectGoogleAccounts();
-    });
+    }, delay);
   });
 
   function start() {

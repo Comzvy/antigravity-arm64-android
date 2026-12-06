@@ -14,6 +14,47 @@ if (window.__agGoogleAccounts && window.__agGoogleAccounts.__installed) {
 
 var LIVE_QUOTA_THROTTLE_MS = 10000;
 var LIVE_QUOTA_INTERVAL_MS = 60000;
+var ACCOUNTS_CACHE_TTL_MS = 2500;
+var ACCOUNT_MUTATING_BRIDGE_METHODS = {
+  beginAddGoogleAccount: true,
+  cancelAddGoogleAccount: true,
+  switchGoogleAccount: true,
+  removeGoogleAccount: true,
+  enterLocalByokMode: true,
+  setGoogleAccountEnabled: true,
+  moveGoogleAccountPriority: true,
+  resetGoogleAccountCooldown: true,
+  saveGoogleAccountSettings: true,
+  reportGoogleQuotaExhausted: true,
+  syncGoogleAccountQuotaDetails: true,
+  syncGoogleAccountMetadata: true
+};
+
+var cachedAccountsState = null;
+var cachedAccountsAt = 0;
+
+function invalidateAccountsCache() {
+  cachedAccountsState = null;
+  cachedAccountsAt = 0;
+}
+
+function installCacheInvalidationListeners() {
+  try {
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') {
+          invalidateAccountsCache();
+        }
+      });
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('agy:host-resume', function () {
+        invalidateAccountsCache();
+      });
+    }
+  } catch (_) {}
+}
+installCacheInvalidationListeners();
 
 var lastMetaKey = '';
 var latestAgentService = null;
@@ -39,6 +80,8 @@ function getBridgeToken() {
 }
 
 function callBridge(method) {
+  var isMutating = !!ACCOUNT_MUTATING_BRIDGE_METHODS[method];
+  if (isMutating) invalidateAccountsCache();
   try {
     var a = window.Android;
     if (!a || typeof a[method] !== 'function') return null;
@@ -49,6 +92,8 @@ function callBridge(method) {
     return a[method].apply(a, args);
   } catch (_) {
     return null;
+  } finally {
+    if (isMutating) invalidateAccountsCache();
   }
 }
 
@@ -61,10 +106,17 @@ function parseJsonSafe(raw, fallback) {
   }
 }
 
-function fetchAccountsState() {
+function fetchAccountsState(forceRefresh) {
+  var now = Date.now();
+  if (forceRefresh) {
+    invalidateAccountsCache();
+  } else if (cachedAccountsState && now >= cachedAccountsAt && (now - cachedAccountsAt) < ACCOUNTS_CACHE_TTL_MS) {
+    return cachedAccountsState;
+  }
   var raw = callBridge('getGoogleAccounts');
   var parsed = parseJsonSafe(raw, null);
   if (!parsed || typeof parsed !== 'object') {
+    invalidateAccountsCache();
     return {
       ok: false,
       hasDiskToken: false,
@@ -77,6 +129,12 @@ function fetchAccountsState() {
       recentSwitches: []
     };
   }
+  if (parsed.ok === false) {
+    invalidateAccountsCache();
+    return parsed;
+  }
+  cachedAccountsState = parsed;
+  cachedAccountsAt = now;
   return parsed;
 }
 
@@ -339,9 +397,9 @@ function isBucketedQuotaList(models) {
   return false;
 }
 
-function getActiveAccountFromBridge() {
+function getActiveAccountFromBridge(forceRefresh) {
   try {
-    var data = fetchAccountsState();
+    var data = fetchAccountsState(!!forceRefresh);
     var accounts = Array.isArray(data.accounts) ? data.accounts : [];
     for (var i = 0; i < accounts.length; i++) {
       if (accounts[i] && accounts[i].active) {
@@ -523,6 +581,7 @@ function patchUserStatus(userStatus) {
 
 function refreshCatalog() {
   try {
+    invalidateAccountsCache();
     if (latestHelpers && typeof latestHelpers.resetCaches === 'function') {
       latestHelpers.resetCaches();
     }
@@ -534,6 +593,7 @@ function refreshCatalog() {
 
 function refreshAfterSwitch(targetEmail, targetName) {
   try {
+    invalidateAccountsCache();
     quotaGeneration += 1;
     var myGen = quotaGeneration;
     liveQuotaInFlight = false;
