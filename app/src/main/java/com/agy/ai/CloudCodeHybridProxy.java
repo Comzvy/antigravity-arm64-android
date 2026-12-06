@@ -107,10 +107,22 @@ public final class CloudCodeHybridProxy {
     private CloudCodeHybridProxy() {
     }
 
+    /** Outcome of a runtime {@code SetCloudCodeURL} routing transition / cache invalidation. */
+    public enum TransitionResult {
+        /** Running core is confirmed on the desired Direct/Proxy endpoint (or already unpinned direct). */
+        APPLIED,
+        /** Core is currently stopped/restarting or changed {@code readyGeneration}; no restart fallback needed. */
+        SKIPPED_CORE_RESTARTING,
+        /** Core stayed on the same generation, but the {@code SetCloudCodeURL} RPC failed. */
+        RPC_FAILED
+    }
+
     /** Clears any seamless-switch account override (called when core launches or restarts). */
     public static void clearSwitchedAccountOverride() {
-        switchedAccountOverrideId = null;
-        coreRoutedThroughProxy = false;
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            switchedAccountOverrideId = null;
+            coreRoutedThroughProxy = false;
+        }
         ACCOUNT_CACHE.clear();
     }
 
@@ -122,12 +134,30 @@ public final class CloudCodeHybridProxy {
 
     /** Records whether the running {@code language_server} is currently pointed at the local proxy. */
     public static void setCoreRoutedThroughProxy(boolean routedThroughProxy) {
-        coreRoutedThroughProxy = routedThroughProxy;
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            coreRoutedThroughProxy = routedThroughProxy;
+        }
     }
 
     /** True when the running {@code language_server} is currently routed through {@code /cloudcode}. */
     public static boolean isCoreRoutedThroughProxy() {
-        return coreRoutedThroughProxy;
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            return coreRoutedThroughProxy;
+        }
+    }
+
+    /**
+     * Atomically evaluates whether a newly launching {@code language_server} should route
+     * CloudCode traffic through the local proxy and records {@link #coreRoutedThroughProxy}
+     * under {@link #CLOUD_CODE_URL_LOCK}, ensuring CLI args and env vars share one decision.
+     */
+    public static boolean resolveAndRecordLaunchProxyMode(Context context) {
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            boolean useLocalProxy = AiModelManager.shouldUseLocalCloudCodeProxy(
+                    context, hasSwitchedAccountOverride());
+            coreRoutedThroughProxy = useLocalProxy;
+            return useLocalProxy;
+        }
     }
 
     /**
@@ -144,36 +174,57 @@ public final class CloudCodeHybridProxy {
         return incomingAuthHeader != null ? incomingAuthHeader.trim() : "";
     }
 
+    static boolean setSwitchedAccountOverrideIfCoreRunning(String accountId) {
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            if (CoreRuntimeState.serverUrl == null || CoreRuntimeState.restarting) {
+                return false;
+            }
+            switchedAccountOverrideId = accountId;
+            return true;
+        }
+    }
+
     /**
      * Called when the active Google account is switched seamlessly.
      * Pre-warms the new account's access token & project ID, then tells {@code language_server}
      * to route through {@code /cloudcode} and clear its in-memory caches via {@code SetCloudCodeURL}.
      *
-     * @return {@code true} if the running core switched seamlessly (or an async main-thread
-     *         transition was scheduled with automatic restart fallback); {@code false} if a
-     *         synchronous {@code SetCloudCodeURL} call failed.
+     * @return {@link TransitionResult#APPLIED} if the running core switched seamlessly (or an async
+     *         main-thread transition was scheduled with automatic restart fallback),
+     *         {@link TransitionResult#SKIPPED_CORE_RESTARTING} if the core is already restarting, or
+     *         {@link TransitionResult#RPC_FAILED} if a synchronous {@code SetCloudCodeURL} call failed.
      */
-    public static boolean onActiveAccountSwitched(final Context context,
-                                                  final GoogleAccountPool.AccountEntry target) {
+    public static TransitionResult onActiveAccountSwitched(final Context context,
+                                                           final GoogleAccountPool.AccountEntry target) {
         if (context == null || target == null) {
-            return false;
+            return TransitionResult.SKIPPED_CORE_RESTARTING;
         }
         final Context app = context.getApplicationContext();
-        switchedAccountOverrideId = target.id;
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (CoreRuntimeState.serverUrl == null || CoreRuntimeState.restarting) {
+                return TransitionResult.SKIPPED_CORE_RESTARTING;
+            }
             new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    if (!setSwitchedAccountOverrideIfCoreRunning(target.id)) {
+                        return;
+                    }
                     prewarmSwitchedAccount(app, target);
-                    boolean ok = invalidateCoreCaches(app);
-                    if (shouldRestartCoreAfterFailedTransition(ok, true, isCoreRoutedThroughProxy())) {
+                    TransitionResult res = invalidateCoreCaches(app);
+                    if (shouldRestartCoreAfterFailedTransition(app, res)) {
                         Log.w(TAG, "Direct->Proxy switch failed during account switch; restarting core");
                         com.agy.core.CoreServerService.restartCore(app);
+                    } else if (res == TransitionResult.RPC_FAILED) {
+                        Log.w(TAG, "Proxy->Proxy SetCloudCodeURL cache invalidation RPC failed during account switch");
                     }
                 }
             }, "AgyAccountSwitchWarm").start();
-            return true;
+            return TransitionResult.APPLIED;
+        }
+        if (!setSwitchedAccountOverrideIfCoreRunning(target.id)) {
+            return TransitionResult.SKIPPED_CORE_RESTARTING;
         }
         prewarmSwitchedAccount(app, target);
         return invalidateCoreCaches(app);
@@ -191,18 +242,56 @@ public final class CloudCodeHybridProxy {
     }
 
     /**
-     * Returns {@code true} when a failed {@code SetCloudCodeURL} call left the running core on
-     * the wrong Direct/Proxy routing mode so the caller must fall back to restarting core.
+     * Returns {@code true} only when a {@code SetCloudCodeURL} RPC genuinely failed on a running
+     * core ({@link TransitionResult#RPC_FAILED}) and left it on the wrong Direct/Proxy routing mode.
+     * Never returns {@code true} for {@link TransitionResult#SKIPPED_CORE_RESTARTING}.
      */
+    public static boolean shouldRestartCoreAfterFailedTransition(TransitionResult result,
+                                                                 boolean wantProxy,
+                                                                 boolean currentlyProxied) {
+        return result == TransitionResult.RPC_FAILED && (wantProxy != currentlyProxied);
+    }
+
+    /**
+     * Re-reads the latest desired and current Direct/Proxy routing state under
+     * {@link #CLOUD_CODE_URL_LOCK} to decide whether a {@link TransitionResult#RPC_FAILED}
+     * transition requires restarting the core.
+     */
+    public static boolean shouldRestartCoreAfterFailedTransition(Context context,
+                                                                 TransitionResult result) {
+        if (context == null || result != TransitionResult.RPC_FAILED) {
+            return false;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            if (CoreRuntimeState.serverUrl == null || CoreRuntimeState.restarting) {
+                return false;
+            }
+            boolean wantProxy = AiModelManager.shouldUseLocalCloudCodeProxy(
+                    app, hasSwitchedAccountOverride());
+            return shouldRestartCoreAfterFailedTransition(result, wantProxy, coreRoutedThroughProxy);
+        }
+    }
+
+    /** Backward-compatible boolean overload for {@link #shouldRestartCoreAfterFailedTransition(TransitionResult, boolean, boolean)}. */
     public static boolean shouldRestartCoreAfterFailedTransition(boolean transitionSucceeded,
                                                                  boolean wantProxy,
                                                                  boolean currentlyProxied) {
-        return !transitionSucceeded && (wantProxy != currentlyProxied);
+        return shouldRestartCoreAfterFailedTransition(
+                transitionSucceeded ? TransitionResult.APPLIED : TransitionResult.RPC_FAILED,
+                wantProxy,
+                currentlyProxied);
+    }
+
+    /** Functional hook for resolving latest routing target inside {@link #CLOUD_CODE_URL_LOCK} (unit-testable). */
+    interface RuntimeTransitionStateProvider {
+        boolean shouldUseLocalProxy();
+        int resolveGatewayPort();
     }
 
     /** Functional hook for posting a {@code SetCloudCodeURL} request (unit-testable). */
     interface CloudCodeUrlPoster {
-        boolean post(String url);
+        boolean post(int port, String csrf, String cloudCodeUrl, boolean wantProxy);
     }
 
     /**
@@ -222,40 +311,48 @@ public final class CloudCodeHybridProxy {
     }
 
     /**
-     * Serializes runtime {@code SetCloudCodeURL} transitions under {@link #CLOUD_CODE_URL_LOCK}
-     * and guards {@code coreRoutedThroughProxy} against core restarts ({@code readyGeneration}).
+     * Serializes runtime {@code SetCloudCodeURL} transitions under {@link #CLOUD_CODE_URL_LOCK}.
+     * Reads {@code serverUrl}, {@code httpsPort}, {@code csrfToken}, {@code readyGeneration},
+     * desired proxy mode, and gateway port INSIDE the lock so concurrent toggles always apply the
+     * latest state instead of a stale pre-lock snapshot, and verifies {@code readyGeneration}
+     * both before and after the RPC so a core restart never gets clobbered.
      */
-    static boolean applyRuntimeCloudCodeTransition(boolean wantProxy,
-                                                   int gwPort,
-                                                   int expectedGeneration,
-                                                   CloudCodeUrlPoster poster) {
-        if (poster == null) {
-            return false;
+    static TransitionResult applyRuntimeCloudCodeTransition(RuntimeTransitionStateProvider stateProvider,
+                                                            CloudCodeUrlPoster poster) {
+        if (stateProvider == null || poster == null) {
+            return TransitionResult.RPC_FAILED;
         }
         synchronized (CLOUD_CODE_URL_LOCK) {
-            if (CoreRuntimeState.serverUrl == null
-                    || CoreRuntimeState.readyGeneration != expectedGeneration) {
-                return false;
+            final String serverUrlBefore = CoreRuntimeState.serverUrl;
+            final int port = CoreRuntimeState.httpsPort;
+            final String csrf = CoreRuntimeState.csrfToken;
+            final int genBefore = CoreRuntimeState.readyGeneration;
+            if (serverUrlBefore == null || CoreRuntimeState.restarting
+                    || port <= 0 || csrf == null || csrf.isEmpty()) {
+                return TransitionResult.SKIPPED_CORE_RESTARTING;
             }
-            boolean currentlyProxied = coreRoutedThroughProxy;
+            final boolean wantProxy = stateProvider.shouldUseLocalProxy();
+            final boolean currentlyProxied = coreRoutedThroughProxy;
             if (!wantProxy && !currentlyProxied) {
-                return true;
+                return TransitionResult.APPLIED;
             }
-            int nextEpoch = wantProxy ? PROXY_EPOCH.incrementAndGet() : 0;
-            String cloudCodeUrl = resolveRuntimeCloudCodeUrl(wantProxy, currentlyProxied, gwPort, nextEpoch);
+            final int gwPort = stateProvider.resolveGatewayPort();
+            final int nextEpoch = wantProxy ? PROXY_EPOCH.incrementAndGet() : 0;
+            final String cloudCodeUrl = resolveRuntimeCloudCodeUrl(wantProxy, currentlyProxied, gwPort, nextEpoch);
             if (cloudCodeUrl == null) {
-                return true;
+                return TransitionResult.APPLIED;
             }
-            boolean ok = poster.post(cloudCodeUrl);
-            if (!ok) {
-                return false;
-            }
+            boolean ok = poster.post(port, csrf, cloudCodeUrl, wantProxy);
             if (CoreRuntimeState.serverUrl == null
-                    || CoreRuntimeState.readyGeneration != expectedGeneration) {
-                return false;
+                    || CoreRuntimeState.restarting
+                    || CoreRuntimeState.readyGeneration != genBefore) {
+                return TransitionResult.SKIPPED_CORE_RESTARTING;
+            }
+            if (!ok) {
+                return TransitionResult.RPC_FAILED;
             }
             coreRoutedThroughProxy = wantProxy;
-            return true;
+            return TransitionResult.APPLIED;
         }
     }
 
@@ -264,25 +361,29 @@ public final class CloudCodeHybridProxy {
      * {@code CodeAssistClient.ClearCaches()} and immediately switches between direct Google
      * HTTP/2 and local {@code /cloudcode} proxy routing without restarting the core.
      */
-    public static boolean invalidateCoreCaches(Context context) {
+    public static TransitionResult invalidateCoreCaches(Context context) {
         if (context == null) {
-            return false;
+            return TransitionResult.SKIPPED_CORE_RESTARTING;
         }
         final Context app = context.getApplicationContext();
-        final int port = CoreRuntimeState.httpsPort;
-        final String csrf = CoreRuntimeState.csrfToken;
-        final int genBefore = CoreRuntimeState.readyGeneration;
-        if (port <= 0 || csrf == null || csrf.isEmpty() || CoreRuntimeState.serverUrl == null) {
-            return false;
-        }
-        final boolean wantProxy = AiModelManager.shouldUseLocalCloudCodeProxy(app, hasSwitchedAccountOverride());
-        final int gwPort = AiModelManager.resolveGatewayPort(app);
-        return applyRuntimeCloudCodeTransition(wantProxy, gwPort, genBefore, new CloudCodeUrlPoster() {
-            @Override
-            public boolean post(String cloudCodeUrl) {
-                return postSetCloudCodeUrl(port, csrf, cloudCodeUrl, wantProxy);
-            }
-        });
+        return applyRuntimeCloudCodeTransition(
+                new RuntimeTransitionStateProvider() {
+                    @Override
+                    public boolean shouldUseLocalProxy() {
+                        return AiModelManager.shouldUseLocalCloudCodeProxy(app, hasSwitchedAccountOverride());
+                    }
+
+                    @Override
+                    public int resolveGatewayPort() {
+                        return AiModelManager.resolveGatewayPort(app);
+                    }
+                },
+                new CloudCodeUrlPoster() {
+                    @Override
+                    public boolean post(int port, String csrf, String cloudCodeUrl, boolean wantProxy) {
+                        return postSetCloudCodeUrl(port, csrf, cloudCodeUrl, wantProxy);
+                    }
+                });
     }
 
     private static boolean postSetCloudCodeUrl(int port, String csrf, String cloudCodeUrl, boolean wantProxy) {

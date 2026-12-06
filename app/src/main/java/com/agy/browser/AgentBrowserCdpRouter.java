@@ -27,11 +27,22 @@ public final class AgentBrowserCdpRouter implements CdpLoopbackProxyCore.Backend
     private static final String TAG = "AgentBrowserCdpRouter";
     public static final int DEFAULT_PORT = BuildConfig.GATEWAY_PORT + 10;
 
+    private static final class AdapterEndpoint {
+        final int port;
+        final String token;
+
+        AdapterEndpoint(int port, String token) {
+            this.port = port;
+            this.token = token;
+        }
+    }
+
     private final Context appContext;
     private final CdpLoopbackProxyCore core;
     private final Object bindLock = new Object();
 
     private volatile boolean bound = false;
+    private volatile String cachedAdapterToken = null;
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override
@@ -88,20 +99,27 @@ public final class AgentBrowserCdpRouter implements CdpLoopbackProxyCore.Backend
     }
 
     @Override
+    public String getBuiltinAdapterToken() {
+        return cachedAdapterToken;
+    }
+
+    @Override
     public int ensureBuiltinBackendPort() throws IOException {
         File stateFile = AgentBrowserService.getStateFile(appContext.getFilesDir());
-        int existingPort = readReachableAdapterPort(stateFile);
-        if (existingPort > 0) {
-            return existingPort;
+        AdapterEndpoint existing = readReachableAdapterEndpoint(stateFile);
+        if (existing != null) {
+            cachedAdapterToken = existing.token;
+            return existing.port;
         }
 
         ensureServiceBound();
 
         long deadline = System.currentTimeMillis() + 10000L;
         while (System.currentTimeMillis() < deadline) {
-            int p = readReachableAdapterPort(stateFile);
-            if (p > 0) {
-                return p;
+            AdapterEndpoint ep = readReachableAdapterEndpoint(stateFile);
+            if (ep != null) {
+                cachedAdapterToken = ep.token;
+                return ep.port;
             }
             try {
                 Thread.sleep(100);
@@ -127,9 +145,9 @@ public final class AgentBrowserCdpRouter implements CdpLoopbackProxyCore.Backend
         }
     }
 
-    private static int readReachableAdapterPort(File stateFile) {
-        if (!stateFile.isFile() || stateFile.length() <= 0 || stateFile.length() > 256) {
-            return -1;
+    private static AdapterEndpoint readReachableAdapterEndpoint(File stateFile) {
+        if (!stateFile.isFile() || stateFile.length() <= 0 || stateFile.length() > 512) {
+            return null;
         }
         try (FileInputStream in = new FileInputStream(stateFile)) {
             byte[] buf = new byte[(int) stateFile.length()];
@@ -137,18 +155,19 @@ public final class AgentBrowserCdpRouter implements CdpLoopbackProxyCore.Backend
             String text = new String(buf, 0, read, StandardCharsets.UTF_8);
             String[] lines = text.trim().split("\\r?\\n");
             if (lines.length < 2) {
-                return -1;
+                return null;
             }
             int port = Integer.parseInt(lines[1].trim());
             if (port <= 0 || port > 65535) {
-                return -1;
+                return null;
             }
+            String token = lines.length >= 3 ? lines[2].trim() : null;
             if (isPortReachable(port, 150)) {
-                return port;
+                return new AdapterEndpoint(port, token != null && !token.isEmpty() ? token : null);
             }
         } catch (Exception ignored) {
         }
-        return -1;
+        return null;
     }
 
     private static boolean isPortReachable(int port, int timeoutMs) {

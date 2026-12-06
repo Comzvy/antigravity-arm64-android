@@ -48,10 +48,15 @@ public final class RemoteRelayServer {
     private static final String TAG = "RemoteRelayServer";
     public static final int PRIMARY_PORT = 45162;
     public static final int FALLBACK_PORT = 45164;
+    static final String SESSION_COOKIE_NAME = "agy_remote_session";
 
     private final Context appContext;
+    private final File webDirOverride;
+    private final int preferredPort;
     private final RemoteRelayClient relayClient;
     private final String relayToken;
+    private final String bootToken;
+    private final String sessionCookieToken;
 
     private final Set<RemoteRelayClient.CancelHandle> allActiveStreams =
             Collections.newSetFromMap(new ConcurrentHashMap<RemoteRelayClient.CancelHandle, Boolean>());
@@ -75,8 +80,23 @@ public final class RemoteRelayServer {
 
     public RemoteRelayServer(Context appContext, RemoteRelayClient relayClient) {
         this.appContext = appContext.getApplicationContext();
+        this.webDirOverride = null;
+        this.preferredPort = PRIMARY_PORT;
         this.relayClient = relayClient;
         this.relayToken = generateHexToken(32);
+        this.bootToken = generateHexToken(32);
+        this.sessionCookieToken = generateHexToken(32);
+    }
+
+    /** Package-private constructor for unit testing without an Android Context. */
+    RemoteRelayServer(File webDirOverride, RemoteRelayClient relayClient, int preferredPort) {
+        this.appContext = null;
+        this.webDirOverride = webDirOverride;
+        this.preferredPort = preferredPort;
+        this.relayClient = relayClient;
+        this.relayToken = generateHexToken(32);
+        this.bootToken = generateHexToken(32);
+        this.sessionCookieToken = generateHexToken(32);
     }
 
     public synchronized int start() throws IOException {
@@ -126,7 +146,7 @@ public final class RemoteRelayServer {
         acceptThread.setDaemon(true);
         acceptThread.start();
 
-        Log.i(TAG, "RemoteRelayServer listening on http://127.0.0.1:" + boundPort);
+        logInfo("RemoteRelayServer listening on http://127.0.0.1:" + boundPort);
         return boundPort;
     }
 
@@ -175,6 +195,14 @@ public final class RemoteRelayServer {
         return relayToken;
     }
 
+    public String getBootToken() {
+        return bootToken;
+    }
+
+    String getSessionCookieToken() {
+        return sessionCookieToken;
+    }
+
     public void setActiveTarget(String uuid, String name, String sessionId,
                                 String bridgeToken, ThemeManager theme) {
         this.activeTargetUuid = uuid != null ? uuid.trim() : "";
@@ -209,7 +237,9 @@ public final class RemoteRelayServer {
     }
 
     private ServerSocket bindLoopbackSocket() throws IOException {
-        int[] candidates = new int[]{PRIMARY_PORT, FALLBACK_PORT, 0};
+        int[] candidates = preferredPort > 0
+                ? new int[]{preferredPort, FALLBACK_PORT, 0}
+                : new int[]{0};
         IOException last = null;
         for (int port : candidates) {
             try {
@@ -243,6 +273,8 @@ public final class RemoteRelayServer {
             String rawTarget = parts[1];
 
             Map<String, String> headers = new HashMap<>();
+            int hostHeaderCount = 0;
+            boolean hasDisallowedOrigin = false;
             String line;
             while ((line = readAsciiLine(in)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
@@ -250,7 +282,17 @@ public final class RemoteRelayServer {
                     String k = line.substring(0, colon).trim().toLowerCase(Locale.US);
                     String v = line.substring(colon + 1).trim();
                     headers.put(k, v);
+                    if ("host".equals(k)) {
+                        hostHeaderCount++;
+                    } else if ("origin".equals(k) && !isAllowedRelayOrigin(v, boundPort)) {
+                        hasDisallowedOrigin = true;
+                    }
                 }
+            }
+
+            if (hostHeaderCount != 1 || !isAllowedLoopbackHost(headers.get("host"))) {
+                writeSimpleHttp(out, 403, "Forbidden", "text/plain", "Forbidden: invalid Host header");
+                return;
             }
 
             String path = rawTarget;
@@ -262,7 +304,7 @@ public final class RemoteRelayServer {
             }
 
             if ("/_agy_relay/ws".equals(path)) {
-                handleWebSocketUpgrade(sock, in, out, headers, query);
+                handleWebSocketUpgrade(sock, in, out, headers, query, hasDisallowedOrigin);
                 return;
             }
             if ("/_agy_relay/health".equals(path)) {
@@ -275,12 +317,12 @@ public final class RemoteRelayServer {
             }
             boolean headOnly = "HEAD".equalsIgnoreCase(method);
             if ("/".equals(path) || "/index.html".equals(path)) {
-                serveInjectedIndexHtml(out, headOnly);
+                serveInjectedIndexHtml(out, headOnly, headers, query, hasDisallowedOrigin);
             } else {
                 serveStaticAsset(out, path, headOnly);
             }
         } catch (Throwable t) {
-            Log.d(TAG, "Connection closed: " + t.getMessage());
+            logDebug("Connection closed: " + t.getMessage());
         } finally {
             activeSockets.remove(sock);
             closeQuietly(sock);
@@ -288,7 +330,12 @@ public final class RemoteRelayServer {
     }
 
     private void handleWebSocketUpgrade(Socket sock, InputStream in, OutputStream out,
-                                        Map<String, String> headers, String query) throws IOException {
+                                        Map<String, String> headers, String query,
+                                        boolean hasDisallowedOrigin) throws IOException {
+        if (hasDisallowedOrigin || !isAllowedRelayOrigin(headers.get("origin"), boundPort)) {
+            writeSimpleHttp(out, 403, "Forbidden", "text/plain", "Forbidden: invalid Origin");
+            return;
+        }
         String token = extractQueryParam(query, "token");
         if (!constantTimeEquals(relayToken, token)) {
             writeSimpleHttp(out, 403, "Forbidden", "text/plain", "Unauthorized relay token");
@@ -495,7 +542,21 @@ public final class RemoteRelayServer {
         }
     }
 
-    private void serveInjectedIndexHtml(OutputStream out, boolean headOnly) throws IOException {
+    private void serveInjectedIndexHtml(OutputStream out, boolean headOnly,
+                                        Map<String, String> headers, String query,
+                                        boolean hasDisallowedOrigin) throws IOException {
+        if (hasDisallowedOrigin || !isAllowedRelayOrigin(headers.get("origin"), boundPort)) {
+            writeSimpleHttp(out, 403, "Forbidden", "text/plain", "Forbidden");
+            return;
+        }
+        String providedBoot = extractQueryParam(query, "boot");
+        boolean validBoot = constantTimeEquals(bootToken, providedBoot);
+        boolean validCookie = hasValidSessionCookie(headers.get("cookie"), sessionCookieToken);
+        if (!validBoot && !validCookie) {
+            writeSimpleHttp(out, 403, "Forbidden", "text/plain", "Forbidden");
+            return;
+        }
+
         String html = readWebIndexHtml();
         if (html == null) {
             writeSimpleHttp(out, 500, "Internal Server Error", "text/plain", "web/index.html missing");
@@ -513,34 +574,37 @@ public final class RemoteRelayServer {
                 + "frame-src 'self' https: http://localhost:* http://127.0.0.1:* data: blob:; "
                 + "worker-src 'self' blob: data:; object-src 'none'; base-uri 'self'";
 
-        String boot;
+        String appVer = "";
+        String coreVer = "";
         try {
-            JSONObject config = new JSONObject();
-            config.put("productName", "antigravity-app");
-            config.put("isRemoteControl", true);
-            config.put("appVersion", RuntimeConfig.APP_VERSION_NAME);
-            config.put("coreVersion", RuntimeConfig.CORE_VERSION);
-            config.put("theme", resolvedTheme);
-
-            JSONObject target = new JSONObject();
-            target.put("uuid", activeTargetUuid);
-            target.put("name", activeTargetName);
-            target.put("sessionId", activeSessionId);
-            target.put("wsUrl", wsUrl);
-            target.put("relayOrigin", origin);
-
-            boot = "<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">"
-                    + "<script>(function(){"
-                    + "window.__APP_CONFIG__=" + config.toString() + ";"
-                    + "window.__AG_REMOTE_TARGET__=" + target.toString() + ";"
-                    + "window.__AG_REMOTE_BRIDGE_TOKEN__=" + JSONObject.quote(remoteBridgeToken) + ";"
-                    + "window.__AG_HOST_THEME__=" + JSONObject.quote(hostThemeMode) + ";"
-                    + "window.__AG_RESOLVED_THEME__=" + JSONObject.quote(resolvedTheme) + ";"
-                    + "window.__AG_SYSTEM_THEME__=" + JSONObject.quote(systemTheme) + ";"
-                    + "})();</script>";
-        } catch (Exception e) {
-            boot = "";
+            appVer = RuntimeConfig.APP_VERSION_NAME;
+            coreVer = RuntimeConfig.CORE_VERSION;
+        } catch (Throwable ignored) {
         }
+
+        String configJson = "{\"productName\":\"antigravity-app\""
+                + ",\"isRemoteControl\":true"
+                + ",\"appVersion\":" + quoteJsonString(appVer)
+                + ",\"coreVersion\":" + quoteJsonString(coreVer)
+                + ",\"theme\":" + quoteJsonString(resolvedTheme)
+                + "}";
+
+        String targetJson = "{\"uuid\":" + quoteJsonString(activeTargetUuid)
+                + ",\"name\":" + quoteJsonString(activeTargetName)
+                + ",\"sessionId\":" + quoteJsonString(activeSessionId)
+                + ",\"wsUrl\":" + quoteJsonString(wsUrl)
+                + ",\"relayOrigin\":" + quoteJsonString(origin)
+                + "}";
+
+        String boot = "<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">"
+                + "<script>(function(){"
+                + "window.__APP_CONFIG__=" + configJson + ";"
+                + "window.__AG_REMOTE_TARGET__=" + targetJson + ";"
+                + "window.__AG_REMOTE_BRIDGE_TOKEN__=" + quoteJsonString(remoteBridgeToken) + ";"
+                + "window.__AG_HOST_THEME__=" + quoteJsonString(hostThemeMode) + ";"
+                + "window.__AG_RESOLVED_THEME__=" + quoteJsonString(resolvedTheme) + ";"
+                + "window.__AG_SYSTEM_THEME__=" + quoteJsonString(systemTheme) + ";"
+                + "})();</script>";
 
         String injected;
         int headIdx = html.indexOf("<head>");
@@ -555,12 +619,17 @@ public final class RemoteRelayServer {
                 "./generated/patches/remote_desktop.js?v=" + nonce);
 
         byte[] bytes = injected.getBytes(StandardCharsets.UTF_8);
-        String header = "HTTP/1.1 200 OK\r\n"
-                + "Content-Type: text/html; charset=UTF-8\r\n"
-                + "Cache-Control: no-store\r\n"
-                + "Content-Length: " + bytes.length + "\r\n"
-                + "Connection: close\r\n\r\n";
-        out.write(header.getBytes(StandardCharsets.US_ASCII));
+        StringBuilder header = new StringBuilder();
+        header.append("HTTP/1.1 200 OK\r\n");
+        header.append("Content-Type: text/html; charset=UTF-8\r\n");
+        header.append("Cache-Control: no-store\r\n");
+        if (validBoot) {
+            header.append("Set-Cookie: ").append(SESSION_COOKIE_NAME).append('=').append(sessionCookieToken)
+                    .append("; HttpOnly; SameSite=Strict; Path=/\r\n");
+        }
+        header.append("Content-Length: ").append(bytes.length).append("\r\n");
+        header.append("Connection: close\r\n\r\n");
+        out.write(header.toString().getBytes(StandardCharsets.US_ASCII));
         if (!headOnly) {
             out.write(bytes);
         }
@@ -573,7 +642,11 @@ public final class RemoteRelayServer {
             writeSimpleHttp(out, 404, "Not Found", "text/plain", "Not Found");
             return;
         }
-        File webDir = new File(appContext.getFilesDir(), "web");
+        File webDir = resolveWebDir();
+        if (webDir == null) {
+            writeSimpleHttp(out, 404, "Not Found", "text/plain", "Not Found");
+            return;
+        }
         File target = new File(webDir, relPath);
         try {
             String canonicalWeb = webDir.getCanonicalPath();
@@ -620,21 +693,31 @@ public final class RemoteRelayServer {
         out.flush();
     }
 
+    private File resolveWebDir() {
+        if (webDirOverride != null) {
+            return webDirOverride;
+        }
+        return appContext != null ? new File(appContext.getFilesDir(), "web") : null;
+    }
+
     private String readWebIndexHtml() {
-        File diskIndex = new File(new File(appContext.getFilesDir(), "web"), "index.html");
-        if (diskIndex.isFile() && diskIndex.canRead()) {
-            try (InputStream in = new FileInputStream(diskIndex)) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    bos.write(buf, 0, n);
+        File webDir = resolveWebDir();
+        if (webDir != null) {
+            File diskIndex = new File(webDir, "index.html");
+            if (diskIndex.isFile() && diskIndex.canRead()) {
+                try (InputStream in = new FileInputStream(diskIndex)) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        bos.write(buf, 0, n);
+                    }
+                    return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                } catch (IOException ignored) {
                 }
-                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
-            } catch (IOException ignored) {
             }
         }
-        return AssetReader.readString(appContext, "web/index.html");
+        return appContext != null ? AssetReader.readString(appContext, "web/index.html") : null;
     }
 
     private static void writeSimpleHttp(OutputStream out, int code, String reason,
@@ -696,6 +779,143 @@ public final class RemoteRelayServer {
             }
         }
         return map;
+    }
+
+    static boolean isAllowedLoopbackHost(String hostHeader) {
+        if (hostHeader == null) {
+            return false;
+        }
+        String h = hostHeader.trim().toLowerCase(Locale.US);
+        if (h.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < h.length(); i++) {
+            char c = h.charAt(i);
+            if (c <= 0x20 || c >= 0x7f) {
+                return false;
+            }
+        }
+        int colon = h.indexOf(':');
+        if (colon < 0) {
+            return "127.0.0.1".equals(h) || "localhost".equals(h);
+        }
+        if (h.indexOf(':', colon + 1) >= 0) {
+            return false;
+        }
+        String host = h.substring(0, colon);
+        String portStr = h.substring(colon + 1);
+        if (!"127.0.0.1".equals(host) && !"localhost".equals(host)) {
+            return false;
+        }
+        if (portStr.isEmpty() || portStr.length() > 5) {
+            return false;
+        }
+        for (int i = 0; i < portStr.length(); i++) {
+            char c = portStr.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        int port = Integer.parseInt(portStr);
+        return port >= 1 && port <= 65535;
+    }
+
+    static boolean isAllowedRelayOrigin(String originHeader, int port) {
+        if (originHeader == null) {
+            return true;
+        }
+        String o = originHeader.trim().toLowerCase(Locale.US);
+        if (o.isEmpty()) {
+            return true;
+        }
+        if (port <= 0) {
+            return false;
+        }
+        return ("http://127.0.0.1:" + port).equals(o)
+                || ("http://localhost:" + port).equals(o);
+    }
+
+    static boolean hasValidSessionCookie(String cookieHeader, String expectedToken) {
+        if (cookieHeader == null || cookieHeader.isEmpty()
+                || expectedToken == null || expectedToken.isEmpty()) {
+            return false;
+        }
+        String[] pairs = cookieHeader.split(";");
+        for (String pair : pairs) {
+            String trimmed = pair.trim();
+            int eq = trimmed.indexOf('=');
+            if (eq > 0) {
+                String name = trimmed.substring(0, eq).trim();
+                String val = trimmed.substring(eq + 1).trim();
+                if (SESSION_COOKIE_NAME.equals(name) && constantTimeEquals(expectedToken, val)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String quoteJsonString(String s) {
+        if (s == null) {
+            return "\"\"";
+        }
+        StringBuilder sb = new StringBuilder(s.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '<':
+                    sb.append("\\u003c");
+                    break;
+                case '>':
+                    sb.append("\\u003e");
+                    break;
+                case '\b':
+                    sb.append("\\b");
+                    break;
+                case '\f':
+                    sb.append("\\f");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    private static void logInfo(String msg) {
+        try {
+            Log.i(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logDebug(String msg) {
+        try {
+            Log.d(TAG, msg);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean constantTimeEquals(String a, String b) {

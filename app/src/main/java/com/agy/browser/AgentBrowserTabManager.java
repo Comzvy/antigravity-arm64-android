@@ -260,6 +260,11 @@ public final class AgentBrowserTabManager {
     }
 
     private TabEntry createTabSync(String url, boolean shouldLoadUrl) {
+        final String effectiveUrl = (url == null || url.trim().isEmpty()) ? "about:blank" : url.trim();
+        if (!CdpJsonUtil.isAllowedNavigationUrl(effectiveUrl)) {
+            Log.w(TAG, "Blocked createTabSync for disallowed URL scheme");
+            return null;
+        }
         final TabEntry[] holder = new TabEntry[1];
         runOnMainSync(() -> {
             if (destroyed) {
@@ -270,9 +275,7 @@ public final class AgentBrowserTabManager {
             WebView wv = new WebView(wvCtx);
             configureWebView(wv);
             TabEntry entry = new TabEntry(wv);
-            if (url != null && !url.isEmpty()) {
-                entry.url = url;
-            }
+            entry.url = effectiveUrl;
             attachTabClients(entry);
             tabs.add(entry);
             setActiveTabOnMain(entry);
@@ -285,6 +288,7 @@ public final class AgentBrowserTabManager {
         return holder[0];
     }
 
+    @SuppressWarnings("deprecation")
     private void configureWebView(WebView wv) {
         WebSettings settings = wv.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -292,7 +296,10 @@ public final class AgentBrowserTabManager {
         settings.setDatabaseEnabled(true);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setAllowFileAccess(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setSupportMultipleWindows(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -397,26 +404,20 @@ public final class AgentBrowserTabManager {
 
     private static boolean shouldBlockNonWebUri(Uri uri) {
         if (uri == null) {
-            return false;
+            return true;
         }
-        String scheme = uri.getScheme();
-        if (scheme == null) {
-            return false;
-        }
-        String lower = scheme.toLowerCase();
-        return !("http".equals(lower)
-                || "https".equals(lower)
-                || "about".equals(lower)
-                || "data".equals(lower)
-                || "blob".equals(lower)
-                || "javascript".equals(lower));
+        return !CdpJsonUtil.isAllowedNavigationUrl(uri.toString());
     }
 
     public String createTargetAndAwaitId(
             String url, AgentBrowserCdpAdapter.LocalDevToolsClient client) throws IOException {
+        String effectiveUrl = (url == null || url.trim().isEmpty()) ? "about:blank" : url.trim();
+        if (!CdpJsonUtil.isAllowedNavigationUrl(effectiveUrl)) {
+            throw new IOException("Blocked disallowed URL scheme");
+        }
         synchronized (targetSyncLock) {
             Set<String> beforeIds = fetchTargetIdSet(client);
-            TabEntry tab = createTabSync(url, true);
+            TabEntry tab = createTabSync(effectiveUrl, true);
             if (tab == null) {
                 throw new IOException("Failed to create WebView tab");
             }
@@ -541,14 +542,15 @@ public final class AgentBrowserTabManager {
     }
 
     public void navigateActive(String url) {
+        final String safeUrl = CdpJsonUtil.normalizeUserNavigationUrl(url);
+        if (safeUrl == null) {
+            Log.w(TAG, "Blocked navigateActive for disallowed URL scheme");
+            return;
+        }
         runOnMainSync(() -> {
             ensureAtLeastOneTab();
-            if (activeTab != null && url != null && !url.trim().isEmpty()) {
-                String trimmed = url.trim();
-                if (!trimmed.contains("://") && !trimmed.startsWith("about:") && !trimmed.startsWith("data:")) {
-                    trimmed = "https://" + trimmed;
-                }
-                activeTab.webView.loadUrl(trimmed);
+            if (activeTab != null) {
+                activeTab.webView.loadUrl(safeUrl);
             }
         });
     }

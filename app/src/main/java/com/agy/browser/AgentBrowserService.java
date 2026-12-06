@@ -12,7 +12,6 @@ import android.os.IBinder;
 import android.os.Process;
 import android.util.Log;
 
-import com.agy.util.AtomicFileWriter;
 import com.agy.util.IoUtil;
 
 import java.io.File;
@@ -85,7 +84,8 @@ public final class AgentBrowserService extends Service {
             return;
         }
         File stateFile = getStateFile(getFilesDir());
-        AtomicFileWriter.writeText(stateFile, Process.myPid() + "\n" + adapterPort + "\n");
+        CdpConfigSeeder.writeSecretTextAtomic(stateFile,
+                Process.myPid() + "\n" + adapterPort + "\n" + cdpAdapter.getAdapterToken() + "\n");
         Log.i(TAG, "AgentBrowser ready pid=" + Process.myPid() + " adapterPort=" + adapterPort);
     }
 

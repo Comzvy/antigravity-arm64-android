@@ -421,12 +421,29 @@ public final class GoogleAccountManager {
             showToast(app, toastMsg);
             boolean canSeamless = (CoreRuntimeState.serverUrl != null) && !AiModelManager.isCoreRunningInGatewayMode();
             if (canSeamless && switchedTargetCopy != null) {
-                boolean switchedSeamlessly = CloudCodeHybridProxy.onActiveAccountSwitched(app, switchedTargetCopy);
-                if (CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(
-                        switchedSeamlessly, true, CloudCodeHybridProxy.isCoreRoutedThroughProxy())) {
-                    Log.w(TAG, "Seamless Direct->Proxy switch failed; restarting core for account " + switchedTargetCopy.id);
+                CloudCodeHybridProxy.TransitionResult res =
+                        CloudCodeHybridProxy.onActiveAccountSwitched(app, switchedTargetCopy);
+                if (CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(app, res)) {
+                    Log.w(TAG, "Seamless Direct->Proxy switch failed; restarting core for account "
+                            + switchedTargetCopy.id);
                     CoreServerService.restartCore(app);
                     seamless = false;
+                } else if (res == CloudCodeHybridProxy.TransitionResult.SKIPPED_CORE_RESTARTING) {
+                    Log.i(TAG, "Core already restarting during account switch to "
+                            + switchedTargetCopy.id + "; skipping duplicate restart");
+                    seamless = false;
+                } else if (res == CloudCodeHybridProxy.TransitionResult.RPC_FAILED) {
+                    boolean stillRunning = CoreRuntimeState.serverUrl != null && !CoreRuntimeState.restarting;
+                    if (stillRunning && CloudCodeHybridProxy.isCoreRoutedThroughProxy()) {
+                        Log.w(TAG, "Proxy->Proxy SetCloudCodeURL cache invalidation RPC failed for account "
+                                + switchedTargetCopy.id
+                                + "; local proxy token override remains active without core restart");
+                        seamless = true;
+                    } else {
+                        Log.i(TAG, "Core restarting after SetCloudCodeURL RPC failure for account "
+                                + switchedTargetCopy.id + "; skipping duplicate restart");
+                        seamless = false;
+                    }
                 } else {
                     seamless = true;
                 }

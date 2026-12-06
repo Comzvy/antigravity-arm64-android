@@ -365,12 +365,35 @@ public final class AgentBrowserCdpTest {
             String r7 = readReplyForId(cIn, 7, events);
             assertEq("getBrowserContexts fallback", "{\"id\":7,\"result\":{\"browserContextIds\":[]}}", r7);
 
-            // 7. Pass-through Page.navigate
+            // 7. Pass-through Page.navigate for allowed https:// URL
             RelayWebSocket.writeMaskedTextFrame(cOut,
                     "{\"id\":8,\"sessionId\":\"sess-99\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://example.org\"}}");
             String r8 = readReplyForId(cIn, 8, events);
             assertContains("passthrough Page.navigate frameId", "\"frameId\":\"F1\"", r8);
             assertEq("passthrough sessionId", "sess-99", CdpJsonUtil.extractStringField(r8, "sessionId"));
+
+            // 7b. Blocked disallowed schemes in Target.createTarget and Page.navigate
+            int createdBefore = createdUrls.size();
+            RelayWebSocket.writeMaskedTextFrame(cOut,
+                    "{\"id\":81,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"file:///etc/passwd\"}}");
+            String r81 = readReplyForId(cIn, 81, events);
+            assertContains("createTarget file:// blocked", "\"error\"", r81);
+            assertEq("createTarget file:// never invoked tab creation", createdBefore, createdUrls.size());
+
+            RelayWebSocket.writeMaskedTextFrame(cOut,
+                    "{\"id\":82,\"sessionId\":\"sess-99\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"file:///data/user/0/com.agy/files/logs/gateway.token\"}}");
+            String r82 = readReplyForId(cIn, 82, events);
+            assertContains("Page.navigate file:// blocked", "\"error\"", r82);
+
+            RelayWebSocket.writeMaskedTextFrame(cOut,
+                    "{\"id\":83,\"sessionId\":\"sess-99\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"javascript:alert(1)\"}}");
+            String r83 = readReplyForId(cIn, 83, events);
+            assertContains("Page.navigate javascript: blocked", "\"error\"", r83);
+
+            RelayWebSocket.writeMaskedTextFrame(cOut,
+                    "{\"id\":84,\"sessionId\":\"sess-99\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"content://com.agy.fileprovider/secret\"}}");
+            String r84 = readReplyForId(cIn, 84, events);
+            assertContains("Page.navigate content:// blocked", "\"error\"", r84);
 
             // 8. Browser.close
             RelayWebSocket.writeMaskedTextFrame(cOut, "{\"id\":9,\"method\":\"Browser.close\"}");
@@ -422,26 +445,71 @@ public final class AgentBrowserCdpTest {
             int routerPort = router.start();
             assertTrue("router bound ephemeral port", routerPort > 0);
             String activePortTxt = readUtf8(new File(CdpConfigSeeder.getBrowserUserDataDir(filesDir), "DevToolsActivePort"));
-            assertEq("DevToolsActivePort updated", routerPort + "\n/devtools/browser\n", activePortTxt);
+            String secretWsPath = router.getBrowserWsPath();
+            assertTrue("secret ws path starts with /devtools/browser/",
+                    secretWsPath.startsWith("/devtools/browser/") && secretWsPath.length() > "/devtools/browser/".length() + 16);
+            assertEq("DevToolsActivePort updated with secret path", routerPort + "\n" + secretWsPath + "\n", activePortTxt);
 
-            // 1. Built-in HTTP /json/version & /json/list rewrite
+            // 1. Built-in HTTP /json/version & /json/list rewrite (no secret leaked)
             String verResp = httpGet("127.0.0.1", routerPort, "/json/version");
             assertContains("builtin version ws host rewritten",
                     "ws://127.0.0.1:" + routerPort + "/devtools/browser", verResp);
+            assertFalse("version response does not leak router secret", verResp.contains(router.getBrowserWsSecret()));
             assertEq("router mode builtin", "builtin", router.getActiveBackendMode());
 
             String listResp = httpGet("127.0.0.1", routerPort, "/json/list");
             assertContains("builtin list ws host rewritten",
                     "ws://127.0.0.1:" + routerPort + "/devtools/page/PAGE1", listResp);
 
-            // 2. Built-in WebSocket echo
+            // 2. Built-in WebSocket echo via DevToolsActivePort secret path
             try (Socket ws = new Socket(InetAddress.getByName("127.0.0.1"), routerPort)) {
                 ws.setSoTimeout(3000);
                 performClientWsHandshake(ws.getOutputStream(), ws.getInputStream(),
-                        "/devtools/browser", "127.0.0.1:" + routerPort);
+                        secretWsPath, "127.0.0.1:" + routerPort);
                 RelayWebSocket.writeMaskedTextFrame(ws.getOutputStream(), "ping-builtin");
                 assertEq("builtin ws echo", "echo:ping-builtin", RelayWebSocket.readFrame(ws.getInputStream()).text());
             }
+
+            // 2b. Security checks on router: Origin rejection, Host validation, secret path enforcement
+            String originHttpResp = sendRawHttp(routerPort,
+                    "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:" + routerPort
+                            + "\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n");
+            assertContains("HTTP Origin header rejected 403", "HTTP/1.1 403 Forbidden", originHttpResp);
+
+            String originWsResp = sendRawHttp(routerPort,
+                    "GET " + secretWsPath + " HTTP/1.1\r\nHost: 127.0.0.1:" + routerPort
+                            + "\r\nOrigin: https://evil.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            assertContains("WS Origin header rejected 403", "HTTP/1.1 403 Forbidden", originWsResp);
+
+            String badHostResp = sendRawHttp(routerPort,
+                    "GET /json/version HTTP/1.1\r\nHost: attacker.com:" + routerPort
+                            + "\r\nConnection: close\r\n\r\n");
+            assertContains("DNS rebinding Host rejected 403", "HTTP/1.1 403 Forbidden", badHostResp);
+
+            String badHostWsResp = sendRawHttp(routerPort,
+                    "GET " + secretWsPath + " HTTP/1.1\r\nHost: 127.0.0.1.evil.com:" + routerPort
+                            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            assertContains("WS DNS rebinding Host rejected 403", "HTTP/1.1 403 Forbidden", badHostWsResp);
+
+            String bareWsResp = sendRawHttp(routerPort,
+                    "GET /devtools/browser HTTP/1.1\r\nHost: 127.0.0.1:" + routerPort
+                            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            assertContains("bare /devtools/browser WS rejected 403", "HTTP/1.1 403 Forbidden", bareWsResp);
+
+            String wrongSecretWsResp = sendRawHttp(routerPort,
+                    "GET /devtools/browser/wrong-secret HTTP/1.1\r\nHost: 127.0.0.1:" + routerPort
+                            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            assertContains("wrong secret WS rejected 403", "HTTP/1.1 403 Forbidden", wrongSecretWsResp);
+
+            String unauthPageWsResp = sendRawHttp(routerPort,
+                    "GET /devtools/page/PAGE1 HTTP/1.1\r\nHost: 127.0.0.1:" + routerPort
+                            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            assertContains("unauthenticated /devtools/page WS rejected 403", "HTTP/1.1 403 Forbidden", unauthPageWsResp);
 
             // 3. Spin up external Chrome CDP server with UUID browser path and point external_cdp_port at it
             externalServer = startMockCdpServer(exec, "/devtools/browser/ext-uuid-123", externalSawWsPath);
@@ -452,11 +520,11 @@ public final class AgentBrowserCdpTest {
                     "ws://127.0.0.1:" + routerPort + "/devtools/browser/ext-uuid-123", extVerResp);
             assertEq("router mode external", "external", router.getActiveBackendMode());
 
-            // 4. Client requesting /devtools/browser gets routed to /devtools/browser/ext-uuid-123
+            // 4. Client requesting DevToolsActivePort secret path gets routed to /devtools/browser/ext-uuid-123
             try (Socket ws = new Socket(InetAddress.getByName("127.0.0.1"), routerPort)) {
                 ws.setSoTimeout(3000);
                 performClientWsHandshake(ws.getOutputStream(), ws.getInputStream(),
-                        "/devtools/browser", "127.0.0.1:" + routerPort);
+                        secretWsPath, "127.0.0.1:" + routerPort);
                 RelayWebSocket.writeMaskedTextFrame(ws.getOutputStream(), "ping-ext");
                 assertEq("external ws echo", "echo:ping-ext", RelayWebSocket.readFrame(ws.getInputStream()).text());
                 assertEq("external ws path rewritten", "/devtools/browser/ext-uuid-123", externalSawWsPath.get());
@@ -522,6 +590,75 @@ public final class AgentBrowserCdpTest {
         out.write(head.getBytes(StandardCharsets.US_ASCII));
         out.write(b);
         out.flush();
+    }
+
+    private static void testUrlSchemeAndHostSecurityPolicies() {
+        // Allowed URLs
+        assertTrue("http allowed", CdpJsonUtil.isAllowedNavigationUrl("http://example.com"));
+        assertTrue("https allowed", CdpJsonUtil.isAllowedNavigationUrl("https://example.com/a?b=1"));
+        assertTrue("HTTP uppercase allowed", CdpJsonUtil.isAllowedNavigationUrl("HTTP://127.0.0.1:8080/"));
+        assertTrue("about:blank allowed", CdpJsonUtil.isAllowedNavigationUrl("about:blank"));
+        assertTrue("ABOUT:BLANK allowed", CdpJsonUtil.isAllowedNavigationUrl("ABOUT:BLANK"));
+
+        // Disallowed URLs
+        String[] badUrls = {
+                null,
+                "",
+                "   ",
+                "file:///etc/passwd",
+                "FILE:///data/user/0/com.agy/files/logs/gateway.token",
+                "content://com.agy.fileprovider/root/secret",
+                "javascript:alert(1)",
+                "JavaScript:fetch('http://127.0.0.1:45160')",
+                "data:text/html,<script>alert(1)</script>",
+                "blob:https://example.com/uuid",
+                "about:srcdoc",
+                "chrome://settings",
+                "intent://scan/#Intent;end",
+                "http:///no-host",
+                "https://\nexample.com"
+        };
+        for (String u : badUrls) {
+            assertFalse("disallowed navigation URL <" + u + ">", CdpJsonUtil.isAllowedNavigationUrl(u));
+        }
+
+        // Interactive address bar normalization
+        assertEq("bare host normalized to https", "https://example.com/docs",
+                CdpJsonUtil.normalizeUserNavigationUrl("example.com/docs"));
+        assertEq("host:port normalized to https", "https://localhost:3000/app",
+                CdpJsonUtil.normalizeUserNavigationUrl("localhost:3000/app"));
+        assertEq("about:blank preserved", "about:blank",
+                CdpJsonUtil.normalizeUserNavigationUrl("about:blank"));
+        assertEq("file:// rejected by normalize", null,
+                CdpJsonUtil.normalizeUserNavigationUrl("file:///etc/passwd"));
+        assertEq("javascript: rejected by normalize", null,
+                CdpJsonUtil.normalizeUserNavigationUrl("javascript:alert(1)"));
+        assertEq("data: rejected by normalize", null,
+                CdpJsonUtil.normalizeUserNavigationUrl("data:text/html,hi"));
+        assertEq("content:// rejected by normalize", null,
+                CdpJsonUtil.normalizeUserNavigationUrl("content://settings/secure"));
+
+        // Loopback Host header validation
+        assertTrue("Host 127.0.0.1:45170", CdpJsonUtil.isAllowedLoopbackHostHeader("127.0.0.1:45170"));
+        assertTrue("Host 127.0.0.1", CdpJsonUtil.isAllowedLoopbackHostHeader("127.0.0.1"));
+        assertTrue("Host localhost:45170", CdpJsonUtil.isAllowedLoopbackHostHeader("localhost:45170"));
+        assertTrue("Host LOCALHOST", CdpJsonUtil.isAllowedLoopbackHostHeader("LOCALHOST"));
+        assertFalse("Host evil.com", CdpJsonUtil.isAllowedLoopbackHostHeader("evil.com"));
+        assertFalse("Host evil.com:45170", CdpJsonUtil.isAllowedLoopbackHostHeader("evil.com:45170"));
+        assertFalse("Host 127.0.0.1.evil.com:45170", CdpJsonUtil.isAllowedLoopbackHostHeader("127.0.0.1.evil.com:45170"));
+        assertFalse("Host localhost.evil.com", CdpJsonUtil.isAllowedLoopbackHostHeader("localhost.evil.com"));
+        assertFalse("Host empty", CdpJsonUtil.isAllowedLoopbackHostHeader(""));
+        assertFalse("Host invalid port", CdpJsonUtil.isAllowedLoopbackHostHeader("127.0.0.1:70000"));
+    }
+
+    private static String sendRawHttp(int port, String rawReq) throws IOException {
+        try (Socket s = new Socket(InetAddress.getByName("127.0.0.1"), port)) {
+            s.setSoTimeout(3000);
+            OutputStream out = s.getOutputStream();
+            out.write(rawReq.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return new String(IoUtil.readAllBytes(s.getInputStream()), StandardCharsets.UTF_8);
+        }
     }
 
     private static String httpGet(String host, int port, String path) throws IOException {
@@ -645,6 +782,7 @@ public final class AgentBrowserCdpTest {
     public static void main(String[] args) throws Exception {
         testConfigSeeder();
         testCdpJsonUtil();
+        testUrlSchemeAndHostSecurityPolicies();
         testCdpWsInterceptor();
         testCdpLoopbackProxyCoreBuiltinAndExternal();
         System.out.println("AgentBrowserCdpTest: ALL " + passed + " ASSERTIONS PASSED");

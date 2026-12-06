@@ -212,11 +212,9 @@ public final class AndroidBridge {
             }
             if (com.agy.ai.AiModelManager.isHybridModeActive(appContext)
                     && com.agy.core.CoreRuntimeState.serverUrl != null) {
-                boolean invalidated = com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(appContext);
-                boolean wantProxy = com.agy.ai.AiModelManager.shouldUseLocalCloudCodeProxy(
-                        appContext, com.agy.ai.CloudCodeHybridProxy.hasSwitchedAccountOverride());
-                if (com.agy.ai.CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(
-                        invalidated, wantProxy, com.agy.ai.CloudCodeHybridProxy.isCoreRoutedThroughProxy())) {
+                com.agy.ai.CloudCodeHybridProxy.TransitionResult res =
+                        com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(appContext);
+                if (com.agy.ai.CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(appContext, res)) {
                     com.agy.core.CoreServerService.restartCore(appContext);
                 }
             } else {
@@ -673,6 +671,59 @@ public final class AndroidBridge {
         }
     }
 
+    /**
+     * Validates a local plugin UID as a strict single path segment.
+     * Rejects null/blank, leading dots ({@code .}, {@code ..}, {@code .hidden}), path separators,
+     * {@code ..} sequences, or any character outside {@code [a-zA-Z0-9._-]}.
+     *
+     * @return validated UID, or {@code null} if invalid/unsafe.
+     */
+    static String sanitizePluginUid(String uid) {
+        if (uid == null) {
+            return null;
+        }
+        String trimmed = uid.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 128) {
+            return null;
+        }
+        if (trimmed.charAt(0) == '.' || trimmed.contains("..")) {
+            return null;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                return null;
+            }
+        }
+        return trimmed;
+    }
+
+    /**
+     * Resolves a strict child directory for {@code uid} under {@code pluginsDir}, verifying
+     * canonical containment via {@link com.agy.util.PathSafety#isInside(java.io.File, java.io.File)}
+     * and rejecting the root {@code pluginsDir} itself or symlink escapes.
+     */
+    static java.io.File resolveSafePluginDir(java.io.File pluginsDir, String uid) throws java.io.IOException {
+        if (pluginsDir == null) {
+            return null;
+        }
+        String safeUid = sanitizePluginUid(uid);
+        if (safeUid == null) {
+            return null;
+        }
+        java.io.File pluginDir = new java.io.File(pluginsDir, safeUid);
+        String canonRoot = pluginsDir.getCanonicalPath();
+        String canonTarget = pluginDir.getCanonicalPath();
+        if (canonTarget.equals(canonRoot) || !com.agy.util.PathSafety.isInside(pluginsDir, pluginDir)) {
+            return null;
+        }
+        return pluginDir;
+    }
+
     /** Installs a local plugin folder under ~/.gemini/config/plugins/<uid> for Gateway/API Key mode. */
     @JavascriptInterface
     public String installLocalPlugin(String token, String uid, String name, String description) {
@@ -680,13 +731,20 @@ public final class AndroidBridge {
             return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
         try {
-            String safeUid = (uid == null ? "" : uid).replaceAll("[^a-zA-Z0-9._-]", "");
-            if (safeUid.isEmpty()) {
+            String safeUid = sanitizePluginUid(uid);
+            if (safeUid == null) {
                 return "{\"ok\":false,\"error\":\"Invalid plugin uid\"}";
             }
-            java.io.File pluginDir = new java.io.File(appContext.getFilesDir(), ".gemini/config/plugins/" + safeUid);
+            java.io.File pluginsDir = new java.io.File(appContext.getFilesDir(), ".gemini/config/plugins");
+            java.io.File pluginDir = resolveSafePluginDir(pluginsDir, safeUid);
+            if (pluginDir == null || isSymbolicLink(pluginDir)) {
+                return "{\"ok\":false,\"error\":\"Invalid plugin path\"}";
+            }
             if (!pluginDir.isDirectory() && !pluginDir.mkdirs()) {
                 return "{\"ok\":false,\"error\":\"Cannot create plugin directory\"}";
+            }
+            if (!com.agy.util.PathSafety.isInside(pluginsDir, pluginDir)) {
+                return "{\"ok\":false,\"error\":\"Invalid plugin path\"}";
             }
             org.json.JSONObject meta = new org.json.JSONObject();
             meta.put("uid", safeUid);
@@ -697,8 +755,11 @@ public final class AndroidBridge {
                     new java.io.File(pluginDir, "plugin.json"), meta.toString(2) + "\n");
 
             java.io.File skillDir = new java.io.File(pluginDir, "skills/" + safeUid);
-            if (!skillDir.isDirectory()) {
-                skillDir.mkdirs();
+            if (!com.agy.util.PathSafety.isInside(pluginDir, skillDir) || isSymbolicLink(skillDir)) {
+                return "{\"ok\":false,\"error\":\"Invalid skill path\"}";
+            }
+            if (!skillDir.isDirectory() && !skillDir.mkdirs()) {
+                return "{\"ok\":false,\"error\":\"Cannot create skill directory\"}";
             }
             String skillMd = "---\nname: " + safeUid + "\ndescription: "
                     + (description != null ? description.replace("\n", " ") : safeUid)
@@ -718,11 +779,15 @@ public final class AndroidBridge {
             return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
         try {
-            String safeUid = (uid == null ? "" : uid).replaceAll("[^a-zA-Z0-9._-]", "");
-            if (safeUid.isEmpty()) {
+            String safeUid = sanitizePluginUid(uid);
+            if (safeUid == null) {
                 return "{\"ok\":false,\"error\":\"Invalid plugin uid\"}";
             }
-            java.io.File pluginDir = new java.io.File(appContext.getFilesDir(), ".gemini/config/plugins/" + safeUid);
+            java.io.File pluginsDir = new java.io.File(appContext.getFilesDir(), ".gemini/config/plugins");
+            java.io.File pluginDir = resolveSafePluginDir(pluginsDir, safeUid);
+            if (pluginDir == null) {
+                return "{\"ok\":false,\"error\":\"Invalid plugin path\"}";
+            }
             deleteRecursive(pluginDir);
             return "{\"ok\":true}";
         } catch (Exception e) {
@@ -730,12 +795,62 @@ public final class AndroidBridge {
         }
     }
 
-    private static void deleteRecursive(java.io.File f) {
-        if (f == null || !f.exists()) return;
-        java.io.File[] children = f.listFiles();
-        if (children != null) {
-            for (java.io.File c : children) {
-                deleteRecursive(c);
+    static boolean isSymbolicLink(java.io.File f) {
+        if (f == null) {
+            return false;
+        }
+        // 1. Android API 21+ (including API 24-25 where java.nio.file is absent): native lstat(2)
+        try {
+            android.system.StructStat st = android.system.Os.lstat(f.getPath());
+            if (st != null) {
+                return android.system.OsConstants.S_ISLNK(st.st_mode);
+            }
+        } catch (android.system.ErrnoException e) {
+            return false;
+        } catch (Throwable ignored) {
+            // Pure-JVM unit tests using tools/android.jar stubs throw RuntimeException("Stub!")
+        }
+        // 2. Pure JVM / Android API 26+: java.nio.file.Files.isSymbolicLink (reflection keeps API 24-25 safe)
+        try {
+            Class<?> filesClass = Class.forName("java.nio.file.Files");
+            Class<?> pathClass = Class.forName("java.nio.file.Path");
+            Object path = java.io.File.class.getMethod("toPath").invoke(f);
+            Object res = filesClass.getMethod("isSymbolicLink", pathClass).invoke(null, path);
+            if (res instanceof Boolean) {
+                return ((Boolean) res).booleanValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        // 3. Conservative canonical-parent fallback
+        try {
+            java.io.File parent = f.getParentFile();
+            java.io.File fileInCanonDir = parent != null
+                    ? new java.io.File(parent.getCanonicalFile(), f.getName())
+                    : f.getAbsoluteFile();
+            return !fileInCanonDir.getCanonicalFile().equals(fileInCanonDir.getAbsoluteFile());
+        } catch (java.io.IOException e) {
+            return true;
+        }
+    }
+
+    static void deleteRecursive(java.io.File f) {
+        if (f == null) {
+            return;
+        }
+        if (isSymbolicLink(f)) {
+            // Unlink the symlink itself without recursing into its target directory.
+            f.delete();
+            return;
+        }
+        if (!f.exists()) {
+            return;
+        }
+        if (f.isDirectory()) {
+            java.io.File[] children = f.listFiles();
+            if (children != null) {
+                for (java.io.File c : children) {
+                    deleteRecursive(c);
+                }
             }
         }
         f.delete();

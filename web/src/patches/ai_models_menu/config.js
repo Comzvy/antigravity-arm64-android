@@ -13,6 +13,99 @@ if (window.__agAiModels && window.__agAiModels.__installed) {
 }
 
 var STORAGE_KEY = 'agy_ai_models_config_v1';
+var devSessionConfig = null;
+
+function hasNativeAiConfigReader() {
+  return !!(window.Android && typeof window.Android.getAiConfig === 'function');
+}
+
+function hasNativeAiConfigWriter() {
+  return !!(window.Android && typeof window.Android.saveAiConfig === 'function');
+}
+
+function purgeLegacyLocalStorage() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+  } catch (_) {}
+}
+
+function stripSecretsFromConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return getDefaultConfig();
+  var copy = JSON.parse(JSON.stringify(cfg));
+  if (typeof copy.apiKey === 'string') copy.apiKey = '';
+  if (copy.customHeaders && typeof copy.customHeaders === 'object') copy.customHeaders = {};
+  if (Array.isArray(copy.profiles)) {
+    copy.profiles.forEach(function (p) {
+      if (!p || typeof p !== 'object') return;
+      p.apiKey = '';
+      p.customHeaders = {};
+    });
+  }
+  if (copy.providers && typeof copy.providers === 'object') {
+    Object.keys(copy.providers).forEach(function (pid) {
+      var prov = copy.providers[pid];
+      if (!prov || typeof prov !== 'object') return;
+      prov.apiKey = '';
+      prov.customHeaders = {};
+    });
+  }
+  return copy;
+}
+
+function hasPlaintextSecrets(cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  if (typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) return true;
+  if (cfg.customHeaders && typeof cfg.customHeaders === 'object' && Object.keys(cfg.customHeaders).length > 0) return true;
+  if (Array.isArray(cfg.profiles)) {
+    for (var i = 0; i < cfg.profiles.length; i++) {
+      var p = cfg.profiles[i];
+      if (!p || typeof p !== 'object') continue;
+      if (typeof p.apiKey === 'string' && p.apiKey.trim()) return true;
+      if (p.customHeaders && typeof p.customHeaders === 'object' && Object.keys(p.customHeaders).length > 0) return true;
+    }
+  }
+  if (cfg.providers && typeof cfg.providers === 'object') {
+    var keys = Object.keys(cfg.providers);
+    for (var j = 0; j < keys.length; j++) {
+      var prov = cfg.providers[keys[j]];
+      if (!prov || typeof prov !== 'object') continue;
+      if (typeof prov.apiKey === 'string' && prov.apiKey.trim()) return true;
+      if (prov.customHeaders && typeof prov.customHeaders === 'object' && Object.keys(prov.customHeaders).length > 0) return true;
+    }
+  }
+  return false;
+}
+
+function saveSanitizedLocalCache(cfg) {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(stripSecretsFromConfig(cfg)));
+    }
+  } catch (_) {}
+}
+
+function scrubLegacyLocalStorageOnInit() {
+  if (hasNativeAiConfigReader() || hasNativeAiConfigWriter()) {
+    // AndroidBridge SharedPreferences is the single source of truth for BYOK secrets.
+    purgeLegacyLocalStorage();
+    return;
+  }
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (hasPlaintextSecrets(parsed)) {
+          saveSanitizedLocalCache(parsed);
+        }
+      }
+    }
+  } catch (_) {
+    purgeLegacyLocalStorage();
+  }
+}
 
 var PROVIDER_ORDER = [
   'gemini',
@@ -496,42 +589,53 @@ function mergeConfigs(defaults, loaded) {
 
 function loadAiConfig() {
   var defaults = getDefaultConfig();
-  try {
-    if (window.Android && typeof window.Android.getAiConfig === 'function') {
+  if (hasNativeAiConfigReader()) {
+    purgeLegacyLocalStorage();
+    try {
       var raw = window.Android.getAiConfig(getBridgeToken());
       if (raw && raw !== '{}') {
         var parsed = JSON.parse(raw);
-        var merged = mergeConfigs(defaults, parsed);
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch (_) {}
-        return merged;
+        return mergeConfigs(defaults, parsed);
       }
+    } catch (e) {
+      console.warn('[AGY AI Models] Failed to read from AndroidBridge:', e);
     }
-  } catch (e) {
-    console.warn('[AGY AI Models] Failed to read from AndroidBridge:', e);
+    return defaults;
+  }
+  if (devSessionConfig) {
+    return mergeConfigs(defaults, JSON.parse(JSON.stringify(devSessionConfig)));
   }
   try {
     var local = localStorage.getItem(STORAGE_KEY);
     if (local) {
-      return mergeConfigs(defaults, JSON.parse(local));
+      var parsedLocal = JSON.parse(local);
+      if (hasPlaintextSecrets(parsedLocal)) {
+        saveSanitizedLocalCache(parsedLocal);
+      }
+      return mergeConfigs(defaults, stripSecretsFromConfig(parsedLocal));
     }
   } catch (_) {}
   return defaults;
 }
 
 function saveAiConfigToBridge(cfg) {
-  var jsonStr = JSON.stringify(cfg);
-  try {
-    localStorage.setItem(STORAGE_KEY, jsonStr);
-  } catch (_) {}
-  try {
-    if (window.Android && typeof window.Android.saveAiConfig === 'function') {
+  if (hasNativeAiConfigWriter()) {
+    purgeLegacyLocalStorage();
+    try {
+      var jsonStr = JSON.stringify(cfg);
       return Boolean(window.Android.saveAiConfig(getBridgeToken(), jsonStr));
+    } catch (e) {
+      console.error('[AGY AI Models] saveAiConfig error:', e);
+      return false;
     }
-    return true;
-  } catch (e) {
-    console.error('[AGY AI Models] saveAiConfig error:', e);
-    return false;
   }
+  // Standalone browser dev fallback: keep full config only in closure memory;
+  // never persist plaintext apiKey or customHeaders into localStorage.
+  try {
+    devSessionConfig = JSON.parse(JSON.stringify(cfg));
+  } catch (_) {}
+  saveSanitizedLocalCache(cfg);
+  return true;
 }
 
 function fetchProviderModelsFromBridge(providerId, baseUrl, apiKey, wireProtocol) {
@@ -666,10 +770,13 @@ var activeModalSwitchListener = null;
 
 window.__onAgAiProfileSwitched = function (ev) {
   try {
-    var cfg = loadAiConfig();
-    if (ev && ev.toId) {
+    if (hasNativeAiConfigReader() || hasNativeAiConfigWriter()) {
+      purgeLegacyLocalStorage();
+    } else if (ev && ev.toId) {
+      var cfg = loadAiConfig();
       cfg.activeProfileId = ev.toId;
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch (_) {}
+      devSessionConfig = JSON.parse(JSON.stringify(cfg));
+      saveSanitizedLocalCache(cfg);
     }
     var summaryEls = document.querySelectorAll('[data-agy-ai-summary="1"]');
     for (var i = 0; i < summaryEls.length; i++) {
@@ -682,6 +789,8 @@ window.__onAgAiProfileSwitched = function (ev) {
     }
   } catch (_) {}
 };
+
+scrubLegacyLocalStorageOnInit();
 
 function isHybridModeViaBridge() {
   try {

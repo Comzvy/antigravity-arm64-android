@@ -1,0 +1,232 @@
+package com.agy.gateway;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Pure-JVM security & protocol unit test suite for {@link SystemGatewayServer}.
+ */
+public final class SystemGatewayServerTest {
+
+    private static int passed = 0;
+
+    private static void assertEq(String label, Object expected, Object actual) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(label + ": expected <" + expected + "> but got <" + actual + ">");
+        }
+        passed++;
+    }
+
+    private static void assertTrue(String label, boolean cond) {
+        if (!cond) {
+            throw new AssertionError(label + ": expected true");
+        }
+        passed++;
+    }
+
+    private static void assertFalse(String label, boolean cond) {
+        if (cond) {
+            throw new AssertionError(label + ": expected false");
+        }
+        passed++;
+    }
+
+    private static void assertContains(String label, String needle, String haystack) {
+        if (haystack == null || !haystack.contains(needle)) {
+            throw new AssertionError(label + ": expected <" + needle + "> in <" + haystack + ">");
+        }
+        passed++;
+    }
+
+    private static void testChunkedDecoderBounds() throws Exception {
+        // 1. Valid multi-chunk body
+        String validChunked = "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        byte[] decoded = SystemGatewayServer.readRequestBodyBytes(
+                new ByteArrayInputStream(validChunked.getBytes(StandardCharsets.US_ASCII)), 0, true);
+        assertEq("valid chunked decode", "hello world", new String(decoded, StandardCharsets.UTF_8));
+
+        // 2. Negative chunk size must throw IOException (not NegativeArraySizeException)
+        String[] badChunked = {
+                "-1\r\n\r\n",
+                "-10\r\n0123456789abcdef\r\n0\r\n\r\n",
+                "-80000000\r\n0\r\n\r\n",
+                // Integer overflow attempt: 16 bytes read + 0x7fffffff would wrap negative in int addition
+                "10\r\n0123456789abcdef\r\n7fffffff\r\nabcd\r\n0\r\n\r\n",
+                // Exceeds 16 MiB limit
+                "1000001\r\nabcd\r\n0\r\n\r\n",
+                // Non-hex garbage
+                "zzzz\r\n0\r\n\r\n"
+        };
+        for (int i = 0; i < badChunked.length; i++) {
+            boolean threwIo = false;
+            try {
+                SystemGatewayServer.readRequestBodyBytes(
+                        new ByteArrayInputStream(badChunked[i].getBytes(StandardCharsets.US_ASCII)), 0, true);
+            } catch (IOException expected) {
+                threwIo = true;
+            }
+            assertTrue("bad chunked payload #" + i + " throws IOException", threwIo);
+        }
+    }
+
+    private static void testOriginAndAuthHelpers() {
+        assertTrue("gateway root requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway"));
+        assertTrue("gateway status requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/status"));
+        assertTrue("gateway logs requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/logs"));
+        assertTrue("gateway commands requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/commands?limit=5"));
+        assertTrue("gateway crash requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/crash"));
+        assertFalse("/v1/models does not require gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/v1/models"));
+        assertFalse("/cloudcode/s1 does not require gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/cloudcode/s1"));
+
+        Map<String, String> clean = new LinkedHashMap<>();
+        clean.put("Host", "127.0.0.1:45160");
+        assertFalse("no origin allowed", SystemGatewayServer.hasNonEmptyOriginHeader(clean));
+
+        Map<String, String> withOrigin = new LinkedHashMap<>();
+        withOrigin.put("Origin", "https://evil.example");
+        assertTrue("non-empty Origin detected", SystemGatewayServer.hasNonEmptyOriginHeader(withOrigin));
+
+        Map<String, String> lowerOrigin = new LinkedHashMap<>();
+        lowerOrigin.put("origin", "null");
+        assertTrue("lowercase Origin: null detected", SystemGatewayServer.hasNonEmptyOriginHeader(lowerOrigin));
+
+        String t1 = SystemGatewayServer.generateHexToken(32);
+        String t2 = SystemGatewayServer.generateHexToken(32);
+        assertEq("256-bit hex length", 64, t1.length());
+        assertFalse("random tokens differ", t1.equals(t2));
+        assertTrue("constantTimeEquals match", SystemGatewayServer.constantTimeEquals(t1, new String(t1)));
+        assertFalse("constantTimeEquals mismatch", SystemGatewayServer.constantTimeEquals(t1, t2));
+        assertFalse("constantTimeEquals null", SystemGatewayServer.constantTimeEquals(t1, null));
+    }
+
+    private static void testLiveGatewayAuthAndOriginBlocking() throws Exception {
+        File tmpDir = createTempDir("agy-gw-test-");
+        SystemGatewayServer server = new SystemGatewayServer(tmpDir, null, null, 0);
+        try {
+            server.start();
+            File tokenFile = new File(tmpDir, "logs/gateway.token");
+            File portFile = new File(tmpDir, "logs/gateway.port");
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (System.currentTimeMillis() < deadline && (!portFile.isFile() || !tokenFile.isFile())) {
+                Thread.sleep(25);
+            }
+            assertTrue("gateway.port written", portFile.isFile());
+            assertTrue("gateway.token written", tokenFile.isFile());
+
+            int port = Integer.parseInt(new String(Files.readAllBytes(portFile.toPath()), StandardCharsets.UTF_8).trim());
+            String token = new String(Files.readAllBytes(tokenFile.toPath()), StandardCharsets.UTF_8).trim();
+            assertEq("token file matches server token", server.getGatewayToken(), token);
+            assertEq("token length is 64 hex chars", 64, token.length());
+            assertTrue("bound port > 0", port > 0);
+
+            // 1. Unauthenticated /gateway* requests return 401
+            String[] protectedReqs = {
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n",
+                    "GET /gateway/logs HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n",
+                    "GET /gateway/commands HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n",
+                    "GET /gateway/crash HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n",
+                    "POST /gateway HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nContent-Length: 2\r\n\r\n{}"
+            };
+            for (String rawReq : protectedReqs) {
+                String resp = sendRawHttp(port, rawReq);
+                assertContains("401 without token", "HTTP/1.1 401 Unauthorized", resp);
+            }
+
+            // 2. Wrong token returns 401
+            String badTokResp = sendRawHttp(port,
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nX-Agy-Gateway-Token: deadbeef\r\n\r\n");
+            assertContains("401 on wrong token", "HTTP/1.1 401 Unauthorized", badTokResp);
+
+            // 3. Valid token succeeds on /gateway/status
+            String okResp = sendRawHttp(port,
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nX-Agy-Gateway-Token: " + token + "\r\n\r\n");
+            assertContains("200 on valid token", "HTTP/1.1 200 OK", okResp);
+            assertContains("status online", "\"status\":\"online\"", okResp);
+
+            // 4. ANY non-empty Origin header returns 403 across /gateway, /v1/*, /cloudcode/*, and proxy
+            String[] originReqs = {
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nOrigin: https://evil.com\r\nX-Agy-Gateway-Token: " + token + "\r\n\r\n",
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nOrigin: https://evil.com\r\nContent-Length: 2\r\n\r\n{}",
+                    "POST /cloudcode/s1 HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nOrigin: null\r\nContent-Length: 2\r\n\r\n{}",
+                    "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nOrigin: https://evil.com\r\n\r\n",
+                    // Duplicate Origin header (non-empty followed by empty) must still be blocked
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nOrigin: https://evil.com\r\nOrigin: \r\nX-Agy-Gateway-Token: " + token + "\r\n\r\n"
+            };
+            for (int i = 0; i < originReqs.length; i++) {
+                String resp = sendRawHttp(port, originReqs[i]);
+                assertContains("403 on Origin req #" + i, "HTTP/1.1 403 Forbidden", resp);
+            }
+        } finally {
+            server.stop();
+            deleteRecursive(tmpDir);
+        }
+    }
+
+    private static String sendRawHttp(int port, String rawReq) throws IOException {
+        try (Socket s = new Socket(InetAddress.getByName("127.0.0.1"), port)) {
+            s.setSoTimeout(3000);
+            OutputStream out = s.getOutputStream();
+            out.write(rawReq.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            InputStream in = s.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static File createTempDir(String prefix) throws IOException {
+        String[] candidates = {
+                System.getProperty("java.io.tmpdir"),
+                System.getenv("TMPDIR"),
+                "/data/user/0/com.agy/cache"
+        };
+        for (String dir : candidates) {
+            if (dir != null && !dir.isEmpty()) {
+                File f = new File(dir);
+                if (f.isDirectory() && f.canWrite()) {
+                    return Files.createTempDirectory(f.toPath(), prefix).toFile();
+                }
+            }
+        }
+        return Files.createTempDirectory(prefix).toFile();
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File child : children) deleteRecursive(child);
+            }
+        }
+        f.delete();
+    }
+
+    public static void main(String[] args) throws Exception {
+        testChunkedDecoderBounds();
+        testOriginAndAuthHelpers();
+        testLiveGatewayAuthAndOriginBlocking();
+        System.out.println("SystemGatewayServerTest: ALL " + passed + " ASSERTIONS PASSED");
+    }
+}

@@ -134,6 +134,16 @@ public final class RemoteSessionHost {
         return !connectedUuid.isEmpty();
     }
 
+    /** Returns the bound loopback port while the RemoteRelayServer is running, else -1. */
+    public int getActiveRelayPort() {
+        return relayServer != null && relayServer.isRunning() ? relayServer.getPort() : -1;
+    }
+
+    /** Returns the Remote Desktop WebView when currently visible, else null. */
+    public WebView getActiveWebView() {
+        return isShowing() ? remoteWebView : null;
+    }
+
     public String getWorkspaceStateJson() {
         try {
             JSONObject obj = new JSONObject();
@@ -263,7 +273,8 @@ public final class RemoteSessionHost {
 
                             showDesktopWebView();
                             String hostTheme = resolveHostThemeParam();
-                            String url = origin + "/?hostTheme=" + hostTheme + "&target=" + Uri.encode(uuid);
+                            String url = origin + "/?boot=" + Uri.encode(relayServer.getBootToken())
+                                    + "&hostTheme=" + hostTheme + "&target=" + Uri.encode(uuid);
                             remoteWebView.loadUrl(url);
                             broadcastWorkspaceState();
                             broadcastConnectResult(true, uuid, displayName, false, false, "");
@@ -570,8 +581,8 @@ public final class RemoteSessionHost {
             }
         });
 
-        wv.setWebChromeClient(new AgyWebChromeClient(
-                new PopupWindowHandler(activity, oauthManager), fileChooserCallback));
+        wv.setWebChromeClient(AgyWebChromeClient.forRemoteRelayOrigin(
+                new PopupWindowHandler(activity, oauthManager), fileChooserCallback, relayPort));
 
         wv.setDownloadListener(new DownloadListener() {
             @Override

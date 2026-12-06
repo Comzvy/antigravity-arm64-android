@@ -64,6 +64,153 @@ fi
 grep -Fq "'Use API Key'" "$TMP/web/generated/patches/ai_models_menu.js" || {
     echo "Inline 'Use API Key' button missing in generated/patches/ai_models_menu.js" >&2; exit 1; }
 
+# BYOK security: window.__agAiModels must not expose getConfig/saveConfig, and secrets must never be persisted to localStorage.
+if grep -Fq 'saveConfig:' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Security regression: saveConfig still exposed on window.__agAiModels" >&2
+    exit 1
+fi
+if grep -Fq 'getConfig:' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Security regression: getConfig still exposed on window.__agAiModels" >&2
+    exit 1
+fi
+if grep -Fq 'localStorage.setItem(STORAGE_KEY, jsonStr)' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Security regression: raw BYOK jsonStr persisted directly to localStorage" >&2
+    exit 1
+fi
+if grep -Fq 'localStorage.setItem(STORAGE_KEY, JSON.stringify(merged))' "$TMP/web/generated/patches/ai_models_menu.js"; then
+    echo "Security regression: raw merged BYOK config persisted to localStorage" >&2
+    exit 1
+fi
+
+if command -v node >/dev/null 2>&1; then
+    node - "$TMP/web/generated/patches/ai_models_menu.js" <<'EOF'
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const code = fs.readFileSync(process.argv[2], 'utf8');
+
+function createMockStorage(initial) {
+  const store = new Map(Object.entries(initial || {}));
+  return {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+    _raw: store,
+  };
+}
+
+function runBundle({ android, initialStorage }) {
+  const localStorage = createMockStorage(initialStorage);
+  const windowObj = {
+    __APP_CONFIG__: {},
+    __AG_NATIVE_BRIDGE_TOKEN__: 'tok-test',
+    Android: android,
+    localStorage,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const doc = {
+    readyState: 'loading',
+    body: null,
+    head: null,
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {} }),
+  };
+  const ctx = {
+    window: windowObj,
+    document: doc,
+    localStorage,
+    console,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx);
+  return { window: windowObj, localStorage };
+}
+
+const legacySecretPayload = JSON.stringify({
+  enabled: true,
+  activeProfileId: 'p1',
+  profiles: [{
+    id: 'p1',
+    name: 'OpenAI #1',
+    providerId: 'openai',
+    apiKey: 'sk-live-secret-123456',
+    baseUrl: 'https://api.openai.com/v1',
+    wireProtocol: 'openai',
+    customHeaders: { Authorization: 'Bearer super-secret-hdr', 'X-Org': 'org-secret' },
+    enabled: true,
+  }],
+  providers: {
+    openai: {
+      apiKey: 'sk-live-secret-123456',
+      customHeaders: { Authorization: 'Bearer super-secret-hdr' },
+    },
+  },
+});
+
+// 1. On Android native bridge: legacy plaintext localStorage is purged immediately,
+//    window.__agAiModels exposes only UI open/close controls, and failover switch never writes secrets to localStorage.
+{
+  let bridgeGets = 0;
+  const { window: win, localStorage } = runBundle({
+    android: {
+      getAiConfig: (tok) => {
+        assert.strictEqual(tok, 'tok-test');
+        bridgeGets++;
+        return legacySecretPayload;
+      },
+      saveAiConfig: () => true,
+      getAiProfileHealth: () => '{"ok":true,"profiles":{}}',
+      resetAiProfileHealth: () => true,
+    },
+    initialStorage: { agy_ai_models_config_v1: legacySecretPayload },
+  });
+
+  assert.ok(win.__agAiModels && win.__agAiModels.__installed === true, '__agAiModels must be installed');
+  assert.strictEqual(typeof win.__agAiModels.openModal, 'function');
+  assert.strictEqual(typeof win.__agAiModels.closeModal, 'function');
+  assert.strictEqual(win.__agAiModels.getConfig, undefined, 'getConfig must not be exposed on window.__agAiModels');
+  assert.strictEqual(win.__agAiModels.saveConfig, undefined, 'saveConfig must not be exposed on window.__agAiModels');
+  assert.strictEqual(win.__agAiModels.getHealth, undefined, 'getHealth must not be exposed on window.__agAiModels');
+  assert.strictEqual(win.__agAiModels.resetHealth, undefined, 'resetHealth must not be exposed on window.__agAiModels');
+  assert.strictEqual(Object.isFrozen(win.__agAiModels), true, '__agAiModels must be frozen');
+  assert.strictEqual(localStorage.getItem('agy_ai_models_config_v1'), null, 'legacy plaintext localStorage must be purged on Android');
+
+  // Profile switch callback must not repopulate localStorage with secrets.
+  win.__onAgAiProfileSwitched({ toId: 'p2' });
+  assert.strictEqual(localStorage.getItem('agy_ai_models_config_v1'), null, '__onAgAiProfileSwitched must not write secrets to localStorage on Android');
+}
+
+// 2. Without Android native bridge (standalone browser dev): legacy secrets in localStorage must be scrubbed immediately.
+{
+  const { window: win, localStorage } = runBundle({
+    android: undefined,
+    initialStorage: { agy_ai_models_config_v1: legacySecretPayload },
+  });
+  const after = localStorage.getItem('agy_ai_models_config_v1');
+  assert.ok(after !== null, 'standalone dev fallback retains non-secret UI metadata');
+  assert.ok(!after.includes('sk-live-secret-123456'), 'apiKey must be scrubbed from standalone localStorage');
+  assert.ok(!after.includes('super-secret-hdr'), 'customHeaders must be scrubbed from standalone localStorage');
+  const parsed = JSON.parse(after);
+  assert.strictEqual(parsed.profiles[0].apiKey, '');
+  assert.deepStrictEqual(parsed.profiles[0].customHeaders, {});
+  assert.strictEqual(parsed.providers.openai.apiKey, '');
+  assert.deepStrictEqual(parsed.providers.openai.customHeaders, {});
+
+  win.__onAgAiProfileSwitched({ toId: 'p2' });
+  const afterSwitch = localStorage.getItem('agy_ai_models_config_v1');
+  assert.ok(!afterSwitch.includes('sk-live-secret-123456'), 'apiKey must stay absent after profile switch');
+  assert.ok(!afterSwitch.includes('super-secret-hdr'), 'customHeaders must stay absent after profile switch');
+}
+EOF
+fi
+
 # Side Question "Insert into main conversation" must persist draft while occluded and close mobile/popover sheet.
 grep -Fq '__agSideQuestionInsertPatch' "$TMP/web/generated/main.js" || {
     echo "Side Question insert patch missing (__agSideQuestionInsertPatch not found)" >&2; exit 1; }

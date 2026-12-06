@@ -84,10 +84,12 @@ public final class CoreLauncher {
                 runtime.installEnvInBackground();
             }
         }, 3500);
-        ProcessBuilder pb = new ProcessBuilder(runtime.coreCommand());
+        boolean useLocalCloudCodeProxy = com.agy.ai.CloudCodeHybridProxy
+                .resolveAndRecordLaunchProxyMode(runtime.appContext());
+        ProcessBuilder pb = new ProcessBuilder(runtime.coreCommand(useLocalCloudCodeProxy));
         pb.directory(filesDir);
         pb.redirectErrorStream(true);
-        runtime.applyEnvironment(pb);
+        runtime.applyEnvironment(pb, useLocalCloudCodeProxy);
         Process proc = pb.start();
         String hubSecret = runtime.getHubAuthSecret();
         if (hubSecret != null && !hubSecret.isEmpty()) {

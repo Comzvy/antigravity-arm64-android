@@ -83,10 +83,15 @@ public final class AgentBrowserCdpAdapter {
     private static final class HttpHead {
         final String startLine;
         final Map<String, String> headers;
+        final boolean hasNonEmptyOrigin;
+        final int hostHeaderCount;
 
-        HttpHead(String startLine, Map<String, String> headers) {
+        HttpHead(String startLine, Map<String, String> headers,
+                 boolean hasNonEmptyOrigin, int hostHeaderCount) {
             this.startLine = startLine;
             this.headers = headers;
+            this.hasNonEmptyOrigin = hasNonEmptyOrigin;
+            this.hostHeaderCount = hostHeaderCount;
         }
     }
 
@@ -100,8 +105,11 @@ public final class AgentBrowserCdpAdapter {
         }
     }
 
+    private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
+
     private final AgentBrowserTabManager tabManager;
     private final LocalDevToolsClient localClient = new LocalDevToolsClient();
+    private final String adapterToken;
     private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "AgyBrowserAdapter");
         t.setDaemon(true);
@@ -115,6 +123,11 @@ public final class AgentBrowserCdpAdapter {
 
     public AgentBrowserCdpAdapter(AgentBrowserTabManager tabManager) {
         this.tabManager = tabManager;
+        this.adapterToken = CdpJsonUtil.generateHexToken(32);
+    }
+
+    public String getAdapterToken() {
+        return adapterToken;
     }
 
     public LocalDevToolsClient getLocalClient() {
@@ -183,16 +196,31 @@ public final class AgentBrowserCdpAdapter {
             String path = qIdx >= 0 ? fullPath.substring(0, qIdx) : fullPath;
             String query = qIdx >= 0 ? fullPath.substring(qIdx + 1) : "";
 
-            String advertisedHost = getHeaderIgnoreCase(req.headers, "host");
-            if (advertisedHost == null || advertisedHost.trim().isEmpty()) {
-                advertisedHost = "127.0.0.1:" + port;
-            } else {
-                advertisedHost = advertisedHost.trim();
+            // Reject ANY HTTP or WebSocket request carrying a non-empty browser Origin header (CSWSH/CSRF).
+            if (req.hasNonEmptyOrigin) {
+                writeTextResponse(clientOut, 403, "Forbidden", "text/plain", "Forbidden: Origin header not allowed");
+                return;
             }
+            // Validate Host header strictly matches 127.0.0.1[:port] or localhost[:port] (DNS rebinding).
+            String rawHost = getHeaderIgnoreCase(req.headers, "host");
+            if (req.hostHeaderCount != 1 || !CdpJsonUtil.isAllowedLoopbackHostHeader(rawHost)) {
+                writeTextResponse(clientOut, 403, "Forbidden", "text/plain", "Forbidden: invalid Host header");
+                return;
+            }
+            String advertisedHost = rawHost.trim();
 
             boolean isWs = "websocket".equalsIgnoreCase(getHeaderIgnoreCase(req.headers, "upgrade"));
+            String providedToken = getHeaderIgnoreCase(req.headers, CdpLoopbackProxyCore.HEADER_ADAPTER_TOKEN);
+            boolean hasValidHeaderToken = CdpJsonUtil.constantTimeEquals(adapterToken, providedToken);
+            boolean isSecretBrowserWsPath = isWs
+                    && CdpJsonUtil.constantTimeEquals("/devtools/browser/" + adapterToken, path);
+            if (!hasValidHeaderToken && !isSecretBrowserWsPath) {
+                writeTextResponse(clientOut, 403, "Forbidden", "text/plain", "Forbidden: unauthorized CDP adapter request");
+                return;
+            }
+
             if (isWs) {
-                if ("/devtools/browser".equals(path) || "/devtools/browser/".equals(path)) {
+                if ("/devtools/browser".equals(path) || "/devtools/browser/".equals(path) || isSecretBrowserWsPath) {
                     handleBrowserWebSocket(client, clientIn, clientOut, req.headers);
                 } else if (path.startsWith("/devtools/page/")) {
                     handlePageWebSocket(client, clientIn, clientOut, fullPath, req.headers);
@@ -269,6 +297,10 @@ public final class AgentBrowserCdpAdapter {
             if (url.isEmpty()) {
                 url = "about:blank";
             }
+        }
+        if (!CdpJsonUtil.isAllowedNavigationUrl(url)) {
+            writeTextResponse(clientOut, 403, "Forbidden", "text/plain", "Disallowed URL scheme");
+            return;
         }
         String newId = tabManager.createTargetAndAwaitId(url, localClient);
         String listBody = localClient.httpGetBody("/json/list");
@@ -386,7 +418,11 @@ public final class AgentBrowserCdpAdapter {
             reqBuf.append("GET ").append(path).append(" HTTP/1.1\r\n");
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 String k = entry.getKey();
-                if ("host".equalsIgnoreCase(k) || "origin".equalsIgnoreCase(k)) {
+                if ("origin".equalsIgnoreCase(k) && entry.getValue() != null && !entry.getValue().trim().isEmpty()) {
+                    writeTextResponse(clientOut, 403, "Forbidden", "text/plain", "Forbidden: Origin header not allowed");
+                    return;
+                }
+                if ("host".equalsIgnoreCase(k) || CdpLoopbackProxyCore.HEADER_ADAPTER_TOKEN.equalsIgnoreCase(k)) {
                     continue;
                 }
                 reqBuf.append(k).append(": ").append(entry.getValue()).append("\r\n");
@@ -476,14 +512,23 @@ public final class AgentBrowserCdpAdapter {
             return null;
         }
         Map<String, String> headers = new LinkedHashMap<>();
+        boolean hasNonEmptyOrigin = false;
+        int hostHeaderCount = 0;
         String line;
         while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
             int colon = line.indexOf(':');
             if (colon > 0) {
-                headers.put(line.substring(0, colon).trim(), line.substring(colon + 1).trim());
+                String k = line.substring(0, colon).trim();
+                String v = line.substring(colon + 1).trim();
+                headers.put(k, v);
+                if ("origin".equalsIgnoreCase(k) && !v.isEmpty()) {
+                    hasNonEmptyOrigin = true;
+                } else if ("host".equalsIgnoreCase(k)) {
+                    hostHeaderCount++;
+                }
             }
         }
-        return new HttpHead(startLine, headers);
+        return new HttpHead(startLine, headers, hasNonEmptyOrigin, hostHeaderCount);
     }
 
     private static byte[] readHttpBody(InputStream in, Map<String, String> headers) throws IOException {
@@ -500,7 +545,15 @@ public final class AgentBrowserCdpAdapter {
                 if (hex.isEmpty()) {
                     continue;
                 }
-                int len = Integer.parseInt(hex, 16);
+                int len;
+                try {
+                    len = Integer.parseInt(hex, 16);
+                } catch (NumberFormatException e) {
+                    throw new IOException("Invalid chunk size: " + hex, e);
+                }
+                if (len < 0 || len > MAX_BODY_BYTES - out.size()) {
+                    throw new IOException("Chunked payload invalid or too large");
+                }
                 if (len == 0) {
                     String trailer;
                     while ((trailer = readHeaderLine(in)) != null && !trailer.isEmpty()) {

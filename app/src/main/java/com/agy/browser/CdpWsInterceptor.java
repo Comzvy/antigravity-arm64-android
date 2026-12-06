@@ -289,6 +289,13 @@ public final class CdpWsInterceptor {
             sendUpstreamText(state, text);
             return;
         }
+        if ("Page.navigate".equals(method) && paramsJson != null) {
+            String navUrl = CdpJsonUtil.extractStringField(paramsJson, "url");
+            if (navUrl != null && !CdpJsonUtil.isAllowedNavigationUrl(navUrl)) {
+                sendClientText(state, buildErrorJson(id, sessionId, -32000, "Disallowed URL scheme"));
+                return;
+            }
+        }
 
         sendUpstreamText(state, text);
     }
@@ -393,8 +400,14 @@ public final class CdpWsInterceptor {
     private static void handleCreateTarget(
             BridgeState state, int id, String paramsJson) throws IOException {
         String url = paramsJson != null ? CdpJsonUtil.extractStringField(paramsJson, "url") : null;
-        if (url == null || url.isEmpty()) {
+        if (url == null || url.trim().isEmpty()) {
             url = "about:blank";
+        } else {
+            url = url.trim();
+        }
+        if (!CdpJsonUtil.isAllowedNavigationUrl(url)) {
+            sendClientText(state, buildErrorJson(id, null, -32000, "Disallowed URL scheme"));
+            return;
         }
         try {
             String pageId = state.tabs.createTarget(url);

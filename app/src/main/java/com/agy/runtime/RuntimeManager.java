@@ -114,6 +114,12 @@ public final class RuntimeManager {
 
     /** Loader + flags + env required to boot the patched core. */
     public String[] coreCommand() {
+        return coreCommand(com.agy.ai.AiModelManager.shouldUseLocalCloudCodeProxy(
+                appContext, com.agy.ai.CloudCodeHybridProxy.hasSwitchedAccountOverride()));
+    }
+
+    /** Loader + flags required to boot the patched core with a pre-resolved CloudCode proxy decision. */
+    public String[] coreCommand(boolean useLocalCloudCodeProxy) {
         File bin = getBinDir();
         File lib = getLibDir();
         File loader = new File(bin, RuntimePaths.LOADER_NAME);
@@ -153,8 +159,7 @@ public final class RuntimeManager {
         cmd.add(RuntimePaths.APP_DATA_DIR_NAME);
         cmd.add("--web_bundle_path");
         cmd.add(getWebDir().getAbsolutePath());
-        if (com.agy.ai.AiModelManager.shouldUseLocalCloudCodeProxy(
-                appContext, com.agy.ai.CloudCodeHybridProxy.hasSwitchedAccountOverride())) {
+        if (useLocalCloudCodeProxy) {
             cmd.add("--cloud_code_endpoint");
             cmd.add("http://127.0.0.1:" + com.agy.ai.AiModelManager.resolveGatewayPort(appContext) + "/cloudcode");
         }
@@ -166,6 +171,15 @@ public final class RuntimeManager {
 
     public void applyEnvironment(ProcessBuilder pb) {
         CoreEnvironment.apply(this, pb);
+    }
+
+    public void applyEnvironment(final ProcessBuilder pb, boolean useLocalCloudCodeProxy) {
+        com.agy.ai.AiModelManager.runWithLaunchCloudCodeProxyMode(useLocalCloudCodeProxy, new Runnable() {
+            @Override
+            public void run() {
+                CoreEnvironment.apply(RuntimeManager.this, pb);
+            }
+        });
     }
 
     // ---- network config ---------------------------------------------------

@@ -13,8 +13,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure-Java loopback HTTP forward and {@code CONNECT} tunnel proxy using Android's
@@ -68,8 +70,15 @@ public final class LoopbackHttpProxy {
         }
     }
 
+    private static final class ForbiddenTargetException extends IOException {
+        ForbiddenTargetException(String message) {
+            super(message);
+        }
+    }
+
     /**
      * Handles an HTTP {@code CONNECT host:port} tunnel request.
+     * Production traffic always blocks loopback, unspecified, link-local, and private IP targets.
      */
     public static void handleConnect(String target,
                                      Map<String, String> headers,
@@ -78,6 +87,18 @@ public final class LoopbackHttpProxy {
                                      OutputStream clientOut,
                                      int selfGatewayPort,
                                      ExecutorService executor) {
+        handleConnect(target, headers, clientSocket, clientIn, clientOut, selfGatewayPort, executor, false);
+    }
+
+    /** Package-private overload allowing loopback targets strictly in unit tests. */
+    static void handleConnect(String target,
+                              Map<String, String> headers,
+                              Socket clientSocket,
+                              InputStream clientIn,
+                              OutputStream clientOut,
+                              int selfGatewayPort,
+                              ExecutorService executor,
+                              boolean allowPrivateTargetsForTest) {
         ParsedTarget parsed = parseConnectTarget(target);
         if (parsed == null) {
             writeBytesQuietly(clientOut, RESP_400_BAD_REQUEST);
@@ -87,23 +108,40 @@ public final class LoopbackHttpProxy {
             writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
             return;
         }
+        if (!allowPrivateTargetsForTest && isBlockedHostname(parsed.host)) {
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
+        }
+
+        InetAddress resolvedAddr;
+        try {
+            resolvedAddr = resolveAndValidateTarget(parsed.host, allowPrivateTargetsForTest);
+        } catch (ForbiddenTargetException e) {
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
+        } catch (IOException e) {
+            writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+            return;
+        }
 
         Socket upstream = null;
         try {
-            upstream = connectUpstream(parsed.host, parsed.port, 0);
+            upstream = connectUpstreamAddress(resolvedAddr, parsed.port, 0);
         } catch (IOException e) {
             closeQuietly(upstream);
             writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
             return;
         }
 
+        boolean established = false;
+        final CountDownLatch startGate = new CountDownLatch(1);
+        final AtomicBoolean startAborted = new AtomicBoolean(false);
+        final AtomicBoolean ranInline = new AtomicBoolean(false);
+        final Thread callerThread = Thread.currentThread();
         try {
             if (clientOut == null || clientIn == null) {
                 return;
             }
-            clientOut.write(RESP_200_ESTABLISHED);
-            clientOut.flush();
-
             configureTunnelSockets(clientSocket, upstream);
 
             final Socket finalUpstream = upstream;
@@ -112,9 +150,24 @@ public final class LoopbackHttpProxy {
 
             Future<?> clientToUpstreamFuture = null;
             Thread fallbackThread = null;
-            Runnable c2uTask = new Runnable() {
+            final Runnable c2uTask = new Runnable() {
                 @Override
                 public void run() {
+                    if (Thread.currentThread() == callerThread) {
+                        // A bidirectional CONNECT tunnel requires a distinct thread for client->upstream;
+                        // running inline (direct executor / CallerRunsPolicy) before 200 would deadlock.
+                        ranInline.set(true);
+                        return;
+                    }
+                    try {
+                        startGate.await();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (startAborted.get()) {
+                        return;
+                    }
                     pumpStream(clientIn, upstreamOut, finalUpstream, clientSocket);
                 }
             };
@@ -132,11 +185,20 @@ public final class LoopbackHttpProxy {
                     writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
                     return;
                 }
+                if (ranInline.get()) {
+                    writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+                    return;
+                }
             } else {
                 fallbackThread = new Thread(c2uTask, "LoopbackHttpProxy-C2U");
                 fallbackThread.setDaemon(true);
                 fallbackThread.start();
             }
+
+            established = true;
+            clientOut.write(RESP_200_ESTABLISHED);
+            clientOut.flush();
+            startGate.countDown();
 
             // Pump upstream -> client on current thread.
             pumpStream(upstreamIn, clientOut, clientSocket, finalUpstream);
@@ -157,7 +219,14 @@ public final class LoopbackHttpProxy {
                 }
             }
         } catch (IOException ignored) {
+            if (!established) {
+                writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+            }
         } finally {
+            if (startGate.getCount() > 0) {
+                startAborted.set(true);
+                startGate.countDown();
+            }
             closeQuietly(upstream);
             closeQuietly(clientSocket);
         }
@@ -165,6 +234,7 @@ public final class LoopbackHttpProxy {
 
     /**
      * Handles an absolute-form plain {@code http://host[:port]/path} forward proxy request.
+     * Production traffic always blocks loopback, unspecified, link-local, and private IP targets.
      */
     public static void handleHttpForward(String method,
                                          String urlStr,
@@ -172,6 +242,17 @@ public final class LoopbackHttpProxy {
                                          byte[] bodyBytes,
                                          OutputStream clientOut,
                                          int selfGatewayPort) {
+        handleHttpForward(method, urlStr, headers, bodyBytes, clientOut, selfGatewayPort, false);
+    }
+
+    /** Package-private overload allowing loopback targets strictly in unit tests. */
+    static void handleHttpForward(String method,
+                                  String urlStr,
+                                  Map<String, String> headers,
+                                  byte[] bodyBytes,
+                                  OutputStream clientOut,
+                                  int selfGatewayPort,
+                                  boolean allowPrivateTargetsForTest) {
         if (!isValidToken(method)) {
             writeBytesQuietly(clientOut, RESP_400_BAD_REQUEST);
             return;
@@ -185,10 +266,25 @@ public final class LoopbackHttpProxy {
             writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
             return;
         }
+        if (!allowPrivateTargetsForTest && isBlockedHostname(parsed.host)) {
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
+        }
+
+        InetAddress resolvedAddr;
+        try {
+            resolvedAddr = resolveAndValidateTarget(parsed.host, allowPrivateTargetsForTest);
+        } catch (ForbiddenTargetException e) {
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
+        } catch (IOException e) {
+            writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
+            return;
+        }
 
         Socket upstream = null;
         try {
-            upstream = connectUpstream(parsed.host, parsed.port, HTTP_READ_TIMEOUT_MS);
+            upstream = connectUpstreamAddress(resolvedAddr, parsed.port, HTTP_READ_TIMEOUT_MS);
         } catch (IOException e) {
             closeQuietly(upstream);
             writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
@@ -249,8 +345,23 @@ public final class LoopbackHttpProxy {
         }
     }
 
-    private static Socket connectUpstream(String host, int port, int readTimeoutMs) throws IOException {
-        InetAddress addr = InetAddress.getByName(host);
+    private static InetAddress resolveAndValidateTarget(String host, boolean allowPrivateTargetsForTest)
+            throws IOException {
+        InetAddress[] addrs = InetAddress.getAllByName(host);
+        if (addrs == null || addrs.length == 0) {
+            throw new IOException("No addresses resolved for host: " + host);
+        }
+        if (!allowPrivateTargetsForTest) {
+            for (InetAddress addr : addrs) {
+                if (isBlockedAddress(addr)) {
+                    throw new ForbiddenTargetException("Blocked private/loopback target");
+                }
+            }
+        }
+        return addrs[0];
+    }
+
+    private static Socket connectUpstreamAddress(InetAddress addr, int port, int readTimeoutMs) throws IOException {
         Socket sock = new Socket();
         try {
             sock.connect(new InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS);
@@ -538,6 +649,120 @@ public final class LoopbackHttpProxy {
     private static String formatHostHeader(String host, int port) {
         String h = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
         return port == 80 ? h : h + ":" + port;
+    }
+
+    static boolean isBlockedHostname(String host) {
+        if (host == null) {
+            return true;
+        }
+        String norm = host.trim().toLowerCase(Locale.US);
+        if (norm.startsWith("[") && norm.endsWith("]") && norm.length() >= 2) {
+            norm = norm.substring(1, norm.length() - 1);
+        }
+        while (norm.endsWith(".")) {
+            norm = norm.substring(0, norm.length() - 1);
+        }
+        if (norm.isEmpty()) {
+            return true;
+        }
+        // RFC 6874 IPv6 zone IDs only exist for non-global (link-local) scopes.
+        if (norm.indexOf('%') >= 0) {
+            return true;
+        }
+        return "localhost".equals(norm)
+                || norm.endsWith(".localhost")
+                || "0.0.0.0".equals(norm)
+                || "::".equals(norm)
+                || "::1".equals(norm)
+                || "0:0:0:0:0:0:0:0".equals(norm)
+                || "0:0:0:0:0:0:0:1".equals(norm);
+    }
+
+    static boolean isBlockedAddress(InetAddress addr) {
+        if (addr == null) {
+            return true;
+        }
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] bytes = addr.getAddress();
+        if (bytes == null) {
+            return true;
+        }
+        if (bytes.length == 4) {
+            return isBlockedIpv4(bytes[0] & 0xFF, bytes[1] & 0xFF, bytes[2] & 0xFF, bytes[3] & 0xFF);
+        }
+        if (bytes.length == 16) {
+            int b0 = bytes[0] & 0xFF;
+            int b1 = bytes[1] & 0xFF;
+            // fc00::/7 Unique Local Addresses (fc00:: - fdff::)
+            if ((b0 & 0xFE) == 0xFC) {
+                return true;
+            }
+            // fe80::/10 link-local and fec0::/10 deprecated site-local
+            if (b0 == 0xFE && ((b1 & 0xC0) == 0x80 || (b1 & 0xC0) == 0xC0)) {
+                return true;
+            }
+            // ff00::/8 multicast
+            if (b0 == 0xFF) {
+                return true;
+            }
+            boolean zeroFirst10 = true;
+            for (int i = 0; i < 10; i++) {
+                if (bytes[i] != 0) {
+                    zeroFirst10 = false;
+                    break;
+                }
+            }
+            if (zeroFirst10) {
+                int b10 = bytes[10] & 0xFF;
+                int b11 = bytes[11] & 0xFF;
+                if (b10 == 0xFF && b11 == 0xFF) {
+                    // ::ffff:0:0/96 IPv4-mapped IPv6
+                    return isBlockedIpv4(bytes[12] & 0xFF, bytes[13] & 0xFF, bytes[14] & 0xFF, bytes[15] & 0xFF);
+                }
+                if (b10 == 0 && b11 == 0) {
+                    int b12 = bytes[12] & 0xFF;
+                    int b13 = bytes[13] & 0xFF;
+                    int b14 = bytes[14] & 0xFF;
+                    int b15 = bytes[15] & 0xFF;
+                    if (b12 == 0 && b13 == 0 && b14 == 0 && (b15 == 0 || b15 == 1)) {
+                        return true;
+                    }
+                    return isBlockedIpv4(b12, b13, b14, b15);
+                }
+            }
+            // NAT64 well-known prefix 64:ff9b::/96
+            if (b0 == 0x00 && b1 == 0x64 && (bytes[2] & 0xFF) == 0xFF && (bytes[3] & 0xFF) == 0x9B) {
+                boolean zeroMid = true;
+                for (int i = 4; i < 12; i++) {
+                    if (bytes[i] != 0) {
+                        zeroMid = false;
+                        break;
+                    }
+                }
+                if (zeroMid) {
+                    return isBlockedIpv4(bytes[12] & 0xFF, bytes[13] & 0xFF, bytes[14] & 0xFF, bytes[15] & 0xFF);
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isBlockedIpv4(int b0, int b1, int b2, int b3) {
+        if (b0 == 0) return true;                           // 0.0.0.0/8 (unspecified)
+        if (b0 == 10) return true;                          // 10.0.0.0/8 (RFC 1918)
+        if (b0 == 127) return true;                         // 127.0.0.0/8 (loopback)
+        if (b0 == 169 && b1 == 254) return true;            // 169.254.0.0/16 (link-local / metadata)
+        if (b0 == 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+        if (b0 == 192 && b1 == 168) return true;            // 192.168.0.0/16 (RFC 1918)
+        if (b0 >= 224) return true;                         // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+        return false;
     }
 
     private static boolean isSelfLoop(String host, int port, int selfGatewayPort) {

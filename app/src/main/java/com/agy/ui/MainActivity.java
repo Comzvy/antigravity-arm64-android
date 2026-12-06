@@ -285,6 +285,22 @@ public class MainActivity extends Activity
         return webViewHost != null ? webViewHost.getWebView() : null;
     }
 
+    /** Exact loopback HTTPS port of the trusted local core WebView origin. */
+    public int getTrustedCorePort() {
+        if (androidBridge != null) {
+            return androidBridge.getEnginePort();
+        }
+        if (runtimeManager != null) {
+            return runtimeManager.getHttpsPort();
+        }
+        return com.agy.runtime.RuntimeConfig.httpsPort(this);
+    }
+
+    /** Bound loopback HTTP port of the Remote Desktop relay WebView while running, else -1. */
+    public int getActiveRemoteRelayPort() {
+        return remoteSessionHost != null ? remoteSessionHost.getActiveRelayPort() : -1;
+    }
+
     public void openRemoteDesktopSession(final String urlOrUuid, final String name) {
         if (remoteSessionHost != null) {
             remoteSessionHost.connectDesktop(urlOrUuid, name);
@@ -623,6 +639,21 @@ public class MainActivity extends Activity
                 if (request == null) {
                     return;
                 }
+                int expectedCorePort = getTrustedCorePort();
+                int activeRelayPort = getActiveRemoteRelayPort();
+                Uri origin = request.getOrigin();
+                if (!AgyWebChromeClient.isTrustedAppPermissionOrigin(origin, expectedCorePort, activeRelayPort)) {
+                    Log.w(TAG, "handleWebPermissionRequest denied untrusted origin="
+                            + SensitiveDataRedactor.safeUrl(origin != null ? origin.toString() : null)
+                            + " expectedCorePort=" + expectedCorePort
+                            + " activeRelayPort=" + activeRelayPort);
+                    try {
+                        request.deny();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "request.deny failed: " + t.getMessage());
+                    }
+                    return;
+                }
                 String[] resources = request.getResources();
                 boolean needsAudio = false;
                 boolean needsVideo = false;
@@ -773,10 +804,13 @@ public class MainActivity extends Activity
                     }
                 }
                 try {
-                    if (granted) {
-                        WebView wv = (webViewHost != null) ? webViewHost.getWebView() : null;
-                        if (wv != null) {
-                            wv.onResume();
+                    if (granted && AgyWebChromeClient.isTrustedAppPermissionOrigin(
+                            req.getOrigin(), getTrustedCorePort(), getActiveRemoteRelayPort())) {
+                        WebView activeWv = (remoteSessionHost != null && remoteSessionHost.isShowing())
+                                ? remoteSessionHost.getActiveWebView()
+                                : (webViewHost != null ? webViewHost.getWebView() : null);
+                        if (activeWv != null) {
+                            activeWv.onResume();
                         }
                         req.grant(req.getResources());
                     } else {

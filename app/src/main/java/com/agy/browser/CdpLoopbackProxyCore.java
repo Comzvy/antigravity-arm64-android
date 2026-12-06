@@ -27,29 +27,44 @@ import java.util.concurrent.Future;
  */
 public final class CdpLoopbackProxyCore {
 
+    public static final String HEADER_CDP_TOKEN = "X-Agy-Cdp-Token";
+    public static final String HEADER_ADAPTER_TOKEN = "X-Agy-Cdp-Adapter-Token";
+    private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
+
     public interface BackendResolver {
         int ensureBuiltinBackendPort() throws IOException;
+
+        default String getBuiltinAdapterToken() {
+            return null;
+        }
     }
 
     private static final class BackendTarget {
         final int port;
         final String mode;
         final String externalBrowserWsPath;
+        final String adapterToken;
 
-        BackendTarget(int port, String mode, String externalBrowserWsPath) {
+        BackendTarget(int port, String mode, String externalBrowserWsPath, String adapterToken) {
             this.port = port;
             this.mode = mode;
             this.externalBrowserWsPath = externalBrowserWsPath;
+            this.adapterToken = adapterToken;
         }
     }
 
     private static final class HttpMessageHead {
         final String startLine;
         final Map<String, String> headers;
+        final boolean hasNonEmptyOrigin;
+        final int hostHeaderCount;
 
-        HttpMessageHead(String startLine, Map<String, String> headers) {
+        HttpMessageHead(String startLine, Map<String, String> headers,
+                        boolean hasNonEmptyOrigin, int hostHeaderCount) {
             this.startLine = startLine;
             this.headers = headers;
+            this.hasNonEmptyOrigin = hasNonEmptyOrigin;
+            this.hostHeaderCount = hostHeaderCount;
         }
     }
 
@@ -57,6 +72,8 @@ public final class CdpLoopbackProxyCore {
     private final File cacheDir;
     private final int preferredPort;
     private final BackendResolver backendResolver;
+    private final String browserWsSecret;
+    private final String browserWsPath;
     private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "AgyCdpRouter");
         t.setDaemon(true);
@@ -78,6 +95,16 @@ public final class CdpLoopbackProxyCore {
         this.cacheDir = cacheDir;
         this.preferredPort = preferredPort;
         this.backendResolver = backendResolver;
+        this.browserWsSecret = CdpJsonUtil.generateHexToken(32);
+        this.browserWsPath = CdpConfigSeeder.WS_BROWSER_PATH + "/" + this.browserWsSecret;
+    }
+
+    public String getBrowserWsPath() {
+        return browserWsPath;
+    }
+
+    String getBrowserWsSecret() {
+        return browserWsSecret;
     }
 
     public synchronized int start() throws IOException {
@@ -97,7 +124,7 @@ public final class CdpLoopbackProxyCore {
         actualPort = serverSocket.getLocalPort();
         running = true;
 
-        CdpConfigSeeder.writeDevToolsActivePort(filesDir, actualPort);
+        CdpConfigSeeder.writeDevToolsActivePort(filesDir, actualPort, browserWsPath);
         CdpConfigSeeder.ensureCd4aConfig(filesDir, cacheDir);
 
         acceptThread = new Thread(() -> {
@@ -156,7 +183,58 @@ public final class CdpLoopbackProxyCore {
             String path = parts[1];
             String version = parts.length >= 3 ? parts[2] : "HTTP/1.1";
 
+            // Reject ANY HTTP or WebSocket request carrying a non-empty browser Origin header (CSWSH/CSRF).
+            if (req.hasNonEmptyOrigin) {
+                writeSimpleError(clientOut, 403, "Forbidden: Origin header not allowed");
+                return;
+            }
+            // Validate Host header strictly matches 127.0.0.1[:port] or localhost[:port] (DNS rebinding).
+            String hostHeader = getHeaderIgnoreCase(req.headers, "host");
+            if (req.hostHeaderCount != 1 || !CdpJsonUtil.isAllowedLoopbackHostHeader(hostHeader)) {
+                writeSimpleError(clientOut, 403, "Forbidden: invalid Host header");
+                return;
+            }
+
+            int qIdx = path.indexOf('?');
+            String cleanPath = qIdx >= 0 ? path.substring(0, qIdx) : path;
+            String query = qIdx >= 0 ? path.substring(qIdx + 1) : "";
+
             boolean isWsUpgrade = "websocket".equalsIgnoreCase(getHeaderIgnoreCase(req.headers, "upgrade"));
+            boolean isAuthenticatedBrowserWs = false;
+            String normalizedPageWsPath = null;
+            if (isWsUpgrade) {
+                if (cleanPath.startsWith("/devtools/browser")) {
+                    if (!CdpJsonUtil.constantTimeEquals(browserWsPath, cleanPath)) {
+                        writeSimpleError(clientOut, 403, "Forbidden: invalid browser WebSocket path");
+                        return;
+                    }
+                    isAuthenticatedBrowserWs = true;
+                } else if (cleanPath.startsWith("/devtools/page/")) {
+                    String tok = extractQueryParam(query, "token");
+                    if (tok.isEmpty()) {
+                        tok = getHeaderIgnoreCase(req.headers, HEADER_CDP_TOKEN);
+                    }
+                    if (!CdpJsonUtil.constantTimeEquals(browserWsSecret, tok)) {
+                        writeSimpleError(clientOut, 403, "Forbidden: missing or invalid CDP token");
+                        return;
+                    }
+                    normalizedPageWsPath = cleanPath;
+                } else {
+                    writeSimpleError(clientOut, 404, "Unknown CDP WebSocket path");
+                    return;
+                }
+            } else {
+                if ("/json/new".equals(cleanPath)
+                        || cleanPath.startsWith("/json/close/")
+                        || cleanPath.startsWith("/json/activate/")) {
+                    String tok = getHeaderIgnoreCase(req.headers, HEADER_CDP_TOKEN);
+                    if (!CdpJsonUtil.constantTimeEquals(browserWsSecret, tok)) {
+                        writeSimpleError(clientOut, 403, "Forbidden: missing or invalid CDP token");
+                        return;
+                    }
+                }
+            }
+
             byte[] bodyBytes = new byte[0];
             if (!isWsUpgrade) {
                 int contentLen = parseContentLength(req.headers);
@@ -181,16 +259,22 @@ public final class CdpLoopbackProxyCore {
             upstream.setSoTimeout(5000);
 
             if (isWsUpgrade) {
-                String upstreamPath = path;
-                if (target.externalBrowserWsPath != null && matchesBrowserWsPath(path)) {
-                    upstreamPath = target.externalBrowserWsPath;
+                String upstreamPath;
+                if (isAuthenticatedBrowserWs) {
+                    upstreamPath = target.externalBrowserWsPath != null
+                            ? target.externalBrowserWsPath
+                            : CdpConfigSeeder.WS_BROWSER_PATH;
+                } else {
+                    upstreamPath = normalizedPageWsPath != null ? normalizedPageWsPath : path;
                 }
-                forwardWebSocket(client, clientIn, clientOut, upstream, method, upstreamPath, version, req.headers, target.port);
+                forwardWebSocket(client, clientIn, clientOut, upstream, method, upstreamPath, version,
+                        req.headers, target.port, target.adapterToken);
                 upstream = null; // forwardWebSocket owns socket closing
                 return;
             }
 
-            forwardHttp(clientOut, upstream, method, path, version, req.headers, bodyBytes, target.port);
+            forwardHttp(clientOut, upstream, method, path, version, req.headers, bodyBytes,
+                    target.port, target.adapterToken);
         } catch (IOException e) {
             try {
                 writeSimpleError(client.getOutputStream(), 502,
@@ -208,11 +292,12 @@ public final class CdpLoopbackProxyCore {
         if (extPort > 0 && extPort != actualPort) {
             String extBrowserWsPath = probeExternalCdp(extPort);
             if (extBrowserWsPath != null) {
-                return new BackendTarget(extPort, "external", extBrowserWsPath);
+                return new BackendTarget(extPort, "external", extBrowserWsPath, null);
             }
         }
         int builtinPort = backendResolver.ensureBuiltinBackendPort();
-        return new BackendTarget(builtinPort, "builtin", null);
+        String adapterToken = backendResolver.getBuiltinAdapterToken();
+        return new BackendTarget(builtinPort, "builtin", null, adapterToken);
     }
 
     private static String probeExternalCdp(int port) {
@@ -249,7 +334,8 @@ public final class CdpLoopbackProxyCore {
             String upstreamPath,
             String version,
             Map<String, String> headers,
-            int targetPort) throws IOException {
+            int targetPort,
+            String adapterToken) throws IOException {
         try {
             OutputStream upstreamOut = upstream.getOutputStream();
             InputStream upstreamIn = upstream.getInputStream();
@@ -259,6 +345,9 @@ public final class CdpLoopbackProxyCore {
             boolean sentHost = false;
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 String k = entry.getKey();
+                if (HEADER_CDP_TOKEN.equalsIgnoreCase(k) || HEADER_ADAPTER_TOKEN.equalsIgnoreCase(k)) {
+                    continue;
+                }
                 if ("host".equalsIgnoreCase(k)) {
                     reqBuf.append("Host: 127.0.0.1:").append(targetPort).append("\r\n");
                     sentHost = true;
@@ -268,6 +357,9 @@ public final class CdpLoopbackProxyCore {
             }
             if (!sentHost) {
                 reqBuf.append("Host: 127.0.0.1:").append(targetPort).append("\r\n");
+            }
+            if (adapterToken != null && !adapterToken.isEmpty()) {
+                reqBuf.append(HEADER_ADAPTER_TOKEN).append(": ").append(adapterToken).append("\r\n");
             }
             reqBuf.append("\r\n");
             upstreamOut.write(reqBuf.toString().getBytes(StandardCharsets.US_ASCII));
@@ -319,7 +411,8 @@ public final class CdpLoopbackProxyCore {
             String version,
             Map<String, String> headers,
             byte[] bodyBytes,
-            int targetPort) throws IOException {
+            int targetPort,
+            String adapterToken) throws IOException {
         OutputStream upstreamOut = upstream.getOutputStream();
         InputStream upstreamIn = upstream.getInputStream();
 
@@ -329,12 +422,17 @@ public final class CdpLoopbackProxyCore {
             String k = entry.getKey();
             if ("host".equalsIgnoreCase(k)
                     || "connection".equalsIgnoreCase(k)
-                    || "accept-encoding".equalsIgnoreCase(k)) {
+                    || "accept-encoding".equalsIgnoreCase(k)
+                    || HEADER_CDP_TOKEN.equalsIgnoreCase(k)
+                    || HEADER_ADAPTER_TOKEN.equalsIgnoreCase(k)) {
                 continue;
             }
             reqBuf.append(k).append(": ").append(entry.getValue()).append("\r\n");
         }
         reqBuf.append("Host: 127.0.0.1:").append(targetPort).append("\r\n");
+        if (adapterToken != null && !adapterToken.isEmpty()) {
+            reqBuf.append(HEADER_ADAPTER_TOKEN).append(": ").append(adapterToken).append("\r\n");
+        }
         reqBuf.append("Connection: close\r\n");
         reqBuf.append("\r\n");
 
@@ -379,13 +477,18 @@ public final class CdpLoopbackProxyCore {
         clientOut.flush();
     }
 
-    private static boolean matchesBrowserWsPath(String path) {
-        if (path == null) {
-            return false;
+    private static String extractQueryParam(String query, String key) {
+        if (query == null || query.isEmpty() || key == null) {
+            return "";
         }
-        int q = path.indexOf('?');
-        String clean = q >= 0 ? path.substring(0, q) : path;
-        return "/devtools/browser".equals(clean) || "/devtools/browser/".equals(clean);
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && key.equals(pair.substring(0, eq))) {
+                return pair.substring(eq + 1);
+            }
+        }
+        return "";
     }
 
     private static void pipeWithFlush(InputStream in, OutputStream out) throws IOException {
@@ -403,6 +506,8 @@ public final class CdpLoopbackProxyCore {
             return null;
         }
         Map<String, String> headers = new LinkedHashMap<>();
+        boolean hasNonEmptyOrigin = false;
+        int hostHeaderCount = 0;
         String line;
         while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
             int colon = line.indexOf(':');
@@ -410,9 +515,14 @@ public final class CdpLoopbackProxyCore {
                 String k = line.substring(0, colon).trim();
                 String v = line.substring(colon + 1).trim();
                 headers.put(k, v);
+                if ("origin".equalsIgnoreCase(k) && !v.isEmpty()) {
+                    hasNonEmptyOrigin = true;
+                } else if ("host".equalsIgnoreCase(k)) {
+                    hostHeaderCount++;
+                }
             }
         }
-        return new HttpMessageHead(startLine, headers);
+        return new HttpMessageHead(startLine, headers, hasNonEmptyOrigin, hostHeaderCount);
     }
 
     private static void writeHttpHead(OutputStream out, HttpMessageHead head) throws IOException {
@@ -460,7 +570,15 @@ public final class CdpLoopbackProxyCore {
             if (hex.isEmpty()) {
                 continue;
             }
-            int chunkLen = Integer.parseInt(hex, 16);
+            int chunkLen;
+            try {
+                chunkLen = Integer.parseInt(hex, 16);
+            } catch (NumberFormatException e) {
+                throw new IOException("Invalid chunk size: " + hex, e);
+            }
+            if (chunkLen < 0 || chunkLen > MAX_BODY_BYTES - out.size()) {
+                throw new IOException("Chunked payload invalid or too large");
+            }
             if (chunkLen == 0) {
                 String trailer;
                 while ((trailer = readHeaderLine(in)) != null && !trailer.isEmpty()) {
@@ -522,7 +640,24 @@ public final class CdpLoopbackProxyCore {
 
     private static void writeSimpleError(OutputStream out, int status, String msg) throws IOException {
         byte[] body = msg.getBytes(StandardCharsets.UTF_8);
-        String reason = status == 400 ? "Bad Request" : (status == 413 ? "Payload Too Large" : "Bad Gateway");
+        String reason;
+        switch (status) {
+            case 400:
+                reason = "Bad Request";
+                break;
+            case 403:
+                reason = "Forbidden";
+                break;
+            case 404:
+                reason = "Not Found";
+                break;
+            case 413:
+                reason = "Payload Too Large";
+                break;
+            default:
+                reason = "Bad Gateway";
+                break;
+        }
         String head = "HTTP/1.1 " + status + " " + reason + "\r\n"
                 + "Content-Type: text/plain; charset=utf-8\r\n"
                 + "Content-Length: " + body.length + "\r\n"

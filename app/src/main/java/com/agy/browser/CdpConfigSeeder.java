@@ -35,12 +35,19 @@ public final class CdpConfigSeeder {
     }
 
     public static void writeDevToolsActivePort(File filesDir, int port) {
+        writeDevToolsActivePort(filesDir, port, WS_BROWSER_PATH);
+    }
+
+    public static void writeDevToolsActivePort(File filesDir, int port, String wsBrowserPath) {
         if (filesDir == null || port <= 0 || port > 65535) {
             return;
         }
-        String payload = port + "\n" + WS_BROWSER_PATH + "\n";
-        writeTextAtomic(new File(getBrowserUserDataDir(filesDir), "DevToolsActivePort"), payload);
-        writeTextAtomic(new File(getChromeUserDataDir(filesDir), "DevToolsActivePort"), payload);
+        String safePath = (wsBrowserPath != null && wsBrowserPath.startsWith("/"))
+                ? wsBrowserPath
+                : WS_BROWSER_PATH;
+        String payload = port + "\n" + safePath + "\n";
+        writeSecretTextAtomic(new File(getBrowserUserDataDir(filesDir), "DevToolsActivePort"), payload);
+        writeSecretTextAtomic(new File(getChromeUserDataDir(filesDir), "DevToolsActivePort"), payload);
     }
 
     public static void removeDevToolsActivePort(File filesDir) {
@@ -183,6 +190,52 @@ public final class CdpConfigSeeder {
             return new String(baos.toByteArray(), StandardCharsets.UTF_8);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    static void writeSecretTextAtomic(File target, String content) {
+        File dir = target.getParentFile();
+        if (dir != null && !dir.exists() && !dir.mkdirs()) {
+            return;
+        }
+        File tmp = new File(dir, target.getName() + ".tmp");
+        try {
+            if (tmp.exists()) {
+                deleteQuietly(tmp);
+            }
+            if (tmp.createNewFile()) {
+                applyPrivateMode(tmp);
+            }
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                applyPrivateMode(tmp);
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                out.getFD().sync();
+            }
+            if (tmp.renameTo(target) || (target.delete() && tmp.renameTo(target))) {
+                applyPrivateMode(target);
+                return;
+            }
+        } catch (IOException ignored) {
+        }
+        deleteQuietly(tmp);
+    }
+
+    static void applyPrivateMode(File f) {
+        if (f == null || !f.exists()) {
+            return;
+        }
+        try {
+            Class<?> osClass = Class.forName("android.system.Os");
+            osClass.getMethod("chmod", String.class, int.class).invoke(null, f.getAbsolutePath(), 0600);
+        } catch (Throwable ignored) {
+        }
+        try {
+            f.setReadable(false, false);
+            f.setReadable(true, true);
+            f.setWritable(false, false);
+            f.setWritable(true, true);
+        } catch (Throwable ignored) {
         }
     }
 

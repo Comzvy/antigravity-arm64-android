@@ -141,20 +141,97 @@ public final class LoopbackHttpProxyTest {
         }
     }
 
+    private static void testPrivateAndLoopbackSsrfBlocked403() throws Exception {
+        String[] blockedConnectTargets = {
+                "127.0.0.1:45170",
+                "127.0.0.2:80",
+                "127.255.255.254:8080",
+                "localhost:45157",
+                "LOCALHOST.:45170",
+                "sub.localhost:80",
+                "[::1]:45157",
+                "[0:0:0:0:0:0:0:1]:45170",
+                "0.0.0.0:80",
+                "[::]:80",
+                "10.0.0.1:80",
+                "10.255.255.1:443",
+                "172.16.0.1:80",
+                "172.31.255.254:443",
+                "192.168.1.1:80",
+                "169.254.169.254:80",
+                "[fc00::1]:443",
+                "[fd12:3456::1]:80",
+                "[fe80::1]:80",
+                "[fe80::1%eth0]:80",
+                "[::ffff:127.0.0.1]:45170",
+                "[::ffff:10.0.0.1]:80",
+                "[::ffff:169.254.169.254]:80"
+        };
+        for (String target : blockedConnectTargets) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            LoopbackHttpProxy.handleConnect(target, null, null, null, out, 45160, null);
+            String resp = new String(out.toByteArray(), StandardCharsets.US_ASCII);
+            assertEq("403 on CONNECT SSRF target <" + target + ">",
+                    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", resp);
+        }
+
+        String[] blockedForwardUrls = {
+                "http://127.0.0.1:45170/json/version",
+                "http://localhost:45157/",
+                "http://10.0.0.1:80/admin",
+                "http://172.16.0.5:8080/",
+                "http://192.168.0.1/",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://[::1]:45157/",
+                "http://[fc00::1]:80/",
+                "http://[fe80::1]:80/",
+                "http://[::ffff:127.0.0.1]:45170/json"
+        };
+        for (String url : blockedForwardUrls) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            LoopbackHttpProxy.handleHttpForward("GET", url, null, null, out, 45160);
+            String resp = new String(out.toByteArray(), StandardCharsets.US_ASCII);
+            assertEq("403 on HTTP SSRF url <" + url + ">",
+                    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", resp);
+        }
+
+        // Verify public internet IPs are NOT blocked
+        String[] allowedPublicIps = {
+                "8.8.8.8",
+                "1.1.1.1",
+                "142.250.190.46",
+                "172.15.255.255",
+                "172.32.0.1",
+                "192.167.255.255",
+                "192.169.0.1",
+                "2606:4700:4700::1111"
+        };
+        for (String ip : allowedPublicIps) {
+            InetAddress addr = InetAddress.getByName(ip);
+            assertFalse("public IP allowed <" + ip + ">", LoopbackHttpProxy.isBlockedAddress(addr));
+        }
+
+        // Verify IPv6 ULA & NAT64-mapped private addresses are blocked
+        assertTrue("ULA fc00::1 blocked", LoopbackHttpProxy.isBlockedAddress(InetAddress.getByName("fc00::1")));
+        assertTrue("ULA fdff::1 blocked", LoopbackHttpProxy.isBlockedAddress(InetAddress.getByName("fdff::1")));
+        assertTrue("NAT64 127.0.0.1 blocked", LoopbackHttpProxy.isBlockedAddress(InetAddress.getByName("64:ff9b::7f00:1")));
+        assertFalse("NAT64 8.8.8.8 allowed", LoopbackHttpProxy.isBlockedAddress(InetAddress.getByName("64:ff9b::808:808")));
+    }
+
     private static void testConnectBadGateway502() throws Exception {
         int closedPort;
         try (ServerSocket tmp = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             closedPort = tmp.getLocalPort();
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        LoopbackHttpProxy.handleConnect("127.0.0.1:" + closedPort, null, null, null, out, 45160, null);
+        LoopbackHttpProxy.handleConnect("127.0.0.1:" + closedPort, null, null, null, out, 45160, null, true);
         String resp = new String(out.toByteArray(), StandardCharsets.US_ASCII);
         assertEq("502 on refused CONNECT upstream",
                 "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n", resp);
 
         ByteArrayOutputStream fwdOut = new ByteArrayOutputStream();
         LoopbackHttpProxy.handleHttpForward(
-                "GET", "http://127.0.0.1:" + closedPort + "/test", null, null, fwdOut, 45160);
+                "GET", "http://127.0.0.1:" + closedPort + "/test", null, null, fwdOut, 45160, true);
         String fwdResp = new String(fwdOut.toByteArray(), StandardCharsets.US_ASCII);
         assertEq("502 on refused HTTP forward upstream",
                 "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n", fwdResp);
@@ -214,7 +291,7 @@ public final class LoopbackHttpProxyTest {
                     }
                     String[] parts = reqLine.split(" ");
                     assertEq("CONNECT method", "CONNECT", parts[0]);
-                    LoopbackHttpProxy.handleConnect(parts[1], headers, client, in, out, proxyPort, executor);
+                    LoopbackHttpProxy.handleConnect(parts[1], headers, client, in, out, proxyPort, executor, true);
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -332,7 +409,8 @@ public final class LoopbackHttpProxyTest {
                     headers,
                     reqBody,
                     clientOut,
-                    45160);
+                    45160,
+                    true);
 
             upstreamTask.get(5, TimeUnit.SECONDS);
 
@@ -435,12 +513,7 @@ public final class LoopbackHttpProxyTest {
             assertTrue("upstream socket TCP_NODELAY", upstreamSock.getTcpNoDelay());
             assertTrue("upstream socket SO_KEEPALIVE", upstreamSock.getKeepAlive());
 
-            int androidSdk = 0;
-            try {
-                Class<?> buildVer = Class.forName("android.os.Build$VERSION");
-                androidSdk = buildVer.getField("SDK_INT").getInt(null);
-            } catch (Throwable ignored) {
-            }
+            int androidSdk = com.agy.net.TcpKeepAlive.getAndroidSdkInt();
             if (androidSdk >= 29) {
                 Class<?> pfdClass = Class.forName("android.os.ParcelFileDescriptor");
                 Object pfd = pfdClass.getMethod("fromSocket", Socket.class).invoke(null, upstreamSock);
@@ -456,7 +529,16 @@ public final class LoopbackHttpProxyTest {
                 } finally {
                     pfdClass.getMethod("close").invoke(pfd);
                 }
-            } else {
+            } else if (androidSdk >= 24) {
+                Object fd = upstreamSock.getClass().getMethod("getFileDescriptor$").invoke(upstreamSock);
+                Class<?> osClass = Class.forName("android.system.Os");
+                java.lang.reflect.Method getsockoptInt = osClass.getMethod(
+                        "getsockoptInt", java.io.FileDescriptor.class, int.class, int.class);
+                assertEq("upstream TCP_KEEPIDLE (API 24-28)", 30, getsockoptInt.invoke(null, fd, 6, 4));
+                assertEq("upstream TCP_KEEPINTVL (API 24-28)", 10, getsockoptInt.invoke(null, fd, 6, 5));
+                assertEq("upstream TCP_KEEPCNT (API 24-28)", 3, getsockoptInt.invoke(null, fd, 6, 6));
+                assertEq("upstream TCP_USER_TIMEOUT (API 24-28)", 60_000, getsockoptInt.invoke(null, fd, 6, 18));
+            } else if (androidSdk == 0) {
                 Class<?> eso = Class.forName("jdk.net.ExtendedSocketOptions");
                 java.lang.reflect.Method getOpt = Socket.class.getMethod(
                         "getOption", Class.forName("java.net.SocketOption"));
@@ -477,11 +559,156 @@ public final class LoopbackHttpProxyTest {
         }
     }
 
+    private static void testConnectExecutorRejectionSendsClean502() throws Exception {
+        ExecutorService upstreamAcceptPool = Executors.newSingleThreadExecutor();
+        ExecutorService rejectingExecutor = Executors.newSingleThreadExecutor();
+        rejectingExecutor.shutdownNow();
+        try (ServerSocket upstreamServer = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            final int upstreamPort = upstreamServer.getLocalPort();
+            Future<?> acceptTask = upstreamAcceptPool.submit(() -> {
+                try (Socket s = upstreamServer.accept()) {
+                    s.setSoTimeout(3000);
+                    s.getInputStream().read();
+                } catch (IOException ignored) {
+                }
+            });
+
+            ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+            java.io.ByteArrayInputStream clientIn = new java.io.ByteArrayInputStream(new byte[0]);
+            LoopbackHttpProxy.handleConnect(
+                    "127.0.0.1:" + upstreamPort,
+                    null,
+                    null,
+                    clientIn,
+                    clientOut,
+                    45160,
+                    rejectingExecutor,
+                    true);
+
+            acceptTask.get(5, TimeUnit.SECONDS);
+            String resp = new String(clientOut.toByteArray(), StandardCharsets.US_ASCII);
+            assertEq("rejecting executor sends clean 502 only",
+                    "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n", resp);
+            assertFalse("rejecting executor never emits 200 before 502",
+                    resp.contains("200 Connection Established"));
+
+            // Verify a direct same-thread ExecutorService (CallerRunsPolicy / Runnable::run) with a
+            // real blocking client loopback socket does NOT deadlock waiting for client data before 200
+            // and cleanly responds with 502 Bad Gateway (never 200).
+            ExecutorService directExecutor = new java.util.concurrent.AbstractExecutorService() {
+                private volatile boolean shutdown = false;
+                @Override public void shutdown() { shutdown = true; }
+                @Override public java.util.List<Runnable> shutdownNow() { shutdown = true; return java.util.Collections.emptyList(); }
+                @Override public boolean isShutdown() { return shutdown; }
+                @Override public boolean isTerminated() { return shutdown; }
+                @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+                @Override public void execute(Runnable command) { command.run(); }
+            };
+            ExecutorService proxyHelperPool = Executors.newFixedThreadPool(2);
+            try (ServerSocket proxyServer = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+                final int proxyPort = proxyServer.getLocalPort();
+                Future<?> upstreamAccept3 = proxyHelperPool.submit(() -> {
+                    try (Socket s = upstreamServer.accept()) {
+                        s.setSoTimeout(3000);
+                        s.getInputStream().read();
+                    } catch (IOException ignored) {
+                    }
+                });
+                Future<?> proxyHandle = proxyHelperPool.submit(() -> {
+                    try (Socket client = proxyServer.accept();
+                         InputStream in = client.getInputStream();
+                         OutputStream out = client.getOutputStream()) {
+                        LoopbackHttpProxy.handleConnect(
+                                "127.0.0.1:" + upstreamPort,
+                                null,
+                                client,
+                                in,
+                                out,
+                                proxyPort,
+                                directExecutor,
+                                true);
+                    } catch (IOException ignored) {
+                    }
+                });
+                try (Socket client = new Socket()) {
+                    client.connect(new InetSocketAddress("127.0.0.1", proxyPort), 3000);
+                    client.setSoTimeout(3000);
+                    // Client intentionally writes NOTHING (waiting for 200 Connection Established).
+                    // If handleConnect ran c2uTask inline before sending 200, both sides would deadlock.
+                    ByteArrayOutputStream got = new ByteArrayOutputStream();
+                    byte[] buf = new byte[256];
+                    int n;
+                    while ((n = client.getInputStream().read(buf)) != -1) {
+                        got.write(buf, 0, n);
+                    }
+                    String directResp = new String(got.toByteArray(), StandardCharsets.US_ASCII);
+                    assertEq("direct same-thread executor sends clean 502 without deadlock",
+                            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n", directResp);
+                    assertFalse("direct same-thread executor never emits 200",
+                            directResp.contains("200 Connection Established"));
+                }
+                proxyHandle.get(3, TimeUnit.SECONDS);
+                upstreamAccept3.get(3, TimeUnit.SECONDS);
+            } finally {
+                proxyHelperPool.shutdownNow();
+            }
+
+            // Also verify failure while writing 200 does NOT emit a trailing 502 and unblocks worker cleanly
+            ExecutorService livePool = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> acceptTask2 = upstreamAcceptPool.submit(() -> {
+                    try (Socket s = upstreamServer.accept()) {
+                        s.setSoTimeout(3000);
+                        s.getInputStream().read();
+                    } catch (IOException ignored) {
+                    }
+                });
+                final ByteArrayOutputStream partialCapture = new ByteArrayOutputStream();
+                OutputStream failingAfterFirstByte = new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        partialCapture.write(b);
+                        throw new IOException("broken pipe during 200");
+                    }
+
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        if (len > 0) {
+                            partialCapture.write(b, off, Math.min(len, 8));
+                        }
+                        throw new IOException("broken pipe during 200");
+                    }
+                };
+                LoopbackHttpProxy.handleConnect(
+                        "127.0.0.1:" + upstreamPort,
+                        null,
+                        null,
+                        new java.io.ByteArrayInputStream(new byte[0]),
+                        failingAfterFirstByte,
+                        45160,
+                        livePool,
+                        true);
+                acceptTask2.get(5, TimeUnit.SECONDS);
+                livePool.shutdown();
+                assertTrue("c2u worker exits cleanly after failed 200 write",
+                        livePool.awaitTermination(3, TimeUnit.SECONDS));
+                String partial = new String(partialCapture.toByteArray(), StandardCharsets.US_ASCII);
+                assertFalse("no 502 written after 200 write began", partial.contains("502"));
+            } finally {
+                livePool.shutdownNow();
+            }
+        } finally {
+            upstreamAcceptPool.shutdownNow();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testInvalidConnectTargetsReturn400();
         testInvalidForwardUrlsReturn400();
         testSelfLoopPreventionReturns403();
+        testPrivateAndLoopbackSsrfBlocked403();
         testConnectBadGateway502();
+        testConnectExecutorRejectionSendsClean502();
         testConnectTunnelRoundTrip();
         testHttpForwardProxy();
         testTcpKeepAliveAndConnectTunnelSocketTuning();

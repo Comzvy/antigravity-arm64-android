@@ -44,6 +44,7 @@ public final class AiModelManager {
     static final String BYOK_SETUP_ERROR = "No API key configured yet. Open Settings -> Account -> "
             + "AI Models & API Keys to add your API key (BYOK), or sign in with Google.";
     private static volatile boolean coreRunningInGatewayMode = false;
+    private static final ThreadLocal<Boolean> LAUNCH_USE_LOCAL_PROXY_OVERRIDE = new ThreadLocal<>();
     private static final Object HEALTH_PREFS_LOCK = new Object();
     private static final Object SLOT_MAP_LOCK = new Object();
     private static volatile boolean healthLoaded = false;
@@ -593,15 +594,54 @@ public final class AiModelManager {
     }
 
     /**
+     * Executes {@code action} with a pre-resolved local CloudCode proxy routing decision bound to
+     * the current thread so {@link #applyEnvironment(Context, Map)} uses the exact same boolean as
+     * {@code RuntimeManager.coreCommand(boolean)} during a core launch.
+     */
+    public static void runWithLaunchCloudCodeProxyMode(boolean useLocalCloudCodeProxy, Runnable action) {
+        if (action == null) {
+            return;
+        }
+        Boolean prev = LAUNCH_USE_LOCAL_PROXY_OVERRIDE.get();
+        LAUNCH_USE_LOCAL_PROXY_OVERRIDE.set(Boolean.valueOf(useLocalCloudCodeProxy));
+        try {
+            action.run();
+        } finally {
+            if (prev == null) {
+                LAUNCH_USE_LOCAL_PROXY_OVERRIDE.remove();
+            } else {
+                LAUNCH_USE_LOCAL_PROXY_OVERRIDE.set(prev);
+            }
+        }
+    }
+
+    static Boolean getLaunchCloudCodeProxyModeOverride() {
+        return LAUNCH_USE_LOCAL_PROXY_OVERRIDE.get();
+    }
+
+    /**
      * Writes $HOME/.antigravity/settings.json and injects environment variables
      * before language_server starts.
      */
     public static void applyEnvironment(Context context, Map<String, String> env) {
+        applyEnvironment(context, env, LAUNCH_USE_LOCAL_PROXY_OVERRIDE.get());
+    }
+
+    /**
+     * Writes $HOME/.antigravity/settings.json and injects environment variables using a
+     * pre-resolved CloudCode proxy routing decision from {@code CoreLauncher.launch()}.
+     */
+    public static void applyEnvironment(Context context, Map<String, String> env, boolean useLocalCloudCodeProxy) {
+        applyEnvironment(context, env, Boolean.valueOf(useLocalCloudCodeProxy));
+    }
+
+    private static void applyEnvironment(Context context, Map<String, String> env, Boolean forcedUseLocalProxy) {
         try {
             Context appContext = context.getApplicationContext();
             ensureHealthLoaded(appContext);
             boolean hybridMode = isHybridModeActive(appContext);
             coreRunningInGatewayMode = !hybridMode;
+            Boolean resolvedUseLocalProxy = null;
             synchronized (AiModelManager.class) {
                 JSONObject cfg = getConfig(appContext);
                 syncSettingsFileLocked(appContext, cfg, hybridMode);
@@ -610,10 +650,12 @@ public final class AiModelManager {
                 boolean enabled = cfg.optBoolean("enabled", false);
                 List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
                 List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-                boolean useLocalProxy = shouldUseLocalCloudCodeProxy(
-                        hybridMode, enabled, usable.size(),
-                        CloudCodeHybridProxy.hasSwitchedAccountOverride());
-                CloudCodeHybridProxy.setCoreRoutedThroughProxy(useLocalProxy);
+                boolean useLocalProxy = forcedUseLocalProxy != null
+                        ? forcedUseLocalProxy.booleanValue()
+                        : shouldUseLocalCloudCodeProxy(
+                                hybridMode, enabled, usable.size(),
+                                CloudCodeHybridProxy.hasSwitchedAccountOverride());
+                resolvedUseLocalProxy = Boolean.valueOf(useLocalProxy);
                 if (useLocalProxy) {
                     env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
                 } else {
@@ -633,10 +675,7 @@ public final class AiModelManager {
                     } else {
                         Log.i(TAG, "Configured Direct Google HTTP/2 mode (bypassing local CloudCode proxy)");
                     }
-                    return;
-                }
-
-                if (!enabled || usable.isEmpty()) {
+                } else if (!enabled || usable.isEmpty()) {
                     // No Google token and no usable key yet: still boot in Gateway mode so the
                     // app is reachable without Google login (user adds a BYOK key afterwards).
                     String setupUrl = "http://127.0.0.1:" + gwPort + "/v1";
@@ -646,36 +685,40 @@ public final class AiModelManager {
                     env.remove("GEMINI_API_KEY");
                     Log.i(TAG, "Configured No-Login BYOK Setup Gateway at " + setupUrl
                             + " (enabled=" + enabled + ", usableProfiles=" + usable.size() + ")");
-                    return;
-                }
-                AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
-                        usable, allSpecs, cfg.optString("activeProfileId", ""));
-                boolean autoFailover = cfg.optBoolean("autoFailover", true);
-                boolean multiMode = cfg.optBoolean("multiProviderMode", false)
-                        || "multi".equals(cfg.optString("activeProvider", ""));
+                } else {
+                    AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                            usable, allSpecs, cfg.optString("activeProfileId", ""));
+                    boolean autoFailover = cfg.optBoolean("autoFailover", true);
+                    boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                            || "multi".equals(cfg.optString("activeProvider", ""));
 
-                if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
-                    String localGenAiUrl = "http://127.0.0.1:" + gwPort;
-                    env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
-                    env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
-                    env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
-                    if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
-                        env.put("GEMINI_API_KEY", activeSpec.apiKey);
+                    if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
+                        String localGenAiUrl = "http://127.0.0.1:" + gwPort;
+                        env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
+                        env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
+                        env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
+                        if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
+                            env.put("GEMINI_API_KEY", activeSpec.apiKey);
+                        } else {
+                            env.remove("GEMINI_API_KEY");
+                        }
+                        Log.i(TAG, "Configured Native GenAI Gateway at " + localGenAiUrl
+                                + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")");
                     } else {
+                        String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
+                        env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
+                        env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
+                        env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
                         env.remove("GEMINI_API_KEY");
+                        Log.i(TAG, "Configured Local AI Failover Gateway at " + localOpenAiUrl
+                                + " (profiles=" + usable.size() + ", multi=" + multiMode + ")");
                     }
-                    Log.i(TAG, "Configured Native GenAI Gateway at " + localGenAiUrl
-                            + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")");
-                    return;
                 }
-
-                String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
-                env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
-                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
-                env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
-                env.remove("GEMINI_API_KEY");
-                Log.i(TAG, "Configured Local AI Failover Gateway at " + localOpenAiUrl
-                        + " (profiles=" + usable.size() + ", multi=" + multiMode + ")");
+            }
+            // Record outside synchronized (AiModelManager.class) to preserve global lock order
+            // (CLOUD_CODE_URL_LOCK -> AiModelManager.class) and avoid any AB-BA deadlock.
+            if (resolvedUseLocalProxy != null) {
+                CloudCodeHybridProxy.setCoreRoutedThroughProxy(resolvedUseLocalProxy.booleanValue());
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed to apply AI environment: " + e.getMessage());

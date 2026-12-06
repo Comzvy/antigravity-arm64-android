@@ -1,7 +1,9 @@
 package com.agy.browser;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -162,6 +164,168 @@ public final class CdpJsonUtil {
             return json;
         }
         return WEBVIEW_TYPE_PATTERN.matcher(json).replaceAll("$1page$2");
+    }
+
+    /**
+     * Strict URL scheme allowlist for Agent Browser navigation:
+     * permits ONLY {@code http://}, {@code https://}, and exact {@code about:blank}.
+     * Rejects {@code file://}, {@code content://}, {@code javascript:}, {@code data:}, etc.
+     */
+    public static boolean isAllowedNavigationUrl(String rawUrl) {
+        if (rawUrl == null) {
+            return false;
+        }
+        for (int i = 0; i < rawUrl.length(); i++) {
+            char c = rawUrl.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                return false;
+            }
+        }
+        String u = rawUrl.trim();
+        if (u.isEmpty()) {
+            return false;
+        }
+        if ("about:blank".equalsIgnoreCase(u)) {
+            return true;
+        }
+        String rest;
+        if (u.regionMatches(true, 0, "https://", 0, 8)) {
+            rest = u.substring(8);
+        } else if (u.regionMatches(true, 0, "http://", 0, 7)) {
+            rest = u.substring(7);
+        } else {
+            return false;
+        }
+        if (rest.isEmpty()) {
+            return false;
+        }
+        char first = rest.charAt(0);
+        return first != '/' && first != '\\' && first != '?' && first != '#' && !Character.isWhitespace(first);
+    }
+
+    /**
+     * Normalizes interactive address-bar input into an allowlisted URL, or returns
+     * {@code null} if the user entered a disallowed scheme ({@code file:}, {@code content:},
+     * {@code javascript:}, {@code data:}, etc.).
+     */
+    public static String normalizeUserNavigationUrl(String rawUrl) {
+        if (rawUrl == null) {
+            return null;
+        }
+        for (int i = 0; i < rawUrl.length(); i++) {
+            char c = rawUrl.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                return null;
+            }
+        }
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if ("about:blank".equalsIgnoreCase(trimmed)) {
+            return "about:blank";
+        }
+        if (trimmed.regionMatches(true, 0, "http://", 0, 7)
+                || trimmed.regionMatches(true, 0, "https://", 0, 8)) {
+            return isAllowedNavigationUrl(trimmed) ? trimmed : null;
+        }
+        if (trimmed.contains("://")) {
+            return null;
+        }
+        int colonIdx = trimmed.indexOf(':');
+        if (colonIdx > 0) {
+            int firstDelim = trimmed.length();
+            for (int i = 0; i < trimmed.length(); i++) {
+                char c = trimmed.charAt(i);
+                if (c == '/' || c == '?' || c == '#') {
+                    firstDelim = i;
+                    break;
+                }
+            }
+            if (colonIdx < firstDelim) {
+                String afterColon = trimmed.substring(colonIdx + 1, firstDelim);
+                boolean looksLikePort = !afterColon.isEmpty() && afterColon.length() <= 5;
+                if (looksLikePort) {
+                    for (int i = 0; i < afterColon.length(); i++) {
+                        char c = afterColon.charAt(i);
+                        if (c < '0' || c > '9') {
+                            looksLikePort = false;
+                            break;
+                        }
+                    }
+                }
+                if (!looksLikePort) {
+                    // Explicit non-http(s) scheme such as javascript:, data:, file:, content:, about:*
+                    return null;
+                }
+            }
+        }
+        String candidate = "https://" + trimmed;
+        return isAllowedNavigationUrl(candidate) ? candidate : null;
+    }
+
+    /**
+     * Validates an HTTP {@code Host} header strictly matches {@code 127.0.0.1[:port]}
+     * or {@code localhost[:port]} to block DNS rebinding attacks.
+     */
+    public static boolean isAllowedLoopbackHostHeader(String hostHeader) {
+        if (hostHeader == null) {
+            return false;
+        }
+        String h = hostHeader.trim().toLowerCase(Locale.US);
+        if (h.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < h.length(); i++) {
+            char c = h.charAt(i);
+            if (c <= 0x20 || c >= 0x7f) {
+                return false;
+            }
+        }
+        int colon = h.indexOf(':');
+        if (colon < 0) {
+            return "127.0.0.1".equals(h) || "localhost".equals(h);
+        }
+        if (h.indexOf(':', colon + 1) >= 0) {
+            return false;
+        }
+        String host = h.substring(0, colon);
+        String portStr = h.substring(colon + 1);
+        if (!"127.0.0.1".equals(host) && !"localhost".equals(host)) {
+            return false;
+        }
+        if (portStr.isEmpty() || portStr.length() > 5) {
+            return false;
+        }
+        for (int i = 0; i < portStr.length(); i++) {
+            char c = portStr.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        int port = Integer.parseInt(portStr);
+        return port >= 1 && port <= 65535;
+    }
+
+    public static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null || a.length() != b.length()) {
+            return false;
+        }
+        int diff = 0;
+        for (int i = 0; i < a.length(); i++) {
+            diff |= a.charAt(i) ^ b.charAt(i);
+        }
+        return diff == 0;
+    }
+
+    public static String generateHexToken(int byteCount) {
+        byte[] bytes = new byte[byteCount];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(byteCount * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
     }
 
     public static List<String> splitTopLevelArrayObjects(String arrayJson) {

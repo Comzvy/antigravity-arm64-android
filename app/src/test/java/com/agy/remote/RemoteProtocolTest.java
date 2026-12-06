@@ -468,6 +468,147 @@ public final class RemoteProtocolTest {
         }
     }
 
+    static void testRemoteRelayServerBootAuthAndHostOrigin() throws Exception {
+        java.io.File webDir = createTempDir("agy-relay-web-");
+        java.io.File indexHtml = new java.io.File(webDir, "index.html");
+        java.nio.file.Files.write(indexHtml.toPath(),
+                "<!doctype html><html><head><title>RC</title></head><body>ok</body></html>"
+                        .getBytes(StandardCharsets.UTF_8));
+
+        RemoteRelayServer server = new RemoteRelayServer(webDir, null, 0);
+        server.setActiveTarget("pc-uuid-1", "MyDesktop", "sess-1", "bridge-secret-xyz", null);
+        try {
+            int port = server.start();
+            assertTrue("relay server bound port", port > 0);
+            String bootToken = server.getBootToken();
+            String relayToken = server.getRelayToken();
+            assertEq("bootToken 64 hex chars", 64, bootToken.length());
+            assertTrue("bootToken differs from relayToken", !bootToken.equals(relayToken));
+
+            // 1. Unauthenticated GET / returns 403 and does NOT leak relayToken or bridgeToken
+            String unauthResp = sendRawHttp(port,
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n");
+            assertTrue("unauthenticated GET / returns 403", unauthResp.contains("HTTP/1.1 403 Forbidden"));
+            assertTrue("unauthenticated GET / does not leak relayToken", !unauthResp.contains(relayToken));
+            assertTrue("unauthenticated GET / does not leak bridgeToken", !unauthResp.contains("bridge-secret-xyz"));
+
+            // 2. Wrong ?boot= token returns 403
+            String wrongBootResp = sendRawHttp(port,
+                    "GET /?boot=deadbeef HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n");
+            assertTrue("wrong ?boot= returns 403", wrongBootResp.contains("HTTP/1.1 403 Forbidden"));
+            assertTrue("wrong ?boot= does not leak relayToken", !wrongBootResp.contains(relayToken));
+
+            // 3. Authenticated GET /?boot=<token> returns 200, injects tokens, and sets HttpOnly SameSite=Strict cookie
+            String authResp = sendRawHttp(port,
+                    "GET /?boot=" + bootToken + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n");
+            assertTrue("authenticated GET /?boot= returns 200", authResp.contains("HTTP/1.1 200 OK"));
+            assertTrue("authenticated GET sets HttpOnly SameSite=Strict cookie",
+                    authResp.contains("Set-Cookie: agy_remote_session=" + server.getSessionCookieToken()
+                            + "; HttpOnly; SameSite=Strict; Path=/"));
+            assertTrue("authenticated GET injects relayToken", authResp.contains(relayToken));
+            assertTrue("authenticated GET injects bridgeToken", authResp.contains("bridge-secret-xyz"));
+
+            // 4. Subsequent GET / with valid session cookie succeeds without ?boot=
+            String cookieResp = sendRawHttp(port,
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nCookie: agy_remote_session=" + server.getSessionCookieToken()
+                            + "\r\nConnection: close\r\n\r\n");
+            assertTrue("GET / with valid session cookie returns 200", cookieResp.contains("HTTP/1.1 200 OK"));
+            assertTrue("cookie-authenticated GET injects relayToken", cookieResp.contains(relayToken));
+
+            // 5. Non-loopback Host header rejected with 403 even with valid ?boot=
+            String badHostResp = sendRawHttp(port,
+                    "GET /?boot=" + bootToken + " HTTP/1.1\r\nHost: evil.example:" + port + "\r\nConnection: close\r\n\r\n");
+            assertTrue("non-loopback Host rejected 403", badHostResp.contains("HTTP/1.1 403 Forbidden"));
+
+            // 6. Foreign Origin on /_agy_relay/ws rejected with 403 even with valid relayToken
+            String badWsOriginResp = sendRawHttp(port,
+                    "GET /_agy_relay/ws?token=" + relayToken + " HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\n"
+                            + "Origin: https://evil.example\r\n"
+                            + "Upgrade: websocket\r\n"
+                            + "Connection: Upgrade\r\n"
+                            + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                            + "Sec-WebSocket-Version: 13\r\n\r\n");
+            assertTrue("foreign Origin on /_agy_relay/ws rejected 403",
+                    badWsOriginResp.contains("HTTP/1.1 403 Forbidden"));
+
+            // 7. Same-origin loopback Origin on /_agy_relay/ws succeeds (101 Switching Protocols)
+            try (java.net.Socket ws = new java.net.Socket("127.0.0.1", port)) {
+                ws.setSoTimeout(3000);
+                java.io.OutputStream cout = ws.getOutputStream();
+                java.io.InputStream cin = ws.getInputStream();
+                String wsReq = "GET /_agy_relay/ws?token=" + relayToken + " HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:" + port + "\r\n"
+                        + "Origin: http://127.0.0.1:" + port + "\r\n"
+                        + "Upgrade: websocket\r\n"
+                        + "Connection: Upgrade\r\n"
+                        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        + "Sec-WebSocket-Version: 13\r\n\r\n";
+                cout.write(wsReq.getBytes(StandardCharsets.US_ASCII));
+                cout.flush();
+                ByteArrayOutputStream respHdr = new ByteArrayOutputStream();
+                int p3 = 0, p2 = 0, p1 = 0, cur;
+                while ((cur = cin.read()) != -1) {
+                    respHdr.write(cur);
+                    if (p3 == '\r' && p2 == '\n' && p1 == '\r' && cur == '\n') break;
+                    p3 = p2; p2 = p1; p1 = cur;
+                }
+                String hdrStr = new String(respHdr.toByteArray(), StandardCharsets.US_ASCII);
+                assertTrue("own loopback Origin on /_agy_relay/ws returns 101",
+                        hdrStr.contains("101 Switching Protocols"));
+            }
+        } finally {
+            server.stop();
+            deleteRecursive(webDir);
+        }
+    }
+
+    private static String sendRawHttp(int port, String rawReq) throws IOException {
+        try (java.net.Socket s = new java.net.Socket("127.0.0.1", port)) {
+            s.setSoTimeout(3000);
+            java.io.OutputStream out = s.getOutputStream();
+            out.write(rawReq.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            java.io.InputStream in = s.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static java.io.File createTempDir(String prefix) throws IOException {
+        String[] candidates = {
+                System.getProperty("java.io.tmpdir"),
+                System.getenv("TMPDIR"),
+                "/data/user/0/com.agy/cache"
+        };
+        for (String dir : candidates) {
+            if (dir != null && !dir.isEmpty()) {
+                java.io.File f = new java.io.File(dir);
+                if (f.isDirectory() && f.canWrite()) {
+                    return java.nio.file.Files.createTempDirectory(f.toPath(), prefix).toFile();
+                }
+            }
+        }
+        return java.nio.file.Files.createTempDirectory(prefix).toFile();
+    }
+
+    private static void deleteRecursive(java.io.File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            java.io.File[] children = f.listFiles();
+            if (children != null) {
+                for (java.io.File child : children) deleteRecursive(child);
+            }
+        }
+        f.delete();
+    }
+
     public static void main(String[] args) throws Exception {
         testBase64Roundtrip();
         testWebSocketAcceptKey();
@@ -475,8 +616,12 @@ public final class RemoteProtocolTest {
         testSseAndJsonArrayStreamParsing();
         testErrorCodeMapping();
         testLoopbackWebSocketHandshakeAndEcho();
-        testRelayFallbackOn401AndExpiryParsing();
-        testOAuthClientExtractionAndDirectRefresh();
+        testRemoteRelayServerBootAuthAndHostOrigin();
+        boolean pureJvmOnly = args != null && args.length > 0 && "--pure-jvm".equals(args[0]);
+        if (!pureJvmOnly) {
+            testRelayFallbackOn401AndExpiryParsing();
+            testOAuthClientExtractionAndDirectRefresh();
+        }
         System.out.println("PASS: RemoteProtocolTest (" + passed + " assertions)");
     }
 }
