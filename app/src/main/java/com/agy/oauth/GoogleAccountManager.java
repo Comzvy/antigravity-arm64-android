@@ -421,8 +421,15 @@ public final class GoogleAccountManager {
             showToast(app, toastMsg);
             boolean canSeamless = (CoreRuntimeState.serverUrl != null) && !AiModelManager.isCoreRunningInGatewayMode();
             if (canSeamless && switchedTargetCopy != null) {
-                CloudCodeHybridProxy.onActiveAccountSwitched(app, switchedTargetCopy);
-                seamless = true;
+                boolean switchedSeamlessly = CloudCodeHybridProxy.onActiveAccountSwitched(app, switchedTargetCopy);
+                if (CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(
+                        switchedSeamlessly, true, CloudCodeHybridProxy.isCoreRoutedThroughProxy())) {
+                    Log.w(TAG, "Seamless Direct->Proxy switch failed; restarting core for account " + switchedTargetCopy.id);
+                    CoreServerService.restartCore(app);
+                    seamless = false;
+                } else {
+                    seamless = true;
+                }
             } else {
                 CoreServerService.restartCore(app);
             }

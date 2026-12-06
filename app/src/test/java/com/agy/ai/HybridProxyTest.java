@@ -582,6 +582,112 @@ public final class HybridProxyTest {
                 CloudCodeHybridProxy.isCoreRoutedThroughProxy());
     }
 
+    private static void testSerializedTransitionAndRestartFallback() throws Exception {
+        // 1. Restart fallback decision when Direct <-> Proxy transition fails
+        assertEq("succeeded Direct->Proxy does not restart",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(true, true, false));
+        assertEq("failed Direct->Proxy MUST restart core",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(false, true, false));
+        assertEq("failed Proxy->Direct MUST restart core",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(false, false, true));
+        assertEq("failed Proxy->Proxy (already proxied) does not force restart",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(false, true, true));
+        assertEq("failed Direct->Direct does not restart",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(false, false, false));
+
+        String prevUrl = com.agy.core.CoreRuntimeState.serverUrl;
+        int prevGen = com.agy.core.CoreRuntimeState.readyGeneration;
+        try {
+            com.agy.core.CoreRuntimeState.serverUrl = "https://127.0.0.1:45157";
+            com.agy.core.CoreRuntimeState.readyGeneration = 5;
+            CloudCodeHybridProxy.clearSwitchedAccountOverride();
+
+            // 2. Failed POST must leave coreRoutedThroughProxy=false
+            boolean failOk = CloudCodeHybridProxy.applyRuntimeCloudCodeTransition(
+                    true, 45160, 5, new CloudCodeHybridProxy.CloudCodeUrlPoster() {
+                        @Override
+                        public boolean post(String url) {
+                            return false;
+                        }
+                    });
+            assertEq("failed poster returns false", Boolean.FALSE, failOk);
+            assertEq("failed POST keeps coreRoutedThroughProxy=false",
+                    Boolean.FALSE, CloudCodeHybridProxy.isCoreRoutedThroughProxy());
+
+            // 3. Stale POST completing after core restart (readyGeneration bumped) must NOT clobber state
+            boolean staleOk = CloudCodeHybridProxy.applyRuntimeCloudCodeTransition(
+                    true, 45160, 5, new CloudCodeHybridProxy.CloudCodeUrlPoster() {
+                        @Override
+                        public boolean post(String url) {
+                            com.agy.core.CoreRuntimeState.readyGeneration = 6;
+                            return true;
+                        }
+                    });
+            assertEq("stale generation returns false", Boolean.FALSE, staleOk);
+            assertEq("stale POST does not clobber coreRoutedThroughProxy",
+                    Boolean.FALSE, CloudCodeHybridProxy.isCoreRoutedThroughProxy());
+
+            // 4. Concurrent transitions execute strictly serially under CLOUD_CODE_URL_LOCK
+            com.agy.core.CoreRuntimeState.readyGeneration = 7;
+            final java.util.concurrent.atomic.AtomicInteger inFlight =
+                    new java.util.concurrent.atomic.AtomicInteger(0);
+            final java.util.concurrent.atomic.AtomicInteger maxConcurrent =
+                    new java.util.concurrent.atomic.AtomicInteger(0);
+            final java.util.concurrent.atomic.AtomicReference<String> lastPostedUrl =
+                    new java.util.concurrent.atomic.AtomicReference<>("");
+            final CloudCodeHybridProxy.CloudCodeUrlPoster slowPoster =
+                    new CloudCodeHybridProxy.CloudCodeUrlPoster() {
+                        @Override
+                        public boolean post(String url) {
+                            int cur = inFlight.incrementAndGet();
+                            if (cur > maxConcurrent.get()) {
+                                maxConcurrent.set(cur);
+                            }
+                            try {
+                                Thread.sleep(40);
+                            } catch (InterruptedException ignored) {
+                            }
+                            lastPostedUrl.set(url);
+                            inFlight.decrementAndGet();
+                            return true;
+                        }
+                    };
+            Thread t1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    CloudCodeHybridProxy.applyRuntimeCloudCodeTransition(true, 45160, 7, slowPoster);
+                }
+            });
+            Thread t2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(10);
+                    } catch (InterruptedException ignored) {
+                    }
+                    CloudCodeHybridProxy.applyRuntimeCloudCodeTransition(false, 45160, 7, slowPoster);
+                }
+            });
+            t1.start();
+            t2.start();
+            t1.join(3000);
+            t2.join(3000);
+            assertEq("concurrent SetCloudCodeURL strictly serialized", 1, maxConcurrent.get());
+            boolean lastWasProxy = lastPostedUrl.get().contains("/cloudcode/");
+            assertEq("coreRoutedThroughProxy matches last posted endpoint",
+                    lastWasProxy, CloudCodeHybridProxy.isCoreRoutedThroughProxy());
+        } finally {
+            com.agy.core.CoreRuntimeState.serverUrl = prevUrl;
+            com.agy.core.CoreRuntimeState.readyGeneration = prevGen;
+            CloudCodeHybridProxy.clearSwitchedAccountOverride();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -594,6 +700,7 @@ public final class HybridProxyTest {
         testPreHeaderRetryAndCancelWatcher();
         testDirectCloudCodeBypassGate();
         testRuntimeCloudCodeUrlTransitions();
+        testSerializedTransitionAndRestartFallback();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

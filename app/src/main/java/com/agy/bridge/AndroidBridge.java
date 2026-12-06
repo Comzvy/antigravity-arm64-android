@@ -212,7 +212,13 @@ public final class AndroidBridge {
             }
             if (com.agy.ai.AiModelManager.isHybridModeActive(appContext)
                     && com.agy.core.CoreRuntimeState.serverUrl != null) {
-                com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(appContext);
+                boolean invalidated = com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(appContext);
+                boolean wantProxy = com.agy.ai.AiModelManager.shouldUseLocalCloudCodeProxy(
+                        appContext, com.agy.ai.CloudCodeHybridProxy.hasSwitchedAccountOverride());
+                if (com.agy.ai.CloudCodeHybridProxy.shouldRestartCoreAfterFailedTransition(
+                        invalidated, wantProxy, com.agy.ai.CloudCodeHybridProxy.isCoreRoutedThroughProxy())) {
+                    com.agy.core.CoreServerService.restartCore(appContext);
+                }
             } else {
                 com.agy.core.CoreServerService.restartCore(appContext);
             }

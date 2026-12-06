@@ -81,6 +81,7 @@ public final class CloudCodeHybridProxy {
     private static final ConcurrentHashMap<String, CachedAccountAuth> ACCOUNT_CACHE =
             new ConcurrentHashMap<>();
     private static final Object AUTH_REFRESH_LOCK = new Object();
+    private static final Object CLOUD_CODE_URL_LOCK = new Object();
     private static final AtomicInteger PROXY_EPOCH = new AtomicInteger(0);
     private static volatile String switchedAccountOverrideId = null;
     private static volatile boolean coreRoutedThroughProxy = false;
@@ -146,36 +147,62 @@ public final class CloudCodeHybridProxy {
     /**
      * Called when the active Google account is switched seamlessly.
      * Pre-warms the new account's access token & project ID, then tells {@code language_server}
-     * to clear its in-memory caches via {@code SetCloudCodeURL}.
+     * to route through {@code /cloudcode} and clear its in-memory caches via {@code SetCloudCodeURL}.
+     *
+     * @return {@code true} if the running core switched seamlessly (or an async main-thread
+     *         transition was scheduled with automatic restart fallback); {@code false} if a
+     *         synchronous {@code SetCloudCodeURL} call failed.
      */
-    public static void onActiveAccountSwitched(final Context context,
-                                               final GoogleAccountPool.AccountEntry target) {
+    public static boolean onActiveAccountSwitched(final Context context,
+                                                  final GoogleAccountPool.AccountEntry target) {
         if (context == null || target == null) {
-            return;
+            return false;
         }
         final Context app = context.getApplicationContext();
         switchedAccountOverrideId = target.id;
 
-        Runnable work = new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String token = resolveAccessToken(app, target, false);
-                    if (token != null && !token.isEmpty()) {
-                        resolveProjectId(app, target.id, token);
-                    }
-                } catch (Exception e) {
-                    Log.w(TAG, "Pre-warm on account switch warning: " + e.getMessage());
-                }
-                invalidateCoreCaches(app);
-            }
-        };
-
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            new Thread(work, "AgyAccountSwitchWarm").start();
-        } else {
-            work.run();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    prewarmSwitchedAccount(app, target);
+                    boolean ok = invalidateCoreCaches(app);
+                    if (shouldRestartCoreAfterFailedTransition(ok, true, isCoreRoutedThroughProxy())) {
+                        Log.w(TAG, "Direct->Proxy switch failed during account switch; restarting core");
+                        com.agy.core.CoreServerService.restartCore(app);
+                    }
+                }
+            }, "AgyAccountSwitchWarm").start();
+            return true;
         }
+        prewarmSwitchedAccount(app, target);
+        return invalidateCoreCaches(app);
+    }
+
+    private static void prewarmSwitchedAccount(Context app, GoogleAccountPool.AccountEntry target) {
+        try {
+            String token = resolveAccessToken(app, target, false);
+            if (token != null && !token.isEmpty()) {
+                resolveProjectId(app, target.id, token);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Pre-warm on account switch warning: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Returns {@code true} when a failed {@code SetCloudCodeURL} call left the running core on
+     * the wrong Direct/Proxy routing mode so the caller must fall back to restarting core.
+     */
+    public static boolean shouldRestartCoreAfterFailedTransition(boolean transitionSucceeded,
+                                                                 boolean wantProxy,
+                                                                 boolean currentlyProxied) {
+        return !transitionSucceeded && (wantProxy != currentlyProxied);
+    }
+
+    /** Functional hook for posting a {@code SetCloudCodeURL} request (unit-testable). */
+    interface CloudCodeUrlPoster {
+        boolean post(String url);
     }
 
     /**
@@ -195,6 +222,44 @@ public final class CloudCodeHybridProxy {
     }
 
     /**
+     * Serializes runtime {@code SetCloudCodeURL} transitions under {@link #CLOUD_CODE_URL_LOCK}
+     * and guards {@code coreRoutedThroughProxy} against core restarts ({@code readyGeneration}).
+     */
+    static boolean applyRuntimeCloudCodeTransition(boolean wantProxy,
+                                                   int gwPort,
+                                                   int expectedGeneration,
+                                                   CloudCodeUrlPoster poster) {
+        if (poster == null) {
+            return false;
+        }
+        synchronized (CLOUD_CODE_URL_LOCK) {
+            if (CoreRuntimeState.serverUrl == null
+                    || CoreRuntimeState.readyGeneration != expectedGeneration) {
+                return false;
+            }
+            boolean currentlyProxied = coreRoutedThroughProxy;
+            if (!wantProxy && !currentlyProxied) {
+                return true;
+            }
+            int nextEpoch = wantProxy ? PROXY_EPOCH.incrementAndGet() : 0;
+            String cloudCodeUrl = resolveRuntimeCloudCodeUrl(wantProxy, currentlyProxied, gwPort, nextEpoch);
+            if (cloudCodeUrl == null) {
+                return true;
+            }
+            boolean ok = poster.post(cloudCodeUrl);
+            if (!ok) {
+                return false;
+            }
+            if (CoreRuntimeState.serverUrl == null
+                    || CoreRuntimeState.readyGeneration != expectedGeneration) {
+                return false;
+            }
+            coreRoutedThroughProxy = wantProxy;
+            return true;
+        }
+    }
+
+    /**
      * Calls {@code SetCloudCodeURL} on the local {@code language_server} so it invokes
      * {@code CodeAssistClient.ClearCaches()} and immediately switches between direct Google
      * HTTP/2 and local {@code /cloudcode} proxy routing without restarting the core.
@@ -203,25 +268,24 @@ public final class CloudCodeHybridProxy {
         if (context == null) {
             return false;
         }
-        Context app = context.getApplicationContext();
-        int port = CoreRuntimeState.httpsPort;
-        String csrf = CoreRuntimeState.csrfToken;
+        final Context app = context.getApplicationContext();
+        final int port = CoreRuntimeState.httpsPort;
+        final String csrf = CoreRuntimeState.csrfToken;
+        final int genBefore = CoreRuntimeState.readyGeneration;
         if (port <= 0 || csrf == null || csrf.isEmpty() || CoreRuntimeState.serverUrl == null) {
             return false;
         }
-        boolean wantProxy = AiModelManager.shouldUseLocalCloudCodeProxy(app, hasSwitchedAccountOverride());
-        boolean currentlyProxied = coreRoutedThroughProxy;
-        if (!wantProxy && !currentlyProxied) {
-            Log.d(TAG, "SetCloudCodeURL skipped (core already in direct Google HTTP/2 mode)");
-            return true;
-        }
-        int gwPort = AiModelManager.resolveGatewayPort(app);
-        int nextEpoch = wantProxy ? PROXY_EPOCH.incrementAndGet() : 0;
-        String cloudCodeUrl = resolveRuntimeCloudCodeUrl(wantProxy, currentlyProxied, gwPort, nextEpoch);
-        if (cloudCodeUrl == null) {
-            return true;
-        }
+        final boolean wantProxy = AiModelManager.shouldUseLocalCloudCodeProxy(app, hasSwitchedAccountOverride());
+        final int gwPort = AiModelManager.resolveGatewayPort(app);
+        return applyRuntimeCloudCodeTransition(wantProxy, gwPort, genBefore, new CloudCodeUrlPoster() {
+            @Override
+            public boolean post(String cloudCodeUrl) {
+                return postSetCloudCodeUrl(port, csrf, cloudCodeUrl, wantProxy);
+            }
+        });
+    }
 
+    private static boolean postSetCloudCodeUrl(int port, String csrf, String cloudCodeUrl, boolean wantProxy) {
         HttpsURLConnection conn = null;
         try {
             URL url = new URL("https://127.0.0.1:" + port
@@ -251,12 +315,8 @@ public final class CloudCodeHybridProxy {
                 os.flush();
             }
             int code = conn.getResponseCode();
-            boolean ok = code >= 200 && code < 300;
-            if (ok) {
-                coreRoutedThroughProxy = wantProxy;
-            }
             Log.i(TAG, "SetCloudCodeURL (" + (wantProxy ? "proxy" : "direct") + ") -> HTTP " + code);
-            return ok;
+            return code >= 200 && code < 300;
         } catch (Exception e) {
             Log.w(TAG, "SetCloudCodeURL cache invalidation failed: " + e.getMessage());
             return false;
