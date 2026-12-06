@@ -14,12 +14,13 @@ function verrevcmp(s, t,    i, j, la, lb, ca, cb, oa, ob, da, db) {
     la = length(s); lb = length(t); i = 1; j = 1
     while (i <= la || j <= lb) {
         while ((i <= la && substr(s, i, 1) !~ /[0-9]/) || (j <= lb && substr(t, j, 1) !~ /[0-9]/)) {
-            ca = (i <= la) ? substr(s, i, 1) : ""
-            cb = (j <= lb) ? substr(t, j, 1) : ""
+            ca = (i <= la && substr(s, i, 1) !~ /[0-9]/) ? substr(s, i, 1) : ""
+            cb = (j <= lb && substr(t, j, 1) !~ /[0-9]/) ? substr(t, j, 1) : ""
             if (ca == "" && cb == "") break
             oa = ord(ca); ob = ord(cb)
             if (oa != ob) return (oa < ob) ? -1 : 1
-            i++; j++
+            if (ca != "") i++
+            if (cb != "") j++
         }
         while (i <= la && substr(s, i, 1) == "0") i++
         while (j <= lb && substr(t, j, 1) == "0") j++

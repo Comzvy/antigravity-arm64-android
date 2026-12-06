@@ -91,3 +91,71 @@ load_conf() {
     # deb_files strips by component count, not by a hardcoded prefix string.
     : "${PKG_DEB_STRIP:=6}"
 }
+
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+valid_bridge_name() {
+    local b="$1"
+    [ -n "$b" ] && [ "$b" != "." ] && [ "$b" != ".." ] && [[ "$b" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
+
+# pkg_bridge_create PKG_FILES -- generate runtime/bin wrappers for bin/* files
+pkg_bridge_create() {
+    local pkg_files="$1" runtime_bin="$PREFIX/../runtime/bin"
+    [ -d "$runtime_bin" ] && [ -n "$pkg_files" ] || return 0
+    local p bname bin_file q_prefix q_bin
+    q_prefix="$(sh_quote "$PREFIX")"
+    while IFS= read -r p; do
+        case "$p" in
+            bin/*)
+                bname="${p#bin/}"
+                case "$bname" in
+                    */*|"") continue ;;
+                esac
+                if ! valid_bridge_name "$bname"; then
+                    warn "skipping unsafe bridge binary name: $bname"
+                    continue
+                fi
+                bin_file="$PREFIX/bin/$bname"
+                [ -f "$bin_file" ] || [ -L "$bin_file" ] || continue
+                if [ ! -f "$runtime_bin/$bname" ]; then
+                    q_bin="$(sh_quote "$bin_file")"
+                    cat > "$runtime_bin/$bname" <<EOF
+#!/system/bin/sh
+PREFIX=$q_prefix
+export PREFIX
+if [ -f "\$PREFIX/lib/libtermux-exec.so" ]; then
+  export LD_PRELOAD="\$PREFIX/lib/libtermux-exec.so"
+else
+  unset LD_PRELOAD
+fi
+export LD_LIBRARY_PATH="\$PREFIX/lib"
+export PATH="\$PREFIX/bin:/system/bin"
+export OPENSSL_CONF="\$PREFIX/etc/tls/openssl.cnf"
+export SSL_CERT_FILE="\$PREFIX/etc/tls/cert.pem"
+exec $q_bin "\$@"
+EOF
+                    chmod 755 "$runtime_bin/$bname" 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done <<< "$pkg_files"
+}
+
+# pkg_bridge_remove REL_PATH -- delete orphaned runtime/bin wrapper if bin/* is gone
+pkg_bridge_remove() {
+    local p="$1" runtime_bin="$PREFIX/../runtime/bin" bname
+    [ -d "$runtime_bin" ] || return 0
+    case "$p" in
+        bin/*)
+            bname="${p#bin/}"
+            case "$bname" in */*|"") return 0 ;; esac
+            valid_bridge_name "$bname" || return 0
+            if [ ! -e "$PREFIX/bin/$bname" ] && [ ! -L "$PREFIX/bin/$bname" ]; then
+                rm -f "$runtime_bin/$bname"
+            fi
+            ;;
+    esac
+}

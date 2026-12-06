@@ -7,13 +7,16 @@ PKG_DIR="$SELF/../pkg"
 PKG_LIB="$PKG_DIR/lib"
 PKG_SELF="$PKG_DIR"
 
-PREFIX="$(mktemp -d)/usr"
+TEST_ROOT="$(mktemp -d)"
+PREFIX="$TEST_ROOT/usr"
 export PREFIX
+trap 'rm -rf "$TEST_ROOT"' EXIT
 
 . "$PKG_LIB/util.sh"
 . "$PKG_LIB/version.sh"
 . "$PKG_LIB/index.sh"
 . "$PKG_LIB/db.sh"
+. "$PKG_LIB/fetch.sh"
 . "$PKG_LIB/deb.sh"
 . "$PKG_LIB/resolver.sh"
 ensure_dirs
@@ -27,18 +30,35 @@ vc() { # A B EXPECTED
     local got; got="$(deb_vercmp "$1" "$2")"
     [ "$got" = "$3" ] && ok "vercmp $1 $2 = $3" || bad "vercmp $1 $2 = $3 (got $got)"
 }
-vc 1.0.0       1.0.0       0
-vc 1.0.0       1.0.1      -1
-vc 1.0.1       1.0.0       1
-vc 2.0         10.0       -1
-vc 1.0~rc1     1.0        -1
-vc 1:1.0       2.0         1
-vc 1.0-1       1.0-2      -1
-vc 1.0         1.0-0       0
-vc 1.0-1       1.0-1       0
-vc 1.2.3-4     1.2.3-4build1 -1
-vc 1.0a        1.0b       -1
-vc 1.0+really1.1 1.0       1
+vc 1.0.0         1.0.0         0
+vc 1.0.0         1.0.1        -1
+vc 1.0.1         1.0.0         1
+vc 2.0           10.0         -1
+vc 1.0~rc1       1.0          -1
+vc 1:1.0         2.0           1
+vc 1.0-1         1.0-2        -1
+vc 1.0           1.0-0         0
+vc 1.0-1         1.0-1         0
+vc 1.2.3-4       1.2.3-4build1 -1
+vc 1.0a          1.0b         -1
+vc 1.0+really1.1 1.0           1
+# Debian dpkg non-digit vs digit & tilde/epoch edge cases
+vc a1            1             1
+vc 1             a1           -1
+vc 1.0+a1        1.0+1         1
+vc 1.0+1         1.0+a1       -1
+vc 1.0~rc1       1.0~1         1
+vc 1.0~1         1.0~rc1      -1
+vc 1.0~~         1.0~~a       -1
+vc 1.0~~a        1.0~         -1
+vc 1.0~          1.0          -1
+vc 1.0~          1.0~0         0
+vc 1.0a          1.0.1        -1
+vc 0:1.0         1.0           0
+vc 10:1.0        2:9.9         1
+vc ""            ""            0
+vc ""            1.0          -1
+vc '~'           ""           -1
 
 # ---- index parsing ---------------------------------------------------------
 FIX="$SELF/fixtures/Packages"
@@ -84,46 +104,254 @@ else
     ok "unresolved package rejected"
 fi
 
-# ---- .deb (ar + tar) -------------------------------------------------------
+# Depends + Pre-Depends comma separation and resolve --upgrade
+cat >> "$PKG_INDEX/repo.1.Packages" <<'EOF'
+
+Package: prebase
+Version: 1.0.0
+Architecture: aarch64
+Filename: pool/main/p/prebase/prebase_1.0.0_aarch64.deb
+Size: 100
+SHA256: 1111111111111111111111111111111111111111111111111111111111111111
+
+Package: bothdeps
+Version: 2.0.0
+Architecture: aarch64
+Depends: libhello (>= 1.0)
+Pre-Depends: prebase (>= 1.0)
+Filename: pool/main/b/bothdeps/bothdeps_2.0.0_aarch64.deb
+Size: 200
+SHA256: 2222222222222222222222222222222222222222222222222222222222222222
+EOF
+index_rebuild_all
+both_resolved="$(resolve bothdeps 2>/dev/null)"
+[ "$both_resolved" = $'libhello\nprebase\nbothdeps' ] \
+    && ok "resolver separates Depends and Pre-Depends" \
+    || bad "resolver separates Depends and Pre-Depends ($both_resolved)"
+
+# resolve --upgrade must pull in newly introduced deps for already-installed pkgs
+printf '' | db_put bothdeps 1.0.0 aarch64
+upg_resolved="$(resolve --upgrade bothdeps 2>/dev/null)"
+[ "$upg_resolved" = $'libhello\nprebase\nbothdeps' ] \
+    && ok "resolve --upgrade resolves new deps for installed pkg" \
+    || bad "resolve --upgrade resolves new deps for installed pkg ($upg_resolved)"
+db_remove bothdeps
+
+# cmd_upgrade fails closed when an upgraded package has an unresolvable new dep
+cat >> "$PKG_INDEX/repo.1.Packages" <<'EOF'
+
+Package: brokenupg
+Version: 2.0.0
+Architecture: aarch64
+Depends: nonexistent-dep
+Filename: pool/main/b/brokenupg/brokenupg_2.0.0_aarch64.deb
+Size: 100
+SHA256: 3333333333333333333333333333333333333333333333333333333333333333
+EOF
+printf '' | db_put brokenupg 1.0.0 aarch64
+if bash "$PKG_DIR/pkg" upgrade >/dev/null 2>&1; then
+    bad "cmd_upgrade fails closed on unresolvable new dependency"
+else
+    ok "cmd_upgrade fails closed on unresolvable new dependency"
+fi
+db_remove brokenupg
+
+# ---- .deb (ar + tar + security validation) ----------------------------------
 DEB="$SELF/fixtures/hello.deb"
 if [ -f "$DEB" ]; then
     [ "$(ar_members "$DEB" | tr '\n' ' ')" = "debian-binary control.tar.xz data.tar.xz " ] \
         && ok "deb ar members" || bad "deb ar members"
     [ "$(deb_field "$DEB" Version)" = "2.12.3-1" ] && ok "deb control Version" || bad "deb control Version"
     [ "$(deb_field "$DEB" Depends)" = "libiconv" ] && ok "deb control Depends" || bad "deb control Depends"
+    deb_validate_data "$DEB" && ok "deb_validate_data accepts hello.deb" || bad "deb_validate_data accepts hello.deb"
     deb_files "$DEB" | grep -qx 'bin/hello' && ok "deb data files" || bad "deb data files"
 else
     printf 'SKIP  deb checks (no fixtures/hello.deb)\n'
 fi
 
-# ---- dynamic notification bridge -------------------------------------------
-NOTIFY_TMP="$(mktemp -d)"
-mkdir -p "$NOTIFY_TMP/bin"
-cat > "$NOTIFY_TMP/bin/rish" <<'EOF'
+GIT_DEB="$SELF/../packages/git.deb"
+if [ -f "$GIT_DEB" ]; then
+    deb_validate_data "$GIT_DEB" \
+        && ok "deb_validate_data accepts packages/git.deb" \
+        || bad "deb_validate_data accepts packages/git.deb"
+else
+    printf 'SKIP  git.deb check (no packages/git.deb)\n'
+fi
+
+# Synthetic malicious .deb archives (symlink escape, parent symlink, device, FIFO, hardlink)
+MAL_DIR="$TEST_ROOT/mal_debs"
+mkdir -p "$MAL_DIR"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$MAL_DIR" <<'PYEOF'
+import gzip, io, os, sys, tarfile
+
+out_dir = sys.argv[1]
+
+def ar_entry(name: str, data: bytes) -> bytes:
+    hdr = f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode("ascii")
+    pad = b"\n" if len(data) % 2 else b""
+    return hdr + data + pad
+
+def make_deb(path: str, entries: list):
+    ctrl_buf = io.BytesIO()
+    with tarfile.open(fileobj=ctrl_buf, mode="w:gz") as tf:
+        body = b"Package: test\nVersion: 1.0\nArchitecture: aarch64\n"
+        ti = tarfile.TarInfo("./control")
+        ti.size = len(body)
+        tf.addfile(ti, io.BytesIO(body))
+    data_buf = io.BytesIO()
+    with tarfile.open(fileobj=data_buf, mode="w:gz") as tf:
+        for e in entries:
+            ti = tarfile.TarInfo(e["name"])
+            ti.type = e.get("type", tarfile.REGTYPE)
+            if "linkname" in e:
+                ti.linkname = e["linkname"]
+            if "dev" in e:
+                ti.devmajor, ti.devminor = e["dev"]
+            payload = e.get("data", b"")
+            if ti.type == tarfile.REGTYPE:
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            else:
+                tf.addfile(ti)
+    deb = b"!<arch>\n"
+    deb += ar_entry("debian-binary", b"2.0\n")
+    deb += ar_entry("control.tar.gz", ctrl_buf.getvalue())
+    deb += ar_entry("data.tar.gz", data_buf.getvalue())
+    with open(path, "wb") as f:
+        f.write(deb)
+
+make_deb(os.path.join(out_dir, "valid.deb"), [
+    {"name": "./data/data/com.termux/files/usr/bin/", "type": tarfile.DIRTYPE},
+    {"name": "./data/data/com.termux/files/usr/bin/app", "data": b"ok"},
+    {"name": "./data/data/com.termux/files/usr/bin/app2", "type": tarfile.SYMTYPE, "linkname": "app"},
+    {"name": "./data/data/com.termux/files/usr/bin/app3", "type": tarfile.SYMTYPE, "linkname": "/data/data/com.termux/files/usr/bin/app"},
+])
+make_deb(os.path.join(out_dir, "sym_escape_home.deb"), [
+    {"name": "./data/data/com.termux/files/usr/evil", "type": tarfile.SYMTYPE, "linkname": "/data/user/0/com.agy/files"},
+    {"name": "./data/data/com.termux/files/usr/evil/.bashrc", "data": b"pwn"},
+])
+make_deb(os.path.join(out_dir, "sym_escape_rel.deb"), [
+    {"name": "./data/data/com.termux/files/usr/bin/esc", "type": tarfile.SYMTYPE, "linkname": "../../escape"},
+])
+make_deb(os.path.join(out_dir, "sym_parent.deb"), [
+    {"name": "./data/data/com.termux/files/usr/sub", "type": tarfile.SYMTYPE, "linkname": "bin"},
+    {"name": "./data/data/com.termux/files/usr/sub/pwn", "data": b"pwn"},
+])
+make_deb(os.path.join(out_dir, "sym_chain_rel.deb"), [
+    {"name": "./data/data/com.termux/files/usr/a/b/c/up", "type": tarfile.SYMTYPE, "linkname": "../.."},
+    {"name": "./data/data/com.termux/files/usr/a/b/c/esc", "type": tarfile.SYMTYPE, "linkname": "up/../../outside_prefix"},
+])
+make_deb(os.path.join(out_dir, "sym_chain_abs.deb"), [
+    {"name": "./data/data/com.termux/files/usr/a/b/c/up", "type": tarfile.SYMTYPE, "linkname": "../.."},
+    {"name": "./data/data/com.termux/files/usr/a/b/c/esc", "type": tarfile.SYMTYPE, "linkname": "/data/data/com.termux/files/usr/a/b/c/up/../../outside_prefix"},
+])
+make_deb(os.path.join(out_dir, "dev_node.deb"), [
+    {"name": "./data/data/com.termux/files/usr/dev/null", "type": tarfile.CHRTYPE, "dev": (1, 3)},
+])
+make_deb(os.path.join(out_dir, "fifo.deb"), [
+    {"name": "./data/data/com.termux/files/usr/tmp/pipe", "type": tarfile.FIFOTYPE},
+])
+make_deb(os.path.join(out_dir, "hardlink_escape.deb"), [
+    {"name": "./data/data/com.termux/files/usr/bin/h", "type": tarfile.LNKTYPE, "linkname": "/etc/passwd"},
+])
+PYEOF
+
+deb_validate_data "$MAL_DIR/valid.deb" \
+    && ok "deb_validate_data accepts safe synthetic deb" \
+    || bad "deb_validate_data accepts safe synthetic deb"
+for bad_deb in sym_escape_home.deb sym_escape_rel.deb sym_parent.deb sym_chain_rel.deb sym_chain_abs.deb dev_node.deb fifo.deb hardlink_escape.deb; do
+    if deb_validate_data "$MAL_DIR/$bad_deb"; then
+        bad "deb_validate_data rejects $bad_deb"
+    else
+        ok "deb_validate_data rejects $bad_deb"
+    fi
+done
+
+# ---- fetch.sh fail-closed SHA-256 & Release parser --------------------------
+FETCH_OUT="$TEST_ROOT/fetch_test.deb"
+if fetch "https://example.invalid/x.deb" "" "$FETCH_OUT" 2>/dev/null; then
+    bad "fetch rejects empty SHA-256"
+else
+    ok "fetch rejects empty SHA-256"
+fi
+if fetch "https://example.invalid/x.deb" "not-a-64-hex-sha" "$FETCH_OUT" 2>/dev/null; then
+    bad "fetch rejects malformed SHA-256"
+else
+    ok "fetch rejects malformed SHA-256"
+fi
+printf 'cached-payload' > "$FETCH_OUT"
+valid_sha="$(sha256sum "$FETCH_OUT" | cut -d' ' -f1 | tr 'a-f' 'A-F')"
+if fetch "https://example.invalid/x.deb" "$valid_sha" "$FETCH_OUT" 2>/dev/null; then
+    ok "fetch accepts matching 64-hex SHA-256 cache hit"
+else
+    bad "fetch accepts matching 64-hex SHA-256 cache hit"
+fi
+
+REL_FILE="$TEST_ROOT/InRelease"
+cat > "$REL_FILE" <<'EOF'
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Suite: stable
+MD5Sum:
+ 11111111111111111111111111111111 100 main/binary-aarch64/Packages.gz
+SHA256:
+ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 737427 main/binary-aarch64/Packages.gz
+ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 100 main/binary-arm/Packages.gz
+SHA512:
+ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc 737427 main/binary-aarch64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+EOF
+got_rel_sha="$(release_sha256 "$REL_FILE" "main/binary-aarch64/Packages.gz")"
+[ "$got_rel_sha" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] \
+    && ok "release_sha256 extracts SHA256 entry from InRelease" \
+    || bad "release_sha256 extracts SHA256 entry from InRelease ($got_rel_sha)"
+missing_rel_sha="$(release_sha256 "$REL_FILE" "main/binary-riscv64/Packages.gz")"
+[ -z "$missing_rel_sha" ] \
+    && ok "release_sha256 returns empty for missing entry" \
+    || bad "release_sha256 returns empty for missing entry ($missing_rel_sha)"
+
+# ---- dynamic notification bridge (compiled ELF in executable tmpdir) --------
+EXEC_TMP_BASE="${TMPDIR:-/tmp}"
+case "$EXEC_TMP_BASE" in
+    /storage/*|/sdcard/*)
+        EXEC_TMP_BASE="${HOME:-/data/user/0/com.agy/files}/usr/tmp"
+        mkdir -p "$EXEC_TMP_BASE"
+        ;;
+esac
+if [ "$(uname -m)" = "aarch64" ] && [ -e /system/bin/linker64 ]; then
+    NOTIFY_TMP="$(mktemp -d "$EXEC_TMP_BASE/agy-notify-test.XXXXXX")"
+    mkdir -p "$NOTIFY_TMP/bin"
+    cp "$SELF/../overlay/bin/agy-notify" "$NOTIFY_TMP/bin/agy-notify"
+    chmod 755 "$NOTIFY_TMP/bin/agy-notify"
+    cat > "$NOTIFY_TMP/bin/rish" <<'EOF'
 #!/system/bin/sh
 printf '%s\n' "$*" >> "$AGY_NOTIFY_CAPTURE"
 EOF
-chmod +x "$NOTIFY_TMP/bin/rish"
-export AGY_NOTIFY_CAPTURE="$NOTIFY_TMP/calls.log"
-if PREFIX="$NOTIFY_TMP" bash "$SELF/../overlay/bin/agy-notify" cancel task_123 \
-        && grep -Fq 'cmd notification cancel task_123' "$AGY_NOTIFY_CAPTURE"; then
-    ok "agy-notify cancel forwards its positional tag"
+    chmod 755 "$NOTIFY_TMP/bin/rish"
+    export AGY_NOTIFY_CAPTURE="$NOTIFY_TMP/calls.log"
+    if AGY_LOGO="" PREFIX="$NOTIFY_TMP" "$NOTIFY_TMP/bin/agy-notify" cancel task_123 \
+            && grep -Fq "cmd notification cancel 'task_123'" "$AGY_NOTIFY_CAPTURE"; then
+        ok "agy-notify cancel forwards its positional tag"
+    else
+        bad "agy-notify cancel forwards its positional tag"
+    fi
+    if AGY_LOGO="" PREFIX="$NOTIFY_TMP" "$NOTIFY_TMP/bin/agy-notify" cancel >/dev/null 2>&1; then
+        bad "agy-notify rejects missing cancel tag"
+    else
+        ok "agy-notify rejects missing cancel tag"
+    fi
+    if AGY_LOGO="" PREFIX="$NOTIFY_TMP" "$NOTIFY_TMP/bin/agy-notify" post -t "Test" -m "Msg" --tag "post_123" \
+            && grep -Fq "cmd notification post -S bigtext -t 'Test' 'post_123' 'Msg'" "$AGY_NOTIFY_CAPTURE"; then
+        ok "agy-notify post falls back cleanly without hardcoded logo"
+    else
+        bad "agy-notify post falls back cleanly without hardcoded logo"
+    fi
+    rm -rf "$NOTIFY_TMP"
+    unset AGY_NOTIFY_CAPTURE
 else
-    bad "agy-notify cancel forwards its positional tag"
+    printf 'SKIP  agy-notify ELF checks (non-Android/aarch64 host)\n'
 fi
-if PREFIX="$NOTIFY_TMP" bash "$SELF/../overlay/bin/agy-notify" cancel >/dev/null 2>&1; then
-    bad "agy-notify rejects missing cancel tag"
-else
-    ok "agy-notify rejects missing cancel tag"
-fi
-if PREFIX="$NOTIFY_TMP" bash "$SELF/../overlay/bin/agy-notify" post -t "Test" -m "Msg" --tag "post_123" \
-        && grep -Fq 'cmd notification post -S bigtext  -t Test post_123 Msg' "$AGY_NOTIFY_CAPTURE"; then
-    ok "agy-notify post falls back cleanly without hardcoded logo"
-else
-    bad "agy-notify post falls back cleanly without hardcoded logo"
-fi
-rm -rf "$NOTIFY_TMP"
-unset AGY_NOTIFY_CAPTURE
 
 # ---- agy-upgrade HOME calculation -----------------------------------------
 UPG_TMP="$(mktemp -d)"
@@ -140,37 +368,103 @@ else
 fi
 rm -rf "$UPG_TMP"
 
-# ---- pkg runtime bridge selective generation -------------------------------
+# ---- pkg runtime bridge selective generation & injection guard --------------
 BRIDGE_TMP="$(mktemp -d)"
 mkdir -p "$BRIDGE_TMP/usr/bin" "$BRIDGE_TMP/runtime/bin"
 touch "$BRIDGE_TMP/usr/bin/existing_bin" "$BRIDGE_TMP/usr/bin/new_bin"
-# Verify pkg install_one bridge block logic creates bridge only for newly installed binary
-pkg_files="bin/new_bin"
-PREFIX="$BRIDGE_TMP/usr"
-runtime_bin="$PREFIX/../runtime/bin"
-if [ -d "$runtime_bin" ] && [ -n "$pkg_files" ]; then
-    while IFS= read -r p; do
-        case "$p" in
-            bin/*)
-                bname="${p#bin/}"
-                case "$bname" in */*|"") continue ;; esac
-                bin_file="$PREFIX/bin/$bname"
-                [ -f "$bin_file" ] || [ -L "$bin_file" ] || continue
-                if [ ! -f "$runtime_bin/$bname" ]; then
-                    printf '#!/system/bin/sh\nexec "$PREFIX/bin/%s" "$@"\n' "$bname" > "$runtime_bin/$bname"
-                    chmod 755 "$runtime_bin/$bname"
-                fi
-                ;;
-        esac
-    done <<< "$pkg_files"
-fi
-if [ -f "$BRIDGE_TMP/runtime/bin/new_bin" ] && [ ! -f "$BRIDGE_TMP/runtime/bin/existing_bin" ]; then
-    ok "pkg generates bridges only for package binaries"
+touch "$BRIDGE_TMP/usr/bin/evil\$(touch pwned)" "$BRIDGE_TMP/usr/bin/bad;cmd"
+(
+    PREFIX="$BRIDGE_TMP/usr"
+    pkg_files=$'bin/new_bin\nbin/evil$(touch pwned)\nbin/bad;cmd\nbin/..'
+    pkg_bridge_create "$pkg_files" 2>/dev/null
+)
+if [ -f "$BRIDGE_TMP/runtime/bin/new_bin" ] \
+        && [ ! -f "$BRIDGE_TMP/runtime/bin/existing_bin" ] \
+        && grep -Fq "exec '$BRIDGE_TMP/usr/bin/new_bin' \"\$@\"" "$BRIDGE_TMP/runtime/bin/new_bin" \
+        && sh -n "$BRIDGE_TMP/runtime/bin/new_bin" 2>/dev/null; then
+    ok "pkg generates safely single-quoted bridges only for valid package binaries"
 else
-    bad "pkg generates bridges only for package binaries"
+    bad "pkg generates safely single-quoted bridges only for valid package binaries"
+fi
+if [ ! -e "$BRIDGE_TMP/runtime/bin/evil\$(touch pwned)" ] \
+        && [ ! -e "$BRIDGE_TMP/runtime/bin/bad;cmd" ]; then
+    ok "pkg_bridge_create rejects unsafe binary names"
+else
+    bad "pkg_bridge_create rejects unsafe binary names"
 fi
 rm -rf "$BRIDGE_TMP"
 
-rm -rf "$(dirname "$PREFIX")"
+# ---- cmd_remove guards: traversal, Essential, reverse deps, bridge cleanup --
+REM_TMP="$(mktemp -d)"
+mkdir -p "$REM_TMP/usr/bin" "$REM_TMP/usr/var/lib/dpkg" "$REM_TMP/runtime/bin"
+cat > "$REM_TMP/usr/var/lib/dpkg/status" <<'EOF'
+Package: bash
+Essential: yes
+Status: install ok installed
+Architecture: aarch64
+Version: 5.3.20
+Depends: libcore
+
+Package: libcore
+Status: install ok installed
+Architecture: aarch64
+Version: 1.0.0
+EOF
+touch "$REM_TMP/usr/bin/leafbin" "$REM_TMP/usr/bin/keepbin"
+touch "$REM_TMP/runtime/bin/leafbin" "$REM_TMP/runtime/bin/keepbin"
+(
+    PREFIX="$REM_TMP/usr"
+    PKG_ROOT="$PREFIX/var/lib/pkg"
+    PKG_DB="$PKG_ROOT/installed"
+    PKG_CACHE="$PKG_ROOT/cache"
+    PKG_INDEX="$PKG_ROOT/index"
+    ensure_dirs
+    printf 'bin/leafbin\n' | db_put leafpkg 1.0.0 aarch64 "" "libbase" "predep"
+    printf '' | db_put libbase 1.0.0 aarch64
+    printf '' | db_put predep 1.0.0 aarch64
+)
+
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove ../escape >/dev/null 2>&1; then
+    bad "cmd_remove rejects path traversal package name"
+else
+    ok "cmd_remove rejects path traversal package name"
+fi
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove --force ../escape >/dev/null 2>&1; then
+    bad "cmd_remove rejects path traversal even with --force"
+else
+    ok "cmd_remove rejects path traversal even with --force"
+fi
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove bash >/dev/null 2>&1; then
+    bad "cmd_remove refuses removing Essential package"
+else
+    ok "cmd_remove refuses removing Essential package"
+fi
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove libbase >/dev/null 2>&1; then
+    bad "cmd_remove refuses removing Depends reverse-dependency"
+else
+    ok "cmd_remove refuses removing Depends reverse-dependency"
+fi
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove predep >/dev/null 2>&1; then
+    bad "cmd_remove refuses removing Pre-Depends reverse-dependency"
+else
+    ok "cmd_remove refuses removing Pre-Depends reverse-dependency"
+fi
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove leafpkg >/dev/null 2>&1 \
+        && [ ! -e "$REM_TMP/usr/bin/leafbin" ] \
+        && [ ! -e "$REM_TMP/runtime/bin/leafbin" ] \
+        && [ -e "$REM_TMP/runtime/bin/keepbin" ] \
+        && [ ! -e "$REM_TMP/usr/var/lib/pkg/installed/leafpkg.meta" ]; then
+    ok "cmd_remove deletes package files and orphaned runtime/bin wrapper"
+else
+    bad "cmd_remove deletes package files and orphaned runtime/bin wrapper"
+fi
+if PREFIX="$REM_TMP/usr" bash "$PKG_DIR/pkg" remove --force bash >/dev/null 2>&1 \
+        && [ ! -e "$REM_TMP/usr/var/lib/pkg/installed/bash.meta" ]; then
+    ok "cmd_remove --force overrides Essential guard"
+else
+    bad "cmd_remove --force overrides Essential guard"
+fi
+rm -rf "$REM_TMP"
+
 printf '== failures: %s ==\n' "$fail"
 [ "$fail" = 0 ]

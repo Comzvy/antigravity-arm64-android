@@ -45,17 +45,32 @@ EOF
     [ -n "$out" ] && printf '%s\n' "$out"
 }
 
-# resolve NAME... -> complete install order, dependencies first. Fails closed
-# for invalid names, unresolved dependencies, and cycles; no partial order leaks.
+# resolve [--upgrade] NAME... -> complete install order, dependencies first.
+# Fails closed for invalid names, unresolved dependencies, and cycles; no
+# partial order leaks. With --upgrade, already-installed targets are re-visited
+# so newly introduced dependencies are resolved before upgrading them.
 resolve() {
+    local upgrade_mode=0
+    if [ "${1:-}" = "--upgrade" ]; then
+        upgrade_mode=1
+        shift
+    fi
     local work="$PKG_ROOT/tmp/resolve.$$" name entry line provider rootname failed=0 tab=$'\t'
     rm -rf "$work"; mkdir -p "$work"
+    if [ "$upgrade_mode" -eq 1 ]; then
+        mkdir -p "$work/upgrade"
+        for name in "$@"; do
+            valid_package_name "$name" && : > "$work/upgrade/$name"
+        done
+    fi
     for name in "$@"; do
         if ! valid_package_name "$name"; then
             warn "invalid package name: $name"
             failed=1; break
         fi
-        db_exists "$name" && continue
+        if [ "$upgrade_mode" -eq 0 ] && db_exists "$name"; then
+            continue
+        fi
         entry="$(index_lookup "$name")"
         if [ -z "$entry" ]; then
             provider="$(index_provider "$name")"
@@ -64,6 +79,7 @@ resolve() {
                 failed=1; break
             fi
             line="${provider#*"$tab"}"; rootname="$(printf '%s' "$line" | cut -f1)"
+            [ "$upgrade_mode" -eq 1 ] && : > "$work/upgrade/$rootname"
         else
             line="${entry#*"$tab"}"; rootname="$(printf '%s' "$line" | cut -f1)"
         fi
@@ -82,13 +98,15 @@ r_visit() {
     local name="$1" work="$2" line deps term cand cname tab=$'\t'
     valid_package_name "$name" || { warn "invalid package name in index: $name"; return 1; }
     [ -f "$work/done/$name" ] && return 0
-    db_exists "$name" && return 0
+    if [ ! -f "$work/upgrade/$name" ] && db_exists "$name"; then
+        return 0
+    fi
     [ -f "$work/doing/$name" ] && { warn "dependency cycle at: $name"; return 1; }
     line="$(index_lookup "$name")"; line="${line#*"$tab"}"
     [ -n "$line" ] || { warn "unknown package in dependency closure: $name"; return 1; }
     mkdir -p "$work/done" "$work/doing"
     : > "$work/doing/$name"
-    deps="$(printf '%s' "$line" | cut -f5) $(printf '%s' "$line" | cut -f6)"
+    deps="$(printf '%s' "$line" | cut -f5),$(printf '%s' "$line" | cut -f6)"
     while IFS= read -r term; do
         term="$(printf '%s' "$term" | sed 's/^ *//; s/ *$//')"
         [ -n "$term" ] || continue

@@ -12,12 +12,21 @@ db_get() {
     sed -n "s/^$2=//p" "$f" | head -n 1
 }
 
-# db_put NAME VERSION ARCH < files-list
+# db_put NAME VERSION ARCH [ESSENTIAL] [DEPENDS] [PRE_DEPENDS] [PROVIDES] < files-list
 db_put() {
     ensure_dirs
-    local name="$1" ver="$2" arch="$3" m f
+    local name="$1" ver="$2" arch="$3"
+    local ess="${4:-}" deps="${5:-}" pdeps="${6:-}" prov="${7:-}" m f
     m="$(db_meta "$name")"; f="$(db_files "$name")"
-    { printf 'name=%s\n' "$name"; printf 'version=%s\n' "$ver"; printf 'arch=%s\n' "$arch"; } > "$m.tmp"
+    {
+        printf 'name=%s\n' "$name"
+        printf 'version=%s\n' "$ver"
+        printf 'arch=%s\n' "$arch"
+        [ -n "$ess" ]   && printf 'essential=%s\n' "$ess"
+        [ -n "$deps" ]  && printf 'depends=%s\n' "$deps"
+        [ -n "$pdeps" ] && printf 'pre_depends=%s\n' "$pdeps"
+        [ -n "$prov" ]  && printf 'provides=%s\n' "$prov"
+    } > "$m.tmp"
     cat > "$f.tmp"
     mv "$m.tmp" "$m"; mv "$f.tmp" "$f"
 }
@@ -49,18 +58,35 @@ db_sync_dpkg() {
     local status="${PREFIX}/var/lib/dpkg/status"
     [ -f "$status" ] || return 0
     ensure_dirs
-    local pkg="" ver="" arch=""
+    local pkg="" ver="" arch="" ess="" deps="" pdeps="" prov="" inst=0 line last=""
     while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
         case "$line" in
-            Package:*) pkg="${line#Package: }"; pkg="$(printf '%s' "$pkg" | tr -d ' \r\n\t')" ;;
-            Version:*) ver="${line#Version: }"; ver="$(printf '%s' "$ver" | tr -d ' \r\n\t')" ;;
-            Architecture:*) arch="${line#Architecture: }"; arch="$(printf '%s' "$arch" | tr -d ' \r\n\t')" ;;
-            Status:*installed)
-                if [ -n "$pkg" ] && [ -n "$ver" ] && ! db_exists "$pkg"; then
-                    db_put "$pkg" "$ver" "${arch:-aarch64}" </dev/null
-                fi
+            Package:*)      pkg="${line#Package:}"; pkg="$(printf '%s' "$pkg" | tr -d ' \t')"; last="Package" ;;
+            Version:*)      ver="${line#Version:}"; ver="$(printf '%s' "$ver" | tr -d ' \t')"; last="Version" ;;
+            Architecture:*) arch="${line#Architecture:}"; arch="$(printf '%s' "$arch" | tr -d ' \t')"; last="Architecture" ;;
+            Essential:*)    ess="${line#Essential:}"; ess="$(printf '%s' "$ess" | tr -d ' \t')"; last="Essential" ;;
+            Depends:*)      deps="${line#Depends:}"; deps="${deps# }"; last="Depends" ;;
+            Pre-Depends:*)  pdeps="${line#Pre-Depends:}"; pdeps="${pdeps# }"; last="Pre-Depends" ;;
+            Provides:*)     prov="${line#Provides:}"; prov="${prov# }"; last="Provides" ;;
+            Status:*" installed") inst=1; last="Status" ;;
+            " "*|$'\t'*)
+                case "$last" in
+                    Depends)     deps="$deps ${line# }" ;;
+                    Pre-Depends) pdeps="$pdeps ${line# }" ;;
+                    Provides)    prov="$prov ${line# }" ;;
+                esac
                 ;;
-            "") pkg=""; ver=""; arch="" ;;
+            "")
+                if [ "$inst" -eq 1 ] && [ -n "$pkg" ] && [ -n "$ver" ] && ! db_exists "$pkg"; then
+                    db_put "$pkg" "$ver" "${arch:-aarch64}" "$ess" "$deps" "$pdeps" "$prov" </dev/null
+                fi
+                pkg=""; ver=""; arch=""; ess=""; deps=""; pdeps=""; prov=""; inst=0; last=""
+                ;;
+            *) last="" ;;
         esac
     done < "$status"
+    if [ "$inst" -eq 1 ] && [ -n "$pkg" ] && [ -n "$ver" ] && ! db_exists "$pkg"; then
+        db_put "$pkg" "$ver" "${arch:-aarch64}" "$ess" "$deps" "$pdeps" "$prov" </dev/null
+    fi
 }

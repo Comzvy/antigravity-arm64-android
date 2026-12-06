@@ -16,10 +16,32 @@ human_size() {
     fi
 }
 
+# release_sha256 RELEASE_FILE REL_PATH -> lowercase 64-hex sha256 or empty
+release_sha256() {
+    local rel_file="$1" rel_path="$2"
+    [ -f "$rel_file" ] || return 1
+    awk -v target="$rel_path" '
+        { sub(/\r$/, "") }
+        /^SHA256:[ \t]*$/ { in_sha = 1; next }
+        /^[^ \t]/ { in_sha = 0 }
+        in_sha && NF >= 3 && $3 == target {
+            if ($1 ~ /^[0-9a-fA-F]{64}$/) {
+                print tolower($1)
+                exit
+            }
+        }
+    ' "$rel_file"
+}
+
 # fetch URL SHA256 OUT [SIZE] [GET_INDEX]
 fetch() {
     local url="$1" sha="$2" out="$3" size="${4:-}" idx="${5:-1}" have sz_str=""
-    if [ -f "$out" ] && [ -n "$sha" ]; then
+    if [ -z "$sha" ] || ! [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        warn "refusing download without valid sha256 ($(basename "$out")): '${sha:-<empty>}'"
+        return 1
+    fi
+    sha="$(printf '%s' "$sha" | tr 'A-F' 'a-f')"
+    if [ -f "$out" ]; then
         have="$(sha256sum "$out" | cut -d' ' -f1)"
         if [ "$have" = "$sha" ]; then
             return 0
@@ -30,11 +52,13 @@ fetch() {
         sz_str=" [$(human_size "$size")]"
     fi
     printf 'Get:%s %s%s\n' "$idx" "$url" "$sz_str"
-    curl -# -fL --retry 3 --connect-timeout 20 --cacert "$PKG_CERT" -o "$out.part" "$url" \
-        || { rm -f "$out.part"; die "download failed: $url"; }
-    if [ -n "$sha" ]; then
-        have="$(sha256sum "$out.part" | cut -d' ' -f1)"
-        [ "$have" = "$sha" ] || { rm -f "$out.part"; die "sha256 mismatch $(basename "$out"): got $have want $sha"; }
+    curl -# -fL --retry 3 --connect-timeout 20 --cacert "$PKG_CERT" -o "$out.part" -- "$url" \
+        || { rm -f "$out.part"; warn "download failed: $url"; return 1; }
+    have="$(sha256sum "$out.part" | cut -d' ' -f1)"
+    if [ "$have" != "$sha" ]; then
+        rm -f "$out.part"
+        warn "sha256 mismatch $(basename "$out"): got $have want $sha"
+        return 1
     fi
     mv "$out.part" "$out"
 }

@@ -62,30 +62,207 @@ deb_field() { # FILE FIELD -> value (authoritative control)
     printf '%s\n' "$val"
 }
 
-deb_validate_data() { # FILE -- reject absolute/traversal/non-prefix entries
+deb_validate_tar_stream() { # reads raw tar on stdin -- fail closed on unsafe entries
+    (
+        set -o pipefail
+        LC_ALL=C tar --numeric-owner -tvf - 2>/dev/null | awk -v prefix="${PREFIX:-}" '
+            function normalize_abs(p,    m, tp, i, d, st, out) {
+                m = split(p, tp, "/")
+                d = 0
+                for (i = 1; i <= m; i++) {
+                    if (tp[i] == "" || tp[i] == ".") continue
+                    if (tp[i] == "..") {
+                        d--
+                        if (d < 0) return ""
+                    } else {
+                        d++
+                        st[d] = tp[i]
+                    }
+                }
+                if (d == 0) return "/"
+                out = ""
+                for (i = 1; i <= d; i++) out = out "/" st[i]
+                return out
+            }
+            function parse_prefix_path(raw, out,    p, n, i, rel) {
+                if (raw == "" || substr(raw, 1, 1) == "/" || index(raw, "\\") > 0) return 0
+                if (raw == "." || raw == "./") {
+                    out["root"] = 1
+                    out["n"] = 0
+                    out["rel"] = ""
+                    return 1
+                }
+                if (substr(raw, 1, 2) != "./") return 0
+                p = substr(raw, 3)
+                if (substr(p, length(p), 1) == "/") p = substr(p, 1, length(p) - 1)
+                if (p == "") return 0
+                n = split(p, out, "/")
+                for (i = 1; i <= n; i++) {
+                    if (out[i] == "" || out[i] == "." || out[i] == "..") return 0
+                }
+                if (out[1] != "data") return 0
+                if (n >= 2 && out[2] != "data") return 0
+                if (n >= 3) {
+                    if (out[3] !~ /^[A-Za-z0-9][A-Za-z0-9+._-]*$/) return 0
+                    if (app_id == "") app_id = out[3]
+                    else if (out[3] != app_id) return 0
+                }
+                if (n >= 4 && out[4] != "files") return 0
+                if (n >= 5 && out[5] != "usr") return 0
+                rel = ""
+                for (i = 6; i <= n; i++) rel = (rel == "") ? out[i] : (rel "/" out[i])
+                out["root"] = 0
+                out["n"] = n
+                out["rel"] = rel
+                return 1
+            }
+            function check_ancestors(parts, n,    i, anc) {
+                anc = ""
+                for (i = 6; i < n; i++) {
+                    anc = (anc == "") ? parts[i] : (anc "/" parts[i])
+                    if (anc in symlinks) return 0
+                    dirs_used[anc] = 1
+                }
+                return 1
+            }
+            BEGIN {
+                norm_prefix = (prefix != "") ? normalize_abs(prefix) : ""
+                if (norm_prefix == "/") norm_prefix = ""
+            }
+            {
+                entries++
+                ftype = substr($0, 1, 1)
+                # Allow only regular files, directories, symlinks, and validated hardlinks.
+                # Reject device nodes (b/c), FIFOs (p), sockets (s), and unknown types.
+                if (ftype != "-" && ftype != "d" && ftype != "l" && ftype != "h") {
+                    bad = 1; next
+                }
+                if (!match($0, /^[-dlh][^ \t]+[ \t]+[^ \t]+[ \t]+[0-9]+[ \t]+[0-9-]+ [0-9:]+ /)) {
+                    bad = 1; next
+                }
+                rest = substr($0, RLENGTH + 1)
+
+                if (ftype == "l") {
+                    idx = index(rest, " -> ")
+                    if (idx <= 1 || index(substr(rest, idx + 4), " -> ") > 0) {
+                        bad = 1; next
+                    }
+                    name = substr(rest, 1, idx - 1)
+                    target = substr(rest, idx + 4)
+                    delete pinfo
+                    if (!parse_prefix_path(name, pinfo) || pinfo["n"] < 6) {
+                        bad = 1; next
+                    }
+                    rel = pinfo["rel"]
+                    if (!check_ancestors(pinfo, pinfo["n"])) {
+                        bad = 1; next
+                    }
+                    if ((rel in dirs_used) || (rel in symlinks) || (rel in regfiles)) {
+                        bad = 1; next
+                    }
+                    if (target == "" || index(target, "\\") > 0) {
+                        bad = 1; next
+                    }
+                    if (substr(target, 1, 1) == "/") {
+                        m = split(target, tp, "/")
+                        esc = 0
+                        for (i = 1; i <= m; i++) {
+                            if (tp[i] == "..") { esc = 1; break }
+                        }
+                        if (esc) { bad = 1; next }
+                        norm = normalize_abs(target)
+                        allowed_app = "/data/data/" app_id "/files/usr/"
+                        ok_abs = 0
+                        if (norm != "" && index(norm, allowed_app) == 1 && length(norm) > length(allowed_app)) {
+                            ok_abs = 1
+                        }
+                        if (norm != "" && norm_prefix != "" && index(norm, norm_prefix "/") == 1 && length(norm) > length(norm_prefix) + 1) {
+                            ok_abs = 1
+                        }
+                        if (!ok_abs) { bad = 1; next }
+                    } else {
+                        d = pinfo["n"] - 6
+                        m = split(target, tp, "/")
+                        esc = 0
+                        descended = 0
+                        for (i = 1; i <= m; i++) {
+                            if (tp[i] == "" || tp[i] == ".") continue
+                            if (tp[i] == "..") {
+                                if (descended) { esc = 1; break }
+                                d--
+                                if (d < 0) { esc = 1; break }
+                            } else {
+                                descended = 1
+                                d++
+                            }
+                        }
+                        if (esc || d <= 0) { bad = 1; next }
+                    }
+                    symlinks[rel] = 1
+                    next
+                }
+
+                if (ftype == "h") {
+                    idx = index(rest, " link to ")
+                    if (idx <= 1 || index(substr(rest, idx + 9), " link to ") > 0) {
+                        bad = 1; next
+                    }
+                    name = substr(rest, 1, idx - 1)
+                    target = substr(rest, idx + 9)
+                    delete pinfo; delete tinfo
+                    if (!parse_prefix_path(name, pinfo) || pinfo["n"] < 6) {
+                        bad = 1; next
+                    }
+                    if (!parse_prefix_path(target, tinfo) || tinfo["n"] < 6) {
+                        bad = 1; next
+                    }
+                    rel = pinfo["rel"]
+                    trel = tinfo["rel"]
+                    if (!check_ancestors(pinfo, pinfo["n"]) || !check_ancestors(tinfo, tinfo["n"])) {
+                        bad = 1; next
+                    }
+                    if ((rel in symlinks) || (rel in dirs_used) || !(trel in regfiles)) {
+                        bad = 1; next
+                    }
+                    regfiles[rel] = 1
+                    next
+                }
+
+                delete pinfo
+                if (!parse_prefix_path(rest, pinfo)) {
+                    bad = 1; next
+                }
+                if (pinfo["root"] || pinfo["n"] <= 5) {
+                    if (ftype != "d") bad = 1
+                    next
+                }
+                rel = pinfo["rel"]
+                if (!check_ancestors(pinfo, pinfo["n"])) {
+                    bad = 1; next
+                }
+                if (rel in symlinks) {
+                    bad = 1; next
+                }
+                if (ftype == "-") {
+                    if (rel in dirs_used) { bad = 1; next }
+                    regfiles[rel] = 1
+                } else if (ftype == "d") {
+                    dirs_used[rel] = 1
+                }
+            }
+            END { if (bad || entries == 0) exit 1 }
+        '
+    )
+}
+
+deb_validate_data() { # FILE -- reject unsafe/escaping/special archive entries
     local m
     m="$(deb_member_name "$1" data)"
     [ -n "$m" ] || return 1
-    ar_member "$1" "$m" | deb_decode "$m" | tar -tf - 2>/dev/null | awk '
-        {
-            path = $0
-            if (path == "" || substr(path, 1, 1) == "/" || index(path, "\\") > 0) {
-                bad = 1; next
-            }
-            if (path == "./" || path == ".") next
-            if (substr(path, 1, 2) != "./") { bad = 1; next }
-            path = substr(path, 3)
-            if (substr(path, length(path), 1) == "/") path = substr(path, 1, length(path) - 1)
-            n = split(path, part, "/")
-            if (part[1] != "data") { bad = 1; next }
-            if (n >= 2 && part[2] != "data") { bad = 1; next }
-            if (n >= 3 && part[3] !~ /^[A-Za-z0-9][A-Za-z0-9+._-]*$/) { bad = 1; next }
-            if (n >= 4 && part[4] != "files") { bad = 1; next }
-            if (n >= 5 && part[5] != "usr") { bad = 1; next }
-            for (i = 1; i <= n; i++) if (part[i] == ".." || part[i] == ".") bad = 1
-        }
-        END { if (bad) exit 1 }
-    '
+    (
+        set -o pipefail
+        ar_member "$1" "$m" | deb_decode "$m" | deb_validate_tar_stream
+    )
 }
 
 deb_extract_data() { # FILE DEST [STRIP]

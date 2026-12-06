@@ -18,28 +18,58 @@ index_files() { ls "$PKG_INDEX"/repo.*.Packages 2>/dev/null; }
 # ---------------------------------------------------------------- update
 cmd_update() {
     ensure_dirs; load_conf
-    local i=0 url gz idx got=0
+    local i=0 url gz idx rel rel_url rel_path repo_url want_sha got_sha got=0
+    rel_path="$PKG_COMPONENT/binary-$PKG_ARCH/Packages.gz"
     for url in "${PKG_REPOS[@]}"; do
         i=$((i + 1))
         gz="$PKG_CACHE/repo.$i.Packages.gz"
         idx="$PKG_INDEX/repo.$i.Packages"
-        local repo_url="$url/dists/$PKG_CHANNEL/$PKG_COMPONENT/binary-$PKG_ARCH/Packages.gz"
+        rel="$PKG_CACHE/repo.$i.Release"
+        repo_url="$url/dists/$PKG_CHANNEL/$rel_path"
         printf 'Get:%s %s %s/%s %s Packages\n' "$i" "$url" "$PKG_CHANNEL" "$PKG_COMPONENT" "$PKG_ARCH"
-        if curl -# -fL --retry 2 --connect-timeout 10 --cacert "$PKG_CERT" -o "$gz" "$repo_url"; then
-            if gzip -dc "$gz" > "$idx"; then
+
+        rel_url="$url/dists/$PKG_CHANNEL/Release"
+        if ! curl -fsSL --retry 2 --connect-timeout 10 --cacert "$PKG_CERT" -o "$rel.part" -- "$rel_url"; then
+            rel_url="$url/dists/$PKG_CHANNEL/InRelease"
+            if ! curl -fsSL --retry 2 --connect-timeout 10 --cacert "$PKG_CERT" -o "$rel.part" -- "$rel_url"; then
+                rm -f "$rel.part"
+                warn "unreachable Release/InRelease: $url"
+                continue
+            fi
+        fi
+
+        want_sha="$(release_sha256 "$rel.part" "$rel_path")"
+        if [ -z "$want_sha" ] || ! [[ "$want_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            rm -f "$rel.part"
+            warn "missing or invalid SHA256 for $rel_path in Release: $url"
+            continue
+        fi
+
+        if curl -# -fL --retry 2 --connect-timeout 10 --cacert "$PKG_CERT" -o "$gz.part" -- "$repo_url"; then
+            got_sha="$(sha256sum "$gz.part" | cut -d' ' -f1)"
+            if [ "$got_sha" != "$want_sha" ]; then
+                rm -f "$gz.part" "$rel.part"
+                warn "Packages.gz sha256 mismatch ($url): got $got_sha want $want_sha"
+                continue
+            fi
+            if gzip -dc "$gz.part" > "$idx.tmp"; then
+                mv "$gz.part" "$gz"
+                mv "$idx.tmp" "$idx"
+                mv "$rel.part" "$rel"
                 printf '%s\n' "$url" > "$PKG_INDEX/repo.$i.url"
                 got=$((got + 1))
                 break
             else
-                rm -f "$idx"
+                rm -f "$gz.part" "$idx.tmp" "$rel.part"
                 warn "gunzip failed: $url"
             fi
         else
+            rm -f "$gz.part" "$rel.part"
             warn "unreachable: $url"
         fi
     done
     [ "$got" -gt 0 ] \
-        || die "update failed: no repository index fetched (repos: ${PKG_REPOS[*]})"
+        || die "update failed: no verified repository index fetched (repos: ${PKG_REPOS[*]})"
     printf 'Reading package lists... Done\n'
     printf 'Building dependency tree... Done\n'
     index_rebuild_all
@@ -48,19 +78,23 @@ cmd_update() {
 
 # ---------------------------------------------------------------- install
 install_one() {
-    local name="$1" idx="${2:-1}" entry base line ver arch fn sha sz url cache
+    local name="$1" idx="${2:-1}" entry base line ver arch ess deps pdeps prov fn sha sz url cache
     entry="$(index_lookup "$name")"
     [ -n "$entry" ] || die "unknown package: $name"
     base="${entry%%	*}"; line="${entry#*	}"
     ver="$(printf '%s' "$line" | cut -f2)"
     arch="$(printf '%s' "$line" | cut -f3)"
+    ess="$(printf '%s' "$line" | cut -f4)"
+    deps="$(printf '%s' "$line" | cut -f5)"
+    pdeps="$(printf '%s' "$line" | cut -f6)"
+    prov="$(printf '%s' "$line" | cut -f7)"
     fn="$(printf '%s' "$line" | cut -f9)"
     sz="$(printf '%s' "$line" | cut -f10)"
     sha="$(printf '%s' "$line" | cut -f11)"
     [ -n "$fn" ] || die "$name: no Filename in index"
     url="$(cat "$PKG_INDEX/$base.url")/$fn"
     cache="$PKG_CACHE/$(basename "$fn")"
-    fetch "$url" "$sha" "$cache" "$sz" "$idx"
+    fetch "$url" "$sha" "$cache" "$sz" "$idx" || die "$name: fetch failed"
     local cver; cver="$(deb_field "$cache" Version)"
     [ -n "$cver" ] && ver="$cver"
     printf 'Selecting previously unselected package %s.\n' "$name"
@@ -73,46 +107,13 @@ install_one() {
     # dpkg .list, python/npm console scripts) before recording the package.
     if [ -n "$pkg_files" ]; then
         printf '%s\n' "$pkg_files" | sed "s|^|$PREFIX/|" | rewrite_prefix
-        printf '%s\n' "$pkg_files" | db_put "$name" "$ver" "$arch"
+        printf '%s\n' "$pkg_files" | db_put "$name" "$ver" "$arch" "$ess" "$deps" "$pdeps" "$prov"
     else
         rewrite_prefix "$PREFIX"
-        printf '' | db_put "$name" "$ver" "$arch"
+        printf '' | db_put "$name" "$ver" "$arch" "$ess" "$deps" "$pdeps" "$prov"
     fi
     # Auto-generate runtime bridge only for newly installed binaries in this package
-    local runtime_bin="$PREFIX/../runtime/bin"
-    if [ -d "$runtime_bin" ] && [ -n "$pkg_files" ]; then
-        local p bname bin_file
-        while IFS= read -r p; do
-            case "$p" in
-                bin/*)
-                    bname="${p#bin/}"
-                    case "$bname" in
-                        */*|"") continue ;;
-                    esac
-                    bin_file="$PREFIX/bin/$bname"
-                    [ -f "$bin_file" ] || [ -L "$bin_file" ] || continue
-                    if [ ! -f "$runtime_bin/$bname" ]; then
-                        cat > "$runtime_bin/$bname" <<EOF
-#!/system/bin/sh
-PREFIX='$PREFIX'
-export PREFIX
-if [ -f "\$PREFIX/lib/libtermux-exec.so" ]; then
-  export LD_PRELOAD="\$PREFIX/lib/libtermux-exec.so"
-else
-  unset LD_PRELOAD
-fi
-export LD_LIBRARY_PATH="\$PREFIX/lib"
-export PATH="\$PREFIX/bin:/system/bin"
-export OPENSSL_CONF="\$PREFIX/etc/tls/openssl.cnf"
-export SSL_CERT_FILE="\$PREFIX/etc/tls/cert.pem"
-exec "\$PREFIX/bin/$bname" "\$@"
-EOF
-                        chmod 755 "$runtime_bin/$bname" 2>/dev/null || true
-                    fi
-                    ;;
-            esac
-        done <<< "$pkg_files"
-    fi
+    pkg_bridge_create "$pkg_files"
     printf 'Setting up %s (%s) ...\n' "$name" "$ver"
 }
 
@@ -226,13 +227,37 @@ cmd_upgrade() {
         printf '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n'
         return 0
     fi
-    printf 'The following packages will be upgraded:\n'
-    printf '  %s\n' "${to_upgrade[*]}"
+    local order
+    order="$(resolve --upgrade "${to_upgrade[@]}")" \
+        || die "dependency resolution failed; no packages were upgraded"
+
+    local new_pkgs=() upgraded_pkgs=() n
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        if db_exists "$n"; then
+            upgraded_pkgs+=("$n")
+        else
+            new_pkgs+=("$n")
+        fi
+    done <<EOF
+$order
+EOF
+    if [ "${#new_pkgs[@]}" -gt 0 ]; then
+        printf 'The following NEW packages will be installed:\n'
+        printf '  %s\n' "${new_pkgs[*]}"
+    fi
+    if [ "${#upgraded_pkgs[@]}" -gt 0 ]; then
+        printf 'The following packages will be upgraded:\n'
+        printf '  %s\n' "${upgraded_pkgs[*]}"
+    fi
     local idx=0
-    for name in "${to_upgrade[@]}"; do
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
         idx=$((idx + 1))
-        install_one "$name" "$idx"
-    done
+        install_one "$n" "$idx"
+    done <<EOF
+$order
+EOF
 }
 
 cmd_clean() {
@@ -246,29 +271,249 @@ cmd_clean() {
     log "clean: removed $count cached package(s)"
 }
 
+pkg_check_remove_guards() {
+    local remove_list="$*" f
+    {
+        printf '###TSV###\n'
+        for f in "$PKG_INDEX"/repo.*.tsv; do
+            [ -f "$f" ] && cat "$f"
+        done
+        printf '###DPKG###\n'
+        [ -f "$PREFIX/var/lib/dpkg/status" ] && cat "$PREFIX/var/lib/dpkg/status"
+        printf '###META###\n'
+        for f in "$PKG_DB"/*.meta; do
+            [ -f "$f" ] && { cat "$f"; printf '\n'; }
+        done
+    } | awk -v remove_list="$remove_list" '
+        function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+        function clean_dep_name(s) {
+            sub(/\(.*$/, "", s)
+            sub(/\[.*$/, "", s)
+            sub(/:.*$/, "", s)
+            return trim(s)
+        }
+        function flush_dpkg() {
+            if (dp_inst && dp_pkg != "") {
+                dpkg_ess[dp_pkg] = tolower(dp_ess)
+                dpkg_deps[dp_pkg] = dp_dep "," dp_pdep
+                dpkg_prov[dp_pkg] = dp_prov
+            }
+            dp_pkg = ""; dp_ess = ""; dp_dep = ""; dp_pdep = ""; dp_prov = ""; dp_inst = 0; dp_last = ""
+        }
+        function flush_meta() {
+            if (m_pkg != "") {
+                installed[m_pkg] = 1
+                if (m_has_ess)  { meta_ess[m_pkg] = tolower(m_ess); has_meta_ess[m_pkg] = 1 }
+                if (m_has_deps) { meta_deps[m_pkg] = m_dep "," m_pdep; has_meta_deps[m_pkg] = 1 }
+                if (m_has_prov) { meta_prov[m_pkg] = m_prov; has_meta_prov[m_pkg] = 1 }
+            }
+            m_pkg = ""; m_ess = ""; m_dep = ""; m_pdep = ""; m_prov = ""
+            m_has_ess = 0; m_has_deps = 0; m_has_prov = 0
+        }
+        function get_ess(p) {
+            if (p in has_meta_ess) return meta_ess[p]
+            if (p in dpkg_ess && dpkg_ess[p] != "") return dpkg_ess[p]
+            if (p in idx_ess) return idx_ess[p]
+            return ""
+        }
+        function get_deps(p) {
+            if (p in has_meta_deps) return meta_deps[p]
+            if (p in dpkg_deps && dpkg_deps[p] != ",") return dpkg_deps[p]
+            if (p in idx_deps) return idx_deps[p]
+            return ""
+        }
+        function get_prov(p) {
+            if (p in has_meta_prov) return meta_prov[p]
+            if (p in dpkg_prov && dpkg_prov[p] != "") return dpkg_prov[p]
+            if (p in idx_prov) return idx_prov[p]
+            return ""
+        }
+        BEGIN {
+            nrem = split(remove_list, rem_arr, /[ \t]+/)
+            for (i = 1; i <= nrem; i++) {
+                if (rem_arr[i] != "") removing[rem_arr[i]] = 1
+            }
+            sec = ""
+        }
+        { sub(/\r$/, "") }
+        $0 == "###TSV###"  { sec = "TSV"; next }
+        $0 == "###DPKG###" { sec = "DPKG"; next }
+        $0 == "###META###" { flush_dpkg(); sec = "META"; next }
+        sec == "TSV" {
+            n = split($0, f, "\t")
+            if (n >= 7 && f[1] != "") {
+                idx_ess[f[1]] = tolower(f[4])
+                idx_deps[f[1]] = f[5] "," f[6]
+                idx_prov[f[1]] = f[7]
+            }
+            next
+        }
+        sec == "DPKG" {
+            if ($0 == "") { flush_dpkg(); next }
+            if ($0 ~ /^[ \t]/) {
+                v = trim($0)
+                if (dp_last == "Depends") dp_dep = dp_dep " " v
+                else if (dp_last == "Pre-Depends") dp_pdep = dp_pdep " " v
+                else if (dp_last == "Provides") dp_prov = dp_prov " " v
+                next
+            }
+            c = index($0, ":")
+            if (c == 0) next
+            k = substr($0, 1, c - 1)
+            v = trim(substr($0, c + 1))
+            dp_last = k
+            if (k == "Package") dp_pkg = v
+            else if (k == "Essential") dp_ess = v
+            else if (k == "Depends") dp_dep = v
+            else if (k == "Pre-Depends") dp_pdep = v
+            else if (k == "Provides") dp_prov = v
+            else if (k == "Status" && v ~ /(^|[ \t])installed$/) dp_inst = 1
+            next
+        }
+        sec == "META" {
+            if ($0 == "") { flush_meta(); next }
+            c = index($0, "=")
+            if (c == 0) next
+            k = substr($0, 1, c - 1)
+            v = substr($0, c + 1)
+            if (k == "name") m_pkg = v
+            else if (k == "essential")   { m_ess = v; m_has_ess = 1 }
+            else if (k == "depends")     { m_dep = v; m_has_deps = 1 }
+            else if (k == "pre_depends") { m_pdep = v; m_has_deps = 1 }
+            else if (k == "provides")    { m_prov = v; m_has_prov = 1 }
+            next
+        }
+        END {
+            flush_meta()
+            for (p in installed) {
+                if (p in removing) continue
+                remaining[p] = 1
+                pv = get_prov(p)
+                if (pv != "") {
+                    np = split(pv, pa, ",")
+                    for (i = 1; i <= np; i++) {
+                        vn = clean_dep_name(pa[i])
+                        if (vn != "") rem_prov[vn] = 1
+                    }
+                }
+            }
+            blocked = 0
+            for (ri = 1; ri <= nrem; ri++) {
+                t = rem_arr[ri]
+                if (t == "") continue
+                if (get_ess(t) == "yes") {
+                    print "ESSENTIAL " t
+                    blocked = 1
+                }
+                delete t_prov
+                tpv = get_prov(t)
+                if (tpv != "") {
+                    np = split(tpv, pa, ",")
+                    for (i = 1; i <= np; i++) {
+                        vn = clean_dep_name(pa[i])
+                        if (vn != "") t_prov[vn] = 1
+                    }
+                }
+                rdeps = ""
+                for (other in remaining) {
+                    dstr = get_deps(other)
+                    if (dstr == "" || dstr == ",") continue
+                    nt = split(dstr, terms, ",")
+                    needs_t = 0
+                    for (ti = 1; ti <= nt; ti++) {
+                        term = trim(terms[ti])
+                        if (term == "") continue
+                        na = split(term, alts, "|")
+                        hits_t = 0
+                        sat_rem = 0
+                        for (ai = 1; ai <= na; ai++) {
+                            an = clean_dep_name(alts[ai])
+                            if (an == "") continue
+                            if (an == t || (an in t_prov)) hits_t = 1
+                            if ((an in remaining) || (an in rem_prov)) sat_rem = 1
+                        }
+                        if (hits_t && !sat_rem) { needs_t = 1; break }
+                    }
+                    if (needs_t) {
+                        rdeps = (rdeps == "") ? other : (rdeps " " other)
+                    }
+                }
+                if (rdeps != "") {
+                    print "RDEP " t " " rdeps
+                    blocked = 1
+                }
+            }
+            exit (blocked ? 1 : 0)
+        }
+    '
+}
+
 cmd_remove() {
     ensure_dirs; load_conf
-    local pkgs=()
+    db_sync_dpkg
+    index_rebuild_all
+    local pkgs=() force=0 arg
     for arg in "$@"; do
         case "$arg" in
             -y|--yes|-q|--quiet) ;;
+            --force) force=1 ;;
+            -*) die "unknown option: $arg" ;;
             *) pkgs+=("$arg") ;;
         esac
     done
     [ "${#pkgs[@]}" -ge 1 ] || die "remove: need package name(s)"
-    local name p dir
+
+    local name to_remove=() seen
     for name in "${pkgs[@]}"; do
-        if ! db_exists "$name"; then warn "Package '$name' is not installed, so not removed"; continue; fi
+        valid_package_name "$name" || die "invalid package name: $name"
+        if ! db_exists "$name"; then
+            warn "Package '$name' is not installed, so not removed"
+            continue
+        fi
+        case " ${to_remove[*]:-} " in
+            *" $name "*) continue ;;
+        esac
+        to_remove+=("$name")
+    done
+    [ "${#to_remove[@]}" -ge 1 ] || return 0
+
+    if [ "$force" -eq 0 ]; then
+        local guard_out=""
+        if ! guard_out="$(pkg_check_remove_guards "${to_remove[@]}")"; then
+            local kind target rest
+            while IFS=' ' read -r kind target rest; do
+                case "$kind" in
+                    ESSENTIAL) warn "refusing to remove essential package '$target' (use --force to override)" ;;
+                    RDEP)      warn "refusing to remove '$target': required by installed package(s): $rest (use --force to override)" ;;
+                esac
+            done <<< "$guard_out"
+            die "remove aborted; no packages were removed"
+        fi
+    fi
+
+    local p dir flist
+    for name in "${to_remove[@]}"; do
         printf 'Removing %s (%s) ...\n' "$name" "$(db_get "$name" version)"
-        db_files "$name" | while IFS= read -r p; do
-            [ -n "$p" ] || continue
-            rm -f "$PREFIX/$p"
-            dir="$(dirname "$p")"
-            while [ "$dir" != "." ] && [ -n "$dir" ]; do
-                rmdir "$PREFIX/$dir" 2>/dev/null || break
-                dir="$(dirname "$dir")"
-            done
-        done
+        flist="$(db_files "$name")"
+        if [ -f "$flist" ]; then
+            while IFS= read -r p; do
+                [ -n "$p" ] || continue
+                case "$p" in
+                    /*|*../*|*/..|..|.) continue ;;
+                esac
+                if [ -f "$PREFIX/$p" ] || [ -L "$PREFIX/$p" ]; then
+                    rm -f "$PREFIX/$p"
+                elif [ -d "$PREFIX/$p" ]; then
+                    rmdir "$PREFIX/$p" 2>/dev/null || true
+                fi
+                pkg_bridge_remove "$p"
+                dir="$(dirname "$p")"
+                while [ "$dir" != "." ] && [ -n "$dir" ]; do
+                    rmdir "$PREFIX/$dir" 2>/dev/null || break
+                    dir="$(dirname "$dir")"
+                done
+            done < "$flist"
+        fi
         db_remove "$name"
     done
 }
@@ -322,7 +567,7 @@ pkg $PKG_VERSION -- Antigravity package manager
   pkg update              fetch repository indexes
   pkg upgrade             upgrade installed packages
   pkg install <pkg...>    resolve, download, extract
-  pkg remove <pkg...>     remove installed packages
+  pkg remove [--force] <pkg...>  remove installed packages
   pkg clean               remove cached .deb archives
   pkg list [regex]        available packages
   pkg installed           installed packages
