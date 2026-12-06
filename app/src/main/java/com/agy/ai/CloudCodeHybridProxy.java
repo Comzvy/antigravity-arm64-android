@@ -179,8 +179,25 @@ public final class CloudCodeHybridProxy {
     }
 
     /**
+     * Resolves the target URL for runtime {@code SetCloudCodeURL} transitions:
+     * returns a fresh local proxy epoch URL when proxy routing is needed, returns the primary
+     * Google CloudCode HTTPS endpoint when returning from proxy to direct HTTP/2 mode, or returns
+     * {@code null} when the running core is already in unpinned direct Google mode (no-op).
+     */
+    static String resolveRuntimeCloudCodeUrl(boolean wantProxy,
+                                             boolean currentlyProxied,
+                                             int gwPort,
+                                             int nextEpoch) {
+        if (wantProxy) {
+            return "http://127.0.0.1:" + gwPort + "/cloudcode/s" + nextEpoch;
+        }
+        return currentlyProxied ? CLOUDCODE_HOSTS[0] : null;
+    }
+
+    /**
      * Calls {@code SetCloudCodeURL} on the local {@code language_server} so it invokes
-     * {@code CodeAssistClient.ClearCaches()} and immediately re-fetches user/model state.
+     * {@code CodeAssistClient.ClearCaches()} and immediately switches between direct Google
+     * HTTP/2 and local {@code /cloudcode} proxy routing without restarting the core.
      */
     public static boolean invalidateCoreCaches(Context context) {
         if (context == null) {
@@ -192,8 +209,18 @@ public final class CloudCodeHybridProxy {
         if (port <= 0 || csrf == null || csrf.isEmpty() || CoreRuntimeState.serverUrl == null) {
             return false;
         }
+        boolean wantProxy = AiModelManager.shouldUseLocalCloudCodeProxy(app, hasSwitchedAccountOverride());
+        boolean currentlyProxied = coreRoutedThroughProxy;
+        if (!wantProxy && !currentlyProxied) {
+            Log.d(TAG, "SetCloudCodeURL skipped (core already in direct Google HTTP/2 mode)");
+            return true;
+        }
         int gwPort = AiModelManager.resolveGatewayPort(app);
-        String cloudCodeUrl = "http://127.0.0.1:" + gwPort + "/cloudcode/s" + PROXY_EPOCH.incrementAndGet();
+        int nextEpoch = wantProxy ? PROXY_EPOCH.incrementAndGet() : 0;
+        String cloudCodeUrl = resolveRuntimeCloudCodeUrl(wantProxy, currentlyProxied, gwPort, nextEpoch);
+        if (cloudCodeUrl == null) {
+            return true;
+        }
 
         HttpsURLConnection conn = null;
         try {
@@ -224,8 +251,12 @@ public final class CloudCodeHybridProxy {
                 os.flush();
             }
             int code = conn.getResponseCode();
-            Log.i(TAG, "SetCloudCodeURL cache invalidation -> HTTP " + code);
-            return code >= 200 && code < 300;
+            boolean ok = code >= 200 && code < 300;
+            if (ok) {
+                coreRoutedThroughProxy = wantProxy;
+            }
+            Log.i(TAG, "SetCloudCodeURL (" + (wantProxy ? "proxy" : "direct") + ") -> HTTP " + code);
+            return ok;
         } catch (Exception e) {
             Log.w(TAG, "SetCloudCodeURL cache invalidation failed: " + e.getMessage());
             return false;

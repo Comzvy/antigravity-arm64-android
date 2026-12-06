@@ -556,6 +556,32 @@ public final class HybridProxyTest {
                 AiModelManager.shouldUseLocalCloudCodeProxy(false, true, 2, true));
     }
 
+    private static void testRuntimeCloudCodeUrlTransitions() {
+        assertNull("direct -> direct is no-op (keeps unpinned default)",
+                CloudCodeHybridProxy.resolveRuntimeCloudCodeUrl(false, false, 45160, 1));
+        assertEq("direct -> proxy routes to /cloudcode/s1",
+                "http://127.0.0.1:45160/cloudcode/s1",
+                CloudCodeHybridProxy.resolveRuntimeCloudCodeUrl(true, false, 45160, 1));
+        assertEq("proxy -> proxy increments epoch for cache invalidation",
+                "http://127.0.0.1:45160/cloudcode/s2",
+                CloudCodeHybridProxy.resolveRuntimeCloudCodeUrl(true, true, 45160, 2));
+        assertEq("proxy -> direct switches back to https://daily-cloudcode-pa.googleapis.com",
+                "https://daily-cloudcode-pa.googleapis.com",
+                CloudCodeHybridProxy.resolveRuntimeCloudCodeUrl(false, true, 45160, 3));
+
+        CloudCodeHybridProxy.setCoreRoutedThroughProxy(true);
+        assertEq("coreRoutedThroughProxy reflects set(true)",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.isCoreRoutedThroughProxy());
+        CloudCodeHybridProxy.clearSwitchedAccountOverride();
+        assertEq("clearSwitchedAccountOverride resets override flag",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.hasSwitchedAccountOverride());
+        assertEq("clearSwitchedAccountOverride resets routed flag",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.isCoreRoutedThroughProxy());
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -567,6 +593,7 @@ public final class HybridProxyTest {
         testChunkedStreamCleanAndMidStreamAbort();
         testPreHeaderRetryAndCancelWatcher();
         testDirectCloudCodeBypassGate();
+        testRuntimeCloudCodeUrlTransitions();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }
