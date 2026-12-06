@@ -1,13 +1,11 @@
 package com.agy.ai;
 
 import android.content.Context;
-import android.os.Build;
 import android.os.Looper;
-import android.os.ParcelFileDescriptor;
-import android.system.Os;
 import android.util.Log;
 
 import com.agy.core.CoreRuntimeState;
+import com.agy.net.TcpKeepAlive;
 import com.agy.oauth.GoogleAccountManager;
 import com.agy.oauth.GoogleAccountPool;
 import com.agy.remote.RemoteAuthClient;
@@ -17,11 +15,9 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.Socket;
@@ -68,20 +64,13 @@ public final class CloudCodeHybridProxy {
     /** 60-second read timeout for metadata/control RPCs (loadCodeAssist, fetchAvailableModels, countTokens). */
     static final int NON_STREAM_READ_TIMEOUT_MS = 60_000;
     /** Idle seconds before kernel sends first TCP keepalive probe (Android default is 7200s). */
-    static final int TCP_KEEPIDLE_SEC = 30;
+    static final int TCP_KEEPIDLE_SEC = TcpKeepAlive.TCP_KEEPIDLE_SEC;
     /** Seconds between unacknowledged TCP keepalive probes. */
-    static final int TCP_KEEPINTVL_SEC = 10;
+    static final int TCP_KEEPINTVL_SEC = TcpKeepAlive.TCP_KEEPINTVL_SEC;
     /** Unacknowledged TCP keepalive probes before failing a dead half-open peer (~60s total). */
-    static final int TCP_KEEPCNT_PROBES = 3;
+    static final int TCP_KEEPCNT_PROBES = TcpKeepAlive.TCP_KEEPCNT_PROBES;
     /** Linux TCP_USER_TIMEOUT in milliseconds (caps unacked retransmission/probe stall at 60s). */
-    static final int TCP_USER_TIMEOUT_MS = 60_000;
-
-    // Linux ABI socket option constants (identical across arm64/arm/x86/x86_64; not all exposed in OsConstants).
-    private static final int LINUX_IPPROTO_TCP = 6;
-    private static final int LINUX_TCP_KEEPIDLE = 4;
-    private static final int LINUX_TCP_KEEPINTVL = 5;
-    private static final int LINUX_TCP_KEEPCNT = 6;
-    private static final int LINUX_TCP_USER_TIMEOUT = 18;
+    static final int TCP_USER_TIMEOUT_MS = TcpKeepAlive.TCP_USER_TIMEOUT_MS;
     private static final String[] CLOUDCODE_HOSTS = new String[]{
             "https://daily-cloudcode-pa.googleapis.com",
             "https://cloudcode-pa.googleapis.com"
@@ -347,105 +336,14 @@ public final class CloudCodeHybridProxy {
     }
 
     /** Functional hook for setting integer socket options (unit-testable outside Android). */
-    interface IntSockOptSetter {
-        void set(int level, int option, int value) throws Exception;
+    interface IntSockOptSetter extends TcpKeepAlive.IntSockOptSetter {
     }
 
     /**
-     * Applies Linux TCP keepalive & user-timeout options via the supplied {@code setsockoptInt}
-     * callback: {@code TCP_KEEPIDLE=30s}, {@code TCP_KEEPINTVL=10s}, {@code TCP_KEEPCNT=3},
-     * and best-effort {@code TCP_USER_TIMEOUT=60000ms}.
-     *
-     * @return {@code true} if the three core keepalive options were applied successfully.
+     * Applies Linux TCP keepalive & user-timeout options via {@link TcpKeepAlive#applyLinuxOptions}.
      */
     static boolean applyLinuxTcpKeepAliveOptions(IntSockOptSetter setter) {
-        if (setter == null) {
-            return false;
-        }
-        try {
-            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_KEEPIDLE, TCP_KEEPIDLE_SEC);
-            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_KEEPINTVL, TCP_KEEPINTVL_SEC);
-            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_KEEPCNT, TCP_KEEPCNT_PROBES);
-        } catch (Throwable ignored) {
-            return false;
-        }
-        try {
-            setter.set(LINUX_IPPROTO_TCP, LINUX_TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS);
-        } catch (Throwable ignored) {
-            // Optional on restricted/older kernels; core keepalive probes are already active.
-        }
-        return true;
-    }
-
-    private static int getAndroidSdkInt() {
-        try {
-            return Build.VERSION.SDK_INT;
-        } catch (Throwable ignored) {
-            return 0;
-        }
-    }
-
-    private static boolean applyAndroidOsTcpKeepAlive(Socket s) {
-        int sdk = getAndroidSdkInt();
-        if (sdk <= 0) {
-            return false;
-        }
-        // API 29+ (Android 10+): ParcelFileDescriptor.fromSocket() returns a dup() of the socket FD,
-        // so try-with-resources safely closes only the duplicate while the live Socket remains open.
-        if (sdk >= 29) {
-            try (ParcelFileDescriptor pfd = ParcelFileDescriptor.fromSocket(s)) {
-                if (pfd != null) {
-                    final FileDescriptor fd = pfd.getFileDescriptor();
-                    if (fd != null && fd.valid()) {
-                        return applyLinuxTcpKeepAliveOptions(new IntSockOptSetter() {
-                            @Override
-                            public void set(int level, int option, int value) throws Exception {
-                                Os.setsockoptInt(fd, level, option, value);
-                            }
-                        });
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            return false;
-        }
-        // API 24-28: ParcelFileDescriptor.fromSocket() wraps the Socket's own FileDescriptor
-        // without dup(), so closing or finalizing a PFD would close the live socket. Extract the
-        // FileDescriptor directly without taking ownership.
-        try {
-            Method m = s.getClass().getMethod("getFileDescriptor$");
-            Object obj = m.invoke(s);
-            if (obj instanceof FileDescriptor) {
-                final FileDescriptor fd = (FileDescriptor) obj;
-                if (fd.valid()) {
-                    return applyLinuxTcpKeepAliveOptions(new IntSockOptSetter() {
-                        @Override
-                        public void set(int level, int option, int value) throws Exception {
-                            Os.setsockoptInt(fd, level, option, value);
-                        }
-                    });
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return false;
-    }
-
-    private static boolean applyJdkExtendedTcpKeepAlive(Socket s) {
-        try {
-            Class<?> eso = Class.forName("jdk.net.ExtendedSocketOptions");
-            Class<?> sockOptClass = Class.forName("java.net.SocketOption");
-            Method setOption = Socket.class.getMethod("setOption", sockOptClass, Object.class);
-            Object optIdle = eso.getField("TCP_KEEPIDLE").get(null);
-            Object optIntvl = eso.getField("TCP_KEEPINTERVAL").get(null);
-            Object optCnt = eso.getField("TCP_KEEPCOUNT").get(null);
-            setOption.invoke(s, optIdle, Integer.valueOf(TCP_KEEPIDLE_SEC));
-            setOption.invoke(s, optIntvl, Integer.valueOf(TCP_KEEPINTVL_SEC));
-            setOption.invoke(s, optCnt, Integer.valueOf(TCP_KEEPCNT_PROBES));
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return TcpKeepAlive.applyLinuxOptions(setter);
     }
 
     /**
@@ -466,11 +364,8 @@ public final class CloudCodeHybridProxy {
             if (s == null) {
                 return false;
             }
-            try {
-                s.setKeepAlive(true);
-            } catch (Exception ignored) {
-            }
-            if (applyAndroidOsTcpKeepAlive(s)) {
+            String mode = TcpKeepAlive.configureWithMode(s);
+            if (TcpKeepAlive.MODE_ANDROID_OS.equals(mode)) {
                 if (LOGGED_TUNE_OUTCOME.compareAndSet(false, true)) {
                     logInfo("Upstream TCP keepalive tuned via Os.setsockoptInt (idle="
                             + TCP_KEEPIDLE_SEC + "s, intvl=" + TCP_KEEPINTVL_SEC
@@ -479,7 +374,7 @@ public final class CloudCodeHybridProxy {
                 }
                 return true;
             }
-            if (applyJdkExtendedTcpKeepAlive(s)) {
+            if (TcpKeepAlive.MODE_JDK_EXTENDED.equals(mode)) {
                 if (LOGGED_TUNE_OUTCOME.compareAndSet(false, true)) {
                     logInfo("Upstream TCP keepalive tuned via ExtendedSocketOptions (idle="
                             + TCP_KEEPIDLE_SEC + "s, intvl=" + TCP_KEEPINTVL_SEC
@@ -487,7 +382,7 @@ public final class CloudCodeHybridProxy {
                 }
                 return true;
             }
-            if (getAndroidSdkInt() > 0 && s.isConnected()
+            if (TcpKeepAlive.getAndroidSdkInt() > 0 && s.isConnected()
                     && LOGGED_TUNE_OUTCOME.compareAndSet(false, true)) {
                 logWarn("Upstream TCP keepalive kernel tuning unavailable; using SO_KEEPALIVE default only");
             }

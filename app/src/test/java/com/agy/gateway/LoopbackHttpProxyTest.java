@@ -375,6 +375,108 @@ public final class LoopbackHttpProxyTest {
         return new String(baos.toByteArray(), StandardCharsets.US_ASCII);
     }
 
+    private static void testTcpKeepAliveAndConnectTunnelSocketTuning() throws Exception {
+        assertFalse("TcpKeepAlive.configure(null) returns false",
+                com.agy.net.TcpKeepAlive.configure(null));
+        try (Socket unconnected = new Socket()) {
+            com.agy.net.TcpKeepAlive.configure(unconnected);
+            assertTrue("unconnected socket SO_KEEPALIVE enabled", unconnected.getKeepAlive());
+        }
+
+        final java.util.List<String> sockOpts = new java.util.ArrayList<>();
+        boolean linuxOk = com.agy.net.TcpKeepAlive.applyLinuxOptions(
+                new com.agy.net.TcpKeepAlive.IntSockOptSetter() {
+                    @Override
+                    public void set(int level, int option, int value) {
+                        sockOpts.add(level + ":" + option + "=" + value);
+                    }
+                });
+        assertTrue("TcpKeepAlive.applyLinuxOptions succeeded", linuxOk);
+        assertEq("4 Linux TCP options applied", 4, sockOpts.size());
+        assertEq("opt[0] TCP_KEEPIDLE", "6:4=30", sockOpts.get(0));
+        assertEq("opt[1] TCP_KEEPINTVL", "6:5=10", sockOpts.get(1));
+        assertEq("opt[2] TCP_KEEPCNT", "6:6=3", sockOpts.get(2));
+        assertEq("opt[3] TCP_USER_TIMEOUT", "6:18=60000", sockOpts.get(3));
+
+        boolean userTimeoutErrOk = com.agy.net.TcpKeepAlive.applyLinuxOptions(
+                new com.agy.net.TcpKeepAlive.IntSockOptSetter() {
+                    @Override
+                    public void set(int level, int option, int value) throws Exception {
+                        if (option == 18) throw new IOException("ENOPROTOOPT");
+                    }
+                });
+        assertTrue("TCP_USER_TIMEOUT failure tolerated", userTimeoutErrOk);
+
+        boolean idleErrOk = com.agy.net.TcpKeepAlive.applyLinuxOptions(
+                new com.agy.net.TcpKeepAlive.IntSockOptSetter() {
+                    @Override
+                    public void set(int level, int option, int value) throws Exception {
+                        if (option == 4) throw new IOException("EPERM");
+                    }
+                });
+        assertFalse("TCP_KEEPIDLE failure returns false", idleErrOk);
+
+        try (ServerSocket ss1 = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+             ServerSocket ss2 = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+             Socket clientSock = new Socket("127.0.0.1", ss1.getLocalPort());
+             Socket clientPeer = ss1.accept();
+             Socket upstreamSock = new Socket("127.0.0.1", ss2.getLocalPort());
+             Socket upstreamPeer = ss2.accept()) {
+            clientSock.setSoTimeout(3000);
+            upstreamSock.setSoTimeout(3000);
+
+            LoopbackHttpProxy.configureTunnelSockets(clientSock, upstreamSock);
+
+            assertEq("client socket infinite timeout", 0, clientSock.getSoTimeout());
+            assertTrue("client socket TCP_NODELAY", clientSock.getTcpNoDelay());
+            assertTrue("client socket SO_KEEPALIVE", clientSock.getKeepAlive());
+
+            assertEq("upstream socket infinite timeout", 0, upstreamSock.getSoTimeout());
+            assertTrue("upstream socket TCP_NODELAY", upstreamSock.getTcpNoDelay());
+            assertTrue("upstream socket SO_KEEPALIVE", upstreamSock.getKeepAlive());
+
+            int androidSdk = 0;
+            try {
+                Class<?> buildVer = Class.forName("android.os.Build$VERSION");
+                androidSdk = buildVer.getField("SDK_INT").getInt(null);
+            } catch (Throwable ignored) {
+            }
+            if (androidSdk >= 29) {
+                Class<?> pfdClass = Class.forName("android.os.ParcelFileDescriptor");
+                Object pfd = pfdClass.getMethod("fromSocket", Socket.class).invoke(null, upstreamSock);
+                try {
+                    Object fd = pfdClass.getMethod("getFileDescriptor").invoke(pfd);
+                    Class<?> osClass = Class.forName("android.system.Os");
+                    java.lang.reflect.Method getsockoptInt = osClass.getMethod(
+                            "getsockoptInt", java.io.FileDescriptor.class, int.class, int.class);
+                    assertEq("upstream TCP_KEEPIDLE", 30, getsockoptInt.invoke(null, fd, 6, 4));
+                    assertEq("upstream TCP_KEEPINTVL", 10, getsockoptInt.invoke(null, fd, 6, 5));
+                    assertEq("upstream TCP_KEEPCNT", 3, getsockoptInt.invoke(null, fd, 6, 6));
+                    assertEq("upstream TCP_USER_TIMEOUT", 60_000, getsockoptInt.invoke(null, fd, 6, 18));
+                } finally {
+                    pfdClass.getMethod("close").invoke(pfd);
+                }
+            } else {
+                Class<?> eso = Class.forName("jdk.net.ExtendedSocketOptions");
+                java.lang.reflect.Method getOpt = Socket.class.getMethod(
+                        "getOption", Class.forName("java.net.SocketOption"));
+                assertEq("upstream TCP_KEEPIDLE", 30,
+                        getOpt.invoke(upstreamSock, eso.getField("TCP_KEEPIDLE").get(null)));
+                assertEq("upstream TCP_KEEPINTERVAL", 10,
+                        getOpt.invoke(upstreamSock, eso.getField("TCP_KEEPINTERVAL").get(null)));
+                assertEq("upstream TCP_KEEPCOUNT", 3,
+                        getOpt.invoke(upstreamSock, eso.getField("TCP_KEEPCOUNT").get(null)));
+            }
+
+            upstreamSock.getOutputStream().write(0x5A);
+            upstreamSock.getOutputStream().flush();
+            assertEq("upstream socket stays usable after tuning", 0x5A, upstreamPeer.getInputStream().read());
+            clientSock.getOutputStream().write(0x3C);
+            clientSock.getOutputStream().flush();
+            assertEq("client socket stays usable after tuning", 0x3C, clientPeer.getInputStream().read());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testInvalidConnectTargetsReturn400();
         testInvalidForwardUrlsReturn400();
@@ -382,6 +484,7 @@ public final class LoopbackHttpProxyTest {
         testConnectBadGateway502();
         testConnectTunnelRoundTrip();
         testHttpForwardProxy();
+        testTcpKeepAliveAndConnectTunnelSocketTuning();
         System.out.println("LoopbackHttpProxyTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

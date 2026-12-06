@@ -104,18 +104,7 @@ public final class LoopbackHttpProxy {
             clientOut.write(RESP_200_ESTABLISHED);
             clientOut.flush();
 
-            if (clientSocket != null) {
-                clientSocket.setSoTimeout(0);
-                try {
-                    clientSocket.setTcpNoDelay(true);
-                } catch (IOException ignored) {
-                }
-            }
-            upstream.setSoTimeout(0);
-            try {
-                upstream.setTcpNoDelay(true);
-            } catch (IOException ignored) {
-            }
+            configureTunnelSockets(clientSocket, upstream);
 
             final Socket finalUpstream = upstream;
             final InputStream upstreamIn = upstream.getInputStream();
@@ -235,6 +224,28 @@ public final class LoopbackHttpProxy {
             }
         } finally {
             closeQuietly(upstream);
+        }
+    }
+
+    static void configureTunnelSockets(Socket clientSocket, Socket upstream) throws IOException {
+        if (clientSocket != null) {
+            clientSocket.setSoTimeout(0);
+            try {
+                clientSocket.setTcpNoDelay(true);
+            } catch (IOException ignored) {
+            }
+            try {
+                clientSocket.setKeepAlive(true);
+            } catch (IOException ignored) {
+            }
+        }
+        if (upstream != null) {
+            upstream.setSoTimeout(0);
+            try {
+                upstream.setTcpNoDelay(true);
+            } catch (IOException ignored) {
+            }
+            com.agy.net.TcpKeepAlive.configure(upstream);
         }
     }
 
