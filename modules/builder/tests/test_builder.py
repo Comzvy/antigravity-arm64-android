@@ -275,6 +275,61 @@ class TestBuilder(unittest.TestCase):
         with zipfile.ZipFile(unaligned_apk, "r") as z:
             self.assertIn("lib/arm64-v8a/libagy_native.so", z.namelist())
 
+    def test_08_sign_v2_v3_only_no_v1_entries(self):
+        import subprocess
+        project_root = os.path.abspath(os.path.join(BUILDER_DIR, "..", ".."))
+        keystore = os.path.join(project_root, "tools", "debug.keystore")
+        android_jar = os.path.join(project_root, "tools", "android.jar")
+        if not (shutil.which("apksigner") and shutil.which("aapt") and os.path.isfile(keystore) and os.path.isfile(android_jar)):
+            self.skipTest("apksigner, aapt, tools/debug.keystore, or tools/android.jar not available")
+
+        manifest = os.path.join(self.tmp_dir, "AndroidManifest.xml")
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.agy.sigtest">\n'
+                '    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="28" />\n'
+                '    <application android:label="SigTest" />\n'
+                '</manifest>\n'
+            )
+
+        raw_apk = os.path.join(self.tmp_dir, "raw.apk")
+        aligned_apk = os.path.join(self.tmp_dir, "aligned.apk")
+        signed_apk = os.path.join(self.tmp_dir, "signed.apk")
+
+        res_pkg = subprocess.run(
+            ["aapt", "package", "-f", "-M", manifest, "-I", android_jar, "-F", raw_apk],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_pkg.returncode, 0, res_pkg.stderr)
+        self.assertTrue(align.align_with_python(raw_apk, aligned_apk, alignment=4))
+
+        res_sign = subprocess.run(
+            ["bash", os.path.join(BUILDER_DIR, "08_sign.sh"), aligned_apk, signed_apk, keystore],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_sign.returncode, 0, res_sign.stderr)
+        self.assertTrue(os.path.isfile(signed_apk))
+
+        res_verify = subprocess.run(
+            ["apksigner", "verify", "--verbose", signed_apk],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_verify.returncode, 0, res_verify.stderr)
+        self.assertIn("Verified using v1 scheme (JAR signing): false", res_verify.stdout)
+        self.assertIn("Verified using v2 scheme (APK Signature Scheme v2): true", res_verify.stdout)
+        self.assertIn("Verified using v3 scheme (APK Signature Scheme v3): true", res_verify.stdout)
+
+        with zipfile.ZipFile(signed_apk, "r") as z:
+            v1_entries = [
+                n for n in z.namelist()
+                if n == "META-INF/MANIFEST.MF" or n.startswith("META-INF/ANDROIDD.")
+            ]
+            self.assertEqual(v1_entries, [], f"Unexpected v1 JAR signature entries: {v1_entries}")
+
 
 if __name__ == "__main__":
     unittest.main()

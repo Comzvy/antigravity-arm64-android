@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 08_sign.sh - Signs the aligned APK using apksigner and debug.keystore.
+# 08_sign.sh - Signs the aligned APK using apksigner and debug.keystore (v2/v3 only; v1 disabled for minSdk 24+).
 set -euo pipefail
 
 ALIGNED_APK="${1:-$BUILD_DIR/aligned.apk}"
@@ -9,10 +9,13 @@ KEY_ALIAS="${4:-androiddebugkey}"
 KEY_PASS="${5:-android}"
 STORE_PASS="${6:-android}"
 
-echo "[*] [08_sign] Signing APK with debug.keystore..."
+echo "[*] [08_sign] Signing APK with debug.keystore (v2/v3 only)..."
 mkdir -p "$(dirname "$OUT_APK")"
 
 apksigner sign \
+    --v1-signing-enabled false \
+    --v2-signing-enabled true \
+    --v3-signing-enabled true \
     --ks "$KEYSTORE" \
     --ks-key-alias "$KEY_ALIAS" \
     --ks-pass "pass:$STORE_PASS" \
