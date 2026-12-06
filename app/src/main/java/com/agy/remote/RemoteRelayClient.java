@@ -1,5 +1,6 @@
 package com.agy.remote;
 
+import com.agy.net.TcpKeepAlive;
 import com.agy.runtime.RuntimeConfig;
 
 import org.json.JSONArray;
@@ -10,6 +11,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -24,6 +27,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Client for Google's Antigravity Remote Control Relay API:
@@ -51,7 +57,95 @@ public final class RemoteRelayClient {
 
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int UNARY_READ_TIMEOUT_MS = 60_000;
-    private static final int STREAM_READ_TIMEOUT_MS = 0; // infinite until stream ends or cancelled
+    /** 5-minute per-read idle timeout for SSE streams (paired with kernel TCP keepalive probes). */
+    static final int STREAM_READ_TIMEOUT_MS = 300_000;
+
+    private static volatile SSLSocketFactory keepAliveSslFactory;
+
+    /**
+     * Delegating SSLSocketFactory that enables {@code SO_KEEPALIVE} and tunes Linux kernel
+     * keepalive probes ({@link TcpKeepAlive}) on every relay HTTPS socket so half-open
+     * streaming connections fail promptly instead of hanging indefinitely.
+     */
+    static final class KeepAliveSSLSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+
+        KeepAliveSSLSocketFactory(SSLSocketFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        private static Socket configureAndReturn(Socket s) {
+            if (s != null) {
+                TcpKeepAlive.configure(s);
+            }
+            return s;
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return configureAndReturn(delegate.createSocket());
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            boolean tuned = s != null && TcpKeepAlive.configure(s);
+            Socket ssl = delegate.createSocket(s, host, port, autoClose);
+            if (!tuned) {
+                configureAndReturn(ssl);
+            } else if (ssl != null) {
+                try {
+                    ssl.setKeepAlive(true);
+                } catch (Exception ignored) {
+                }
+            }
+            return ssl;
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return configureAndReturn(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return configureAndReturn(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            return configureAndReturn(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
+                throws IOException {
+            return configureAndReturn(delegate.createSocket(address, port, localAddress, localPort));
+        }
+    }
+
+    static SSLSocketFactory getKeepAliveSslFactory() {
+        SSLSocketFactory cached = keepAliveSslFactory;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (RemoteRelayClient.class) {
+            if (keepAliveSslFactory != null) {
+                return keepAliveSslFactory;
+            }
+            keepAliveSslFactory = new KeepAliveSSLSocketFactory(HttpsURLConnection.getDefaultSSLSocketFactory());
+            return keepAliveSslFactory;
+        }
+    }
 
     public interface TokenSource {
         String getAccessToken(boolean forceRefresh)
@@ -442,6 +536,7 @@ public final class RemoteRelayClient {
             byte[] reqBytes = reqJson.getBytes(StandardCharsets.UTF_8);
 
             boolean retriedAuth = false;
+            final AtomicBoolean responseCommitted = new AtomicBoolean(false);
             int startIdx = preferredBaseIdx;
             for (int attempt = 0; attempt < baseUrls.length; attempt++) {
                 if (cancelHandle.isCancelled()) {
@@ -491,15 +586,24 @@ public final class RemoteRelayClient {
                                 JSONObject obj = new JSONObject(json);
                                 if (obj.has("error") && obj.optJSONObject("error") != null) {
                                     ErrorInfo err = parseGoogleError(500, json);
-                                    targetListener.onError(500, err.canonicalCode, err.message);
-                                    handle.cancel();
+                                    responseCommitted.set(true);
+                                    try {
+                                        if (targetListener != null) {
+                                            targetListener.onError(500, err.canonicalCode, err.message);
+                                        }
+                                    } finally {
+                                        handle.cancel();
+                                    }
                                     return;
                                 }
                                 String payloadB64 = obj.optString("payload", "");
                                 byte[] chunk = RelayCodec.base64Decode(payloadB64);
                                 Map<String, String> headers = jsonToHeaderMap(obj.optJSONObject("headers"));
                                 if (chunk.length > 0 || !headers.isEmpty()) {
-                                    targetListener.onChunk(chunk, headers);
+                                    responseCommitted.set(true);
+                                    if (targetListener != null) {
+                                        targetListener.onChunk(chunk, headers);
+                                    }
                                 }
                             } catch (IOException ioe) {
                                 throw ioe;
@@ -516,14 +620,19 @@ public final class RemoteRelayClient {
                         }
                     }
                     if (!cancelHandle.isCancelled()) {
-                        listener.onDone();
+                        responseCommitted.set(true);
+                        if (listener != null) {
+                            listener.onDone();
+                        }
                     }
                     return;
                 } catch (IOException ioe) {
                     if (cancelHandle.isCancelled()) {
                         return;
                     }
-                    if (attempt + 1 < baseUrls.length) {
+                    // Never retry another relay host after response headers/chunks have been
+                    // flushed to the listener, or already-delivered chunks would be duplicated.
+                    if (!responseCommitted.get() && attempt + 1 < baseUrls.length) {
                         continue;
                     }
                     String msg = ioe.getMessage() != null ? ioe.getMessage() : "Stream connection lost";
@@ -600,6 +709,9 @@ public final class RemoteRelayClient {
                                        int readTimeoutMs, boolean sse)
             throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+        if (conn instanceof HttpsURLConnection) {
+            ((HttpsURLConnection) conn).setSSLSocketFactory(getKeepAliveSslFactory());
+        }
         conn.setRequestMethod("POST");
         int connTimeout = readTimeoutMs > 0 ? Math.min(CONNECT_TIMEOUT_MS, readTimeoutMs) : CONNECT_TIMEOUT_MS;
         conn.setConnectTimeout(connTimeout);

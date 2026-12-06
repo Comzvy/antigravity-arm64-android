@@ -1487,14 +1487,14 @@ public final class AiModelManager {
         return secs + "s";
     }
 
-    private enum AttemptOutcome {
+    enum AttemptOutcome {
         SUCCEEDED,
         FAILOVER_RETRYABLE,
         TERMINAL_ERROR,
         COMMITTED_ERROR
     }
 
-    private static final class AttemptResult {
+    static final class AttemptResult {
         final AttemptOutcome outcome;
         final AiProfileHealth.FailureDecision decision;
         final int httpStatus;
@@ -1671,10 +1671,10 @@ public final class AiModelManager {
         }
     }
 
-    private static AttemptResult attemptOpenAiChat(AiProfileStore.ProfileSpec cand,
-                                                   JSONObject reqJson,
-                                                   long cooldownMs,
-                                                   CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
+    static AttemptResult attemptOpenAiChat(AiProfileStore.ProfileSpec cand,
+                                           JSONObject reqJson,
+                                           long cooldownMs,
+                                           CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
         try {
             String targetEndpoint = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, cand.wireProtocol);
@@ -1733,22 +1733,9 @@ public final class AiModelManager {
                 return AttemptResult.terminal(status, contentType, errBody);
             }
 
-            String statusLine = "HTTP/1.1 " + status + " OK\r\n"
-                    + "Content-Type: " + contentType + "\r\n"
-                    + "Cache-Control: no-cache\r\n"
-                    + "Connection: close\r\n\r\n";
-            clientOut.write(statusLine.getBytes(StandardCharsets.UTF_8));
-            clientOut.flush();
-
             try (InputStream in = conn.getInputStream()) {
-                if (in != null) {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        clientOut.write(buf, 0, n);
-                        clientOut.flush();
-                    }
-                }
+                CloudCodeHybridProxy.writeChunkedStreamResponse(
+                        status, contentType, conn.getContentEncoding(), in, clientOut);
             }
             return AttemptResult.success();
         } catch (Exception e) {
@@ -1922,22 +1909,9 @@ public final class AiModelManager {
                 return AttemptResult.terminal(status, contentType, errBody);
             }
 
-            String statusLine = "HTTP/1.1 " + status + " OK\r\n"
-                    + "Content-Type: " + contentType + "\r\n"
-                    + "Cache-Control: no-cache\r\n"
-                    + "Connection: close\r\n\r\n";
-            clientOut.write(statusLine.getBytes(StandardCharsets.UTF_8));
-            clientOut.flush();
-
             try (InputStream in = conn.getInputStream()) {
-                if (in != null) {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        clientOut.write(buf, 0, n);
-                        clientOut.flush();
-                    }
-                }
+                CloudCodeHybridProxy.writeChunkedStreamResponse(
+                        status, contentType, conn.getContentEncoding(), in, clientOut);
             }
             return AttemptResult.success();
         } catch (Exception e) {
@@ -2116,22 +2090,9 @@ public final class AiModelManager {
                 return AttemptResult.terminal(status, contentType, errBody);
             }
 
-            String statusLine = "HTTP/1.1 " + status + " OK\r\n"
-                    + "Content-Type: " + contentType + "\r\n"
-                    + "Cache-Control: no-cache\r\n"
-                    + "Connection: close\r\n\r\n";
-            clientOut.write(statusLine.getBytes(StandardCharsets.UTF_8));
-            clientOut.flush();
-
             try (InputStream in = conn.getInputStream()) {
-                if (in != null) {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        clientOut.write(buf, 0, n);
-                        clientOut.flush();
-                    }
-                }
+                CloudCodeHybridProxy.writeChunkedStreamResponse(
+                        status, contentType, conn.getContentEncoding(), in, clientOut);
             }
             return AttemptResult.success();
         } catch (Exception e) {
@@ -2822,19 +2783,20 @@ public final class AiModelManager {
      * Streams an Anthropic /v1/messages SSE stream and translates each event into OpenAI
      * chat.completion.chunk SSE events in real time.
      */
-    private static void streamAnthropicSseToOpenAi(InputStream anthropicStream,
-                                                   String fallbackModel,
-                                                   OutputStream clientOut) throws Exception {
+    static void streamAnthropicSseToOpenAi(InputStream anthropicStream,
+                                           String fallbackModel,
+                                           OutputStream clientOut) throws Exception {
         String statusHeaders = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                + "Transfer-Encoding: chunked\r\n"
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n";
         clientOut.write(statusHeaders.getBytes(StandardCharsets.UTF_8));
         clientOut.flush();
 
         if (anthropicStream == null) {
-            clientOut.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
-            clientOut.flush();
+            CloudCodeHybridProxy.writeHttpChunk(clientOut, "data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+            CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
             return;
         }
 
@@ -2974,19 +2936,21 @@ public final class AiModelManager {
             }
         }
 
-        clientOut.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
-        clientOut.flush();
+        CloudCodeHybridProxy.writeHttpChunk(clientOut, "data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+        CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
     }
 
-    private static void writeAnthropicJsonAsOpenAiSse(String jsonBody, String fallbackModel,
-                                                      OutputStream clientOut) throws Exception {
+    static void writeAnthropicJsonAsOpenAiSse(String jsonBody, String fallbackModel,
+                                              OutputStream clientOut) throws Exception {
+        JSONObject anthResp = new JSONObject(jsonBody);
+        JSONObject oaiResp = convertAnthropicToOpenAiResponse(anthResp, fallbackModel);
         String statusHeaders = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                + "Transfer-Encoding: chunked\r\n"
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n";
         clientOut.write(statusHeaders.getBytes(StandardCharsets.UTF_8));
-        JSONObject anthResp = new JSONObject(jsonBody);
-        JSONObject oaiResp = convertAnthropicToOpenAiResponse(anthResp, fallbackModel);
+        clientOut.flush();
         String msgId = oaiResp.optString("id", "chatcmpl-" + System.currentTimeMillis());
         long created = oaiResp.optLong("created", System.currentTimeMillis() / 1000L);
         String model = oaiResp.optString("model", fallbackModel);
@@ -3017,8 +2981,8 @@ public final class AiModelManager {
                         finishReason, oaiResp.optJSONObject("usage"));
             }
         }
-        clientOut.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
-        clientOut.flush();
+        CloudCodeHybridProxy.writeHttpChunk(clientOut, "data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+        CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
     }
 
     private static void writeOpenAiSseChunk(OutputStream clientOut, String id, long created,
@@ -3042,8 +3006,7 @@ public final class AiModelManager {
         }
 
         String line = "data: " + chunk.toString() + "\n\n";
-        clientOut.write(line.getBytes(StandardCharsets.UTF_8));
-        clientOut.flush();
+        CloudCodeHybridProxy.writeHttpChunk(clientOut, line.getBytes(StandardCharsets.UTF_8));
     }
 
     /**

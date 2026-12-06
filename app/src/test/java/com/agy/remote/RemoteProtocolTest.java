@@ -609,6 +609,194 @@ public final class RemoteProtocolTest {
         f.delete();
     }
 
+    private static void testStreamTimeoutKeepAliveAndCommittedResponseGuard() throws Exception {
+        // 1. Streaming read timeout must be finite (> 0) and paired with TCP keepalive socket factory
+        assertTrue("STREAM_READ_TIMEOUT_MS is finite (> 0)", RemoteRelayClient.STREAM_READ_TIMEOUT_MS > 0);
+        assertTrue("STREAM_READ_TIMEOUT_MS <= 5 min", RemoteRelayClient.STREAM_READ_TIMEOUT_MS <= 300_000);
+
+        final java.util.concurrent.atomic.AtomicBoolean keepAliveSet =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.net.Socket fakeSock = new java.net.Socket() {
+            @Override
+            public void setKeepAlive(boolean on) {
+                keepAliveSet.set(on);
+            }
+        };
+        javax.net.ssl.SSLSocketFactory fakeDelegate = new javax.net.ssl.SSLSocketFactory() {
+            @Override public String[] getDefaultCipherSuites() { return new String[0]; }
+            @Override public String[] getSupportedCipherSuites() { return new String[0]; }
+            @Override public java.net.Socket createSocket() { return fakeSock; }
+            @Override public java.net.Socket createSocket(java.net.Socket s, String h, int p, boolean a) { return fakeSock; }
+            @Override public java.net.Socket createSocket(String h, int p) { return fakeSock; }
+            @Override public java.net.Socket createSocket(String h, int p, java.net.InetAddress lh, int lp) { return fakeSock; }
+            @Override public java.net.Socket createSocket(java.net.InetAddress h, int p) { return fakeSock; }
+            @Override public java.net.Socket createSocket(java.net.InetAddress a, int p, java.net.InetAddress la, int lp) { return fakeSock; }
+        };
+        RemoteRelayClient.KeepAliveSSLSocketFactory kaFactory =
+                new RemoteRelayClient.KeepAliveSSLSocketFactory(fakeDelegate);
+        kaFactory.createSocket();
+        assertTrue("RemoteRelayClient KeepAliveSSLSocketFactory enables SO_KEEPALIVE", keepAliveSet.get());
+
+        // 2. Committed-response guard: if primary drops mid-stream AFTER flushing chunk 1,
+        //    streamProxyCommand MUST NOT retry fallback or duplicate chunk 1.
+        final java.net.ServerSocket primarySs = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        final java.net.ServerSocket fallbackSs = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        final java.util.concurrent.atomic.AtomicInteger primaryHits = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger fallbackHits = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        Thread tPrimary = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try (java.net.Socket s = primarySs.accept()) {
+                    primaryHits.incrementAndGet();
+                    s.setSoTimeout(3000);
+                    s.getInputStream().read(new byte[2048]);
+                    java.io.OutputStream out = s.getOutputStream();
+                    String event = "data: {\"payload\":\""
+                            + RelayCodec.base64Encode("chunk-one".getBytes(StandardCharsets.UTF_8))
+                            + "\",\"headers\":{\"x-seq\":\"1\"}}\n\n";
+                    // Send chunked HTTP 200 with 1 SSE event, then close WITHOUT terminating 0\r\n\r\n
+                    // so the HTTP client sees an IOException mid-stream after chunk 1 was delivered.
+                    String wire = "HTTP/1.1 200 OK\r\n"
+                            + "Content-Type: text/event-stream\r\n"
+                            + "Transfer-Encoding: chunked\r\n"
+                            + "Connection: close\r\n\r\n"
+                            + Integer.toHexString(event.length()) + "\r\n"
+                            + event + "\r\n";
+                    out.write(wire.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        Thread tFallback = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    fallbackSs.setSoTimeout(1500);
+                    try (java.net.Socket s = fallbackSs.accept()) {
+                        fallbackHits.incrementAndGet();
+                        s.getInputStream().read(new byte[2048]);
+                        java.io.OutputStream out = s.getOutputStream();
+                        String event = "data: {\"payload\":\""
+                                + RelayCodec.base64Encode("duplicate-chunk".getBytes(StandardCharsets.UTF_8))
+                                + "\"}\n\n";
+                        String wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                + "Content-Length: " + event.length() + "\r\nConnection: close\r\n\r\n" + event;
+                        out.write(wire.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        tPrimary.start();
+        tFallback.start();
+
+        try {
+            RemoteRelayClient client = new RemoteRelayClient(
+                    new RemoteRelayClient.TokenSource() {
+                        @Override public String getAccessToken(boolean forceRefresh) { return "tok-stream"; }
+                        @Override public String getSelfInstanceId() { return ""; }
+                        @Override public void invalidate() {}
+                    },
+                    new String[]{
+                            "http://127.0.0.1:" + primarySs.getLocalPort(),
+                            "http://127.0.0.1:" + fallbackSs.getLocalPort()
+                    },
+                    "antigravity-test/1.0");
+
+            final List<String> receivedChunks = new ArrayList<>();
+            final List<Integer> errorStatuses = new ArrayList<>();
+            final java.util.concurrent.atomic.AtomicInteger doneCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+
+            client.streamProxyCommand("pc-1", "/svc/Stream", null, new byte[0],
+                    new RemoteRelayClient.StreamListener() {
+                        @Override
+                        public void onChunk(byte[] payload, Map<String, String> headers) {
+                            receivedChunks.add(new String(payload, StandardCharsets.UTF_8));
+                        }
+
+                        @Override
+                        public void onDone() {
+                            doneCalls.incrementAndGet();
+                        }
+
+                        @Override
+                        public void onError(int status, int canonicalCode, String errorText) {
+                            errorStatuses.add(status);
+                        }
+                    }, new RemoteRelayClient.CancelHandle());
+
+            assertEq("primary hit once", 1, primaryHits.get());
+            assertEq("fallback NEVER retried after committed chunk", 0, fallbackHits.get());
+            assertEq("exactly one chunk delivered (no duplicate)", 1, receivedChunks.size());
+            assertEq("chunk payload preserved", "chunk-one", receivedChunks.get(0));
+            assertEq("onDone not called after mid-stream drop", 0, doneCalls.get());
+            assertEq("onError called once after mid-stream drop", 1, errorStatuses.size());
+            assertEq("mid-stream drop reports 503", 503, errorStatuses.get(0));
+        } finally {
+            try { primarySs.close(); } catch (Throwable ignored) {}
+            try { fallbackSs.close(); } catch (Throwable ignored) {}
+            tPrimary.join(2000);
+            tFallback.join(2000);
+        }
+
+        // 3. Pre-commit connect failure STILL falls over cleanly to fallback host
+        int closedPort;
+        try (java.net.ServerSocket tmp = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            closedPort = tmp.getLocalPort();
+        }
+        try (final java.net.ServerSocket okFallback = new java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))) {
+            Thread tOk = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (java.net.Socket s = okFallback.accept()) {
+                        s.setSoTimeout(3000);
+                        s.getInputStream().read(new byte[2048]);
+                        java.io.OutputStream out = s.getOutputStream();
+                        String event = "data: {\"payload\":\""
+                                + RelayCodec.base64Encode("from-fallback".getBytes(StandardCharsets.UTF_8))
+                                + "\"}\n\n";
+                        String wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                + "Content-Length: " + event.length() + "\r\nConnection: close\r\n\r\n" + event;
+                        out.write(wire.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            tOk.start();
+            RemoteRelayClient client2 = new RemoteRelayClient(
+                    new RemoteRelayClient.TokenSource() {
+                        @Override public String getAccessToken(boolean forceRefresh) { return "tok-stream"; }
+                        @Override public String getSelfInstanceId() { return ""; }
+                        @Override public void invalidate() {}
+                    },
+                    new String[]{
+                            "http://127.0.0.1:" + closedPort,
+                            "http://127.0.0.1:" + okFallback.getLocalPort()
+                    },
+                    "antigravity-test/1.0");
+            final List<String> chunks2 = new ArrayList<>();
+            final java.util.concurrent.atomic.AtomicInteger done2 = new java.util.concurrent.atomic.AtomicInteger(0);
+            client2.streamProxyCommand("pc-1", "/svc/Stream", null, new byte[0],
+                    new RemoteRelayClient.StreamListener() {
+                        @Override public void onChunk(byte[] payload, Map<String, String> headers) {
+                            chunks2.add(new String(payload, StandardCharsets.UTF_8));
+                        }
+                        @Override public void onDone() { done2.incrementAndGet(); }
+                        @Override public void onError(int status, int canonicalCode, String errorText) {
+                            throw new AssertionError("unexpected error: " + status + " " + errorText);
+                        }
+                    }, new RemoteRelayClient.CancelHandle());
+            tOk.join(2000);
+            assertEq("pre-commit failover delivers fallback chunk", 1, chunks2.size());
+            assertEq("pre-commit failover payload", "from-fallback", chunks2.get(0));
+            assertEq("pre-commit failover completes cleanly", 1, done2.get());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testBase64Roundtrip();
         testWebSocketAcceptKey();
@@ -620,6 +808,7 @@ public final class RemoteProtocolTest {
         boolean pureJvmOnly = args != null && args.length > 0 && "--pure-jvm".equals(args[0]);
         if (!pureJvmOnly) {
             testRelayFallbackOn401AndExpiryParsing();
+            testStreamTimeoutKeepAliveAndCommittedResponseGuard();
             testOAuthClientExtractionAndDirectRefresh();
         }
         System.out.println("PASS: RemoteProtocolTest (" + passed + " assertions)");

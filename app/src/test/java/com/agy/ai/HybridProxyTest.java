@@ -904,6 +904,359 @@ public final class HybridProxyTest {
         }
     }
 
+    private static byte[] decodeBase64(String b64) {
+        int[] table = new int[128];
+        java.util.Arrays.fill(table, -1);
+        for (int i = 0; i < 26; i++) table['A' + i] = i;
+        for (int i = 0; i < 26; i++) table['a' + i] = 26 + i;
+        for (int i = 0; i < 10; i++) table['0' + i] = 52 + i;
+        table['+'] = 62;
+        table['/'] = 63;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        int buf = 0;
+        int bits = 0;
+        for (int i = 0; i < b64.length(); i++) {
+            char c = b64.charAt(i);
+            if (c == '=') break;
+            if (c >= 128 || table[c] < 0) continue;
+            buf = (buf << 6) | table[c];
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((buf >> bits) & 0xFF);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    // Ephemeral self-signed localhost test fixtures (SAN: DNS:localhost, IP:127.0.0.1, password: "testpass")
+    private static final String TEST_PINNED_CERT_PEM_B64 =
+            "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURMekNDQWhlZ0F3SUJBZ0lJRXVxaEVlc1kwU2d3RFFZSktvWklodmNOQVFFTEJRQXdOekVQTUEwR0ExVUUNCkN4TUdVR2x1Ym1Wa01SQXdEZ1lEVlFRS0V3ZEJaM2xVWlhOME1SSXdFQVlEVlFRREV3bHNiMk5oYkdodmMzUXcNCklCY05NakF3TVRBeE1UTTFPRE0zV2hnUE1qRXdNakF5TWpBeE16VTRNemRhTURjeER6QU5CZ05WQkFzVEJsQnANCmJtNWxaREVRTUE0R0ExVUVDaE1IUVdkNVZHVnpkREVTTUJBR0ExVUVBeE1KYkc5allXeG9iM04wTUlJQklqQU4NCkJna3Foa2lHOXcwQkFRRUZBQU9DQVE4QU1JSUJDZ0tDQVFFQXI3U3A3UUt5c2FMU1RlK04yZFY3TEhBU0pCQU8NCmJWZnlzdDNqYkpYMWFkYzNpT21taVJJdG1MSWpRNGY3ZGhvZithUUFCeEJ2UXVuS0kxQnNTMGtNSDRhMmQyRjANCktud1c4VXVuUGROdnRIYmxNejlMRlR2dzB4bDBRVjN1Z2NkYVdFTjB0WXZHbE80bXBjOXp5ZTZHQkVhaUhiMjgNCm4zcFRtUlRuOTcyYWlaZWM2cWZkcWZCVnFoM1FRVVdVTUYrckFVSDFkRlY3RE8vVERSaEU2L0g2RWVra21qc1ENCk9DMkdkQyttLzJ1cUtqZk41NEN0ejQ2S3d0MkZkRFI1OVhJT1Jab08vRXVvejNCOThmM2lCTFl3dFpNYndubWUNCnpLVHBrN3NnRTlqVFV5M0pjMFlBc00vUlpnNGhwZTNmRUNkZ0pTSDMwNHFZdG1EL0RMOFh6Wmhlb1FJREFRQUINCm96MHdPekFkQmdOVkhRNEVGZ1FVRkczTWZ2aU52anArNG8yeFBvZFlJMGJHTThzd0dnWURWUjBSQkJNd0VZSUoNCmJHOWpZV3hvYjNOMGh3Ui9BQUFCTUEwR0NTcUdTSWIzRFFFQkN3VUFBNElCQVFBUUJrbEZrUTRWZnNoOENYWm8NCmxZb3BDZ0ZXK1ZoWit1T1pkemJZZXhiUTZPTGFoVFo4RDF4NENiWVFRckZ1dVBHeUx2TXVDRUhiNUhUV1E1alYNCk5PVjFyRjE5c0Z2MEtUTTdSbnNJeGdGbkxtRDBiR2pKVXlNdHprRDVjMndVVmZWcUN5bmpzOVN0Z1VOT1dyVUYNClZNbUxDcm4wNmh0VGFIc2NwRmtwN01udDUvWWtEUkRyNGoxYVdjbmNlWmlYbG5zRVdaV0tLWXRKdDRWNlhzZU0NCmJwZlB1OE5Mc3o2VENuRUgyYkI4bE1MYnZWVm90dENZWjJLUXZRNjB4SEJicTNCeGZtV3BYbnYyMUNvRXhvSWUNCkwyZUZERnZYLzV3RnVITFRpTU9aRW8zR0FDbGIxTVRyNGMwMUMwbFRaUzVnZlBMMzVQTGt3ZURiR25PSlBHQUQNClpNMGUKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=";
+    private static final String TEST_PINNED_P12_B64 =
+            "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";
+    private static final String TEST_UNTRUSTED_P12_B64 =
+            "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";
+
+    private static javax.net.ssl.SSLServerSocket openLoopbackTlsServer(String pkcs12B64) throws Exception {
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("PKCS12");
+        char[] pass = "testpass".toCharArray();
+        ks.load(new java.io.ByteArrayInputStream(decodeBase64(pkcs12B64)), pass);
+        javax.net.ssl.KeyManagerFactory kmf = javax.net.ssl.KeyManagerFactory.getInstance(
+                javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, pass);
+        javax.net.ssl.SSLContext sc = javax.net.ssl.SSLContext.getInstance("TLS");
+        sc.init(kmf.getKeyManagers(), null, new java.security.SecureRandom());
+        return (javax.net.ssl.SSLServerSocket) sc.getServerSocketFactory()
+                .createServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"));
+    }
+
+    private static void testPureByokAndTranslatorChunkedFramingAndMetrics() throws Exception {
+        // 1. Pure BYOK Anthropic->OpenAI SSE: clean completion ends with chunked data: [DONE] + 0\r\n\r\n
+        String anthSse = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":5}}}\n\n"
+                + "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n"
+                + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n";
+        java.io.ByteArrayOutputStream anthCleanRaw = new java.io.ByteArrayOutputStream();
+        AiModelManager.streamAnthropicSseToOpenAi(
+                new java.io.ByteArrayInputStream(anthSse.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "claude", anthCleanRaw);
+        String anthCleanWire = new String(anthCleanRaw.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("Anthropic->OpenAI SSE uses chunked encoding", Boolean.TRUE,
+                anthCleanWire.contains("Transfer-Encoding: chunked\r\n"));
+        assertEq("Anthropic->OpenAI SSE contains translated text", Boolean.TRUE,
+                anthCleanWire.contains("\"content\":\"Hello\""));
+        assertEq("Anthropic->OpenAI SSE ends with framed [DONE] + 0 terminator", Boolean.TRUE,
+                anthCleanWire.endsWith("e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n"));
+
+        // 2. Pure BYOK Anthropic->OpenAI SSE: mid-stream drop omits [DONE] and omits 0\r\n\r\n
+        java.io.ByteArrayOutputStream anthAbortRaw = new java.io.ByteArrayOutputStream();
+        CloudCodeHybridProxy.CommitTrackingOutputStream anthAbortTracked =
+                new CloudCodeHybridProxy.CommitTrackingOutputStream(anthAbortRaw);
+        java.io.InputStream failingAnthIn = new java.io.InputStream() {
+            private final byte[] first =
+                    ("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Part1\"}}\n\n")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            private int pos = 0;
+
+            @Override
+            public int read() throws java.io.IOException {
+                if (pos < first.length) return first[pos++] & 0xFF;
+                throw new java.net.SocketTimeoutException("upstream stalled");
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws java.io.IOException {
+                if (pos < first.length) {
+                    int n = Math.min(len, first.length - pos);
+                    System.arraycopy(first, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+                throw new java.net.SocketTimeoutException("upstream stalled");
+            }
+        };
+        boolean anthThrew = false;
+        try {
+            AiModelManager.streamAnthropicSseToOpenAi(failingAnthIn, "claude", anthAbortTracked);
+        } catch (java.io.IOException expected) {
+            anthThrew = true;
+        }
+        assertEq("Anthropic->OpenAI mid-stream IOException propagated", Boolean.TRUE, anthThrew);
+        assertEq("Anthropic->OpenAI committed before drop", Boolean.TRUE, anthAbortTracked.isCommitted());
+        String anthAbortWire = new String(anthAbortRaw.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("Anthropic->OpenAI abort has chunked header", Boolean.TRUE,
+                anthAbortWire.contains("Transfer-Encoding: chunked\r\n"));
+        assertEq("Anthropic->OpenAI abort omits [DONE]", Boolean.FALSE,
+                anthAbortWire.contains("data: [DONE]"));
+        assertEq("Anthropic->OpenAI abort omits 0 terminator", Boolean.FALSE,
+                anthAbortWire.contains("0\r\n\r\n"));
+
+        // 3. Pure BYOK OpenAI passthrough (attemptOpenAiChat) over real loopback server:
+        //    clean stream emits 0\r\n\r\n; abrupt mid-stream drop omits 0\r\n\r\n and returns COMMITTED_ERROR.
+        try (final java.net.ServerSocket ss = new java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))) {
+            final int port = ss.getLocalPort();
+            Thread server = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        // Request 1: clean chunked SSE stream
+                        try (java.net.Socket s1 = ss.accept()) {
+                            s1.setSoTimeout(3000);
+                            s1.getInputStream().read(new byte[2048]);
+                            java.io.OutputStream out = s1.getOutputStream();
+                            String chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+                            String resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                    + "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                    + Integer.toHexString(chunk.length()) + "\r\n" + chunk + "\r\n0\r\n\r\n";
+                            out.write(resp.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.flush();
+                        }
+                        // Request 2: mid-stream drop (chunked upstream closes without 0\r\n\r\n)
+                        try (java.net.Socket s2 = ss.accept()) {
+                            s2.setSoTimeout(3000);
+                            s2.getInputStream().read(new byte[2048]);
+                            java.io.OutputStream out = s2.getOutputStream();
+                            String partial = "data: {\"choices\":[{\"delta\":{\"content\":\"Cut\"}}]}\n\n";
+                            String resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                    + "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                    + Integer.toHexString(partial.length()) + "\r\n" + partial + "\r\n";
+                            out.write(resp.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.flush();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            server.start();
+
+            AiProfileStore.ProfileSpec spec = new AiProfileStore.ProfileSpec(
+                    "p1", "LocalMock", "custom", "sk-test",
+                    "http://127.0.0.1:" + port + "/v1", "openai", true, 0, false,
+                    java.util.Collections.singletonList("gpt-test"),
+                    java.util.Collections.singletonList("gpt-test"),
+                    java.util.Collections.<String>emptyList(), null);
+            org.json.JSONObject req = new org.json.JSONObject("{\"model\":\"gpt-test\",\"stream\":true,\"messages\":[]}");
+
+            java.io.ByteArrayOutputStream cleanOut = new java.io.ByteArrayOutputStream();
+            AiModelManager.AttemptResult res1 = AiModelManager.attemptOpenAiChat(
+                    spec, req, 60_000L, new CloudCodeHybridProxy.CommitTrackingOutputStream(cleanOut));
+            assertEq("Pure BYOK clean OpenAI SSE succeeds", AiModelManager.AttemptOutcome.SUCCEEDED, res1.outcome);
+            String wire1 = new String(cleanOut.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            assertEq("Pure BYOK clean OpenAI SSE has chunked header", Boolean.TRUE,
+                    wire1.contains("Transfer-Encoding: chunked\r\n"));
+            assertEq("Pure BYOK clean OpenAI SSE ends with 0 terminator", Boolean.TRUE,
+                    wire1.endsWith("0\r\n\r\n"));
+
+            java.io.ByteArrayOutputStream dropOut = new java.io.ByteArrayOutputStream();
+            CloudCodeHybridProxy.CommitTrackingOutputStream dropTracked =
+                    new CloudCodeHybridProxy.CommitTrackingOutputStream(dropOut);
+            AiModelManager.AttemptResult res2 = AiModelManager.attemptOpenAiChat(spec, req, 60_000L, dropTracked);
+            assertEq("Pure BYOK mid-stream drop returns COMMITTED_ERROR",
+                    AiModelManager.AttemptOutcome.COMMITTED_ERROR, res2.outcome);
+            assertEq("Pure BYOK mid-stream drop marked committed", Boolean.TRUE, dropTracked.isCommitted());
+            String wire2 = new String(dropOut.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            assertEq("Pure BYOK mid-stream drop has chunked header", Boolean.TRUE,
+                    wire2.contains("Transfer-Encoding: chunked\r\n"));
+            assertEq("Pure BYOK mid-stream drop omits 0 terminator", Boolean.FALSE,
+                    wire2.contains("0\r\n\r\n"));
+            server.join(3000);
+        }
+
+        // 4. GeminiWireTranslator BYOK streams use chunked encoding + update StreamMetrics
+        String oaiSse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        java.io.ByteArrayOutputStream trClean = new java.io.ByteArrayOutputStream();
+        CloudCodeHybridProxy.StreamMetrics trMetrics = new CloudCodeHybridProxy.StreamMetrics();
+        GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                new java.io.ByteArrayInputStream(oaiSse.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                trClean, trMetrics);
+        String trCleanWire = new String(trClean.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("GeminiWireTranslator OpenAI SSE chunked header", Boolean.TRUE,
+                trCleanWire.contains("Transfer-Encoding: chunked\r\n"));
+        assertEq("GeminiWireTranslator OpenAI SSE ends with 0 terminator", Boolean.TRUE,
+                trCleanWire.endsWith("0\r\n\r\n"));
+        assertEq("GeminiWireTranslator updates StreamMetrics chunks", Boolean.TRUE, trMetrics.getChunks() >= 2);
+        assertEq("GeminiWireTranslator updates StreamMetrics bytes", Boolean.TRUE, trMetrics.getBytes() > 0L);
+
+        // 5. GeminiWireTranslator mid-stream drop omits 0\r\n\r\n and retains partial StreamMetrics
+        java.io.ByteArrayOutputStream trAbort = new java.io.ByteArrayOutputStream();
+        CloudCodeHybridProxy.StreamMetrics trAbortMetrics = new CloudCodeHybridProxy.StreamMetrics();
+        java.io.InputStream failingOaiIn = new java.io.InputStream() {
+            private final byte[] first =
+                    ("data: {\"choices\":[{\"delta\":{\"content\":\"Part\"},\"finish_reason\":null}]}\n\n")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            private int pos = 0;
+
+            @Override
+            public int read() throws java.io.IOException {
+                if (pos < first.length) return first[pos++] & 0xFF;
+                throw new java.io.IOException("connection reset");
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws java.io.IOException {
+                if (pos < first.length) {
+                    int n = Math.min(len, first.length - pos);
+                    System.arraycopy(first, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+                throw new java.io.IOException("connection reset");
+            }
+        };
+        boolean trThrew = false;
+        try {
+            GeminiWireTranslator.streamOpenAiSseToCloudCode(failingOaiIn, trAbort, trAbortMetrics);
+        } catch (java.io.IOException expected) {
+            trThrew = true;
+        }
+        assertEq("GeminiWireTranslator mid-stream failure propagated", Boolean.TRUE, trThrew);
+        assertEq("GeminiWireTranslator abort preserves partial chunk count", 1, trAbortMetrics.getChunks());
+        assertEq("GeminiWireTranslator abort preserves partial bytes", Boolean.TRUE, trAbortMetrics.getBytes() > 0L);
+        String trAbortWire = new String(trAbort.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("GeminiWireTranslator abort omits 0 terminator", Boolean.FALSE, trAbortWire.contains("0\r\n\r\n"));
+    }
+
+    private static void testPostSetCloudCodeUrlCertificatePinning() throws Exception {
+        byte[] pinnedCertPem = decodeBase64(TEST_PINNED_CERT_PEM_B64);
+        javax.net.ssl.SSLSocketFactory pinnedFactory = CloudCodeHybridProxy.createPinnedSslSocketFactory(
+                new java.io.ByteArrayInputStream(pinnedCertPem));
+
+        // 1. Null SSLSocketFactory fails closed
+        assertEq("null sslFactory fails closed", Boolean.FALSE,
+                CloudCodeHybridProxy.postSetCloudCodeUrl(45157, "csrf", "http://127.0.0.1:45160/cloudcode/s1", true, null));
+
+        // 2. Untrusted self-signed cert for 127.0.0.1 MUST be rejected by pinned factory
+        final java.util.concurrent.atomic.AtomicInteger untrustedHttpRequests =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        try (final javax.net.ssl.SSLServerSocket untrustedServer = openLoopbackTlsServer(TEST_UNTRUSTED_P12_B64)) {
+            int port = untrustedServer.getLocalPort();
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (java.net.Socket s = untrustedServer.accept()) {
+                        s.setSoTimeout(3000);
+                        int b = s.getInputStream().read();
+                        if (b != -1) {
+                            untrustedHttpRequests.incrementAndGet();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            t.start();
+            boolean rejected = CloudCodeHybridProxy.postSetCloudCodeUrl(
+                    port, "csrf-pin", "http://127.0.0.1:45160/cloudcode/s1", true, pinnedFactory);
+            assertEq("untrusted self-signed cert rejected", Boolean.FALSE, rejected);
+            t.join(3000);
+            assertEq("untrusted server never received HTTP payload", 0, untrustedHttpRequests.get());
+        }
+
+        // 3. Matching pinned cert with IP:127.0.0.1 SAN succeeds with default HostnameVerifier
+        final java.util.concurrent.atomic.AtomicReference<String> receivedReq =
+                new java.util.concurrent.atomic.AtomicReference<>("");
+        try (final javax.net.ssl.SSLServerSocket pinnedServer = openLoopbackTlsServer(TEST_PINNED_P12_B64)) {
+            int port = pinnedServer.getLocalPort();
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (java.net.Socket s = pinnedServer.accept()) {
+                        s.setSoTimeout(3000);
+                        java.io.InputStream in = s.getInputStream();
+                        java.io.ByteArrayOutputStream acc = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[2048];
+                        while (true) {
+                            int n = in.read(buf);
+                            if (n <= 0) break;
+                            acc.write(buf, 0, n);
+                            String req = new String(acc.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                            int hdrEnd = req.indexOf("\r\n\r\n");
+                            if (hdrEnd >= 0) {
+                                int cl = 0;
+                                for (String line : req.substring(0, hdrEnd).split("\r\n")) {
+                                    int c = line.indexOf(':');
+                                    if (c > 0 && "content-length".equalsIgnoreCase(line.substring(0, c).trim())) {
+                                        cl = Integer.parseInt(line.substring(c + 1).trim());
+                                    }
+                                }
+                                if (acc.size() >= hdrEnd + 4 + cl) {
+                                    receivedReq.set(req);
+                                    break;
+                                }
+                            }
+                        }
+                        java.io.OutputStream out = s.getOutputStream();
+                        out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        out.flush();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            t.start();
+            boolean accepted = CloudCodeHybridProxy.postSetCloudCodeUrl(
+                    port, "csrf-pin", "http://127.0.0.1:45160/cloudcode/s9", true, pinnedFactory);
+            assertEq("matching pinned cert accepted", Boolean.TRUE, accepted);
+            t.join(3000);
+            String req = receivedReq.get();
+            assertEq("POST SetCloudCodeURL path sent", Boolean.TRUE,
+                    req.contains("POST /exa.language_server_pb.LanguageServerService/SetCloudCodeURL"));
+            assertEq("CSRF token header sent", Boolean.TRUE, req.contains("csrf-pin"));
+            int bodySplit = req.indexOf("\r\n\r\n");
+            assertEq("request has HTTP header/body separator", Boolean.TRUE, bodySplit > 0);
+            org.json.JSONObject parsedBody = new org.json.JSONObject(req.substring(bodySplit + 4));
+            assertEq("target cloudCodeUrl sent",
+                    "http://127.0.0.1:45160/cloudcode/s9", parsedBody.getString("url"));
+        }
+
+        // 4. Real bundled agy_core_cert.pem (when present in workspace) parses and rejects untrusted cert
+        java.io.File bundledCert = new java.io.File("app/src/main/res/raw/agy_core_cert.pem");
+        if (bundledCert.isFile()) {
+            javax.net.ssl.SSLSocketFactory realCorePin;
+            try (java.io.InputStream certIn = new java.io.FileInputStream(bundledCert)) {
+                realCorePin = CloudCodeHybridProxy.createPinnedSslSocketFactory(certIn);
+            }
+            try (final javax.net.ssl.SSLServerSocket untrustedServer = openLoopbackTlsServer(TEST_UNTRUSTED_P12_B64)) {
+                int port = untrustedServer.getLocalPort();
+                Thread t = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try (java.net.Socket s = untrustedServer.accept()) {
+                            s.setSoTimeout(3000);
+                            s.getInputStream().read();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                t.start();
+                boolean rejectedByRealCert = CloudCodeHybridProxy.postSetCloudCodeUrl(
+                        port, "csrf", "http://127.0.0.1:45160/cloudcode/s1", true, realCorePin);
+                assertEq("real agy_core_cert.pem pin rejects untrusted self-signed cert",
+                        Boolean.FALSE, rejectedByRealCert);
+                t.join(3000);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -913,6 +1266,8 @@ public final class HybridProxyTest {
         testOpenAiFunctionResponseUnderModelRole();
         testStreamingTimeoutAndKeepAliveHelpers();
         testChunkedStreamCleanAndMidStreamAbort();
+        testPureByokAndTranslatorChunkedFramingAndMetrics();
+        testPostSetCloudCodeUrlCertificatePinning();
         testPreHeaderRetryAndCancelWatcher();
         testDirectCloudCodeBypassGate();
         testRuntimeCloudCodeUrlTransitions();

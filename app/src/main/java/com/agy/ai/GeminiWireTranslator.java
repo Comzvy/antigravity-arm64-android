@@ -390,7 +390,13 @@ public final class GeminiWireTranslator {
     }
 
     public static void streamOpenAiSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
-        writeSseHeaders(clientOut);
+        streamOpenAiSseToCloudCode(upstream, clientOut, null);
+    }
+
+    static void streamOpenAiSseToCloudCode(InputStream upstream,
+                                           OutputStream clientOut,
+                                           CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
+        writeSseHeaders(clientOut, metrics);
         Map<Integer, String> tcIds = new HashMap<>();
         Map<Integer, String> tcNames = new HashMap<>();
         Map<Integer, StringBuilder> tcArgs = new HashMap<>();
@@ -404,7 +410,7 @@ public final class GeminiWireTranslator {
                 if (data.isEmpty()) continue;
                 if ("[DONE]".equals(data)) {
                     if (!toolCallsFlushed && !tcNames.isEmpty()) {
-                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, "STOP", clientOut);
+                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, "STOP", clientOut, metrics);
                         toolCallsFlushed = true;
                     }
                     break;
@@ -422,7 +428,7 @@ public final class GeminiWireTranslator {
                     if (usage != null) {
                         JSONObject resp = new JSONObject();
                         resp.put("usageMetadata", openAiUsageToGemini(usage));
-                        writeCloudCodeSseEvent(clientOut, resp);
+                        writeCloudCodeSseEvent(clientOut, resp, metrics);
                     }
                     continue;
                 }
@@ -437,13 +443,13 @@ public final class GeminiWireTranslator {
                         JSONObject p = new JSONObject();
                         p.put("text", reasoning);
                         p.put("thought", true);
-                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage, metrics);
                     }
                     String text = delta.optString("content", "");
                     if (!text.isEmpty()) {
                         JSONObject p = new JSONObject();
                         p.put("text", text);
-                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage, metrics);
                     }
                     JSONArray tcs = delta.optJSONArray("tool_calls");
                     if (tcs != null) {
@@ -474,22 +480,26 @@ public final class GeminiWireTranslator {
                 if (!finishReason.isEmpty() && !"null".equals(finishReason)) {
                     String gFinish = mapOpenAiFinishReason(finishReason);
                     if (!tcNames.isEmpty() && !toolCallsFlushed) {
-                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, clientOut);
+                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, clientOut, metrics);
                         toolCallsFlushed = true;
                     } else {
                         JSONArray emptyParts = new JSONArray();
-                        writeCloudCodePartsEvent(clientOut, emptyParts, gFinish, usage);
+                        writeCloudCodePartsEvent(clientOut, emptyParts, gFinish, usage, metrics);
                     }
                 }
             }
         }
+        // Emit terminating chunk strictly on clean EOF so mid-stream upstream aborts
+        // surface as unexpected EOF rather than a clean HTTP 200 completion.
+        CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
     }
 
     private static void flushPendingOpenAiToolCalls(Map<Integer, String> tcIds,
                                                     Map<Integer, String> tcNames,
                                                     Map<Integer, StringBuilder> tcArgs,
                                                     String finishReason,
-                                                    OutputStream clientOut) throws Exception {
+                                                    OutputStream clientOut,
+                                                    CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
         JSONArray parts = new JSONArray();
         for (Map.Entry<Integer, String> e : tcNames.entrySet()) {
             int idx = e.getKey();
@@ -510,7 +520,7 @@ public final class GeminiWireTranslator {
             part.put("functionCall", fc);
             parts.put(part);
         }
-        writeCloudCodePartsEvent(clientOut, parts, finishReason, null);
+        writeCloudCodePartsEvent(clientOut, parts, finishReason, null, metrics);
     }
 
     public static JSONObject convertOpenAiJsonToCloudCode(JSONObject openAiResp) throws Exception {
@@ -779,7 +789,13 @@ public final class GeminiWireTranslator {
     }
 
     public static void streamAnthropicSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
-        writeSseHeaders(clientOut);
+        streamAnthropicSseToCloudCode(upstream, clientOut, null);
+    }
+
+    static void streamAnthropicSseToCloudCode(InputStream upstream,
+                                              OutputStream clientOut,
+                                              CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
+        writeSseHeaders(clientOut, metrics);
         Map<Integer, String> toolIds = new HashMap<>();
         Map<Integer, String> toolNames = new HashMap<>();
         Map<Integer, StringBuilder> toolInputJson = new HashMap<>();
@@ -824,14 +840,14 @@ public final class GeminiWireTranslator {
                             JSONObject p = new JSONObject();
                             p.put("text", th);
                             p.put("thought", true);
-                            writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null);
+                            writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null, metrics);
                         }
                     } else if ("text_delta".equals(dt)) {
                         String txt = delta.optString("text", "");
                         if (!txt.isEmpty()) {
                             JSONObject p = new JSONObject();
                             p.put("text", txt);
-                            writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null);
+                            writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null, metrics);
                         }
                     } else if ("input_json_delta".equals(dt)) {
                         String frag = delta.optString("partial_json", "");
@@ -859,7 +875,7 @@ public final class GeminiWireTranslator {
                         fc.put("args", argsObj);
                         JSONObject p = new JSONObject();
                         p.put("functionCall", fc);
-                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null, metrics);
                     }
                 } else if ("message_delta".equals(type)) {
                     JSONObject delta = ev.optJSONObject("delta");
@@ -873,11 +889,12 @@ public final class GeminiWireTranslator {
                         uObj.put("prompt_tokens", inputTokens);
                         uObj.put("completion_tokens", outputTokens);
                         uObj.put("total_tokens", inputTokens + outputTokens);
-                        writeCloudCodePartsEvent(clientOut, new JSONArray(), mapAnthropicStopReason(stopReason), uObj);
+                        writeCloudCodePartsEvent(clientOut, new JSONArray(), mapAnthropicStopReason(stopReason), uObj, metrics);
                     }
                 }
             }
         }
+        CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
     }
 
     public static JSONObject convertAnthropicJsonToCloudCode(JSONObject anthResp) throws Exception {
@@ -936,7 +953,13 @@ public final class GeminiWireTranslator {
     // -------------------------------------------------------------------------
 
     public static void wrapGenAiSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
-        writeSseHeaders(clientOut);
+        wrapGenAiSseToCloudCode(upstream, clientOut, null);
+    }
+
+    static void wrapGenAiSseToCloudCode(InputStream upstream,
+                                        OutputStream clientOut,
+                                        CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
+        writeSseHeaders(clientOut, metrics);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(upstream, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -949,38 +972,49 @@ public final class GeminiWireTranslator {
                 } catch (Exception ignored) {
                     continue;
                 }
-                writeCloudCodeSseEvent(clientOut, genResp);
+                writeCloudCodeSseEvent(clientOut, genResp, metrics);
             }
         }
+        CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
     }
 
     // -------------------------------------------------------------------------
     // Shared CloudCode Response Builders
     // -------------------------------------------------------------------------
 
-    private static void writeSseHeaders(OutputStream clientOut) throws Exception {
+    private static void writeSseHeaders(OutputStream clientOut,
+                                        CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
         String hdr = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                + "Transfer-Encoding: chunked\r\n"
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n";
         clientOut.write(hdr.getBytes(StandardCharsets.UTF_8));
         clientOut.flush();
+        if (metrics != null) {
+            metrics.markActivity();
+        }
     }
 
     private static void writeCloudCodePartsEvent(OutputStream clientOut,
                                                  JSONArray parts,
                                                  String finishReason,
-                                                 JSONObject openAiUsage) throws Exception {
+                                                 JSONObject openAiUsage,
+                                                 CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
         JSONObject inner = buildCloudCodeResponseObject(parts, finishReason, openAiUsage, true);
-        writeCloudCodeSseEvent(clientOut, inner);
+        writeCloudCodeSseEvent(clientOut, inner, metrics);
     }
 
-    private static void writeCloudCodeSseEvent(OutputStream clientOut, JSONObject innerResponse) throws Exception {
+    private static void writeCloudCodeSseEvent(OutputStream clientOut,
+                                               JSONObject innerResponse,
+                                               CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
         JSONObject wrapper = new JSONObject();
         wrapper.put("response", innerResponse);
         byte[] bytes = ("data: " + wrapper.toString() + "\n\n").getBytes(StandardCharsets.UTF_8);
-        clientOut.write(bytes);
-        clientOut.flush();
+        CloudCodeHybridProxy.writeHttpChunk(clientOut, bytes);
+        if (metrics != null) {
+            metrics.recordChunk(bytes.length);
+        }
     }
 
     private static JSONObject buildCloudCodeResponseObject(JSONArray parts,

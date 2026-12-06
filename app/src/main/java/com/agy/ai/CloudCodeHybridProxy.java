@@ -23,7 +23,12 @@ import java.net.InetAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -37,12 +42,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
-import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
 /**
@@ -381,24 +385,33 @@ public final class CloudCodeHybridProxy {
                 new CloudCodeUrlPoster() {
                     @Override
                     public boolean post(int port, String csrf, String cloudCodeUrl, boolean wantProxy) {
-                        return postSetCloudCodeUrl(port, csrf, cloudCodeUrl, wantProxy);
+                        return postSetCloudCodeUrl(app, port, csrf, cloudCodeUrl, wantProxy);
                     }
                 });
     }
 
-    private static boolean postSetCloudCodeUrl(int port, String csrf, String cloudCodeUrl, boolean wantProxy) {
+    private static boolean postSetCloudCodeUrl(Context context, int port, String csrf,
+                                               String cloudCodeUrl, boolean wantProxy) {
+        try {
+            return postSetCloudCodeUrl(port, csrf, cloudCodeUrl, wantProxy, getLoopbackSslFactory(context));
+        } catch (Exception e) {
+            logWarn("SetCloudCodeURL SSL pinning setup failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    static boolean postSetCloudCodeUrl(int port, String csrf, String cloudCodeUrl,
+                                       boolean wantProxy, SSLSocketFactory sslFactory) {
+        if (sslFactory == null) {
+            logWarn("SetCloudCodeURL aborted: pinned SSLSocketFactory unavailable");
+            return false;
+        }
         HttpsURLConnection conn = null;
         try {
             URL url = new URL("https://127.0.0.1:" + port
                     + "/exa.language_server_pb.LanguageServerService/SetCloudCodeURL");
             conn = (HttpsURLConnection) url.openConnection();
-            conn.setSSLSocketFactory(getLoopbackSslFactory());
-            conn.setHostnameVerifier(new HostnameVerifier() {
-                @Override
-                public boolean verify(String hostname, SSLSession session) {
-                    return "127.0.0.1".equals(hostname) || "localhost".equals(hostname);
-                }
-            });
+            conn.setSSLSocketFactory(sslFactory);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(5000);
@@ -416,10 +429,10 @@ public final class CloudCodeHybridProxy {
                 os.flush();
             }
             int code = conn.getResponseCode();
-            Log.i(TAG, "SetCloudCodeURL (" + (wantProxy ? "proxy" : "direct") + ") -> HTTP " + code);
+            logInfo("SetCloudCodeURL (" + (wantProxy ? "proxy" : "direct") + ") -> HTTP " + code);
             return code >= 200 && code < 300;
         } catch (Exception e) {
-            Log.w(TAG, "SetCloudCodeURL cache invalidation failed: " + e.getMessage());
+            logWarn("SetCloudCodeURL cache invalidation failed: " + e.getMessage());
             return false;
         } finally {
             if (conn != null) conn.disconnect();
@@ -1576,7 +1589,7 @@ public final class CloudCodeHybridProxy {
 
             if ("genai".equals(proto)) {
                 if (isStream) {
-                    GeminiWireTranslator.wrapGenAiSseToCloudCode(conn.getInputStream(), clientOut);
+                    GeminiWireTranslator.wrapGenAiSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);
                 } else {
                     String body = readUtf8(conn.getInputStream());
                     JSONObject wrap = new JSONObject();
@@ -1586,7 +1599,7 @@ public final class CloudCodeHybridProxy {
                 }
             } else if ("anthropic".equals(proto)) {
                 if (isStream) {
-                    GeminiWireTranslator.streamAnthropicSseToCloudCode(conn.getInputStream(), clientOut);
+                    GeminiWireTranslator.streamAnthropicSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);
                 } else {
                     String body = readUtf8(conn.getInputStream());
                     JSONObject cc = GeminiWireTranslator.convertAnthropicJsonToCloudCode(
@@ -1596,7 +1609,7 @@ public final class CloudCodeHybridProxy {
                 }
             } else {
                 if (isStream) {
-                    GeminiWireTranslator.streamOpenAiSseToCloudCode(conn.getInputStream(), clientOut);
+                    GeminiWireTranslator.streamOpenAiSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);
                 } else {
                     String body = readUtf8(conn.getInputStream());
                     JSONObject cc = GeminiWireTranslator.convertOpenAiJsonToCloudCode(
@@ -1607,15 +1620,17 @@ public final class CloudCodeHybridProxy {
             }
             return new ByokAttemptResult(AttemptOutcome.SUCCEEDED, null, 200, "", "");
         } catch (Exception e) {
-            long elapsedMs = streamMetrics != null ? streamMetrics.getElapsedMs() : 0L;
+            String metricsSummary = streamMetrics != null
+                    ? streamMetrics.formatSummary(actualModelId)
+                    : ("subPath=" + actualModelId);
             if (clientCancelled != null && clientCancelled.get()) {
                 logWarn("BYOK stream cancelled by client (profile=" + cand.name
-                        + " model=" + actualModelId + " elapsedMs=" + elapsedMs + ")");
+                        + " " + metricsSummary + ")");
                 return new ByokAttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
             }
             if (clientOut.isCommitted()) {
                 logWarn("BYOK stream aborted after headers committed (profile=" + cand.name
-                        + " model=" + actualModelId + " elapsedMs=" + elapsedMs + "): "
+                        + " " + metricsSummary + "): "
                         + e.getClass().getSimpleName() + ": " + e.getMessage());
                 return new ByokAttemptResult(AttemptOutcome.COMMITTED_ERROR, null, 0, "", "");
             }
@@ -1752,6 +1767,27 @@ public final class CloudCodeHybridProxy {
         return new UpstreamConnectionResult(conn, status, active, "");
     }
 
+    static void writeHttpChunk(OutputStream out, byte[] data, int off, int len) throws IOException {
+        if (data == null || len <= 0) {
+            return;
+        }
+        out.write((Integer.toHexString(len) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+        out.write(data, off, len);
+        out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    static void writeHttpChunk(OutputStream out, byte[] data) throws IOException {
+        if (data != null && data.length > 0) {
+            writeHttpChunk(out, data, 0, data.length);
+        }
+    }
+
+    static void writeHttpChunkTerminator(OutputStream out) throws IOException {
+        out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
     static void writeChunkedStreamResponse(int status,
                                            String contentType,
                                            String contentEncoding,
@@ -1785,10 +1821,7 @@ public final class CloudCodeHybridProxy {
             int n;
             while ((n = upstreamIn.read(buf)) != -1) {
                 if (n == 0) continue;
-                clientOut.write((Integer.toHexString(n) + "\r\n").getBytes(StandardCharsets.US_ASCII));
-                clientOut.write(buf, 0, n);
-                clientOut.write("\r\n".getBytes(StandardCharsets.US_ASCII));
-                clientOut.flush();
+                writeHttpChunk(clientOut, buf, 0, n);
                 if (metrics != null) {
                     metrics.recordChunk(n);
                 }
@@ -1796,8 +1829,7 @@ public final class CloudCodeHybridProxy {
         }
         // Emit terminating chunk strictly on clean EOF so mid-stream upstream aborts
         // surface as io.ErrUnexpectedEOF rather than truncated-but-200-complete SSE.
-        clientOut.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-        clientOut.flush();
+        writeHttpChunkTerminator(clientOut);
     }
 
     private static void forwardToGoogleUpstream(Context app,
@@ -2231,21 +2263,89 @@ public final class CloudCodeHybridProxy {
                 err.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    private static SSLSocketFactory getLoopbackSslFactory() throws Exception {
+    static SSLSocketFactory createPinnedSslSocketFactory(InputStream pemStream) throws Exception {
+        if (pemStream == null) {
+            throw new IllegalArgumentException("Certificate input stream is null");
+        }
+        Certificate cert = CertificateFactory.getInstance("X.509").generateCertificate(pemStream);
+        if (!(cert instanceof X509Certificate)) {
+            throw new CertificateException("Bundled core certificate is not an X.509 certificate");
+        }
+        final X509Certificate pinnedCert = (X509Certificate) cert;
+        final byte[] expectedDigest = MessageDigest.getInstance("SHA-256").digest(pinnedCert.getEncoded());
+
+        KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+        ks.load(null, null);
+        ks.setCertificateEntry("agy_core_cert", pinnedCert);
+
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(ks);
+        X509TrustManager foundTm = null;
+        for (TrustManager tm : tmf.getTrustManagers()) {
+            if (tm instanceof X509TrustManager) {
+                foundTm = (X509TrustManager) tm;
+                break;
+            }
+        }
+        if (foundTm == null) {
+            throw new IllegalStateException("No X509TrustManager available for pinned core certificate");
+        }
+        final X509TrustManager delegateTm = foundTm;
+        TrustManager[] pinnedManagers = new TrustManager[]{
+                new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType)
+                            throws CertificateException {
+                        throw new CertificateException("Client authentication is not supported");
+                    }
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType)
+                            throws CertificateException {
+                        if (chain == null || chain.length == 0 || chain[0] == null) {
+                            throw new CertificateException("Empty server certificate chain");
+                        }
+                        delegateTm.checkServerTrusted(chain, authType);
+                        try {
+                            byte[] actualDigest = MessageDigest.getInstance("SHA-256")
+                                    .digest(chain[0].getEncoded());
+                            if (!MessageDigest.isEqual(expectedDigest, actualDigest)) {
+                                throw new CertificateException("Server certificate pin mismatch");
+                            }
+                        } catch (CertificateException ce) {
+                            throw ce;
+                        } catch (Exception e) {
+                            throw new CertificateException("Failed to verify server certificate pin", e);
+                        }
+                    }
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return new X509Certificate[]{pinnedCert};
+                    }
+                }
+        };
+        SSLContext sc = SSLContext.getInstance("TLS");
+        sc.init(null, pinnedManagers, new SecureRandom());
+        return sc.getSocketFactory();
+    }
+
+    private static SSLSocketFactory getLoopbackSslFactory(Context context) throws Exception {
         SSLSocketFactory cached = loopbackSslFactory;
         if (cached != null) return cached;
+        if (context == null) {
+            throw new IllegalStateException("Context required to load bundled agy_core_cert");
+        }
         synchronized (CloudCodeHybridProxy.class) {
             if (loopbackSslFactory != null) return loopbackSslFactory;
-            TrustManager[] trustAll = new TrustManager[]{
-                    new X509TrustManager() {
-                        @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
-                        @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
-                        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                    }
-            };
-            SSLContext sc = SSLContext.getInstance("TLS");
-            sc.init(null, trustAll, new SecureRandom());
-            loopbackSslFactory = sc.getSocketFactory();
+            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            int resId = app.getResources().getIdentifier("agy_core_cert", "raw", app.getPackageName());
+            if (resId == 0) {
+                throw new IOException("Bundled core certificate raw/agy_core_cert is missing");
+            }
+            try (InputStream certIn = app.getResources().openRawResource(resId)) {
+                loopbackSslFactory = createPinnedSslSocketFactory(certIn);
+            }
             return loopbackSslFactory;
         }
     }

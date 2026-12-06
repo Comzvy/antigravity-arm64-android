@@ -37,10 +37,24 @@ public final class SidecarAuthProxy {
 
     private static final String TAG = "WebViewHost";
     private static final int MAX_TRACKED_PORTS = 64;
-    private static final int CONNECT_TIMEOUT_MS = 5000;
-    private static final int READ_TIMEOUT_MS = 15000;
+    static final int CONNECT_TIMEOUT_MS = 5000;
+    static final int READ_TIMEOUT_MS = 15000;
+    /** 5-minute streaming read timeout so idle SSE sidecar streams do not drop at 15s. */
+    static final int SSE_READ_TIMEOUT_MS = 300_000;
+    /** Hard 16 MiB cap for buffered non-SSE sidecar responses to prevent JVM OOM. */
+    static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+    static final int OVERSIZED_RESPONSE_STATUS = 502;
     static final String SWIPE_BRIDGE_PATH = "/__ag_sidecar_swipe.js";
     static final String SWIPE_BRIDGE_SCRIPT_TAG = "<script src=\"" + SWIPE_BRIDGE_PATH + "\"></script>";
+
+    static final class ResponseTooLargeException extends IOException {
+        final int limitBytes;
+
+        ResponseTooLargeException(int limitBytes) {
+            super("Sidecar response exceeded " + limitBytes + " byte limit");
+            this.limitBytes = limitBytes;
+        }
+    }
 
     /**
      * Self-contained same-origin script injected into loopback sidecar HTML documents
@@ -244,22 +258,8 @@ public final class SidecarAuthProxy {
                 String encodedToken = java.net.URLEncoder.encode(knownToken, "UTF-8");
                 targetUrl = targetUrl + (targetUrl.indexOf('?') >= 0 ? "&token=" : "?token=") + encodedToken;
             }
-            conn = (HttpURLConnection) new URL(targetUrl).openConnection();
-            conn.setRequestMethod(method);
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-
-            boolean likelyHtmlNav = isLikelyHtmlNavigation(reqHeaders, uri.getPath());
-            copySafeRequestHeaders(reqHeaders, conn, !likelyHtmlNav);
-            conn.setRequestProperty("Accept-Encoding", "identity");
-            conn.setRequestProperty("X-Sidecar-Token", knownToken);
-            conn.setRequestProperty("Sec-Fetch-Site", "same-origin");
-            conn.setRequestProperty("Referer", "http://" + uri.getHost() + ":" + port + "/");
-
-            if (cookie != null && !cookie.isEmpty()) {
-                conn.setRequestProperty("Cookie", cookie);
-            }
+            conn = openSidecarConnection(targetUrl, method, reqHeaders, knownToken, cookie,
+                    uri.getHost(), port, uri.getPath());
 
             int status = conn.getResponseCode();
             String reason = sanitizeReasonPhrase(status, conn.getResponseMessage());
@@ -274,6 +274,7 @@ public final class SidecarAuthProxy {
 
             if (!"HEAD".equals(method) && status >= 200 && status < 400
                     && "text/event-stream".equalsIgnoreCase(mime)) {
+                applySseResponseTimeoutIfNeeded(conn, mime);
                 final HttpURLConnection streamConn = conn;
                 InputStream sseStream = new FilterInputStream(streamConn.getInputStream()) {
                     @Override
@@ -293,10 +294,19 @@ public final class SidecarAuthProxy {
             if ("HEAD".equals(method) || status == 204 || status == 304) {
                 body = new byte[0];
             } else {
+                if (isContentLengthOversized(conn.getContentLengthLong())) {
+                    Log.w(TAG, "sidecar response Content-Length exceeded cap on port " + port);
+                    return buildOversizedErrorResponse();
+                }
                 InputStream in = (status >= 200 && status < 400)
                         ? conn.getInputStream()
                         : conn.getErrorStream();
-                body = readAllBytes(in);
+                try {
+                    body = readAllBytesBounded(in, MAX_RESPONSE_BYTES);
+                } catch (ResponseTooLargeException tooLarge) {
+                    Log.w(TAG, "sidecar response exceeded cap on port " + port + ": " + tooLarge.getMessage());
+                    return buildOversizedErrorResponse();
+                }
                 String ce = conn.getContentEncoding();
                 boolean plainEncoding = ce == null || ce.trim().isEmpty()
                         || "identity".equalsIgnoreCase(ce.trim());
@@ -394,7 +404,7 @@ public final class SidecarAuthProxy {
             String kl = k.toLowerCase(Locale.US);
             if ("accept".equals(kl) || "accept-language".equals(kl)
                     || "range".equals(kl) || "cache-control".equals(kl)
-                    || "pragma".equals(kl)) {
+                    || "pragma".equals(kl) || "last-event-id".equals(kl)) {
                 conn.setRequestProperty(k, v);
             } else if (allowConditionalCache
                     && ("if-none-match".equals(kl) || "if-modified-since".equals(kl))) {
@@ -443,19 +453,102 @@ public final class SidecarAuthProxy {
         return null;
     }
 
-    private static byte[] readAllBytes(InputStream in) {
+    private static WebResourceResponse buildOversizedErrorResponse() {
+        byte[] msg = "Sidecar upstream response exceeded maximum size limit".getBytes(StandardCharsets.UTF_8);
+        Map<String, String> hdrs = new LinkedHashMap<>();
+        hdrs.put("Cache-Control", "no-store");
+        hdrs.put("Content-Length", String.valueOf(msg.length));
+        return new WebResourceResponse("text/plain", "UTF-8", OVERSIZED_RESPONSE_STATUS, "Bad Gateway",
+                hdrs, new ByteArrayInputStream(msg));
+    }
+
+    static HttpURLConnection openSidecarConnection(String targetUrl,
+                                                   String method,
+                                                   Map<String, String> reqHeaders,
+                                                   String knownToken,
+                                                   String cookie,
+                                                   String host,
+                                                   int port,
+                                                   String path) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+        conn.setRequestMethod(method);
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(resolveReadTimeoutMs(reqHeaders, null));
+
+        boolean likelyHtmlNav = isLikelyHtmlNavigation(reqHeaders, path);
+        copySafeRequestHeaders(reqHeaders, conn, !likelyHtmlNav);
+        conn.setRequestProperty("Accept-Encoding", "identity");
+        if (knownToken != null && !knownToken.isEmpty()) {
+            conn.setRequestProperty("X-Sidecar-Token", knownToken);
+        }
+        conn.setRequestProperty("Sec-Fetch-Site", "same-origin");
+        conn.setRequestProperty("Referer", "http://" + host + ":" + port + "/");
+
+        if (cookie != null && !cookie.isEmpty()) {
+            conn.setRequestProperty("Cookie", cookie);
+        }
+        return conn;
+    }
+
+    static void applySseResponseTimeoutIfNeeded(HttpURLConnection conn, String responseMime) {
+        if (conn != null && "text/event-stream".equalsIgnoreCase(responseMime)) {
+            try {
+                conn.setReadTimeout(SSE_READ_TIMEOUT_MS);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static boolean isSseRequest(Map<String, String> reqHeaders) {
+        if (reqHeaders == null || reqHeaders.isEmpty()) {
+            return false;
+        }
+        String accept = findHeaderCaseInsensitive(reqHeaders, "Accept");
+        if (accept != null && accept.toLowerCase(Locale.US).contains("text/event-stream")) {
+            return true;
+        }
+        String lastEventId = findHeaderCaseInsensitive(reqHeaders, "Last-Event-ID");
+        return lastEventId != null && !lastEventId.trim().isEmpty();
+    }
+
+    public static int resolveReadTimeoutMs(Map<String, String> reqHeaders, String responseMime) {
+        if (isSseRequest(reqHeaders) || "text/event-stream".equalsIgnoreCase(responseMime)) {
+            return SSE_READ_TIMEOUT_MS;
+        }
+        return READ_TIMEOUT_MS;
+    }
+
+    static boolean isContentLengthOversized(long contentLength) {
+        return isContentLengthOversized(contentLength, MAX_RESPONSE_BYTES);
+    }
+
+    static boolean isContentLengthOversized(long contentLength, int maxBytes) {
+        return contentLength > maxBytes;
+    }
+
+    static byte[] readAllBytesBounded(InputStream in, int maxBytes) throws IOException {
         if (in == null) {
             return new byte[0];
         }
+        if (maxBytes < 0) {
+            throw new IllegalArgumentException("maxBytes must be >= 0");
+        }
         try (InputStream is = in; ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             byte[] buf = new byte[8192];
+            int total = 0;
             int n;
             while ((n = is.read(buf)) != -1) {
+                if (n == 0) {
+                    continue;
+                }
+                if (n > maxBytes - total) {
+                    throw new ResponseTooLargeException(maxBytes);
+                }
                 baos.write(buf, 0, n);
+                total += n;
             }
             return baos.toByteArray();
-        } catch (Exception ignored) {
-            return new byte[0];
         }
     }
 

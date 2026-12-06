@@ -702,6 +702,111 @@ public final class LoopbackHttpProxyTest {
         }
     }
 
+    private static void testDualStackFallbackAndSsrfOnEveryAddress() throws Exception {
+        InetAddress v6a = InetAddress.getByName("2606:4700:4700::1111");
+        InetAddress v6b = InetAddress.getByName("2606:4700:4700::1001");
+        InetAddress v4a = InetAddress.getByName("1.1.1.1");
+        InetAddress v4b = InetAddress.getByName("8.8.8.8");
+
+        // 1. Interleaving orders alternate families immediately for fast IPv6->IPv4 / IPv4->IPv6 fallback
+        InetAddress[] interleavedV6First = LoopbackHttpProxy.orderDualStackAddresses(
+                new InetAddress[]{v6a, v6b, v4a, v6a});
+        assertEq("deduplicated interleaved length", 3, interleavedV6First.length);
+        assertEq("v6-first[0]", v6a, interleavedV6First[0]);
+        assertEq("v6-first[1] falls back to v4 immediately", v4a, interleavedV6First[1]);
+        assertEq("v6-first[2] second v6", v6b, interleavedV6First[2]);
+
+        InetAddress[] interleavedV4First = LoopbackHttpProxy.orderDualStackAddresses(
+                new InetAddress[]{v4a, v4b, v6a});
+        assertEq("v4-first[0]", v4a, interleavedV4First[0]);
+        assertEq("v4-first[1] falls back to v6", v6a, interleavedV4First[1]);
+        assertEq("v4-first[2] second v4", v4b, interleavedV4First[2]);
+
+        // 2. Dual-stack IPv6 -> IPv4 fallback succeeds when IPv6 fails to connect
+        final java.util.List<InetAddress> attempted = new java.util.ArrayList<>();
+        final Socket sentinelSock = new Socket();
+        Socket connected = LoopbackHttpProxy.connectUpstream(
+                new InetAddress[]{v6a, v4a},
+                443,
+                5000,
+                false,
+                new LoopbackHttpProxy.SocketConnector() {
+                    @Override
+                    public Socket connect(InetAddress addr, int port, int connectTimeoutMs, int readTimeoutMs)
+                            throws IOException {
+                        attempted.add(addr);
+                        assertTrue("positive connect timeout", connectTimeoutMs > 0 && connectTimeoutMs <= 15_000);
+                        if (addr.equals(v6a)) {
+                            throw new IOException("ENETUNREACH");
+                        }
+                        return sentinelSock;
+                    }
+                });
+        assertTrue("fallback returned connected socket", connected == sentinelSock);
+        assertEq("attempted both v6 then v4", 2, attempted.size());
+        assertEq("first attempt was IPv6", v6a, attempted.get(0));
+        assertEq("second attempt was IPv4 fallback", v4a, attempted.get(1));
+
+        // 3. SSRF MUST still be blocked if ANY resolved or fallback address is private/loopback/metadata
+        InetAddress[][] mixedBlockedLists = new InetAddress[][]{
+                new InetAddress[]{v6a, InetAddress.getByName("127.0.0.1")},
+                new InetAddress[]{v4a, InetAddress.getByName("::1")},
+                new InetAddress[]{v6a, InetAddress.getByName("10.0.0.1")},
+                new InetAddress[]{v4a, InetAddress.getByName("169.254.169.254")},
+                new InetAddress[]{v4a, InetAddress.getByName("::ffff:127.0.0.1")},
+                new InetAddress[]{v6a, InetAddress.getByName("fc00::1")}
+        };
+        for (InetAddress[] mixed : mixedBlockedLists) {
+            final int[] dialCalls = new int[]{0};
+            boolean threwForbidden = false;
+            try {
+                LoopbackHttpProxy.connectUpstream(
+                        mixed,
+                        443,
+                        5000,
+                        false,
+                        new LoopbackHttpProxy.SocketConnector() {
+                            @Override
+                            public Socket connect(InetAddress addr, int port, int connectTimeoutMs, int readTimeoutMs) {
+                                dialCalls[0]++;
+                                return new Socket();
+                            }
+                        });
+            } catch (LoopbackHttpProxy.ForbiddenTargetException expected) {
+                threwForbidden = true;
+            }
+            assertTrue("SSRF blocked mixed list ending with " + mixed[1], threwForbidden);
+            assertEq("SSRF blocked before any dial for " + mixed[1], 0, dialCalls[0]);
+        }
+
+        // 4. Real loopback dual-stack socket fallback: server bound strictly to 127.0.0.1;
+        //    passing [::1, 127.0.0.1] fails on ::1 and falls back cleanly to 127.0.0.1!
+        ExecutorService acceptPool = Executors.newSingleThreadExecutor();
+        try (ServerSocket ipv4OnlyServer = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            final int port = ipv4OnlyServer.getLocalPort();
+            Future<?> acceptFut = acceptPool.submit(() -> {
+                try (Socket s = ipv4OnlyServer.accept()) {
+                    s.getOutputStream().write(0x42);
+                    s.getOutputStream().flush();
+                } catch (IOException ignored) {
+                }
+            });
+            try (Socket live = LoopbackHttpProxy.connectUpstream(
+                    new InetAddress[]{InetAddress.getByName("::1"), InetAddress.getByName("127.0.0.1")},
+                    port,
+                    3000,
+                    true)) {
+                assertEq("fallback connected to IPv4 loopback",
+                        InetAddress.getByName("127.0.0.1"), live.getInetAddress());
+                assertEq("read timeout applied on fallback socket", 3000, live.getSoTimeout());
+                assertEq("fallback socket received upstream byte", 0x42, live.getInputStream().read());
+            }
+            acceptFut.get(3, TimeUnit.SECONDS);
+        } finally {
+            acceptPool.shutdownNow();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testInvalidConnectTargetsReturn400();
         testInvalidForwardUrlsReturn400();
@@ -712,6 +817,7 @@ public final class LoopbackHttpProxyTest {
         testConnectTunnelRoundTrip();
         testHttpForwardProxy();
         testTcpKeepAliveAndConnectTunnelSocketTuning();
+        testDualStackFallbackAndSsrfOnEveryAddress();
         System.out.println("LoopbackHttpProxyTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

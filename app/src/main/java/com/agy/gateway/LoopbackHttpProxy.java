@@ -3,12 +3,16 @@ package com.agy.gateway;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -16,6 +20,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -70,11 +75,37 @@ public final class LoopbackHttpProxy {
         }
     }
 
-    private static final class ForbiddenTargetException extends IOException {
+    static final class ForbiddenTargetException extends IOException {
         ForbiddenTargetException(String message) {
             super(message);
         }
     }
+
+    /** Testable socket connection hook used by {@link #connectUpstream}. */
+    interface SocketConnector {
+        Socket connect(InetAddress addr, int port, int connectTimeoutMs, int readTimeoutMs) throws IOException;
+    }
+
+    private static final SocketConnector DEFAULT_SOCKET_CONNECTOR = new SocketConnector() {
+        @Override
+        public Socket connect(InetAddress addr, int port, int connectTimeoutMs, int readTimeoutMs)
+                throws IOException {
+            Socket sock = new Socket();
+            try {
+                sock.connect(new InetSocketAddress(addr, port), connectTimeoutMs);
+                if (readTimeoutMs > 0) {
+                    sock.setSoTimeout(readTimeoutMs);
+                }
+                return sock;
+            } catch (IOException e) {
+                closeQuietly(sock);
+                throw e;
+            } catch (RuntimeException e) {
+                closeQuietly(sock);
+                throw new IOException("upstream connect failed: " + e.getMessage(), e);
+            }
+        }
+    };
 
     /**
      * Handles an HTTP {@code CONNECT host:port} tunnel request.
@@ -113,9 +144,9 @@ public final class LoopbackHttpProxy {
             return;
         }
 
-        InetAddress resolvedAddr;
+        InetAddress[] resolvedAddrs;
         try {
-            resolvedAddr = resolveAndValidateTarget(parsed.host, allowPrivateTargetsForTest);
+            resolvedAddrs = resolveAndValidateTargets(parsed.host, allowPrivateTargetsForTest);
         } catch (ForbiddenTargetException e) {
             writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
             return;
@@ -126,7 +157,11 @@ public final class LoopbackHttpProxy {
 
         Socket upstream = null;
         try {
-            upstream = connectUpstreamAddress(resolvedAddr, parsed.port, 0);
+            upstream = connectUpstream(resolvedAddrs, parsed.port, 0, allowPrivateTargetsForTest);
+        } catch (ForbiddenTargetException e) {
+            closeQuietly(upstream);
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
         } catch (IOException e) {
             closeQuietly(upstream);
             writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
@@ -271,9 +306,9 @@ public final class LoopbackHttpProxy {
             return;
         }
 
-        InetAddress resolvedAddr;
+        InetAddress[] resolvedAddrs;
         try {
-            resolvedAddr = resolveAndValidateTarget(parsed.host, allowPrivateTargetsForTest);
+            resolvedAddrs = resolveAndValidateTargets(parsed.host, allowPrivateTargetsForTest);
         } catch (ForbiddenTargetException e) {
             writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
             return;
@@ -284,7 +319,11 @@ public final class LoopbackHttpProxy {
 
         Socket upstream = null;
         try {
-            upstream = connectUpstreamAddress(resolvedAddr, parsed.port, HTTP_READ_TIMEOUT_MS);
+            upstream = connectUpstream(resolvedAddrs, parsed.port, HTTP_READ_TIMEOUT_MS, allowPrivateTargetsForTest);
+        } catch (ForbiddenTargetException e) {
+            closeQuietly(upstream);
+            writeBytesQuietly(clientOut, RESP_403_FORBIDDEN);
+            return;
         } catch (IOException e) {
             closeQuietly(upstream);
             writeBytesQuietly(clientOut, RESP_502_BAD_GATEWAY);
@@ -345,37 +384,116 @@ public final class LoopbackHttpProxy {
         }
     }
 
-    private static InetAddress resolveAndValidateTarget(String host, boolean allowPrivateTargetsForTest)
+    static void validateResolvedAddresses(InetAddress[] addrs, boolean allowPrivateTargetsForTest)
             throws IOException {
-        InetAddress[] addrs = InetAddress.getAllByName(host);
         if (addrs == null || addrs.length == 0) {
-            throw new IOException("No addresses resolved for host: " + host);
+            throw new IOException("No addresses resolved for host");
         }
-        if (!allowPrivateTargetsForTest) {
-            for (InetAddress addr : addrs) {
-                if (isBlockedAddress(addr)) {
-                    throw new ForbiddenTargetException("Blocked private/loopback target");
-                }
+        for (InetAddress addr : addrs) {
+            if (addr == null) {
+                throw new ForbiddenTargetException("Null resolved address");
+            }
+            if (!allowPrivateTargetsForTest && isBlockedAddress(addr)) {
+                throw new ForbiddenTargetException("Blocked private/loopback target");
             }
         }
-        return addrs[0];
     }
 
-    private static Socket connectUpstreamAddress(InetAddress addr, int port, int readTimeoutMs) throws IOException {
-        Socket sock = new Socket();
-        try {
-            sock.connect(new InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS);
-            if (readTimeoutMs > 0) {
-                sock.setSoTimeout(readTimeoutMs);
-            }
-            return sock;
-        } catch (IOException e) {
-            closeQuietly(sock);
-            throw e;
-        } catch (RuntimeException e) {
-            closeQuietly(sock);
-            throw new IOException("upstream connect failed: " + e.getMessage(), e);
+    /**
+     * Interleaves IPv6 and IPv4 addresses starting from the OS-preferred first address family
+     * (RFC 8305-style dual-stack fallback) while deduplicating identical addresses.
+     */
+    static InetAddress[] orderDualStackAddresses(InetAddress[] addrs) {
+        if (addrs == null || addrs.length <= 1) {
+            return addrs;
         }
+        Set<InetAddress> seen = new LinkedHashSet<>();
+        List<InetAddress> primary = new ArrayList<>();
+        List<InetAddress> secondary = new ArrayList<>();
+        boolean firstIsV6 = addrs[0] instanceof Inet6Address;
+        for (InetAddress addr : addrs) {
+            if (addr == null || !seen.add(addr)) {
+                continue;
+            }
+            if ((addr instanceof Inet6Address) == firstIsV6) {
+                primary.add(addr);
+            } else {
+                secondary.add(addr);
+            }
+        }
+        List<InetAddress> ordered = new ArrayList<>(primary.size() + secondary.size());
+        int pi = 0;
+        int si = 0;
+        while (pi < primary.size() || si < secondary.size()) {
+            if (pi < primary.size()) {
+                ordered.add(primary.get(pi++));
+            }
+            if (si < secondary.size()) {
+                ordered.add(secondary.get(si++));
+            }
+        }
+        return ordered.toArray(new InetAddress[ordered.size()]);
+    }
+
+    private static InetAddress[] resolveAndValidateTargets(String host, boolean allowPrivateTargetsForTest)
+            throws IOException {
+        InetAddress[] addrs = InetAddress.getAllByName(host);
+        validateResolvedAddresses(addrs, allowPrivateTargetsForTest);
+        return orderDualStackAddresses(addrs);
+    }
+
+    static Socket connectUpstream(InetAddress[] resolvedAddrs,
+                                  int port,
+                                  int readTimeoutMs,
+                                  boolean allowPrivateTargetsForTest) throws IOException {
+        return connectUpstream(resolvedAddrs, port, readTimeoutMs, allowPrivateTargetsForTest,
+                DEFAULT_SOCKET_CONNECTOR);
+    }
+
+    static Socket connectUpstream(InetAddress[] resolvedAddrs,
+                                  int port,
+                                  int readTimeoutMs,
+                                  boolean allowPrivateTargetsForTest,
+                                  SocketConnector connector) throws IOException {
+        validateResolvedAddresses(resolvedAddrs, allowPrivateTargetsForTest);
+        InetAddress[] candidates = orderDualStackAddresses(resolvedAddrs);
+        SocketConnector dialer = connector != null ? connector : DEFAULT_SOCKET_CONNECTOR;
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CONNECT_TIMEOUT_MS);
+        IOException lastErr = null;
+        for (int i = 0; i < candidates.length; i++) {
+            InetAddress addr = candidates[i];
+            // Defense-in-depth: re-verify SSRF rules on every candidate before dialing.
+            if (!allowPrivateTargetsForTest && isBlockedAddress(addr)) {
+                throw new ForbiddenTargetException("Blocked private/loopback target");
+            }
+            int remainingAttempts = candidates.length - i;
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs <= 0L) {
+                break;
+            }
+            int attemptTimeoutMs;
+            if (remainingAttempts == 1) {
+                attemptTimeoutMs = (int) Math.min(CONNECT_TIMEOUT_MS, Math.max(1L, remainingMs));
+            } else {
+                long fairShare = Math.max(1L, remainingMs / remainingAttempts);
+                attemptTimeoutMs = (int) Math.min(Math.min(fairShare, 5_000L), remainingMs);
+                if (attemptTimeoutMs < 1) {
+                    attemptTimeoutMs = 1;
+                }
+            }
+            try {
+                Socket sock = dialer.connect(addr, port, attemptTimeoutMs, readTimeoutMs);
+                if (sock != null) {
+                    return sock;
+                }
+                lastErr = new IOException("upstream connector returned null socket");
+            } catch (ForbiddenTargetException fte) {
+                throw fte;
+            } catch (IOException e) {
+                lastErr = e;
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("All upstream addresses failed");
     }
 
     private static void pumpStream(InputStream in,
