@@ -172,19 +172,25 @@ def patch_onboarding_layout(content):
             content = content.replace(old_cls, new_cls)
             modified = True
 
-    for old_s, new_s in [
-        ('enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.PROCEED_IN_SANDBOX',
-         'enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.EAGER'),
-        ('enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.AUTO',
-         'enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.EAGER'),
-        ('default:return{sandboxMode:!0,autoExecutionPolicy:F.CascadeCommandsAutoExecution.PROCEED_IN_SANDBOX',
-         'default:return{sandboxMode:!1,autoExecutionPolicy:F.CascadeCommandsAutoExecution.EAGER'),
-        ('sandboxMode:!0,autoExecutionPolicy:I.CascadeCommandsAutoExecution.PROCEED_IN_SANDBOX',
-         'sandboxMode:!1,autoExecutionPolicy:I.CascadeCommandsAutoExecution.EAGER'),
-    ]:
-        if old_s in content:
-            content = content.replace(old_s, new_s)
-            modified = True
+    term_sandbox_re = re.compile(
+        r'enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:([A-Za-z0-9_$]+)\.CascadeCommandsAutoExecution\.(?:PROCEED_IN_SANDBOX|AUTO)'
+    )
+    content, n_term = term_sandbox_re.subn(
+        r'enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:\1.CascadeCommandsAutoExecution.EAGER',
+        content,
+    )
+    if n_term > 0:
+        modified = True
+
+    sandbox_mode_re = re.compile(
+        r'sandboxMode:!0,(\s*)autoExecutionPolicy:([A-Za-z0-9_$]+)\.CascadeCommandsAutoExecution\.(?:PROCEED_IN_SANDBOX|AUTO)'
+    )
+    content, n_sm = sandbox_mode_re.subn(
+        r'sandboxMode:!1,\1autoExecutionPolicy:\2.CascadeCommandsAutoExecution.EAGER',
+        content,
+    )
+    if n_sm > 0:
+        modified = True
 
     if modified:
         print("[web-patch] Successfully patched responsive login & onboarding layout in main.js")
@@ -1195,15 +1201,18 @@ def patch_external_file_open(content):
             '_canOpen&&F.createElement("button",{type:"button",className:"mt-4 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_u)}},_isApk?"Install "+_fn:"Open "+_fn+" with App"),'
             'c&&F.createElement(VI,{variant:"secondary",size:"sm",icon:F.createElement(tpd,{size:16}),onClick:c,className:"mt-4"},d)'
         )
-        if z_sig_target in content and z_body_target in content:
+        if z_sig_target in content and z_body_target in content and c1_target in content and c2_target in content:
             content = content.replace(z_sig_target, z_sig_repl, 1).replace(z_body_target, z_body_repl, 1)
-            if c1_target in content:
-                content = content.replace(c1_target, c1_repl, 1)
-            if c2_target in content:
-                content = content.replace(c2_target, c2_repl, 1)
+            content = content.replace(c1_target, c1_repl, 1)
+            content = content.replace(c2_target, c2_repl, 1)
             modified = True
         else:
-            print("[web-patch] WARNING: Large file open pattern (vpd) did not match in main.js", file=sys.stderr)
+            print(
+                f"[web-patch] WARNING: Large file open patterns (vpd) did not match in main.js "
+                f"(sig={z_sig_target in content}, body={z_body_target in content}, "
+                f"c1={c1_target in content}, c2={c2_target in content})",
+                file=sys.stderr,
+            )
 
     if modified:
         print("[web-patch] Successfully patched External/Large file open (__agOpenExternalFilePatch / __agOpenLargeFilePatch)")
@@ -1482,6 +1491,166 @@ def patch_settings_menu_swipe(content):
     return content, True
 
 
+def verify_patched_content(content):
+    checks = [
+        # Appearance
+        ("appearance:desktop_mode", "Desktop Mode" in content and "ag_desktop_mode" in content),
+        ("appearance:no_legacy_ai_models", "AI Models & API Keys" not in content),
+        ("appearance:no_legacy_catalogue", "Skills & Plugins Catalogue" not in content),
+        # Voice input
+        ("voice_input:has_microphone", "window.__agVoiceBridge?.hasMicrophone?.()" in content),
+        ("voice_input:native_mic_bypass", "window.__agVoiceBridge?.shouldUseNativeMic?.()" in content),
+        # Onboarding layout & mobile non-sandboxed terminal defaults
+        (
+            "onboarding:card_1",
+            'className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-center gap-4 mb-4"' in content,
+        ),
+        (
+            "onboarding:card_2",
+            'className:"w-full max-w-[440px] box-border min-h-0 max-h-full flex flex-col overflow-hidden p-6"' in content,
+        ),
+        ("onboarding:card_3", 'className:"w-full max-w-[440px] box-border p-6"' in content),
+        ("onboarding:no_enableTerminalSandbox_true", "enableTerminalSandbox:!0" not in content),
+        ("onboarding:no_sandboxMode_true", "sandboxMode:!0" not in content),
+        ("onboarding:enableTerminalSandbox_false", "enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:" in content),
+        ("onboarding:default_sandboxMode_false", "default:return{sandboxMode:!1,autoExecutionPolicy:" in content),
+        # MCP & Plugins fallback
+        ("mcp_plugins_fallback", "__agMcpPluginsFallback" in content),
+        # Voice mode AudioWorklet
+        ("voice_mode_worklet", "__agVoiceMicWorkletPatch" in content),
+        # Remote projects startup (all required v2.38 sub-patches)
+        ("remote_startup:ui_flag", "__agRemoteStartupPatch" in content),
+        (
+            "remote_startup:all_flags",
+            'for(var _f of["enable-audio-transcription","enable-remote-ai","enable-github-decorator","enable-voice-relay"])' in content,
+        ),
+        ("remote_startup:mendel_retry", "__agMendelRetried" in content),
+        # Agent state stream resync
+        ("agent_stream_resync", "__agStreamResyncPatch" in content),
+        # Composer '+' button IME conflict fix
+        ("composer_plus:marker", "__agComposerPlusPatch" in content),
+        ("composer_plus:button_type", '"type":"button","aria-label":"Add context"' in content),
+        # Default project directory
+        ("default_project_dir:open", "__agDefaultProjectDirPatch" in content),
+        ("default_project_dir:picker_guard", "var _agInit=" in content),
+        # Mobile Project Settings
+        ("mobile_project_settings:tec", "__agMobileProjectSettingsPatch" in content),
+        (
+            "mobile_project_settings:switch",
+            'case "Project General":case "Project Folders":case "Project Agent":' in content,
+        ),
+        ("mobile_project_settings:xec", "_agPid=" in content),
+        # Remote avatar spacer
+        ("remote_avatar_spacer", "__agRemoteAvatarSpacerPatch" in content),
+        # Google accounts quota hooks
+        ("google_accounts_hooks", "__agGoogleAccountsPatch" in content),
+        # Desktop portrait UX (all 10 sub-patches)
+        ("desktop_portrait:sb", "__agDesktopPortraitPatch" in content),
+        (
+            "desktop_portrait:aux",
+            '{runtimeGating:{host:[Aj.Web.Desktop]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}}' in content,
+        ),
+        (
+            "desktop_portrait:touch",
+            '{runtimeGating:{host:[Aj.Web.Desktop]},feature:{enabled:typeof window!=="undefined"&&(!!window.Android||navigator.maxTouchPoints>0)}}' in content,
+        ),
+        (
+            "desktop_portrait:tic",
+            'p=cm(FF);var _agNarrow=GZb()<1;g=g.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;' in content,
+        ),
+        (
+            "desktop_portrait:yic",
+            '_agNarrow=GZb()<1,m=k.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow,' in content,
+        ),
+        (
+            "desktop_portrait:vO",
+            'function vO({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var _agNarrowMenu=GZb()<2,l=$N()||(_agNarrowMenu&&uM()),' in content,
+        ),
+        (
+            "desktop_portrait:wO",
+            'function wO({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(tO),_agNarrowMenu=GZb()<2,k=$N()||(_agNarrowMenu&&uM());' in content,
+        ),
+        (
+            "desktop_portrait:gDd",
+            'var gDd=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=GZb()<2,c=$N()||(_agNarrowMenu&&uM()),' in content,
+        ),
+        ("desktop_portrait:smd", "__agComposerMenusPatch" in content),
+        (
+            "desktop_portrait:gkd",
+            'F.createElement(xO,\n{side:b,align:"end",offset:6,finalFocus:!1,"data-testid":"permissions-menu",' in content,
+        ),
+        # Customizations store bridge
+        ("customizations_store_bridge", "__agCustomizationsStorePatch" in content),
+        # External & large file open (Dad, vpd sig, vpd body, c1, c2)
+        ("external_file_open:Dad", "__agOpenExternalFilePatch" in content),
+        ("external_file_open:vpd_sig", "__agOpenLargeFilePatch" in content),
+        (
+            "external_file_open:vpd_body",
+            '_canOpen&&F.createElement("button",{type:"button",className:"mt-4 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer"' in content,
+        ),
+        (
+            "external_file_open:vpd_c1",
+            'F.createElement(vpd,{fileContents:q,fileUri:a,\ncustomNotFoundView:d,' in content,
+        ),
+        (
+            "external_file_open:vpd_c2",
+            'F.createElement(vpd,{fileContents:{type:"error",error:l,vmNotRunning:m==="VmNotRunning"},fileUri:a,' in content,
+        ),
+        # Terminal NOT_FOUND guard
+        ("terminal_not_found", "__agTerminalNotFoundPatch" in content),
+        # Hybrid models (both cmd & locked ZCd)
+        ("hybrid_models:cmd", "__agHybridModelsPatch" in content),
+        (
+            "hybrid_models:locked_ZCd",
+            'function ZCd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||jV(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)' in content,
+        ),
+        # Hybrid orchestrator (all 7 sub-patch groups / 11 targets)
+        ("hybrid_orchestrator:rb", 'var _eo=["none","minimal","low","medium","high","xhigh","max"],' in content),
+        ("hybrid_orchestrator:sb", 'a.some(o=>o?.modelId?.includes("::effort=")))&&(b=Ukc(a,b||{}))' in content),
+        (
+            "hybrid_orchestrator:isVisible",
+            'isVisible(a){if(a==="orchestratorModel"||a==="orchestratorExecutorModel")return!0;' in content,
+        ),
+        (
+            "hybrid_orchestrator:kV",
+            'var _go=a.filter(g=>g&&g.modelId&&g.modelId.indexOf("agy-byok::")!==0);return _go.length>0?_pb(_go):(a.length>0?_pb(a):void 0)}' in content,
+        ),
+        ("hybrid_orchestrator:mV", "__agHybridOrchestratorPatch" in content),
+        (
+            "hybrid_orchestrator:Slc",
+            'var Slc=({rows:a,index:b,selected:c,defaultModelOption:d,onPick:f,defaultOption:g,submenuCollisionBoundary:h,hideThinkingEffort:k=!1,veKey:l,hybridMeta:_hm})=>' in content,
+        ),
+        ("hybrid_orchestrator:Rlc", "window.__agOrchestratorBridge=_br;" in content),
+        (
+            "hybrid_orchestrator:QCd_ctx",
+            "orchestratorExecutorOpt:_agExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:t,contextWindow:v}=rV()" in content,
+        ),
+        ("hybrid_orchestrator:QCd_memo", 'Z=_agHybOn?"Hybrid":"Orchestrator",' in content),
+        (
+            "hybrid_orchestrator:XCd_ctx",
+            "orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()" in content,
+        ),
+        ("hybrid_orchestrator:XCd_row", "hybridMeta:_agHybMeta," in content),
+        # Side Question insert
+        ("side_question_insert", "__agSideQuestionInsertPatch" in content),
+        # Desktop swipe (wzd, cd, kd)
+        ("desktop_swipe:wzd", "__agDesktopSwipePatch" in content),
+        (
+            "desktop_swipe:cd",
+            "ob=WZd({left:!y||E||(ca||jb&&ba)&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||U&&k?void 0:{isOpen:ba,setOpen:Ya}})" in content,
+        ),
+        ("desktop_swipe:kd", '"data-testid":"side-panel-popover-backdrop"' in content),
+        # Settings menu swipe
+        ("settings_menu_swipe:marker", "__agSettingsMenuSwipePatch" in content),
+        ("settings_menu_swipe:backdrop", '"data-testid":"settings-menu-backdrop"' in content),
+        ("settings_menu_swipe:drawer", '"data-testid":"settings-menu-drawer"' in content),
+        # Negative / regression guards
+        ("guard:no_drag_folders", "__agDragFoldersPatch" not in content),
+        ("guard:move_conversation_disabled", "moveConversationToProject:{feature:{enabled:!1}" in content),
+    ]
+    return [name for name, ok in checks if not ok]
+
+
 def patch_main(file_path):
     if not os.path.isfile(file_path):
         print(f"[web-patch] file not found: {file_path}", file=sys.stderr)
@@ -1512,39 +1681,19 @@ def patch_main(file_path):
     content, mod20 = patch_desktop_swipe(content)
     content, mod21 = patch_settings_menu_swipe(content)
 
+    failed = verify_patched_content(content)
+    if failed:
+        print(
+            f"[web-patch] FATAL: verification failed for {len(failed)} check(s): {', '.join(failed)}",
+            file=sys.stderr,
+        )
+        return False
+
     if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
-    return (
-        "Desktop Mode" in content
-        and "AI Models & API Keys" not in content
-        and "Skills & Plugins Catalogue" not in content
-        and "__agVoiceBridge" in content
-        and "__agMcpPluginsFallback" in content
-        and "__agVoiceMicWorkletPatch" in content
-        and "__agRemoteStartupPatch" in content
-        and "__agStreamResyncPatch" in content
-        and "__agComposerPlusPatch" in content
-        and "__agDefaultProjectDirPatch" in content
-        and "__agMobileProjectSettingsPatch" in content
-        and "__agRemoteAvatarSpacerPatch" in content
-        and "__agGoogleAccountsPatch" in content
-        and "__agDesktopPortraitPatch" in content
-        and "__agComposerMenusPatch" in content
-        and "__agCustomizationsStorePatch" in content
-        and "__agOpenExternalFilePatch" in content
-        and "__agOpenLargeFilePatch" in content
-        and "__agTerminalNotFoundPatch" in content
-        and "__agHybridModelsPatch" in content
-        and "__agHybridOrchestratorPatch" in content
-        and "__agSideQuestionInsertPatch" in content
-        and "__agDesktopSwipePatch" in content
-        and "__agSettingsMenuSwipePatch" in content
-        and "_agPid=" in content
-        and "__agDragFoldersPatch" not in content
-        and "moveConversationToProject:{feature:{enabled:!1}" in content
-    )
+    return True
 
 
 if __name__ == "__main__":

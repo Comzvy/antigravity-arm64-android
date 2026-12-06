@@ -23,7 +23,10 @@ function patchAppearance(content) {
     tm = /([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{label:"Theme",.*?onSelect:[A-Za-z0-9_$]+\}\)/.exec(win);
     if (tm) reactId = tm[1];
   }
-  if (!hm || !tm) throw new Error('appearance patterns not matched');
+  if (!hm || !tm) {
+    console.error(`[web-patch] appearance patterns not matched: hook=${Boolean(hm)}, theme=${Boolean(tm)}`);
+    return [content, false];
+  }
 
   const origHook = hm[1];
   const injHook =
@@ -43,7 +46,7 @@ function patchAppearance(content) {
 
   const hookAbsStart = winStart + hm.index;
   const hookAbsEnd = hookAbsStart + origHook.length;
-  content = (content.slice(0, hookAbsStart) + injHook + content.slice(hookAbsEnd)).replace(origTheme, injTheme);
+  content = (content.slice(0, hookAbsStart) + injHook + content.slice(hookAbsEnd)).replace(origTheme, () => injTheme);
   return [content, true];
 }
 
@@ -58,8 +61,9 @@ function patchVoiceInput(content) {
     }
   );
   const micOrig = 'var h=g(await f(navigator.mediaDevices.enumerateDevices())).some(k=>k.kind==="audioinput");b(h)}else b(!1)';
+  const micRepl = 'var h=g(await f(navigator.mediaDevices.enumerateDevices())).some(k=>k.kind==="audioinput");b(h||!!window.__agVoiceBridge?.hasMicrophone?.())}else b(!!window.__agVoiceBridge?.hasMicrophone?.())';
   if (content.includes(micOrig)) {
-    content = content.replace(micOrig, 'var h=g(await f(navigator.mediaDevices.enumerateDevices())).some(k=>k.kind==="audioinput");b(h||!!window.__agVoiceBridge?.hasMicrophone?.())}else b(!!window.__agVoiceBridge?.hasMicrophone?.())');
+    content = content.replace(micOrig, () => micRepl);
     mod = true;
   }
   content = content.replace(
@@ -75,7 +79,10 @@ function patchVoiceInput(content) {
   );
   content = content.replace(
     /(async function [A-Za-z0-9_$]+\(a,b\)\{)(var c=e,d=e;try\{let f=typeof b==="string"\|\|b===void 0\?\{deviceId:b,autoGainControl:!1\}:b)/,
-    '$1if(b&&typeof b==="object"&&b.createAudioContext&&window.__agVoiceBridge?.shouldUseNativeMic?.())return{ctx:null,stream:null,sampleRate:16E3,setDevice:()=>Promise.resolve(),reconnect:()=>Promise.resolve(),stop:()=>Promise.resolve()};$2'
+    (_, fnHdr, fnBody) => {
+      mod = true;
+      return `${fnHdr}if(b&&typeof b==="object"&&b.createAudioContext&&window.__agVoiceBridge?.shouldUseNativeMic?.())return{ctx:null,stream:null,sampleRate:16E3,setDevice:()=>Promise.resolve(),reconnect:()=>Promise.resolve(),stop:()=>Promise.resolve()};${fnBody}`;
+    }
   );
   return [content, mod];
 }
@@ -89,21 +96,27 @@ function patchOnboardingLayout(content) {
      'className:"w-full max-w-[440px] box-border min-h-0 max-h-full flex flex-col overflow-hidden p-6"'],
     ['className:"w-[480px] max-w-full p-6"',
      'className:"w-full max-w-[440px] box-border p-6"'],
-    ['enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.PROCEED_IN_SANDBOX',
-     'enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.EAGER'],
-    ['enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.AUTO',
-     'enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:F.CascadeCommandsAutoExecution.EAGER'],
-    ['default:return{sandboxMode:!0,autoExecutionPolicy:F.CascadeCommandsAutoExecution.PROCEED_IN_SANDBOX',
-     'default:return{sandboxMode:!1,autoExecutionPolicy:F.CascadeCommandsAutoExecution.EAGER'],
-    ['sandboxMode:!0,autoExecutionPolicy:I.CascadeCommandsAutoExecution.PROCEED_IN_SANDBOX',
-     'sandboxMode:!1,autoExecutionPolicy:I.CascadeCommandsAutoExecution.EAGER'],
   ];
   for (const [o, n] of pairs) {
     if (content.includes(o)) {
-      content = content.replaceAll(o, n);
+      content = content.replaceAll(o, () => n);
       mod = true;
     }
   }
+  content = content.replace(
+    /enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:([A-Za-z0-9_$]+)\.CascadeCommandsAutoExecution\.(?:PROCEED_IN_SANDBOX|AUTO)/g,
+    (_, ns) => {
+      mod = true;
+      return `enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:${ns}.CascadeCommandsAutoExecution.EAGER`;
+    }
+  );
+  content = content.replace(
+    /sandboxMode:!0,(\s*)autoExecutionPolicy:([A-Za-z0-9_$]+)\.CascadeCommandsAutoExecution\.(?:PROCEED_IN_SANDBOX|AUTO)/g,
+    (_, ws, ns) => {
+      mod = true;
+      return `sandboxMode:!1,${ws}autoExecutionPolicy:${ns}.CascadeCommandsAutoExecution.EAGER`;
+    }
+  );
   return [content, mod];
 }
 
@@ -234,7 +247,7 @@ function patchAgentStreamResync(content) {
   const ws = Math.max(0, anchor - 2500), we = Math.min(content.length, anchor + 600);
   const win = content.slice(ws, we);
 
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, (ch) => '\\' + ch);
   const v235Re = new RegExp(
     '(async function [A-Za-z0-9_$]+\\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\\)\\{' +
     'var ([A-Za-z0-9_$]+)=e,([A-Za-z0-9_$]+)=e;try\\{let \\{initialStepsSlice:[^}]+\\}=[^,]+,([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\\(\\3\\),[^;]+;' +
@@ -262,7 +275,37 @@ function patchAgentStreamResync(content) {
       return [content.slice(0, ws) + newWin + content.slice(we), true];
     }
   }
-  return [content, false];
+
+  // v2.34.0 fallback (kda) matching patch_main.py
+  const kdaRe = new RegExp(
+    '(async function [A-Za-z0-9_$]+\\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\\)\\{' +
+    'var ([A-Za-z0-9_$]+)=e,([A-Za-z0-9_$]+)=e;try\\{let \\{initialStepsSlice:[^}]+\\}=[^,]+,([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\\(\\3\\),[A-Za-z0-9_$]+=[A-Za-z0-9_$]+,[A-Za-z0-9_$]+=0;' +
+    'for\\(;!\\5\\.signal\\.aborted;\\)\\{if\\([A-Za-z0-9_$]+\\)\\{[^}]+\\}let [A-Za-z0-9_$]+=[A-Za-z0-9_$]+\\(\\);[A-Za-z0-9_$]+\\?\\.\\([A-Za-z0-9_$]+\\);)' +
+    '(try\\{let ([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\\([^.]+\\.StreamAgentStateUpdatesRequestSchema,\\{[^}]+\\}\\)),([A-Za-z0-9_$]+)=\\2\\(\\11,\\{signal:\\5\\.signal\\}\\);(for await\\(let [A-Za-z0-9_$]+ of \\7\\(\\12\\)\\)\\{\\8\\(\\);try\\{)' +
+    '(.*?\\[consumeAgentStateStream\\] streamAgentStateUpdates error:.*?if\\(!([A-Za-z0-9_$]+)\\)break\\})' +
+    '\\5\\.signal\\.aborted\\|\\|\\8\\(await \\7\\(new Promise\\(([A-Za-z0-9_$]+)=>setTimeout\\(\\16,1E3\\)\\)\\)\\);',
+    's'
+  );
+  m = kdaRe.exec(win);
+  if (!m) {
+    console.error('[web-patch] WARNING: consumeAgentStateStream pattern did not match in main.js');
+    return [content, false];
+  }
+  const [full, hdr, aArg, , , dArg, , gVar, hVar, zVar, reqTry, eVar, gStreamVar, forHdr, bodyToBreak, gFlag, timerArg] = m;
+  const catchRe = new RegExp(`(.*?\\})(catch\\(([A-Za-z0-9_$]+)\\)\\{${esc(hVar)}\\(\\);if\\(${esc(dArg)}\\.signal\\.aborted\\)break;let ${esc(gFlag)}=!0;)(.*)(if\\(!${esc(gFlag)}\\)break\\})$`, 's');
+  const mc = catchRe.exec(bodyToBreak);
+  if (!mc) {
+    console.error('[web-patch] WARNING: consumeAgentStateStream catch block did not match in main.js');
+    return [content, false];
+  }
+  const [, tryTail, catchHdr, , catchBody, catchTail] = mc;
+  const setup =
+    `/*__agStreamResyncPatch*/var _ac=new AbortController(),_rs=!1,_lm=Date.now(),_wh=typeof document!=="undefined"&&document.hidden,_oa=()=>{_ac.abort(${dArg}.signal.reason)},_tr=()=>{if(!_rs&&!${dArg}.signal.aborted){_rs=!0;_ac.abort("agy_stream_resync")}},_ov=()=>{if(typeof document!=="undefined"){if(document.visibilityState==="hidden")_wh=!0;else if(_wh){_wh=!1;_tr()}}},_oh=()=>{if(_wh||Date.now()-_lm>3E3)_wh=!1,_tr()};${dArg}.signal.addEventListener("abort",_oa,{once:!0});if(typeof document!=="undefined")document.addEventListener("visibilitychange",_ov);if(typeof window!=="undefined"){window.addEventListener("agy:host-resume",_oh);window.addEventListener("online",_tr)}var _wd=setInterval(()=>{if(!_rs&&!${dArg}.signal.aborted&&(${zVar}.status===2||${zVar}.executableStatus===2||${zVar}.executorLoopStatus===2||${zVar}.fullyIdle===!1)&&Date.now()-_lm>2E4)_tr()},5E3);try{`;
+  const cleanup =
+    `}finally{clearInterval(_wd);${dArg}.signal.removeEventListener("abort",_oa);if(typeof document!=="undefined")document.removeEventListener("visibilitychange",_ov);if(typeof window!=="undefined"){window.removeEventListener("agy:host-resume",_oh);window.removeEventListener("online",_tr)}}${dArg}.signal.aborted||${hVar}(await ${gVar}(new Promise(${timerArg}=>setTimeout(${timerArg},_rs?50:1E3))));`;
+  const repl = `${hdr}${setup}${reqTry},${gStreamVar}=${aArg}(${eVar},{signal:_ac.signal});${forHdr}_lm=Date.now();${tryTail}${catchHdr}if(!_rs){${catchBody}}${catchTail}${cleanup}`;
+  const newWin = win.slice(0, m.index) + repl + win.slice(m.index + full.length);
+  return [content.slice(0, ws) + newWin + content.slice(we), true];
 }
 
 function patchComposerPlusButton(content) {
@@ -275,7 +318,7 @@ function patchComposerPlusButton(content) {
   const m = re.exec(win);
   if (!m) return [content, false];
   win = win.slice(0, m.index) + `${m[1]}/*__agComposerPlusPatch*/finalFocus:!1${m[3]}` + win.slice(m.index + m[0].length);
-  win = win.replace('"aria-label":"Add context"', '"type":"button","aria-label":"Add context"');
+  win = win.replace('"aria-label":"Add context"', () => '"type":"button","aria-label":"Add context"');
   return [content.slice(0, ws) + win + content.slice(we), true];
 }
 
@@ -320,7 +363,7 @@ function patchMobileProjectSettings(content) {
     content = content.slice(0, mTec.index) + tecRepl + content.slice(mTec.index + full.length);
     content = content.replace(
       'case "Provide Feedback":',
-      `case "Project General":case "Project Folders":case "Project Agent":return ${reactId}.createElement(${ugcFn},null);case "Provide Feedback":`
+      () => `case "Project General":case "Project Folders":case "Project Agent":return ${reactId}.createElement(${ugcFn},null);case "Provide Feedback":`
     );
     mod = true;
   }
@@ -405,7 +448,7 @@ function patchRemoteAvatarSpacer(content) {
     return [content, false];
   }
   console.log('[web-patch] Successfully patched Remote Control avatarSpacer (__agRemoteAvatarSpacerPatch)');
-  return [content.replace(target, repl), true];
+  return [content.replace(target, () => repl), true];
 }
 
 function patchGoogleAccountsHooks(content) {
@@ -437,7 +480,7 @@ function patchGoogleAccountsHooks(content) {
   const h9aTarget = 'let {response:g}=f(await d(a(c)));return{groups:g?.groups??[],description:g?.description,isInitialized:!0}';
   const h9aRepl = 'let {response:g}=f(await d(a(c)));try{window.__agGoogleAccounts?.onQuotaSummary?.(g)}catch(_){}return{groups:g?.groups??[],description:g?.description,isInitialized:!0}';
   if (content.includes(h9aTarget)) {
-    content = content.replace(h9aTarget, h9aRepl);
+    content = content.replace(h9aTarget, () => h9aRepl);
     mod = true;
   }
 
@@ -482,7 +525,7 @@ function patchHybridModels(content) {
     '_byokOpts.length>0?F.createElement(YCd,{key:"agy-byok-section",group:{groupName:"Custom API Key",options:_byokOpts}}):' +
     'F.createElement(yO,{onClick:()=>{window.__agOpenAiModelsModal?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Configure API Key models..."))),';
   if (content.includes(cmdTarget)) {
-    content = content.replace(cmdTarget, cmdRepl);
+    content = content.replace(cmdTarget, () => cmdRepl);
     mod = true;
   }
 
@@ -491,7 +534,7 @@ function patchHybridModels(content) {
   const lockedRepl =
     'function ZCd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||jV(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)||(typeof d.value==="number"&&d.value>=2500&&d.value<=2649)?!0:(b.push(d),!1))})),locked:b}}';
   if (content.includes(lockedTarget)) {
-    content = content.replace(lockedTarget, lockedRepl);
+    content = content.replace(lockedTarget, () => lockedRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: $ld pattern did not match in main.js');
@@ -531,7 +574,7 @@ function patchHybridOrchestrator(content) {
   const sbTarget = 'var Vkc=(a,b)=>{if(a.length===0)return new Map;if(b&&Object.keys(b).length>0&&(b=Ukc(a,b)))return b;';
   const sbRepl = 'var Vkc=(a,b)=>{if(a.length===0)return new Map;if(((b&&Object.keys(b).length>0)||a.some(o=>o?.modelId?.includes("::effort=")))&&(b=Ukc(a,b||{})))return b;';
   if (content.includes(rbTarget) && content.includes(sbTarget)) {
-    content = content.replace(rbTarget, rbRepl).replace(sbTarget, sbRepl);
+    content = content.replace(rbTarget, () => rbRepl).replace(sbTarget, () => sbRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: r$b/s$b pattern did not match in main.js');
@@ -540,7 +583,7 @@ function patchHybridOrchestrator(content) {
   const visTarget = 'isVisible(a){var b=this.config[a];return b?gk(b,this.variantSettings.map(c=>c[a]).filter(c=>c!==void 0),this.env)?.visible===!0:!1}';
   const visRepl = 'isVisible(a){if(a==="orchestratorModel"||a==="orchestratorExecutorModel")return!0;var b=this.config[a];return b?gk(b,this.variantSettings.map(c=>c[a]).filter(c=>c!==void 0),this.env)?.visible===!0:!1}';
   if (content.includes(visTarget)) {
-    content = content.replace(visTarget, visRepl);
+    content = content.replace(visTarget, () => visRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: isVisible pattern did not match in main.js');
@@ -555,7 +598,7 @@ function patchHybridOrchestrator(content) {
   const zwRepl =
     'function mV(a,b,c=lV){/*__agHybridOrchestratorPatch*/var d=new Set(b==="orchestrator"?c.orchestrators:c.executors),_isB=f=>f.modelId.indexOf("agy-byok::")===0,_ok=a.filter(f=>!f.disabled&&f.value!==H.Model.UNSPECIFIED&&!jV(f)&&f.modelId!==void 0&&(_isB(f)||!f.isCustom)),_gm=[],_ge=[],_bm=[];for(let f of _ok){if(_isB(f))_bm.push(f);else if(d.size===0||d.has(f.modelId.replace(dlc,"")))_gm.push(f);else _ge.push(f)}return[..._gm,..._ge,..._bm]}';
   if (content.includes(xwTarget) && content.includes(zwTarget)) {
-    content = content.replace(xwTarget, xwRepl).replace(zwTarget, zwRepl);
+    content = content.replace(xwTarget, () => xwRepl).replace(zwTarget, () => zwRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: XW/ZW pattern did not match in main.js');
@@ -583,7 +626,7 @@ function patchHybridOrchestrator(content) {
     'g&&F.createElement(F.Fragment,null,F.createElement(yO,{"data-testid":"orchestrator-picker-default",selected:g.selected,className:t?"gap-1.5!":void 0,onClick:v=>{n("default",v.currentTarget);g.onPick();m()}},F.createElement(qV,{iconDetails:void 0,reserveSlot:t}),F.createElement("span",{className:"truncate"},"Default (Gemini Pro)")),(_gR.length>0||(_showB&&_bR.length>0))&&F.createElement(CO,null)),' +
     '(_showB&&_bR.length>0)?F.createElement(F.Fragment,null,_gR.length>0&&F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Google Account"),_gR.map(_rr),_gR.length>0&&F.createElement(CO,null),F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Custom API Key"),_bR.map(_rr)):_gR.map(_rr))};';
   if (content.includes(xbTarget)) {
-    content = content.replace(xbTarget, xbRepl);
+    content = content.replace(xbTarget, () => xbRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: X$b pattern did not match in main.js');
@@ -619,7 +662,7 @@ function patchHybridOrchestrator(content) {
     'return F.createElement(Olc.Provider,{value:{...a,setSelectedModel:b,customModels:a.customModels??[],supportsCustomModels:a.supportsCustomModels??!1,showCustomModelHeader:a.showCustomModelHeader??!1,isModelListLoading:a.isModelListLoading??!1,hidePlanAndUsage:c,groups:x,effortIndex:m,hideThinkingEffort:f,orchestratorPlanners:q,orchestratorExecutors:r,orchestratorPlannerIndex:w,orchestratorDefaultPlanner:v,orchestratorExecutorValue:_agEVal,orchestratorExecutorOpt:_agEffE,hybridOrchEnabled:!!_agHybOn,hasModelIcons:y,bestOfNConfig:g}},d&&!c&&F.createElement(Nlc,{open:a.open}),\n' +
     'a.children)};';
   if (content.includes(wbTarget)) {
-    content = content.replace(wbTarget, wbRepl);
+    content = content.replace(wbTarget, () => wbRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: W$b pattern did not match in main.js');
@@ -630,7 +673,7 @@ function patchHybridOrchestrator(content) {
   const rldMemoTarget = 'h&&(x?(Z="Orchestrator",fa=y?"Default (Gemini Pro)":(fa=n.find(da=>da.value===z)??r)?elc(fa,q,m):""):(ba=Ykc(h,l),Z=m?$kc(h,l):ba.name,ba.effort&&(aa=!0,m||(U=hV(ba.effort,l,h)))));return{label:Z,tooltipContent:Y,effortLabel:U,hasEffort:aa,plannerLabel:fa,triggerIconDetails:ca}},[g,h,k,l,m,w,x,n,q,r,y,z])';
   const rldMemoRepl = 'h&&(x?(Z=_agHybOn?"Hybrid":"Orchestrator",fa=_agHybOn?(y?r:(n.find(da=>da.value===z)??r)):void 0,fa=_agHybOn?((fa?elc(fa,q,m):"Default")+(_agExecOpt?(" \u2192 "+elc(_agExecOpt,l,m)):"")):(y?"Default (Gemini Pro)":(fa=n.find(da=>da.value===z)??r)?elc(fa,q,m):"")):(ba=Ykc(h,l),Z=m?$kc(h,l):ba.name,ba.effort&&(aa=!0,m||(U=hV(ba.effort,l,h)))));return{label:Z,tooltipContent:Y,effortLabel:U,hasEffort:aa,plannerLabel:fa,triggerIconDetails:ca}},[g,h,k,l,m,w,x,n,q,r,y,z,_agExecOpt,_agHybOn])';
   if (content.includes(rldCtxTarget) && content.includes(rldMemoTarget)) {
-    content = content.replace(rldCtxTarget, rldCtxRepl).replace(rldMemoTarget, rldMemoRepl);
+    content = content.replace(rldCtxTarget, () => rldCtxRepl).replace(rldMemoTarget, () => rldMemoRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: Rld pattern did not match in main.js');
@@ -649,7 +692,7 @@ function patchHybridOrchestrator(content) {
     '"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator",onDesktopClick:()=>{b(fa)}},F.createElement(qV,{iconDetails:w,reserveSlot:p}),F.createElement("span",{ref:T,className:"shrink-0 text-sm text-left"},_agHybOn?"Hybrid":"Orchestrator"),F.createElement("span",{"data-testid":"model-selector-orchestrator-model",className:"min-w-0 truncate opacity-70 text-sm"},V),J&&F.createElement(VCd,{modelWarning:J}),F.createElement(C4,{option:_agOrchBadge})),F.createElement(xO,{side:"right",align:"start",className:"min-w-56"},\n' +
     'F.createElement(Slc,{rows:E,index:l,selected:N?L:void 0,defaultOption:y?{selected:N&&B,onPick:Z}:void 0,defaultModelOption:ba,hybridMeta:_agHybMeta,onPick:ha=>{ha=ha.value;D((y?A&&ha===ba?.value:ha===ba?.value)?H.Model.UNSPECIFIED:ha);b(fa)},submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"}),F.createElement(CO,null),F.createElement(yO,{onClick:()=>{window.__agOpenAiModelsModal?.(null,"orchestrator")}},F.createElement("span",{className:"text-xs text-primary"},_agHybOn?"Configure / Disable Hybrid Orchestrator\u2026":"Enable Hybrid Orchestrator\u2026"))))}';
   if (content.includes(yldCtxTarget) && content.includes(yldRowTarget)) {
-    content = content.replace(yldCtxTarget, yldCtxRepl).replace(yldRowTarget, yldRowRepl);
+    content = content.replace(yldCtxTarget, () => yldCtxRepl).replace(yldRowTarget, () => yldRowRepl);
     mod = true;
   } else {
     console.error('[web-patch] WARNING: Yld pattern did not match in main.js');
@@ -678,7 +721,7 @@ function patchDesktopPortraitUx(content) {
     '{runtimeGating:{host:[Aj.Web.Desktop]},feature:{/*__agDesktopPortraitPatch*/layout:"RESPONSIVE",hideSidebar:!1,' +
     'defaultCollapsed:typeof window!=="undefined"&&window.innerWidth<768}}],';
   if (content.includes(sbTarget)) {
-    content = content.replace(sbTarget, sbRepl);
+    content = content.replace(sbTarget, () => sbRepl);
     mod = true;
   }
 
@@ -690,7 +733,7 @@ function patchDesktopPortraitUx(content) {
     'overviewPanelMode:"full"},applyAll:[{runtimeGating:{host:[Aj.Extension]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},' +
     '{runtimeGating:{host:[Aj.Web.Desktop]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}},';
   if (content.includes(auxTarget)) {
-    content = content.replace(auxTarget, auxRepl);
+    content = content.replace(auxTarget, () => auxRepl);
     mod = true;
   }
 
@@ -699,56 +742,56 @@ function patchDesktopPortraitUx(content) {
     'touchInput:{feature:{enabled:!1},applyFirst:[{runtimeGating:{host:bze},feature:{enabled:!0}},' +
     '{runtimeGating:{host:[Aj.Web.Desktop]},feature:{enabled:typeof window!=="undefined"&&(!!window.Android||navigator.maxTouchPoints>0)}}]}';
   if (content.includes(touchTarget)) {
-    content = content.replace(touchTarget, touchRepl);
+    content = content.replace(touchTarget, () => touchRepl);
     mod = true;
   }
 
   const ticTarget = 'p=cm(FF);g=g.get("settingsNavigation")?.modalFullScreen===!0;';
   const ticRepl = 'p=cm(FF);var _agNarrow=GZb()<1;g=g.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;';
   if (content.includes(ticTarget)) {
-    content = content.replace(ticTarget, ticRepl);
+    content = content.replace(ticTarget, () => ticRepl);
     mod = true;
   }
 
   const yicTarget = 'm=k.get("settingsNavigation")?.modalFullScreen===!0,';
   const yicRepl = '_agNarrow=GZb()<1,m=k.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow,';
   if (content.includes(yicTarget)) {
-    content = content.replace(yicTarget, yicRepl);
+    content = content.replace(yicTarget, () => yicRepl);
     mod = true;
   }
 
   const uqTarget = 'function vO({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var l=$N(),';
   const uqRepl = 'function vO({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var _agNarrowMenu=GZb()<2,l=$N()||(_agNarrowMenu&&uM()),';
   if (content.includes(uqTarget)) {
-    content = content.replace(uqTarget, uqRepl);
+    content = content.replace(uqTarget, () => uqRepl);
     mod = true;
   }
 
   const vqTarget = 'function wO({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(tO),k=$N();';
   const vqRepl = 'function wO({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(tO),_agNarrowMenu=GZb()<2,k=$N()||(_agNarrowMenu&&uM());';
   if (content.includes(vqTarget)) {
-    content = content.replace(vqTarget, vqRepl);
+    content = content.replace(vqTarget, () => vqRepl);
     mod = true;
   }
 
   const mmdTarget = 'var gDd=({modelListFootnote:a,footerExtra:b})=>{var c=$N(),';
   const mmdRepl = 'var gDd=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=GZb()<2,c=$N()||(_agNarrowMenu&&uM()),';
   if (content.includes(mmdTarget)) {
-    content = content.replace(mmdTarget, mmdRepl);
+    content = content.replace(mmdTarget, () => mmdRepl);
     mod = true;
   }
 
   const smdTarget = 'isModelListLoading:y,finalFocus:I?J:void 0,modelListFootnote:Ba,';
   const smdRepl = 'isModelListLoading:y,/*__agComposerMenusPatch*/finalFocus:!1,modelListFootnote:Ba,';
   if (content.includes(smdTarget)) {
-    content = content.replace(smdTarget, smdRepl);
+    content = content.replace(smdTarget, () => smdRepl);
     mod = true;
   }
 
   const gkdTarget = 'F.createElement(xO,\n{side:b,align:"end",offset:6,"data-testid":"permissions-menu",';
   const gkdRepl = 'F.createElement(xO,\n{side:b,align:"end",offset:6,finalFocus:!1,"data-testid":"permissions-menu",';
   if (content.includes(gkdTarget)) {
-    content = content.replace(gkdTarget, gkdRepl);
+    content = content.replace(gkdTarget, () => gkdRepl);
     mod = true;
   }
 
@@ -788,7 +831,7 @@ function patchCustomizationsStoreBridge(content) {
     return [content, false];
   }
 
-  content = content.replace(vucTarget, vucRepl);
+  content = content.replace(vucTarget, () => vucRepl);
   console.log('[web-patch] Successfully patched Customizations store bridge (__agCustomizationsStorePatch)');
   return [content, true];
 }
@@ -823,7 +866,7 @@ function patchExternalFileOpen(content) {
       'b?F.createElement("a",{href:b,download:d,className:"underline opacity-80",target:"_blank",rel:"noreferrer",onClick:()=>{}},"Download ",d):' +
       'F.createElement("span",{className:"opacity-80"},d))};';
     if (content.includes(target)) {
-      content = content.replace(target, repl);
+      content = content.replace(target, () => repl);
       mod = true;
     } else {
       console.error('[web-patch] WARNING: External file open pattern (Dad) did not match in main.js');
@@ -847,13 +890,22 @@ function patchExternalFileOpen(content) {
       'a.type==="error"&&a.error&&F.createElement("p",{className:" text-secondary-foreground mt-4 max-w-full px-16"},\na.error),' +
       '_canOpen&&F.createElement("button",{type:"button",className:"mt-4 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer",onClick:()=>{window.Android.openLocalFile(window.__AG_NATIVE_BRIDGE_TOKEN__||"",_u)}},_isApk?"Install "+_fn:"Open "+_fn+" with App"),' +
       'c&&F.createElement(VI,{variant:"secondary",size:"sm",icon:F.createElement(tpd,{size:16}),onClick:c,className:"mt-4"},d)';
-    if (content.includes(zSigTarget) && content.includes(zBodyTarget)) {
-      content = content.replace(zSigTarget, zSigRepl).replace(zBodyTarget, zBodyRepl);
-      if (content.includes(c1Target)) content = content.replace(c1Target, c1Repl);
-      if (content.includes(c2Target)) content = content.replace(c2Target, c2Repl);
+    if (
+      content.includes(zSigTarget) &&
+      content.includes(zBodyTarget) &&
+      content.includes(c1Target) &&
+      content.includes(c2Target)
+    ) {
+      content = content.replace(zSigTarget, () => zSigRepl).replace(zBodyTarget, () => zBodyRepl);
+      content = content.replace(c1Target, () => c1Repl);
+      content = content.replace(c2Target, () => c2Repl);
       mod = true;
     } else {
-      console.error('[web-patch] WARNING: Large file open pattern (vpd) did not match in main.js');
+      console.error(
+        `[web-patch] WARNING: Large file open patterns (vpd) did not match in main.js ` +
+        `(sig=${content.includes(zSigTarget)}, body=${content.includes(zBodyTarget)}, ` +
+        `c1=${content.includes(c1Target)}, c2=${content.includes(c2Target)})`
+      );
     }
   }
 
@@ -925,7 +977,7 @@ function patchSideQuestionInsert(content) {
     return [content, false];
   }
 
-  content = content.replace(target, repl);
+  content = content.replace(target, () => repl);
   console.log('[web-patch] Successfully patched Side Question insert (__agSideQuestionInsertPatch)');
   return [content, true];
 }
@@ -1017,9 +1069,9 @@ function patchDesktopSwipe(content) {
     return [content, false];
   }
 
-  content = content.replace(wzdTarget, wzdRepl);
-  content = content.replace(cdTarget, cdRepl);
-  content = content.replace(kdTarget, kdRepl);
+  content = content.replace(wzdTarget, () => wzdRepl);
+  content = content.replace(cdTarget, () => cdRepl);
+  content = content.replace(kdTarget, () => kdRepl);
   console.log('[web-patch] Successfully patched Desktop Mode full-screen horizontal swipe (__agDesktopSwipePatch)');
   return [content, true];
 }
@@ -1120,9 +1172,169 @@ function patchSettingsMenuSwipe(content) {
     return [content, false];
   }
 
-  content = content.replace(dtcTarget, dtcRepl);
+  content = content.replace(dtcTarget, () => dtcRepl);
   console.log('[web-patch] Successfully patched Settings menu drawer swipe (__agSettingsMenuSwipePatch)');
   return [content, true];
+}
+
+function verifyPatchedContent(content) {
+  const checks = [
+    // Appearance
+    ['appearance:desktop_mode', content.includes('Desktop Mode') && content.includes('ag_desktop_mode')],
+    ['appearance:no_legacy_ai_models', !content.includes('AI Models & API Keys')],
+    ['appearance:no_legacy_catalogue', !content.includes('Skills & Plugins Catalogue')],
+    // Voice input
+    ['voice_input:has_microphone', content.includes('window.__agVoiceBridge?.hasMicrophone?.()')],
+    ['voice_input:native_mic_bypass', content.includes('window.__agVoiceBridge?.shouldUseNativeMic?.()')],
+    // Onboarding layout & mobile non-sandboxed terminal defaults
+    [
+      'onboarding:card_1',
+      content.includes('className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-center gap-4 mb-4"'),
+    ],
+    [
+      'onboarding:card_2',
+      content.includes('className:"w-full max-w-[440px] box-border min-h-0 max-h-full flex flex-col overflow-hidden p-6"'),
+    ],
+    ['onboarding:card_3', content.includes('className:"w-full max-w-[440px] box-border p-6"')],
+    ['onboarding:no_enableTerminalSandbox_true', !content.includes('enableTerminalSandbox:!0')],
+    ['onboarding:no_sandboxMode_true', !content.includes('sandboxMode:!0')],
+    ['onboarding:enableTerminalSandbox_false', content.includes('enableTerminalSandbox:!1,cascadeAutoExecutionPolicy:')],
+    ['onboarding:default_sandboxMode_false', content.includes('default:return{sandboxMode:!1,autoExecutionPolicy:')],
+    // MCP & Plugins fallback
+    ['mcp_plugins_fallback', content.includes('__agMcpPluginsFallback')],
+    // Voice mode AudioWorklet
+    ['voice_mode_worklet', content.includes('__agVoiceMicWorkletPatch')],
+    // Remote projects startup (all required v2.38 sub-patches)
+    ['remote_startup:ui_flag', content.includes('__agRemoteStartupPatch')],
+    [
+      'remote_startup:all_flags',
+      content.includes('for(var _f of["enable-audio-transcription","enable-remote-ai","enable-github-decorator","enable-voice-relay"])'),
+    ],
+    ['remote_startup:mendel_retry', content.includes('__agMendelRetried')],
+    // Agent state stream resync
+    ['agent_stream_resync', content.includes('__agStreamResyncPatch')],
+    // Composer '+' button IME conflict fix
+    ['composer_plus:marker', content.includes('__agComposerPlusPatch')],
+    ['composer_plus:button_type', content.includes('"type":"button","aria-label":"Add context"')],
+    // Default project directory
+    ['default_project_dir:open', content.includes('__agDefaultProjectDirPatch')],
+    ['default_project_dir:picker_guard', content.includes('var _agInit=')],
+    // Mobile Project Settings
+    ['mobile_project_settings:tec', content.includes('__agMobileProjectSettingsPatch')],
+    [
+      'mobile_project_settings:switch',
+      content.includes('case "Project General":case "Project Folders":case "Project Agent":'),
+    ],
+    ['mobile_project_settings:xec', content.includes('_agPid=')],
+    // Remote avatar spacer
+    ['remote_avatar_spacer', content.includes('__agRemoteAvatarSpacerPatch')],
+    // Google accounts quota hooks
+    ['google_accounts_hooks', content.includes('__agGoogleAccountsPatch')],
+    // Desktop portrait UX (all 10 sub-patches)
+    ['desktop_portrait:sb', content.includes('__agDesktopPortraitPatch')],
+    [
+      'desktop_portrait:aux',
+      content.includes('{runtimeGating:{host:[Aj.Web.Desktop]},feature:{location:"responsive",closeSidePanelPopoverOnNavigation:!0}}'),
+    ],
+    [
+      'desktop_portrait:touch',
+      content.includes('{runtimeGating:{host:[Aj.Web.Desktop]},feature:{enabled:typeof window!=="undefined"&&(!!window.Android||navigator.maxTouchPoints>0)}}'),
+    ],
+    [
+      'desktop_portrait:tic',
+      content.includes('p=cm(FF);var _agNarrow=GZb()<1;g=g.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow;'),
+    ],
+    [
+      'desktop_portrait:yic',
+      content.includes('_agNarrow=GZb()<1,m=k.get("settingsNavigation")?.modalFullScreen===!0||_agNarrow,'),
+    ],
+    [
+      'desktop_portrait:vO',
+      content.includes('function vO({children:a,open:b,onOpenChange:c,handle:d,ownsHighlight:f=!1,onHighlightExit:g,searchQuery:h,onSearchQueryChange:k}){var _agNarrowMenu=GZb()<2,l=$N()||(_agNarrowMenu&&uM()),'),
+    ],
+    [
+      'desktop_portrait:wO',
+      content.includes('function wO({asChild:a,children:b,openOnHover:c,delay:d,closeDelay:f,handle:g}){var h=F.useContext(tO),_agNarrowMenu=GZb()<2,k=$N()||(_agNarrowMenu&&uM());'),
+    ],
+    [
+      'desktop_portrait:gDd',
+      content.includes('var gDd=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=GZb()<2,c=$N()||(_agNarrowMenu&&uM()),'),
+    ],
+    ['desktop_portrait:smd', content.includes('__agComposerMenusPatch')],
+    [
+      'desktop_portrait:gkd',
+      content.includes('F.createElement(xO,\n{side:b,align:"end",offset:6,finalFocus:!1,"data-testid":"permissions-menu",'),
+    ],
+    // Customizations store bridge
+    ['customizations_store_bridge', content.includes('__agCustomizationsStorePatch')],
+    // External & large file open (Dad, vpd sig, vpd body, c1, c2)
+    ['external_file_open:Dad', content.includes('__agOpenExternalFilePatch')],
+    ['external_file_open:vpd_sig', content.includes('__agOpenLargeFilePatch')],
+    [
+      'external_file_open:vpd_body',
+      content.includes('_canOpen&&F.createElement("button",{type:"button",className:"mt-4 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium cursor-pointer"'),
+    ],
+    [
+      'external_file_open:vpd_c1',
+      content.includes('F.createElement(vpd,{fileContents:q,fileUri:a,\ncustomNotFoundView:d,'),
+    ],
+    [
+      'external_file_open:vpd_c2',
+      content.includes('F.createElement(vpd,{fileContents:{type:"error",error:l,vmNotRunning:m==="VmNotRunning"},fileUri:a,'),
+    ],
+    // Terminal NOT_FOUND guard
+    ['terminal_not_found', content.includes('__agTerminalNotFoundPatch')],
+    // Hybrid models (both cmd & locked ZCd)
+    ['hybrid_models:cmd', content.includes('__agHybridModelsPatch')],
+    [
+      'hybrid_models:locked_ZCd',
+      content.includes('function ZCd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||jV(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)'),
+    ],
+    // Hybrid orchestrator (all 7 sub-patch groups / 11 targets)
+    ['hybrid_orchestrator:rb', content.includes('var _eo=["none","minimal","low","medium","high","xhigh","max"],')],
+    ['hybrid_orchestrator:sb', content.includes('a.some(o=>o?.modelId?.includes("::effort=")))&&(b=Ukc(a,b||{}))')],
+    [
+      'hybrid_orchestrator:isVisible',
+      content.includes('isVisible(a){if(a==="orchestratorModel"||a==="orchestratorExecutorModel")return!0;'),
+    ],
+    [
+      'hybrid_orchestrator:kV',
+      content.includes('var _go=a.filter(g=>g&&g.modelId&&g.modelId.indexOf("agy-byok::")!==0);return _go.length>0?_pb(_go):(a.length>0?_pb(a):void 0)}'),
+    ],
+    ['hybrid_orchestrator:mV', content.includes('__agHybridOrchestratorPatch')],
+    [
+      'hybrid_orchestrator:Slc',
+      content.includes('var Slc=({rows:a,index:b,selected:c,defaultModelOption:d,onPick:f,defaultOption:g,submenuCollisionBoundary:h,hideThinkingEffort:k=!1,veKey:l,hybridMeta:_hm})=>'),
+    ],
+    ['hybrid_orchestrator:Rlc', content.includes('window.__agOrchestratorBridge=_br;')],
+    [
+      'hybrid_orchestrator:QCd_ctx',
+      content.includes('orchestratorExecutorOpt:_agExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:t,contextWindow:v}=rV()'),
+    ],
+    ['hybrid_orchestrator:QCd_memo', content.includes('Z=_agHybOn?"Hybrid":"Orchestrator",')],
+    [
+      'hybrid_orchestrator:XCd_ctx',
+      content.includes('orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()'),
+    ],
+    ['hybrid_orchestrator:XCd_row', content.includes('hybridMeta:_agHybMeta,')],
+    // Side Question insert
+    ['side_question_insert', content.includes('__agSideQuestionInsertPatch')],
+    // Desktop swipe (wzd, cd, kd)
+    ['desktop_swipe:wzd', content.includes('__agDesktopSwipePatch')],
+    [
+      'desktop_swipe:cd',
+      content.includes('ob=WZd({left:!y||E||(ca||jb&&ba)&&!k?void 0:{isOpen:k,setOpen:mb},right:!(y&&sa&&Kb)||U&&k?void 0:{isOpen:ba,setOpen:Ya}})'),
+    ],
+    ['desktop_swipe:kd', content.includes('"data-testid":"side-panel-popover-backdrop"')],
+    // Settings menu swipe
+    ['settings_menu_swipe:marker', content.includes('__agSettingsMenuSwipePatch')],
+    ['settings_menu_swipe:backdrop', content.includes('"data-testid":"settings-menu-backdrop"')],
+    ['settings_menu_swipe:drawer', content.includes('"data-testid":"settings-menu-drawer"')],
+    // Negative / regression guards
+    ['guard:no_drag_folders', !content.includes('__agDragFoldersPatch')],
+    ['guard:move_conversation_disabled', content.includes('moveConversationToProject:{feature:{enabled:!1}')],
+  ];
+  return checks.filter(([, ok]) => !ok).map(([name]) => name);
 }
 
 function patchMain(filePath) {
@@ -1155,39 +1367,13 @@ function patchMain(filePath) {
     content = next;
     if (mod) changed = true;
   }
-  if (changed) fs.writeFileSync(filePath, content, 'utf8');
 
-  const ok =
-    content.includes('Desktop Mode') &&
-    !content.includes('AI Models & API Keys') &&
-    !content.includes('Skills & Plugins Catalogue') &&
-    content.includes('__agVoiceBridge') &&
-    content.includes('__agMcpPluginsFallback') &&
-    content.includes('__agVoiceMicWorkletPatch') &&
-    content.includes('__agRemoteStartupPatch') &&
-    content.includes('__agStreamResyncPatch') &&
-    content.includes('__agComposerPlusPatch') &&
-    content.includes('__agDefaultProjectDirPatch') &&
-    content.includes('__agMobileProjectSettingsPatch') &&
-    content.includes('__agRemoteAvatarSpacerPatch') &&
-    content.includes('__agGoogleAccountsPatch') &&
-    content.includes('__agDesktopPortraitPatch') &&
-    content.includes('__agComposerMenusPatch') &&
-    content.includes('__agCustomizationsStorePatch') &&
-    content.includes('__agOpenExternalFilePatch') &&
-    content.includes('__agOpenLargeFilePatch') &&
-    content.includes('__agTerminalNotFoundPatch') &&
-    content.includes('__agHybridModelsPatch') &&
-    content.includes('__agHybridOrchestratorPatch') &&
-    content.includes('__agSideQuestionInsertPatch') &&
-    content.includes('__agDesktopSwipePatch') &&
-    content.includes('__agSettingsMenuSwipePatch') &&
-    content.includes('_agPid=') &&
-    !content.includes('__agDragFoldersPatch') &&
-    content.includes('moveConversationToProject:{feature:{enabled:!1}');
-  if (!ok) {
-    throw new Error('Verification failed: missing expected markers or unwanted entries in patched main.js');
+  const failed = verifyPatchedContent(content);
+  if (failed.length > 0) {
+    throw new Error(`Verification failed for ${failed.length} check(s): ${failed.join(', ')}`);
   }
+
+  if (changed) fs.writeFileSync(filePath, content, 'utf8');
   console.log('[web-patch] Successfully patched main.js via node');
 }
 

@@ -725,4 +725,84 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
 EOF
 fi
 
+# Onboarding terminal sandbox defaults must be disabled in generated/main.js.
+if grep -Fq 'enableTerminalSandbox:!0' "$TMP/web/generated/main.js"; then
+    echo "Onboarding patch regression: enableTerminalSandbox:!0 still present in generated/main.js" >&2
+    exit 1
+fi
+if grep -Fq 'sandboxMode:!0' "$TMP/web/generated/main.js"; then
+    echo "Onboarding patch regression: sandboxMode:!0 still present in generated/main.js" >&2
+    exit 1
+fi
+
+# Python-vs-Node byte-for-byte SHA-256 parity and fail-closed verification (on disposable copies).
+if command -v python3 >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+    cp -f "$TMP/web/main.js" "$TMP/parity_py.js"
+    cp -f "$TMP/web/main.js" "$TMP/parity_js.js"
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$TMP/parity_py.js" >/dev/null
+    node "$TMP/web/patch_main.js" "$TMP/parity_js.js" >/dev/null
+    py_sha="$(sha256sum "$TMP/parity_py.js" | cut -d' ' -f1)"
+    js_sha="$(sha256sum "$TMP/parity_js.js" | cut -d' ' -f1)"
+    gen_sha="$(sha256sum "$TMP/web/generated/main.js" | cut -d' ' -f1)"
+    if [ "$py_sha" != "$js_sha" ]; then
+        echo "Python-vs-Node patch_main SHA-256 mismatch: py=$py_sha js=$js_sha" >&2
+        exit 1
+    fi
+    if [ "$py_sha" != "$gen_sha" ]; then
+        echo "generated/main.js SHA-256 mismatch: expected=$py_sha got=$gen_sha" >&2
+        exit 1
+    fi
+
+    # Idempotency check for both patchers
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$TMP/parity_py.js" >/dev/null
+    node "$TMP/web/patch_main.js" "$TMP/parity_js.js" >/dev/null
+    [ "$(sha256sum "$TMP/parity_py.js" | cut -d' ' -f1)" = "$py_sha" ] || {
+        echo "patch_main.py is not idempotent" >&2; exit 1; }
+    [ "$(sha256sum "$TMP/parity_js.js" | cut -d' ' -f1)" = "$js_sha" ] || {
+        echo "patch_main.js is not idempotent" >&2; exit 1; }
+
+    # Fail-closed check: breaking any mandatory sub-patch must exit non-zero in BOTH patchers
+    # and must not leave a half-patched file written to disk.
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$TMP/web/main.js" "$TMP" <<'EOF'
+import os, sys
+src_path, tmp_dir = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8", newline="") as f:
+    raw = f.read()
+
+cases = [
+    ("onboarding_sandbox", "enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:", "enableTerminalSandbox:!0,brokenAutoExecPolicy:"),
+    ("vpd_c1", "F.createElement(vpd,{fileContents:q,\ncustomNotFoundView:d,", "F.createElement(vpd,{fileContents:q_BROKEN,\ncustomNotFoundView:d,"),
+    ("hybrid_locked", "function ZCd(a){var b=[];", "function ZCd_BROKEN(a){var b=[];"),
+    ("portrait_aux", 'auxPaneComponent:{feature:{location:"sidebar",', 'auxPaneComponent_BROKEN:{feature:{location:"sidebar",'),
+    ("appearance", '{label:"Theme"', '{label:"Theme_BROKEN"'),
+]
+for name, old, new in cases:
+    assert old in raw, f"selftest setup failed: {old!r} not in main.js"
+    mutated = raw.replace(old, new, 1)
+    for ext in ("py", "js"):
+        out = os.path.join(tmp_dir, f"fail_{name}_{ext}.js")
+        with open(out, "w", encoding="utf-8", newline="") as wf:
+            wf.write(mutated)
+EOF
+
+    for name in onboarding_sandbox vpd_c1 hybrid_locked portrait_aux appearance; do
+        f_py="$TMP/fail_${name}_py.js"
+        f_js="$TMP/fail_${name}_js.js"
+        pre_py="$(sha256sum "$f_py" | cut -d' ' -f1)"
+        pre_js="$(sha256sum "$f_js" | cut -d' ' -f1)"
+        if PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$f_py" >/dev/null 2>&1; then
+            echo "Fail-closed regression: patch_main.py exited 0 when '$name' was broken" >&2
+            exit 1
+        fi
+        if node "$TMP/web/patch_main.js" "$f_js" >/dev/null 2>&1; then
+            echo "Fail-closed regression: patch_main.js exited 0 when '$name' was broken" >&2
+            exit 1
+        fi
+        [ "$(sha256sum "$f_py" | cut -d' ' -f1)" = "$pre_py" ] || {
+            echo "Fail-closed regression: patch_main.py modified file on failure ($name)" >&2; exit 1; }
+        [ "$(sha256sum "$f_js" | cut -d' ' -f1)" = "$pre_js" ] || {
+            echo "Fail-closed regression: patch_main.js modified file on failure ($name)" >&2; exit 1; }
+    done
+fi
+
 echo "web build selftest: OK"

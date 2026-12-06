@@ -194,7 +194,7 @@ flowchart LR
 ## Usage Guide
 
 ### 1. Install & First Launch
-1. Download `antigravity-v2.38.1-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
+1. Download `antigravity-vX.Y.Z-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt`.
 2. Install the APK (enable *Install unknown apps* if prompted). First launch extracts `$PREFIX` and verifies the core SHA-256 manifest.
 3. Grant **All Files Access** so the agent and terminal can work in `/storage/emulated/0/` (grant **Microphone** for Voice Mode and **Camera** for Remote QR scanning if needed).
 4. **No Google login required:** the core starts in local BYOK Gateway mode, so you can tap **Without Account** on the welcome screen and add a key in **Settings ➔ Account ➔ AI Models & API Keys**. Google sign-in is optional — only needed for Google-account models or **Hybrid** mode (**Use BYOK Only** and **Sign in with Google** switch between them at any time).
@@ -304,7 +304,7 @@ cargo test --manifest-path rust/Cargo.toml # Rust unit tests
 | [`.github/`](.github/) | CI build workflow and release-notes generator | [`release_notes.sh`](.github/scripts/release_notes.sh) |
 | [`app/`](app/) | Android host — `WebViewHost`, `AndroidBridge`, `SidecarAuthProxy`, AI router, `CloudCodeHybridProxy`, `GoogleAccountManager`, Remote Desktop, `CatalogueManager`, foreground service | [`app/README.md`](app/README.md) |
 | [`web/`](web/) | Workbench bundle, `patch_main.py` / `patch_main.js`, and modular UI patches (`ai_models_menu`, `google_accounts`, `remote_desktop`, `catalogue`, `voice_input`, `web_optimizations`) | [`web/README.md`](web/README.md) |
-| [`modules/`](modules/) | APK builder, core runtime packager, ELF binary patch pipeline, I/O & env tests, standalone runner | [`patches`](modules/patches/README.md) · [`core`](modules/core/README.md) · [`builder`](modules/builder/README.md) |
+| [`modules/`](modules/) | APK builder, core runtime packager, ELF binary patch pipeline, I/O & env tests, standalone runner | [`patches`](modules/patches/README.md) · [`core`](modules/core/README.md) · [`builder`](modules/builder/README.md) · [`env`](modules/env/README.md) · [`io`](modules/io/README.md) · [`runner`](modules/runner/README.md) |
 | [`env/`](env/) | Bionic userspace bootstrap, `pkg` package manager, overlay scripts, and `liblse_compat.so` | [`env/README.md`](env/README.md) |
 | [`rust/`](rust/) | Zero-dependency ARMv8.0-A Rust binaries (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`) and `libagy_native.so` JNI | [`rust/README.md`](rust/README.md) |
 | [`config/`](config/) | Single source of truth for versions (`app.env`), paths, and tool constants | [`config/app.env`](config/app.env) |
@@ -315,16 +315,22 @@ cargo test --manifest-path rust/Cargo.toml # Rust unit tests
 ## License and Notices
 
 - **Repository Code ([`LICENSE`](LICENSE) / [`NOTICE`](NOTICE)):** Original source code, build scripts, ELF/web patchers, Rust runtime utilities, and documentation created in this repository (`app/`, `modules/`, `web/src/`, `web/patch_main.*`, `rust/`, `env/`, `config/`, `.github/`) are licensed under the **Apache License, Version 2.0**.
-- **Upstream Antigravity Core & Web Assets (Not Apache-2.0):** The upstream Linux ARM64 `language_server` binary and Google's upstream web workbench assets (`web/main.js`, CSS, workers, icons, and audio) are **proprietary components provided by Google LLC** and are **not** licensed under Apache-2.0; they remain governed by Google's applicable Terms of Service and software terms.
-- **Third-Party Open-Source Components Bundled at Runtime:**
+- **Upstream Antigravity Core & Web Assets (Not Apache-2.0):** The upstream Linux ARM64 `language_server` binary and Google's upstream web workbench assets (`web/main.js`, upstream workbench CSS, and notification audio) are **proprietary components provided by Google LLC** and are **not** licensed under Apache-2.0; they remain governed by Google's applicable Terms of Service and software terms.
+- **Third-Party Open-Source Components Bundled in the Repository / at Runtime ([`LICENSES/`](LICENSES/) · [`NOTICE`](NOTICE)):**
 
-| Component | Location / Source | License |
+| Component | Location / Version | License |
 | :--- | :--- | :--- |
-| **GNU C Library (`glibc`)** | `modules/core/glibc/` (`ld-linux-aarch64.so.1`, `libc.so.6`, etc.) | **LGPL-2.1+** (dynamically linked at runtime) |
-| **GCC Runtime (`libgcc_s.so.1`)** | `modules/core/glibc/libgcc_s.so.1` | **GPL-3.0** with GCC Runtime Library Exception |
-| **Termux Bootstrap & `libtermux-exec.so`** | `termux/termux-packages` `bootstrap-aarch64.zip`, `env/packages/`, `env/overlay/lib/` | Upstream open-source licenses (GPL-2.0/3.0, **Apache-2.0**, MIT, BSD) |
-| **Shizuku (`rish` / `rish_shizuku.dex`)** | RikkaApps/Shizuku (optional elevated shell integration) | **Apache-2.0** |
-| **CA Root Certificates** | `modules/core/certs/ca-certificates.crt` | **MPL-2.0** |
+| **GNU C Library (`glibc`)** | `modules/core/glibc/` (`ld-linux-aarch64.so.1`, `libc.so.6`, etc.; GNU libc `2.44-0`, compiled with GCC `16.1.0`) | [**LGPL-2.1+**](LICENSES/LGPL-2.1-or-later.txt) (dynamically linked; written source offer in [`NOTICE`](NOTICE)) |
+| **GCC Runtime (`libgcc_s.so.1`)** | `modules/core/glibc/libgcc_s.so.1` (GCC `14.2.1 20250228`) | [**GPL-3.0+**](LICENSES/GPL-3.0-or-later.txt) with [**GCC Exception 3.1**](LICENSES/GCC-exception-3.1.txt) |
+| **Termux Bootstrap & `libtermux-exec.so`** | `termux/termux-packages` `bootstrap-aarch64.zip`, `env/packages/`, `env/overlay/lib/libtermux-exec.so` | Upstream open-source licenses (GPL-2.0/3.0, [**Apache-2.0**](LICENSE), [**MIT**](LICENSES/MIT.txt), BSD; `termux-exec` is Apache-2.0) |
+| **Shizuku (`rish` / `rish_shizuku.dex`)** | RikkaApps/Shizuku (optional elevated shell integration) | [**Apache-2.0**](LICENSE) |
+| **CA Root Certificates** | `modules/core/certs/ca-certificates.crt` (Mozilla NSS `certdata.txt`, 2026-08-13) | [**MPL-2.0**](LICENSES/MPL-2.0.txt) |
+| **PrismJS** | `web/prism_bundle.js`, `web/prism/components/*`, Prism syntax palettes in `web/jetbox.css` | [**MIT**](LICENSES/MIT.txt) |
+| **Mozilla PDF.js** | `web/workers/pdf.min.mjs`, `web/workers/pdf.worker.mjs` (`v5.3.93`) | [**Apache-2.0**](LICENSE) |
+| **Shiki & Google Closure Library** | `web/workers/shiki_worker.js` | [**MIT**](LICENSES/MIT.txt) / [**Apache-2.0**](LICENSE) |
+| **ReactTooltip** | `web/jetbox.css` | [**MIT**](LICENSES/MIT.txt) |
+| **Tailwind CSS** | `web/compiled_tailwind.css` (`v4.2.2`) | [**MIT**](LICENSES/MIT.txt) |
+| **Symbols Icon Theme** | `web/symbols-icons/*` (`symbol-icon-theme.json`, SVG icons) | [**MIT**](LICENSES/MIT.txt) |
 | **Catalogue Skills & Plugins** | Installed on demand via **Skills & Plugins Catalogue** | Respective upstream repository licenses |
 
 - **Disclaimer:** This is an independent, unofficial community port and is not affiliated with, endorsed by, or sponsored by Google LLC or any third-party AI provider. All trademarks belong to their respective owners. When using BYOK API keys or Google OAuth, you are responsible for complying with each provider's Terms of Service.

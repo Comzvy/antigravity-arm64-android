@@ -4,6 +4,8 @@ prepare_runtime.py - Assembles a fully patched, verified runtime in destination 
 """
 import sys
 import os
+import json
+import hashlib
 import shutil
 import tempfile
 
@@ -23,7 +25,60 @@ TARGET_SHA_FULL = "013ac023b9d5fe5cde5c4ee0d5d10db9fcaaf720421abab677d0b1c9dfe9b
 TARGET_SHA_NO_BYPASS = "38eef505ae9be1bf71f3b1040e8f97aef0cd749c7904541c783c28d9975a5c51"
 DEFAULT_DEST = "/data/user/0/com.agy/files/standalone_runtime"
 
-def prepare(dest_runtime_dir: str = DEFAULT_DEST, no_bypass: bool = False) -> bool:
+
+def sha256_file(path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def verify_pristine_binary(staged_bin: str, checksums_path: str) -> str:
+    if not os.path.isfile(checksums_path):
+        raise FileNotFoundError(f"Pristine checksum spec not found: {checksums_path}")
+    with open(checksums_path, "r", encoding="utf-8") as f:
+        spec = json.load(f)
+    binary_spec = spec.get("binary") if isinstance(spec, dict) else None
+    if not isinstance(binary_spec, dict) or not binary_spec.get("sha256"):
+        raise ValueError(f"Invalid checksum spec (missing binary.sha256): {checksums_path}")
+
+    expected_size = binary_spec.get("size")
+    actual_size = os.path.getsize(staged_bin)
+    if expected_size is not None and actual_size != int(expected_size):
+        raise RuntimeError(
+            f"Pristine core size mismatch: expected {int(expected_size):,} bytes, got {actual_size:,} bytes"
+        )
+
+    expected_sha = str(binary_spec["sha256"]).lower()
+    actual_sha = sha256_file(staged_bin)
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"Pristine core SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+        )
+    return actual_sha
+
+
+def atomic_cache_write(src_path: str, dst_path: str) -> None:
+    dst_dir = os.path.dirname(os.path.abspath(dst_path))
+    os.makedirs(dst_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cache_tmp_", dir=dst_dir)
+    try:
+        with os.fdopen(fd, "wb") as dst_f, open(src_path, "rb") as src_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def prepare(dest_runtime_dir: str = DEFAULT_DEST, no_bypass: bool = False, core_dir: str = None) -> bool:
     no_bypass = no_bypass or (os.environ.get("NO_BYPASS") == "1") or (os.environ.get("SKIP_GATES") == "1")
 
     print("=" * 60)
@@ -31,8 +86,9 @@ def prepare(dest_runtime_dir: str = DEFAULT_DEST, no_bypass: bool = False) -> bo
     print("=" * 60)
 
     dest_runtime_dir = os.path.abspath(dest_runtime_dir)
-    core_dir = os.path.join(MODULES_DIR, "core")
+    core_dir = os.path.abspath(core_dir) if core_dir else os.path.join(MODULES_DIR, "core")
     archive_path = os.path.join(core_dir, "pristine", "language_server.tar.gz")
+    checksums_path = os.path.join(core_dir, "spec", "checksums.json")
 
     tmp_dir = tempfile.mkdtemp(prefix="agy_staging_")
     app_base = "/data/user/0/com.agy.dev" if os.path.exists("/data/user/0/com.agy.dev") and os.access("/data/user/0/com.agy.dev", os.W_OK) else "/data/user/0/com.agy"
@@ -46,33 +102,37 @@ def prepare(dest_runtime_dir: str = DEFAULT_DEST, no_bypass: bool = False) -> bo
         staged_bin = os.path.join(tmp_dir, "language_server")
         cache_valid = False
         if os.path.isfile(cached_patched):
-            import hashlib
-            hasher = hashlib.sha256()
-            with open(cached_patched, "rb") as f:
-                while chunk := f.read(65536):
-                    hasher.update(chunk)
-            if hasher.hexdigest() == target_sha:
+            cached_sha = sha256_file(cached_patched)
+            if target_sha and cached_sha == target_sha.lower():
                 cache_valid = True
                 print(f"\n[1-2/4] Reusing cached patched core (SHA-256 verified: {target_sha[:8]}...)...")
                 shutil.copyfile(cached_patched, staged_bin)
             else:
-                print(f"\n[!] Cached core SHA mismatch ({hasher.hexdigest()[:8]} != {target_sha[:8]}); re-patching...")
+                print(f"\n[!] Cached core SHA mismatch ({cached_sha[:8]} != {target_sha[:8]}); re-patching...")
 
         if not cache_valid:
-            # 1. Extract pristine core to temporary staging area
-            print("\n[1/4] Extracting pristine core archive...")
+            # 1. Extract and verify pristine core against checksums.json
+            print("\n[1/4] Extracting and verifying pristine core archive...")
             extractor.extract_core(archive_path, staged_bin)
-            print(f"  [OK] Extracted: {os.path.getsize(staged_bin):,} bytes")
+            pristine_sha = verify_pristine_binary(staged_bin, checksums_path)
+            print(f"  [OK] Extracted & verified pristine SHA-256: {pristine_sha[:12]}... ({os.path.getsize(staged_bin):,} bytes)")
 
-            # 2. Apply patch modules
+            # 2. Apply patch modules (fail-closed: allow_missing=False)
             print(f"\n[2/4] Applying modules/patches pipeline (skip_gates={no_bypass})...")
-            ok_patch = pipeline.run_pipeline(staged_bin, dry_run=False, verify=False, allow_missing=True, skip_gates=no_bypass)
-            assert ok_patch, "Patch pipeline failed!"
-            print("  [OK] Patches applied and verified.")
+            ok_patch = pipeline.run_pipeline(staged_bin, dry_run=False, verify=False, allow_missing=False, skip_gates=no_bypass)
+            if not ok_patch:
+                raise RuntimeError("Patch pipeline failed!")
+
+            patched_sha = sha256_file(staged_bin)
+            if target_sha and patched_sha != target_sha.lower():
+                raise RuntimeError(
+                    f"Patched core SHA-256 mismatch: expected {target_sha}, got {patched_sha}"
+                )
+            print(f"  [OK] Patches applied and target SHA-256 verified ({patched_sha[:12]}...).")
             try:
-                shutil.copyfile(staged_bin, cached_patched)
-            except Exception:
-                pass
+                atomic_cache_write(staged_bin, cached_patched)
+            except Exception as e:
+                print(f"  [WARN] Could not populate patched core cache ({cached_patched}): {e}", file=sys.stderr)
 
         # 3. Assemble full runtime assets into destination
         print(f"\n[3/4] Assembling runtime assets -> {dest_runtime_dir}...")
@@ -86,7 +146,8 @@ def prepare(dest_runtime_dir: str = DEFAULT_DEST, no_bypass: bool = False) -> bo
         print("\n[4/4] Verifying destination integrity...")
         manifest_path = os.path.join(dest_runtime_dir, "manifest.json")
         ok_verify = manifest_verifier.verify_manifest(manifest_path, dest_runtime_dir)
-        assert ok_verify, "Manifest verification failed on assembled runtime!"
+        if not ok_verify:
+            raise RuntimeError("Manifest verification failed on assembled runtime!")
         print("  [OK] Cryptographic manifest verified 100% byte-for-byte.")
 
         print("\n" + "=" * 60)
