@@ -113,45 +113,116 @@ public class AppFileProvider extends ContentProvider {
         if (path == null) {
             throw new IllegalArgumentException("Invalid URI: " + uri);
         }
-        File file = new File(path);
+        Context context = getContext();
+        if (context == null) {
+            throw new SecurityException("Provider context unavailable");
+        }
+        File filesDir = context.getFilesDir();
+        File cacheDir = context.getCacheDir();
+        File appDataDir = context.getApplicationInfo() != null && context.getApplicationInfo().dataDir != null
+                ? new File(context.getApplicationInfo().dataDir) : null;
+        File extStorage = Environment.getExternalStorageDirectory();
+        File extFiles = context.getExternalFilesDir(null);
+        File extCache = context.getExternalCacheDir();
         try {
-            String canonical = file.getCanonicalPath();
-            Context context = getContext();
-            if (context != null) {
-                File filesDir = context.getFilesDir();
-                File cacheDir = context.getCacheDir();
-                File appDataDir = context.getApplicationInfo() != null && context.getApplicationInfo().dataDir != null
-                        ? new File(context.getApplicationInfo().dataDir) : null;
-                File extStorage = Environment.getExternalStorageDirectory();
-                File extFiles = context.getExternalFilesDir(null);
-                File extCache = context.getExternalCacheDir();
-
-                File[] allowedDirs = new File[] {
-                    filesDir,
-                    cacheDir,
-                    appDataDir,
-                    extStorage,
-                    extFiles,
-                    extCache
-                };
-
-                boolean isAllowed = false;
-                for (File dir : allowedDirs) {
-                    if (dir != null) {
-                        String allowedDir = dir.getCanonicalPath();
-                        if (canonical.equals(allowedDir) || canonical.startsWith(allowedDir + File.separator)) {
-                            isAllowed = true;
-                            break;
-                        }
-                    }
-                }
-                if (!isAllowed) {
-                    throw new SecurityException("Path traversal attempt or unauthorized path: " + canonical);
-                }
-            }
-            return new File(canonical);
+            return resolveAllowedFile(path, filesDir, cacheDir, appDataDir, extStorage, extFiles, extCache);
         } catch (IOException e) {
             throw new IllegalArgumentException("Failed to resolve canonical path: " + path, e);
         }
+    }
+
+    static File resolveAllowedFile(String rawPath, File filesDir, File cacheDir, File appDataDir,
+                                   File extStorage, File extFiles, File extCache) throws IOException {
+        if (rawPath == null || rawPath.isEmpty()) {
+            throw new IllegalArgumentException("Invalid file path");
+        }
+        String canonical = new File(rawPath).getCanonicalPath();
+        File[] allowedDirs = new File[] {
+                filesDir,
+                cacheDir,
+                appDataDir,
+                extStorage,
+                extFiles,
+                extCache
+        };
+
+        boolean isAllowed = false;
+        for (File dir : allowedDirs) {
+            if (dir != null && isSameOrInside(dir, canonical)) {
+                isAllowed = true;
+                break;
+            }
+        }
+        if (!isAllowed) {
+            throw new SecurityException("Path traversal attempt or unauthorized path: " + canonical);
+        }
+        if (isSensitivePath(canonical, filesDir, appDataDir)) {
+            throw new SecurityException("Access denied to sensitive internal path: " + canonical);
+        }
+        return new File(canonical);
+    }
+
+    /**
+     * Denylist for sensitive internal app state that must never be exported via {@code content://}
+     * URIs or opened externally, evaluated on canonical paths so {@code ..} and symlink bypasses
+     * cannot evade it.
+     */
+    public static boolean isSensitivePath(String canonicalPath, File filesDir, File appDataDir) throws IOException {
+        if (canonicalPath == null || canonicalPath.isEmpty()) {
+            return true;
+        }
+        String canonical = new File(canonicalPath).getCanonicalPath();
+        File effectiveDataDir = appDataDir;
+        if (effectiveDataDir == null && filesDir != null) {
+            effectiveDataDir = filesDir.getParentFile();
+        }
+        if (effectiveDataDir != null) {
+            if (isSameOrInside(new File(effectiveDataDir, "shared_prefs"), canonical)) {
+                return true;
+            }
+            if (isSameOrInside(effectiveDataDir, canonical)
+                    && hasPathSegment(canonical, effectiveDataDir.getCanonicalPath(), "shared_prefs")) {
+                return true;
+            }
+        }
+        if (filesDir != null) {
+            if (isSameOrInside(new File(filesDir, "shared_prefs"), canonical)
+                    || isSameOrInside(new File(filesDir, ".gemini/agy-google-accounts.json"), canonical)
+                    || isSameOrInside(new File(filesDir, ".gemini/jetski-standalone-oauth-token"), canonical)
+                    || isSameOrInside(new File(filesDir, "logs/gateway.token"), canonical)
+                    || isSameOrInside(new File(filesDir, "logs/agent_browser.state"), canonical)) {
+                return true;
+            }
+        }
+
+        String baseName = new File(canonical).getName();
+        return matchesSensitiveFileName(baseName, "agy-google-accounts.json")
+                || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token")
+                || matchesSensitiveFileName(baseName, "gateway.token")
+                || matchesSensitiveFileName(baseName, "agent_browser.state")
+                || matchesSensitiveFileName(baseName, "DevToolsActivePort");
+    }
+
+    private static boolean matchesSensitiveFileName(String baseName, String target) {
+        return target.equals(baseName) || baseName.startsWith(target + ".");
+    }
+
+    private static boolean isSameOrInside(File root, String canonicalTarget) throws IOException {
+        String allowedDir = root.getCanonicalPath();
+        return canonicalTarget.equals(allowedDir)
+                || canonicalTarget.startsWith(allowedDir + File.separator);
+    }
+
+    private static boolean hasPathSegment(String canonicalTarget, String canonicalRoot, String segment) {
+        String rel = canonicalTarget.equals(canonicalRoot)
+                ? ""
+                : canonicalTarget.substring(canonicalRoot.length());
+        String[] parts = rel.split(java.util.regex.Pattern.quote(File.separator));
+        for (String part : parts) {
+            if (segment.equals(part)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

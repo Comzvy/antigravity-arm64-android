@@ -29,14 +29,18 @@ public final class EnvInstallScheduler {
             @Override
             public void run() {
                 try {
+                    OverlaySync.SyncResult preSync = OverlaySync.syncIfNeeded(rm.appContext());
                     boolean fresh = EnvInstaller.install(rm.appContext());
+                    OverlaySync.SyncResult postSync = fresh
+                            ? OverlaySync.syncIfNeeded(rm.appContext())
+                            : OverlaySync.SyncResult.NO_OP;
                     EnvBundleManifest manifest = EnvBundleManifest.load(rm.appContext().getAssets());
                     boolean seeded = SeedPackageInstaller.installDefaults(
                             rm.appContext(), EnvInstaller.prefix(rm.appContext()), manifest.seedPackages);
                     // The core is glibc and must not inherit bionic's LD_* vars,
                     // so bridges set the bionic env for each child only. Seeded
                     // packages can add commands, so refresh the bridge inventory after them.
-                    ShellBridgeInstaller.install(rm, fresh || seeded);
+                    ShellBridgeInstaller.install(rm, fresh || seeded || preSync.changed || postSync.changed);
                     Log.i(TAG, "env ready; bundle=" + manifest.bundleId
                             + " seeded=" + seeded + "; runtime/bin bridges refreshed");
                 } catch (Throwable e) {

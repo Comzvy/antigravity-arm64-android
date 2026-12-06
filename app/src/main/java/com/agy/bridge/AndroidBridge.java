@@ -36,6 +36,14 @@ public final class AndroidBridge {
         this.config = new EngineConfigJson(appContext, runtime, engine, shizuku, themeBridge);
     }
 
+    /** Package-private constructor for pure-JVM token-gate unit tests without Android stubs. */
+    AndroidBridge(ThemeBridge themeBridge) {
+        this.appContext = null;
+        this.themeBridge = themeBridge;
+        this.engine = null;
+        this.config = null;
+    }
+
     /** Host activity, used to dismiss the native splash once the UI has painted. */
     public void setActivity(MainActivity activity) {
         this.activityRef = activity != null ? new WeakReference<MainActivity>(activity) : null;
@@ -50,7 +58,10 @@ public final class AndroidBridge {
     }
 
     @JavascriptInterface
-    public void openDirectoryPicker() {
+    public void openDirectoryPicker(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act != null) {
             act.runOnUiThread(new Runnable() {
@@ -85,9 +96,11 @@ public final class AndroidBridge {
             if (!target.isFile() || !target.canRead()) {
                 return false;
             }
-            String name = target.getName();
-            if ("jetski-standalone-oauth-token".equals(name)
-                    || "agy-google-accounts.json".equals(name)) {
+            java.io.File appDataDir = appContext.getApplicationInfo() != null
+                    && appContext.getApplicationInfo().dataDir != null
+                    ? new java.io.File(appContext.getApplicationInfo().dataDir) : null;
+            if (com.agy.util.AppFileProvider.isSensitivePath(
+                    target.getCanonicalPath(), appContext.getFilesDir(), appDataDir)) {
                 return false;
             }
             java.io.File[] allowedRoots = new java.io.File[] {
@@ -133,17 +146,26 @@ public final class AndroidBridge {
     }
 
     @JavascriptInterface
-    public boolean setTheme(String mode) {
+    public boolean setTheme(String token, String mode) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
         return themeBridge.setTheme(mode);
     }
 
     @JavascriptInterface
-    public boolean setThemeByUser(final String mode) {
+    public boolean setThemeByUser(String token, String mode) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
         return themeBridge.setThemeByUser(mode);
     }
 
     @JavascriptInterface
-    public void onVisualThemeChanged(String visual) {
+    public void onVisualThemeChanged(String token, String visual) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
         themeBridge.onVisualThemeChanged(visual);
     }
 
@@ -164,7 +186,10 @@ public final class AndroidBridge {
     }
 
     @JavascriptInterface
-    public void setDesktopMode(boolean enabled) {
+    public void setDesktopMode(String token, boolean enabled) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
         ui.setDesktopMode(enabled);
     }
 
@@ -858,7 +883,10 @@ public final class AndroidBridge {
 
     /** Triggers native Android tactile haptic feedback on UI interactions. */
     @JavascriptInterface
-    public void performHapticFeedback(final String type) {
+    public void performHapticFeedback(String token, final String type) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act == null) {
             return;
@@ -887,7 +915,10 @@ public final class AndroidBridge {
 
     /** Shows a short native Android toast message. */
     @JavascriptInterface
-    public void showToast(final String message) {
+    public void showToast(String token, final String message) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
         if (message == null || message.trim().isEmpty()) {
             return;
         }
@@ -949,12 +980,16 @@ public final class AndroidBridge {
         }
     }
 
-    private boolean matchesNativeBridgeToken(String candidate) {
-        if (candidate == null) {
+    boolean matchesNativeBridgeToken(String candidate) {
+        return matchesTokenConstantTime(blobBridgeToken, candidate);
+    }
+
+    static boolean matchesTokenConstantTime(String expectedToken, String candidate) {
+        if (expectedToken == null || candidate == null) {
             return false;
         }
         try {
-            byte[] expected = blobBridgeToken.getBytes(Charset.forName("UTF-8"));
+            byte[] expected = expectedToken.getBytes(Charset.forName("UTF-8"));
             byte[] actual = candidate.getBytes(Charset.forName("UTF-8"));
             return MessageDigest.isEqual(expected, actual);
         } catch (Exception ignored) {

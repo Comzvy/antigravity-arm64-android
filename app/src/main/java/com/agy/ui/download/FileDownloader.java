@@ -357,13 +357,7 @@ public final class FileDownloader {
                     final File savedFile = target;
                     MediaScannerConnection.scanFile(context, new String[]{savedFile.getAbsolutePath()}, null, null);
 
-                    new Handler(Looper.getMainLooper()).post(new Runnable() {
-                        @Override
-                        public void run() {
-                            Toast.makeText(context, "Saved to Downloads: " + savedFile.getName(), Toast.LENGTH_LONG).show();
-                            com.agy.util.UriDispatcher.openFile(context, savedFile);
-                        }
-                    });
+                    notifyDownloadSaved(context, savedFile, mimeType);
                     Log.i(TAG, "Blob saved to: " + savedFile.getAbsolutePath());
                 } catch (final Exception e) {
                     Log.e(TAG, "Failed to save blob", e);
@@ -429,13 +423,7 @@ public final class FileDownloader {
                     final File savedFile = target;
                     MediaScannerConnection.scanFile(activity, new String[]{savedFile.getAbsolutePath()}, null, null);
 
-                    new Handler(Looper.getMainLooper()).post(new Runnable() {
-                        @Override
-                        public void run() {
-                            Toast.makeText(activity, "Saved to Downloads: " + savedFile.getName(), Toast.LENGTH_LONG).show();
-                            com.agy.util.UriDispatcher.openFile(activity, savedFile);
-                        }
-                    });
+                    notifyDownloadSaved(activity, savedFile, type);
                     Log.i(TAG, "Direct download saved: " + savedFile.getAbsolutePath());
                 } catch (final Exception e) {
                     Log.e(TAG, "Direct download failed", e);
@@ -452,6 +440,52 @@ public final class FileDownloader {
                 }
             }
         }).start();
+    }
+
+    /**
+     * Never auto-open downloaded Android package archives ({@code .apk}, {@code .apks},
+     * {@code .xapk}, or {@code application/vnd.android.package-archive}) immediately after
+     * download so web content cannot trigger an unsolicited package installer prompt.
+     */
+    static boolean shouldAutoOpenDownloadedFile(File savedFile, String mimeType) {
+        if (savedFile == null) {
+            return false;
+        }
+        String name = savedFile.getName();
+        if (name != null) {
+            String lower = name.trim().toLowerCase(java.util.Locale.US);
+            if (lower.endsWith(".apk") || lower.endsWith(".apks") || lower.endsWith(".xapk")) {
+                return false;
+            }
+        }
+        if (mimeType != null) {
+            String lowerMime = mimeType.trim().toLowerCase(java.util.Locale.US);
+            int semi = lowerMime.indexOf(';');
+            if (semi >= 0) {
+                lowerMime = lowerMime.substring(0, semi).trim();
+            }
+            if ("application/vnd.android.package-archive".equals(lowerMime)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void notifyDownloadSaved(final Context context, final File savedFile, final String mimeType) {
+        final boolean autoOpen = shouldAutoOpenDownloadedFile(savedFile, mimeType);
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                if (autoOpen) {
+                    Toast.makeText(context, "Saved to Downloads: " + savedFile.getName(), Toast.LENGTH_LONG).show();
+                    com.agy.util.UriDispatcher.openFile(context, savedFile);
+                } else {
+                    Toast.makeText(context,
+                            "APK saved to Downloads: " + savedFile.getName() + " (open manually to install)",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        });
     }
 
     private static String safeFileName(String filename) {

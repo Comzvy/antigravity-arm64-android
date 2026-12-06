@@ -74,10 +74,12 @@ public final class CoreInstaller {
             ShellBridgeInstaller.installFallbackBridges(rm.getBinDir(), ctx);
             ShellBridgeInstaller.installOpenUrlShims(rm.getBinDir(), ctx);
             installCoreExecutableWrapper(rm);
-            // If the env prefix survived a previous launch, its bridges are cheap to
-            // (re)write now. A fresh env install rewrites them when it finishes.
+            // If the env prefix survived a previous launch, atomically refresh any
+            // APK-managed overlay binaries (agy-{daemon,fix-paths,notify,upgrade})
+            // before regenerating bridges or launching agy-daemon.
             if (EnvInstaller.isInstalled(ctx)) {
-                ShellBridgeInstaller.install(rm);
+                OverlaySync.SyncResult overlaySync = OverlaySync.syncIfNeeded(ctx);
+                ShellBridgeInstaller.install(rm, overlaySync.changed);
             }
         }
         if (!isWebExtracted(rm)) {

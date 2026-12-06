@@ -1,0 +1,142 @@
+package com.agy.bridge;
+
+import android.webkit.JavascriptInterface;
+
+import java.lang.reflect.Method;
+
+/**
+ * Pure-JVM unit tests verifying that all 7 mutating UI methods on {@link AndroidBridge}
+ * require the native bridge token with the exact canonical signature contract (#32),
+ * while read-only getters remain 0-arg.
+ */
+public final class AndroidBridgeSecurityTest {
+
+    private static int passed = 0;
+
+    private static void assertTrue(String label, boolean cond) {
+        if (!cond) {
+            throw new AssertionError(label + ": expected true");
+        }
+        passed++;
+    }
+
+    private static void assertFalse(String label, boolean cond) {
+        if (cond) {
+            throw new AssertionError(label + ": expected false");
+        }
+        passed++;
+    }
+
+    private static void assertMethodContract(String name, Class<?> returnType, Class<?>... params)
+            throws Exception {
+        Method m = AndroidBridge.class.getMethod(name, params);
+        assertTrue(name + " has @JavascriptInterface",
+                m.isAnnotationPresent(JavascriptInterface.class));
+        assertTrue(name + " return type matches " + returnType.getSimpleName(),
+                returnType.equals(m.getReturnType()));
+    }
+
+    private static void assertMethodAbsent(String name, Class<?>... params) {
+        boolean found = false;
+        try {
+            AndroidBridge.class.getMethod(name, params);
+            found = true;
+        } catch (NoSuchMethodException expected) {
+        }
+        assertFalse("legacy ungated signature absent for " + name, found);
+    }
+
+    private static void testCanonicalTokenGatedSignatures() throws Exception {
+        // All 7 mutating UI methods must have the exact canonical token-first signatures
+        assertMethodContract("openDirectoryPicker", void.class, String.class);
+        assertMethodContract("setTheme", boolean.class, String.class, String.class);
+        assertMethodContract("setThemeByUser", boolean.class, String.class, String.class);
+        assertMethodContract("onVisualThemeChanged", void.class, String.class, String.class);
+        assertMethodContract("setDesktopMode", void.class, String.class, boolean.class);
+        assertMethodContract("performHapticFeedback", void.class, String.class, String.class);
+        assertMethodContract("showToast", void.class, String.class, String.class);
+
+        // Old ungated signatures must no longer exist
+        assertMethodAbsent("openDirectoryPicker");
+        assertMethodAbsent("setTheme", String.class);
+        assertMethodAbsent("setThemeByUser", String.class);
+        assertMethodAbsent("onVisualThemeChanged", String.class);
+        assertMethodAbsent("setDesktopMode", boolean.class);
+        assertMethodAbsent("performHapticFeedback", String.class);
+        assertMethodAbsent("showToast", String.class);
+
+        // Read-only getters must remain 0-arg @JavascriptInterface
+        assertMethodContract("getTheme", String.class);
+        assertMethodContract("getSystemTheme", String.class);
+        assertMethodContract("isDesktopMode", boolean.class);
+        assertMethodContract("isVoiceRecognitionAvailable", boolean.class);
+    }
+
+    private static void testConstantTimeTokenComparison() {
+        String valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assertTrue("exact token matches", AndroidBridge.matchesTokenConstantTime(valid, valid));
+        assertFalse("null candidate rejected", AndroidBridge.matchesTokenConstantTime(valid, null));
+        assertFalse("empty candidate rejected", AndroidBridge.matchesTokenConstantTime(valid, ""));
+        assertFalse("wrong token rejected", AndroidBridge.matchesTokenConstantTime(valid, valid + "0"));
+        assertFalse("single-char mismatch rejected",
+                AndroidBridge.matchesTokenConstantTime(valid, "f" + valid.substring(1)));
+        assertFalse("null expected rejected", AndroidBridge.matchesTokenConstantTime(null, valid));
+    }
+
+    private static void testRuntimeTokenRejectionBeforeSideEffects() {
+        // Construct with null ThemeBridge so any call that slips past the token guard
+        // throws NullPointerException, while rejected calls return safely.
+        AndroidBridge bridge = new AndroidBridge(null);
+        String validToken = bridge.getBlobBridgeToken();
+        assertTrue("generated token is 64-char hex",
+                validToken != null && validToken.matches("^[0-9a-f]{64}$"));
+        assertTrue("valid token accepted", bridge.matchesNativeBridgeToken(validToken));
+        assertFalse("bad token rejected", bridge.matchesNativeBridgeToken("wrong-token"));
+        assertFalse("null token rejected", bridge.matchesNativeBridgeToken(null));
+
+        String[] badTokens = {null, "", "wrong-token", validToken.substring(0, 63) + "X"};
+        for (String bad : badTokens) {
+            bridge.openDirectoryPicker(bad);
+            assertFalse("setTheme rejected for bad token", bridge.setTheme(bad, "dark"));
+            assertFalse("setThemeByUser rejected for bad token", bridge.setThemeByUser(bad, "dark"));
+            bridge.onVisualThemeChanged(bad, "dark");
+            bridge.setDesktopMode(bad, true);
+            bridge.performHapticFeedback(bad, "tap");
+            bridge.showToast(bad, "hi");
+            passed += 5;
+        }
+
+        // Confirm valid token actually passes the gate into themeBridge (null -> NPE)
+        boolean reachedTheme = false;
+        try {
+            bridge.setTheme(validToken, "dark");
+        } catch (NullPointerException expected) {
+            reachedTheme = true;
+        }
+        assertTrue("valid token passes guard into themeBridge", reachedTheme);
+
+        // Confirm setThemeByUser and onVisualThemeChanged also pass gate with valid token
+        boolean reachedByUser = false;
+        try {
+            bridge.setThemeByUser(validToken, "light");
+        } catch (NullPointerException expected) {
+            reachedByUser = true;
+        }
+        assertTrue("valid token passes guard into setThemeByUser", reachedByUser);
+
+        boolean reachedVisual = false;
+        try {
+            bridge.onVisualThemeChanged(validToken, "dark");
+        } catch (NullPointerException expected) {
+            reachedVisual = true;
+        }
+        assertTrue("valid token passes guard into onVisualThemeChanged", reachedVisual);
+    }
+
+    public static void main(String[] args) throws Exception {
+        testCanonicalTokenGatedSignatures();
+        testConstantTimeTokenComparison();
+        testRuntimeTokenRejectionBeforeSideEffects();
+        System.out.println("AndroidBridgeSecurityTest: ALL " + passed + " ASSERTIONS PASSED");
+    }
+}

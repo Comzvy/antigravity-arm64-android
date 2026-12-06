@@ -139,9 +139,49 @@ public final class FileDownloaderTest {
         assertEq("queue empty after concurrent drain", 0, FileDownloader.pendingTaskCount());
     }
 
+    private static void testApkAutoOpenBlocked() {
+        assertFalse("null file never auto-opened",
+                FileDownloader.shouldAutoOpenDownloadedFile(null, "text/plain"));
+        assertFalse(".apk never auto-opened (octet-stream)",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/update.apk"), "application/octet-stream"));
+        assertFalse(".APK uppercase never auto-opened (null mime)",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/RELEASE.APK"), null));
+        assertFalse(".apks never auto-opened",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/bundle.apks"), "application/octet-stream"));
+        assertFalse(".xapk never auto-opened",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/bundle.xapk"), "application/octet-stream"));
+        assertFalse("package-archive MIME never auto-opened even with .bin extension",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/payload.bin"),
+                        "application/vnd.android.package-archive"));
+        assertFalse("package-archive MIME with charset never auto-opened",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/payload.bin"),
+                        "application/vnd.android.package-archive; charset=binary"));
+
+        // Non-APK files still auto-open normally
+        assertTrue(".pdf auto-opens",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/report.pdf"), "application/pdf"));
+        assertTrue(".png auto-opens",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/photo.png"), "image/png"));
+        assertTrue(".zip auto-opens",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/archive.zip"), "application/zip"));
+        assertTrue(".txt auto-opens",
+                FileDownloader.shouldAutoOpenDownloadedFile(
+                        new java.io.File("/sdcard/Download/notes.txt"), "text/plain"));
+    }
+
     public static void main(String[] args) throws Exception {
         testStoragePermissionSdkDecision();
         testPendingQueueFifoAndNoOverwrite();
+        testApkAutoOpenBlocked();
         System.out.println("FileDownloaderTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

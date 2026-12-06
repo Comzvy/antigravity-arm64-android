@@ -8,6 +8,8 @@ import com.agy.install.TarExtractor;
 import com.agy.util.AtomicFileWriter;
 import com.agy.util.FileModeUtil;
 import com.agy.util.PathSafety;
+import com.agy.util.Sha256;
+import com.agy.util.StreamDrain;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -21,11 +23,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.nio.charset.Charset;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -43,8 +51,23 @@ public final class CatalogueManager {
     }
 
     private static final String TAG = "CatalogueManager";
-    private static final String RTK_RELEASE_TAR_GZ =
-            "https://github.com/rtk-ai/rtk/releases/latest/download/rtk-aarch64-unknown-linux-musl.tar.gz";
+    static final String RTK_VERSION = "v1.3.0";
+    static final String RTK_RELEASE_TAR_GZ =
+            "https://github.com/rtk-ai/rtk/releases/download/" + RTK_VERSION
+                    + "/rtk-aarch64-unknown-linux-musl.tar.gz";
+    static final String RTK_RELEASE_SHA256 =
+            "82c3f2e3e60dc11f7e2c55656ca262fd52108ebe521f5cd3cae90c6a17691dc9";
+    static final long MAX_ZIP_UNCOMPRESSED_BYTES = 100L * 1024L * 1024L;
+    static final int MAX_ZIP_ENTRIES = 4096;
+    static final long MAX_DOWNLOAD_BYTES = 100L * 1024L * 1024L;
+    private static final Set<String> TRUSTED_DOWNLOAD_HOSTS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "github.com",
+                    "codeload.github.com",
+                    "raw.githubusercontent.com",
+                    "objects.githubusercontent.com",
+                    "release-assets.githubusercontent.com"
+            )));
     private static final String RTK_RULES_AGENTS_MD =
             "# Command output\n\n"
                     + "Command output here is condensed to save tokens, keeping every signal and dropping costly noise. "
@@ -474,8 +497,9 @@ public final class CatalogueManager {
                 File tarFile = new File(workDir, "rtk.tar.gz");
                 File extractDir = new File(workDir, "extract");
                 emitSafe(emitter, jobId, safeId, true, "downloading",
-                        "Downloading RTK ARM64 binary...", false, true);
+                        "Downloading RTK " + RTK_VERSION + " ARM64 binary...", false, true);
                 downloadToFile(RTK_RELEASE_TAR_GZ, tarFile);
+                verifyFileSha256(tarFile, RTK_RELEASE_SHA256, "RTK " + RTK_VERSION);
 
                 emitSafe(emitter, jobId, safeId, true, "extracting",
                         "Extracting RTK runtime binary...", false, true);
@@ -538,17 +562,51 @@ public final class CatalogueManager {
             ProcessBuilder pb = new ProcessBuilder(
                     rtkBin.getAbsolutePath(), "init", "--agent", "antigravity", "--global", "--auto-patch");
             pb.directory(filesDir);
-            pb.redirectErrorStream(true);
             pb.environment().put("HOME", filesDir.getAbsolutePath());
             pb.environment().put("PATH", filesDir.getAbsolutePath() + "/usr/bin:"
                     + filesDir.getAbsolutePath() + "/runtime/bin:/system/bin");
-            Process p = pb.start();
-            if (!p.waitFor(10, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-            }
+            runBoundedWithDrain(pb, 10_000L, "RtkInitDrain");
         } catch (Exception e) {
             Log.w(TAG, "rtk init skipped: " + e.getMessage());
         }
+    }
+
+    /**
+     * Runs a child process with merged stderr->stdout drained on a daemon thread so a
+     * child writing > 64 KiB can never deadlock on a full pipe buffer (API 24+ safe).
+     *
+     * @return {@code true} if the process exited before {@code timeoutMs}, {@code false} if killed.
+     */
+    static boolean runBoundedWithDrain(ProcessBuilder pb, long timeoutMs, String drainThreadName)
+            throws IOException, InterruptedException {
+        pb.redirectErrorStream(true);
+        final Process p = pb.start();
+        try {
+            p.getOutputStream().close();
+        } catch (IOException ignored) {
+        }
+        Thread drainer = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try (InputStream in = p.getInputStream()) {
+                    StreamDrain.drain(in);
+                } catch (IOException ignored) {
+                }
+            }
+        }, drainThreadName != null ? drainThreadName : "ProcessDrain");
+        drainer.setDaemon(true);
+        drainer.start();
+
+        boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!finished) {
+            p.destroyForcibly();
+        }
+        try {
+            drainer.join(1000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return finished;
     }
 
     private static void installSkill(Context context, String jobId, String safeId, String name,
@@ -769,9 +827,137 @@ public final class CatalogueManager {
         }
     }
 
+    static void verifyFileSha256(File file, String expectedSha256, String label) throws IOException {
+        if (file == null || !file.isFile()) {
+            throw new IOException(label + " archive missing for SHA-256 verification");
+        }
+        if (expectedSha256 == null || !expectedSha256.matches("^[0-9a-fA-F]{64}$")) {
+            throw new IOException(label + " expected SHA-256 checksum is invalid");
+        }
+        String actual;
+        try {
+            actual = Sha256.of(file);
+        } catch (Exception e) {
+            throw new IOException(label + " SHA-256 calculation failed: " + e.getMessage(), e);
+        }
+        if (actual == null || actual.length() != 64) {
+            file.delete();
+            throw new IOException(label + " SHA-256 calculation returned invalid digest");
+        }
+        Charset utf8 = Charset.forName("UTF-8");
+        byte[] expBytes = expectedSha256.toLowerCase(Locale.US).getBytes(utf8);
+        byte[] actBytes = actual.toLowerCase(Locale.US).getBytes(utf8);
+        if (!MessageDigest.isEqual(expBytes, actBytes)) {
+            file.delete();
+            throw new IOException(label + " SHA-256 mismatch: expected "
+                    + expectedSha256.toLowerCase(Locale.US) + ", got " + actual.toLowerCase(Locale.US));
+        }
+    }
+
+    static void validateDownloadUrl(String urlStr) throws IOException {
+        if (urlStr == null) {
+            throw new IOException("Empty download URL");
+        }
+        String u = urlStr.trim();
+        if (u.isEmpty()) {
+            throw new IOException("Empty download URL");
+        }
+        for (int i = 0; i < u.length(); i++) {
+            char c = u.charAt(i);
+            if (c <= 0x20 || c == 0x7f) {
+                throw new IOException("Unsafe characters in download URL");
+            }
+        }
+        final URI uri;
+        final URL url;
+        try {
+            // Parse URI FIRST before URL so Android ART (libcore) cannot silently
+            // normalize away ".." path-traversal segments during new URL(u).
+            uri = new URI(u);
+        } catch (Exception e) {
+            throw new IOException("Invalid download URL: " + urlStr, e);
+        }
+        String scheme = uri.getScheme();
+        if (!"https".equalsIgnoreCase(scheme)) {
+            throw new IOException("Only HTTPS catalogue download URLs are allowed: " + urlStr);
+        }
+        if (uri.getRawUserInfo() != null) {
+            throw new IOException("Credentials in download URL are not allowed");
+        }
+        int uriPort = uri.getPort();
+        if (uriPort != -1 && uriPort != 443) {
+            throw new IOException("Non-standard HTTPS port is not allowed in download URL");
+        }
+        String uriHost = uri.getHost();
+        if (uriHost == null || !TRUSTED_DOWNLOAD_HOSTS.contains(uriHost.toLowerCase(Locale.US))) {
+            throw new IOException("Untrusted catalogue download host: " + uriHost);
+        }
+        String rawPath = uri.getRawPath();
+        if (rawPath == null || rawPath.isEmpty()) {
+            throw new IOException("Unsafe path in download URL");
+        }
+        String lowerPath = rawPath.toLowerCase(Locale.US);
+        if (lowerPath.contains("\\")
+                || lowerPath.contains("%5c")
+                || lowerPath.contains("%2e%2e")
+                || lowerPath.contains(".%2e")
+                || lowerPath.contains("%2e.")) {
+            throw new IOException("Unsafe path in download URL");
+        }
+        String[] segments = rawPath.split("/");
+        for (String seg : segments) {
+            if ("..".equals(seg)) {
+                throw new IOException("Path traversal in download URL");
+            }
+        }
+        try {
+            url = uri.toURL();
+        } catch (Exception e) {
+            throw new IOException("Invalid download URL: " + urlStr, e);
+        }
+        if (!"https".equalsIgnoreCase(url.getProtocol())) {
+            throw new IOException("Only HTTPS catalogue download URLs are allowed: " + urlStr);
+        }
+        if (url.getUserInfo() != null) {
+            throw new IOException("Credentials in download URL are not allowed");
+        }
+        int port = url.getPort();
+        if (port != -1 && port != 443) {
+            throw new IOException("Non-standard HTTPS port is not allowed in download URL");
+        }
+        String host = url.getHost();
+        if (host == null || !TRUSTED_DOWNLOAD_HOSTS.contains(host.toLowerCase(Locale.US))) {
+            throw new IOException("Untrusted catalogue download host: " + host);
+        }
+    }
+
+    private static boolean isValidGitHubSegment(String segment) {
+        if (segment == null || segment.isEmpty() || segment.length() > 100) {
+            return false;
+        }
+        if (".".equals(segment) || "..".equals(segment) || segment.contains("..")) {
+            return false;
+        }
+        for (int i = 0; i < segment.length(); i++) {
+            char c = segment.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static String resolveGitHubArchiveUrl(String repoUrl) throws IOException {
+        if (repoUrl == null || repoUrl.trim().isEmpty()) {
+            throw new IOException("Empty repository URL");
+        }
         String u = repoUrl.trim();
-        if (u.endsWith(".zip")) {
+        if (u.toLowerCase(Locale.US).endsWith(".zip")) {
+            validateDownloadUrl(u);
             return u;
         }
         if (u.startsWith("git@github.com:")) {
@@ -790,15 +976,18 @@ public final class CatalogueManager {
         }
         String path = u.substring("https://github.com/".length());
         String[] parts = path.split("/");
-        if (parts.length < 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+        if (parts.length < 2 || !isValidGitHubSegment(parts[0]) || !isValidGitHubSegment(parts[1])) {
             throw new IOException("Invalid GitHub repository path: " + repoUrl);
         }
-        return "https://github.com/" + parts[0] + "/" + parts[1] + "/archive/HEAD.zip";
+        String archiveUrl = "https://github.com/" + parts[0] + "/" + parts[1] + "/archive/HEAD.zip";
+        validateDownloadUrl(archiveUrl);
+        return archiveUrl;
     }
 
     private static void downloadToFile(String urlStr, File destFile) throws IOException {
         String currentUrl = urlStr;
         for (int redirect = 0; redirect < 6; redirect++) {
+            validateDownloadUrl(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(30000);
@@ -811,23 +1000,50 @@ public final class CatalogueManager {
                     || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();
-                if (TextUtils.isEmpty(loc)) {
+                if (loc == null || loc.trim().isEmpty()) {
                     throw new IOException("Redirect without Location header from " + currentUrl);
                 }
-                currentUrl = new URL(new URL(currentUrl), loc).toString();
+                String trimmedLoc = loc.trim();
+                String lowerLoc = trimmedLoc.toLowerCase(Locale.US);
+                if (lowerLoc.contains("..") || lowerLoc.contains("\\")
+                        || lowerLoc.contains("%5c")
+                        || lowerLoc.contains("%2e%2e")
+                        || lowerLoc.contains(".%2e")
+                        || lowerLoc.contains("%2e.")) {
+                    throw new IOException("Unsafe redirect Location path: " + trimmedLoc);
+                }
+                if (lowerLoc.startsWith("https://") || lowerLoc.startsWith("http://")) {
+                    currentUrl = trimmedLoc;
+                } else {
+                    currentUrl = new URL(new URL(currentUrl), trimmedLoc).toString();
+                }
+                validateDownloadUrl(currentUrl);
                 continue;
             }
             if (code < 200 || code >= 300) {
                 conn.disconnect();
                 throw new IOException("HTTP " + code + " downloading " + currentUrl);
             }
+            long contentLength = conn.getContentLengthLong();
+            if (contentLength > MAX_DOWNLOAD_BYTES) {
+                conn.disconnect();
+                throw new IOException("Download exceeds maximum allowed size (" + MAX_DOWNLOAD_BYTES + " bytes)");
+            }
+            long totalRead = 0L;
             try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
                  OutputStream out = new BufferedOutputStream(new FileOutputStream(destFile), 65536)) {
                 byte[] buf = new byte[32768];
                 int n;
                 while ((n = in.read(buf)) != -1) {
+                    totalRead += n;
+                    if (totalRead > MAX_DOWNLOAD_BYTES) {
+                        throw new IOException("Download exceeds maximum allowed size (" + MAX_DOWNLOAD_BYTES + " bytes)");
+                    }
                     out.write(buf, 0, n);
                 }
+            } catch (IOException e) {
+                destFile.delete();
+                throw e;
             } finally {
                 conn.disconnect();
             }
@@ -836,41 +1052,105 @@ public final class CatalogueManager {
         throw new IOException("Too many HTTP redirects downloading " + urlStr);
     }
 
-    private static void unzipSafely(File zipFile, File destDir) throws IOException {
+    static void unzipSafely(File zipFile, File destDir) throws IOException {
+        unzipSafely(zipFile, destDir, MAX_ZIP_UNCOMPRESSED_BYTES, MAX_ZIP_ENTRIES);
+    }
+
+    static void unzipSafely(File zipFile, File destDir, long maxTotalBytes, int maxEntries) throws IOException {
         if (!destDir.isDirectory() && !destDir.mkdirs()) {
             throw new IOException("Cannot create extract directory: " + destDir);
         }
+        File canonDest = destDir.getCanonicalFile();
         byte[] buf = new byte[32768];
+        int entryCount = 0;
+        long totalBytes = 0L;
         try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(zipFile), 65536))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
-                String name = entry.getName();
-                if (TextUtils.isEmpty(name)) {
+                String rawName = entry.getName();
+                if (rawName == null || rawName.isEmpty()) {
                     zis.closeEntry();
                     continue;
                 }
-                File out = new File(destDir, name);
-                if (!PathSafety.isInside(destDir, out)) {
-                    throw new IOException("Blocked unsafe zip entry: " + name);
+                entryCount++;
+                if (entryCount > maxEntries) {
+                    throw new IOException("ZIP archive exceeds maximum entry count (" + maxEntries + ")");
                 }
+                String normalized = validateZipEntryName(rawName);
+                long declaredSize = entry.getSize();
+                if (declaredSize > maxTotalBytes) {
+                    throw new IOException("ZIP entry exceeds maximum uncompressed size (" + maxTotalBytes + " bytes): " + rawName);
+                }
+                File out = new File(canonDest, normalized);
+                if (!PathSafety.isInside(canonDest, out)) {
+                    throw new IOException("Blocked unsafe zip entry: " + rawName);
+                }
+                ensureNoSymlinkBetween(canonDest, out);
                 if (entry.isDirectory()) {
+                    if (isSymbolicLink(out)) {
+                        throw new IOException("Blocked symlink zip directory: " + rawName);
+                    }
                     if (!out.isDirectory() && !out.mkdirs()) {
                         throw new IOException("Cannot create directory: " + out);
                     }
                 } else {
+                    if (out.getCanonicalFile().equals(canonDest)) {
+                        throw new IOException("Blocked zip entry targeting extract root: " + rawName);
+                    }
                     File parent = out.getParentFile();
-                    if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-                        throw new IOException("Cannot create parent directory: " + parent);
+                    if (parent != null) {
+                        if (!PathSafety.isInside(canonDest, parent)) {
+                            throw new IOException("Blocked unsafe zip parent: " + rawName);
+                        }
+                        if (!parent.isDirectory() && !parent.mkdirs()) {
+                            throw new IOException("Cannot create parent directory: " + parent);
+                        }
+                        ensureNoSymlinkBetween(canonDest, parent);
+                    }
+                    if (isSymbolicLink(out)) {
+                        throw new IOException("Blocked symlink zip target: " + rawName);
                     }
                     try (OutputStream os = new BufferedOutputStream(new FileOutputStream(out), 32768)) {
                         int n;
                         while ((n = zis.read(buf)) != -1) {
+                            totalBytes += n;
+                            if (totalBytes > maxTotalBytes) {
+                                throw new IOException("ZIP archive exceeds maximum uncompressed size ("
+                                        + maxTotalBytes + " bytes)");
+                            }
                             os.write(buf, 0, n);
                         }
                     }
                 }
                 zis.closeEntry();
             }
+        }
+    }
+
+    private static String validateZipEntryName(String rawName) throws IOException {
+        if (rawName.indexOf('\0') >= 0) {
+            throw new IOException("Blocked zip entry with NUL byte");
+        }
+        String norm = rawName.replace('\\', '/');
+        if (norm.startsWith("/")) {
+            throw new IOException("Blocked absolute zip entry: " + rawName);
+        }
+        String[] parts = norm.split("/");
+        for (String part : parts) {
+            if ("..".equals(part)) {
+                throw new IOException("Blocked zip path traversal entry: " + rawName);
+            }
+        }
+        return norm;
+    }
+
+    private static void ensureNoSymlinkBetween(File rootCanon, File target) throws IOException {
+        File cur = target;
+        while (cur != null && !cur.equals(rootCanon)) {
+            if (isSymbolicLink(cur)) {
+                throw new IOException("Blocked symlink in extraction path: " + cur);
+            }
+            cur = cur.getParentFile();
         }
     }
 
@@ -896,6 +1176,9 @@ public final class CatalogueManager {
             return null;
         }
         for (File c : children) {
+            if (isSymbolicLink(c)) {
+                continue;
+            }
             if (c.isFile() && targetName.equals(c.getName())) {
                 return c;
             }
@@ -933,6 +1216,9 @@ public final class CatalogueManager {
             return;
         }
         for (File c : children) {
+            if (isSymbolicLink(c)) {
+                continue;
+            }
             String name = c.getName();
             if (".git".equals(name)) {
                 continue;
@@ -961,14 +1247,62 @@ public final class CatalogueManager {
         }
     }
 
-    private static void deleteRecursive(File f) {
-        if (f == null || !f.exists()) {
+    static boolean isSymbolicLink(File f) {
+        if (f == null) {
+            return false;
+        }
+        // 1. Android API 21+ (including API 24-25 where java.nio.file is absent): native lstat(2)
+        try {
+            android.system.StructStat st = android.system.Os.lstat(f.getPath());
+            if (st != null) {
+                return android.system.OsConstants.S_ISLNK(st.st_mode);
+            }
+        } catch (android.system.ErrnoException e) {
+            return false;
+        } catch (Throwable ignored) {
+            // Pure-JVM unit tests using tools/android.jar stubs throw RuntimeException("Stub!")
+        }
+        // 2. Pure JVM / Android API 26+: java.nio.file.Files.isSymbolicLink (reflection keeps API 24-25 safe)
+        try {
+            Class<?> filesClass = Class.forName("java.nio.file.Files");
+            Class<?> pathClass = Class.forName("java.nio.file.Path");
+            Object path = File.class.getMethod("toPath").invoke(f);
+            Object res = filesClass.getMethod("isSymbolicLink", pathClass).invoke(null, path);
+            if (res instanceof Boolean) {
+                return ((Boolean) res).booleanValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        // 3. Conservative canonical-parent fallback
+        try {
+            File parent = f.getParentFile();
+            File fileInCanonDir = parent != null
+                    ? new File(parent.getCanonicalFile(), f.getName())
+                    : f.getAbsoluteFile();
+            return !fileInCanonDir.getCanonicalFile().equals(fileInCanonDir.getAbsoluteFile());
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    static void deleteRecursive(File f) {
+        if (f == null) {
             return;
         }
-        File[] children = f.listFiles();
-        if (children != null) {
-            for (File c : children) {
-                deleteRecursive(c);
+        if (isSymbolicLink(f)) {
+            // Unlink the symlink itself without recursing into its target directory.
+            f.delete();
+            return;
+        }
+        if (!f.exists()) {
+            return;
+        }
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) {
+                    deleteRecursive(c);
+                }
             }
         }
         f.delete();

@@ -7,9 +7,13 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
+import com.agy.runtime.OverlaySync;
 import com.agy.runtime.RuntimeManager;
+import com.agy.util.StreamDrain;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -27,7 +31,7 @@ public final class CoreServerService extends Service {
             com.agy.BuildConfig.APPLICATION_ID + ".action.REPOST_NOTIFICATION";
 
     private static volatile CoreServerService activeService;
-    private static final Handler PROCESS_EXIT_HANDLER = new Handler(Looper.getMainLooper());
+    private static Handler processExitHandler;
     private static Runnable pendingProcessExit;
 
     private RuntimeManager runtime;
@@ -42,10 +46,17 @@ public final class CoreServerService extends Service {
     private volatile boolean destroyed;
     private volatile boolean stoppingByUser;
 
+    private static Handler getProcessExitHandler() {
+        if (processExitHandler == null) {
+            processExitHandler = new Handler(Looper.getMainLooper());
+        }
+        return processExitHandler;
+    }
+
     /** Cancels any scheduled process termination when the app or service restarts. */
     public static synchronized void cancelPendingProcessExit() {
-        if (pendingProcessExit != null) {
-            PROCESS_EXIT_HANDLER.removeCallbacks(pendingProcessExit);
+        if (pendingProcessExit != null && processExitHandler != null) {
+            processExitHandler.removeCallbacks(pendingProcessExit);
             pendingProcessExit = null;
         }
     }
@@ -61,7 +72,7 @@ public final class CoreServerService extends Service {
                 android.os.Process.killProcess(android.os.Process.myPid());
             }
         };
-        PROCESS_EXIT_HANDLER.postDelayed(pendingProcessExit, 250);
+        getProcessExitHandler().postDelayed(pendingProcessExit, 250);
     }
 
     /** Restarts the running core process or starts CoreServerService if not running. */
@@ -131,6 +142,62 @@ public final class CoreServerService extends Service {
         startBackgroundDaemon();
     }
 
+    /**
+     * Configures a child process so stdout/stderr are merged and routed to {@code /dev/null}
+     * (API 24+ safe) when available, preventing a 64 KiB pipe buffer deadlock if the child
+     * writes output nobody reads.
+     */
+    static boolean configureDetachedIo(ProcessBuilder pb) {
+        pb.redirectErrorStream(true);
+        File devNull = new File("/dev/null");
+        if (devNull.exists()) {
+            pb.redirectInput(ProcessBuilder.Redirect.from(devNull));
+            pb.redirectOutput(ProcessBuilder.Redirect.to(devNull));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Starts a child process with deadlock-safe stdout/stderr handling and waits up to
+     * {@code timeoutMs} milliseconds before destroying it forcibly.
+     */
+    static boolean runDaemonCommand(ProcessBuilder pb, long timeoutMs, String drainThreadName)
+            throws IOException, InterruptedException {
+        boolean redirectedToNull = configureDetachedIo(pb);
+        final Process p = pb.start();
+        Thread drainer = null;
+        if (!redirectedToNull) {
+            try {
+                p.getOutputStream().close();
+            } catch (IOException ignored) {
+            }
+            drainer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (InputStream in = p.getInputStream()) {
+                        StreamDrain.drain(in);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }, drainThreadName);
+            drainer.setDaemon(true);
+            drainer.start();
+        }
+        boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!finished) {
+            p.destroyForcibly();
+        }
+        if (drainer != null) {
+            try {
+                drainer.join(1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return finished;
+    }
+
     private void startBackgroundDaemon() {
         new Thread(() -> {
             try {
@@ -139,6 +206,12 @@ public final class CoreServerService extends Service {
                 if (destroyed || stoppingByUser) {
                     return;
                 }
+                OverlaySync.SyncResult sync = OverlaySync.syncIfNeeded(this);
+                boolean pendingRestart = OverlaySync.consumePendingDaemonRestart();
+                if (sync.daemonUpdated || pendingRestart) {
+                    Log.i(TAG, "agy-daemon binary refreshed; stopping previous daemon before relaunch");
+                    stopBackgroundDaemon();
+                }
                 File daemonBin = new File(getFilesDir(), "usr/bin/agy-daemon");
                 if (daemonBin.canExecute()) {
                     Log.i(TAG, "Starting autonomous background daemon...");
@@ -146,7 +219,9 @@ public final class CoreServerService extends Service {
                     pb.directory(getFilesDir());
                     pb.environment().put("PATH", getFilesDir().getAbsolutePath() + "/usr/bin:" + System.getenv("PATH"));
                     pb.environment().put("HOME", getFilesDir().getAbsolutePath());
-                    pb.start();
+                    if (!runDaemonCommand(pb, 5000L, "AgyDaemonStartDrain")) {
+                        Log.w(TAG, "agy-daemon start timed out after 5000ms; destroying forcibly");
+                    }
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Failed to start agy-daemon: " + e.getMessage());
@@ -163,10 +238,8 @@ public final class CoreServerService extends Service {
                 pb.directory(getFilesDir());
                 pb.environment().put("PATH", getFilesDir().getAbsolutePath() + "/usr/bin:" + System.getenv("PATH"));
                 pb.environment().put("HOME", getFilesDir().getAbsolutePath());
-                Process p = pb.start();
-                if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) {
+                if (!runDaemonCommand(pb, 1500L, "AgyDaemonStopDrain")) {
                     Log.w(TAG, "agy-daemon stop timed out after 1500ms; destroying forcibly");
-                    p.destroyForcibly();
                 }
             }
         } catch (Exception e) {
