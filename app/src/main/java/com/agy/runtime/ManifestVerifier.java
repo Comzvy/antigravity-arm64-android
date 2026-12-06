@@ -20,7 +20,22 @@ public final class ManifestVerifier {
     /** Returns null on success, or a human-readable reason on the first failure. */
     public static String verifyError(Context appContext, File runtimeDir) {
         try (InputStream raw = appContext.getAssets().open(RuntimePaths.MANIFEST_ASSET)) {
-            JSONObject root = new JSONObject(IoUtil.readAll(raw, "UTF-8"));
+            return verifyError(raw, runtimeDir);
+        } catch (Exception e) {
+            return "manifest unreadable: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Verifies every file listed in the manifest stream against {@code runtimeDir},
+     * including the core executable ({@code liblanguage_server.so}).
+     */
+    static String verifyError(InputStream manifestStream, File runtimeDir) {
+        if (manifestStream == null || runtimeDir == null) {
+            return "manifest unreadable: missing input";
+        }
+        try {
+            JSONObject root = new JSONObject(IoUtil.readAll(manifestStream, "UTF-8"));
             JSONObject files = root.optJSONObject("files");
             if (files == null) {
                 files = root; // accept a flat {path: sha256} object too
@@ -31,16 +46,13 @@ public final class ManifestVerifier {
                 if (relative.endsWith("manifest.json")) {
                     continue;
                 }
-                String expected = files.optString(relative, null);
-                File target = new File(runtimeDir, relative);
-                if (expected == null || !target.isFile()) {
-                    return "missing runtime file: " + relative;
+                String expected = files.isNull(relative) ? null : files.optString(relative, null);
+                if (expected == null || expected.isEmpty()) {
+                    return "missing expected hash for " + relative;
                 }
-                if (relative.endsWith("liblanguage_server.so") || relative.endsWith(RuntimePaths.CORE_NAME)) {
-                    if (target.length() <= 0) {
-                        return "empty runtime file: " + relative;
-                    }
-                    continue;
+                File target = new File(runtimeDir, relative);
+                if (!target.isFile()) {
+                    return "missing runtime file: " + relative;
                 }
                 String actual = Sha256.of(target);
                 if (!expected.equalsIgnoreCase(actual)) {

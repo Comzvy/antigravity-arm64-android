@@ -1,5 +1,8 @@
 package com.agy.runtime;
 
+import com.agy.util.Sha256;
+
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -327,12 +330,76 @@ public final class CoreInstallerTest {
         assertFalse("null not protected", ShellBridgeInstaller.isProtectedRuntimeBinary(null));
     }
 
+    private static void testManifestVerifierChecksCoreExecutableSha256() throws Exception {
+        Path root = createTempRoot();
+        try {
+            File runtimeDir = root.toFile();
+            File binDir = new File(runtimeDir, "bin");
+            File libDir = new File(runtimeDir, "lib");
+            assertTrue("mkdir bin", binDir.mkdirs());
+            assertTrue("mkdir lib", libDir.mkdirs());
+
+            File coreBin = new File(binDir, RuntimePaths.CORE_NAME);
+            File compatLib = new File(libDir, "liblse_compat.so");
+            byte[] validCoreBytes = "ELF-valid-core-bytes".getBytes(StandardCharsets.UTF_8);
+            byte[] compatBytes = "ELF-compat-lib".getBytes(StandardCharsets.UTF_8);
+            Files.write(coreBin.toPath(), validCoreBytes);
+            Files.write(compatLib.toPath(), compatBytes);
+
+            String coreSha = Sha256.of(coreBin);
+            String compatSha = Sha256.of(compatLib);
+            String manifestJson = "{\"schema\":1,\"files\":{"
+                    + "\"bin/liblanguage_server.so\":\"" + coreSha + "\","
+                    + "\"lib/liblse_compat.so\":\"" + compatSha + "\""
+                    + "}}";
+
+            // 1. Valid core executable passes SHA-256 verification
+            String okErr = ManifestVerifier.verifyError(
+                    new ByteArrayInputStream(manifestJson.getBytes(StandardCharsets.UTF_8)), runtimeDir);
+            assertEq("valid manifest passes", null, okErr);
+
+            // 2. Corrupted liblanguage_server.so with IDENTICAL non-zero length MUST be rejected!
+            byte[] corruptCoreBytes = "ELF-CORRUPT-00-bytes".getBytes(StandardCharsets.UTF_8);
+            assertEq("same non-zero length as valid core", validCoreBytes.length, corruptCoreBytes.length);
+            Files.write(coreBin.toPath(), corruptCoreBytes);
+
+            String corruptErr = ManifestVerifier.verifyError(
+                    new ByteArrayInputStream(manifestJson.getBytes(StandardCharsets.UTF_8)), runtimeDir);
+            assertTrue("corrupted core executable rejected",
+                    corruptErr != null && corruptErr.contains("hash mismatch")
+                            && corruptErr.contains("liblanguage_server.so"));
+
+            // 3. Flat manifest format also verifies and rejects corrupted core executable
+            String flatManifest = "{\"bin/liblanguage_server.so\":\"" + coreSha + "\"}";
+            String flatErr = ManifestVerifier.verifyError(
+                    new ByteArrayInputStream(flatManifest.getBytes(StandardCharsets.UTF_8)), runtimeDir);
+            assertTrue("flat manifest rejects corrupted core",
+                    flatErr != null && flatErr.contains("hash mismatch"));
+
+            // 4. Restoring valid core passes flat manifest
+            Files.write(coreBin.toPath(), validCoreBytes);
+            String flatOk = ManifestVerifier.verifyError(
+                    new ByteArrayInputStream(flatManifest.getBytes(StandardCharsets.UTF_8)), runtimeDir);
+            assertEq("valid flat manifest passes", null, flatOk);
+
+            // 5. Missing file fails closed
+            assertTrue("delete core bin", coreBin.delete());
+            String missingErr = ManifestVerifier.verifyError(
+                    new ByteArrayInputStream(manifestJson.getBytes(StandardCharsets.UTF_8)), runtimeDir);
+            assertTrue("missing core rejected",
+                    missingErr != null && missingErr.contains("missing runtime file"));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testAtomicEvictionSucceedsEvenWhenOldRuntimeCannotBeDeleted();
         testFailedStagingPreservesExistingRuntimeAndCleansStage();
         testRollbackOnSwapFailure();
         testSafetyGuardRefusesGeminiUserData();
         testProtectedRuntimeBinaries();
+        testManifestVerifierChecksCoreExecutableSha256();
         System.out.println("CoreInstallerTest: " + passed + " assertions passed.");
     }
 }

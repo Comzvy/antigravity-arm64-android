@@ -779,12 +779,38 @@ public final class AgentBrowserCdpTest {
         return Files.createTempDirectory(prefix).toFile();
     }
 
+    private static void testTabManagerSingletonRecreatesAfterDestroyAll() {
+        AgentBrowserTabManager first = AgentBrowserTabManager.getOrCreateForTest();
+        assertTrue("first instance created", first != null);
+        assertFalse("first instance not destroyed", first.isDestroyed());
+        assertTrue("peekInstance returns first", AgentBrowserTabManager.peekInstance() == first);
+
+        first.destroyAll();
+        assertTrue("first instance marked destroyed", first.isDestroyed());
+        assertEq("peekInstance cleared after destroyAll", null, AgentBrowserTabManager.peekInstance());
+
+        AgentBrowserTabManager second = AgentBrowserTabManager.getOrCreateForTest();
+        assertTrue("second instance created after destroyAll", second != null);
+        assertTrue("second instance is distinct from destroyed first", second != first);
+        assertFalse("second instance is usable (not destroyed)", second.isDestroyed());
+        assertTrue("peekInstance returns fresh second instance", AgentBrowserTabManager.peekInstance() == second);
+
+        // Redundant destroyAll() on stale first instance must not clear active second singleton.
+        first.destroyAll();
+        assertTrue("stale destroyAll preserves active singleton", AgentBrowserTabManager.peekInstance() == second);
+        assertFalse("active second instance remains usable", second.isDestroyed());
+
+        second.destroyAll();
+        assertEq("peekInstance cleared after final destroyAll", null, AgentBrowserTabManager.peekInstance());
+    }
+
     public static void main(String[] args) throws Exception {
         testConfigSeeder();
         testCdpJsonUtil();
         testUrlSchemeAndHostSecurityPolicies();
         testCdpWsInterceptor();
         testCdpLoopbackProxyCoreBuiltinAndExternal();
+        testTabManagerSingletonRecreatesAfterDestroyAll();
         System.out.println("AgentBrowserCdpTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

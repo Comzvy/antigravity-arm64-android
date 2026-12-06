@@ -24,8 +24,10 @@ import java.security.SecureRandom;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lightweight embedded HTTP Server listening strictly on 127.0.0.1:45160.
@@ -35,12 +37,18 @@ public final class SystemGatewayServer {
 
     private static final String TAG = "SystemGateway";
     public static final int DEFAULT_PORT = 45160;
+    public static final int FALLBACK_PORT_PRIMARY = 45166;
+    public static final int FALLBACK_PORT_SECONDARY = 45168;
+    // Reserved by RemoteRelayServer (PRIMARY_PORT=45162, FALLBACK_PORT=45164).
+    private static final int RESERVED_REMOTE_RELAY_PRIMARY = 45162;
+    private static final int RESERVED_REMOTE_RELAY_FALLBACK = 45164;
+    private static final long START_READY_TIMEOUT_MS = 2000L;
     public static final String HEADER_GATEWAY_TOKEN = "X-Agy-Gateway-Token";
 
     private final Context context;
     private final File filesDir;
     private final String gatewayToken;
-    private int port;
+    private volatile int port;
     private final GatewayDispatcher dispatcher;
     private final LogRingBuffer logBuffer;
     private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
@@ -50,7 +58,8 @@ public final class SystemGatewayServer {
     });
 
     private volatile boolean running = false;
-    private ServerSocket serverSocket;
+    private volatile boolean ready = false;
+    private volatile ServerSocket serverSocket;
     private Thread acceptThread;
 
     public SystemGatewayServer(Context context, LogRingBuffer logBuffer) {
@@ -80,65 +89,157 @@ public final class SystemGatewayServer {
         return port;
     }
 
+    public boolean isReady() {
+        return ready;
+    }
+
     String getGatewayToken() {
         return gatewayToken;
+    }
+
+    static boolean isReservedPort(int candidate) {
+        return candidate == RESERVED_REMOTE_RELAY_PRIMARY
+                || candidate == RESERVED_REMOTE_RELAY_FALLBACK;
+    }
+
+    /**
+     * Builds the ordered list of loopback port candidates for the gateway.
+     * Avoids RemoteRelayServer's reserved ports (45162/45164) and terminates
+     * with ephemeral port 0 so startup never collides or fails on port contention.
+     */
+    static int[] buildBindPortCandidates(int preferredPort) {
+        if (preferredPort <= 0) {
+            return new int[]{0};
+        }
+        int[] raw = new int[]{
+                preferredPort,
+                FALLBACK_PORT_PRIMARY,
+                FALLBACK_PORT_SECONDARY,
+                0
+        };
+        int[] unique = new int[raw.length];
+        int count = 0;
+        for (int candidate : raw) {
+            if (isReservedPort(candidate)) {
+                continue;
+            }
+            boolean duplicate = false;
+            for (int i = 0; i < count; i++) {
+                if (unique[i] == candidate) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                unique[count++] = candidate;
+            }
+        }
+        int[] result = new int[count];
+        System.arraycopy(unique, 0, result, 0, count);
+        return result;
+    }
+
+    private ServerSocket bindLoopbackSocket(int preferredPort) throws IOException {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        int[] candidates = buildBindPortCandidates(preferredPort);
+        IOException lastError = null;
+        for (int i = 0; i < candidates.length; i++) {
+            int candidate = candidates[i];
+            ServerSocket socket = new ServerSocket();
+            try {
+                socket.setReuseAddress(true);
+                socket.bind(new InetSocketAddress(loopback, candidate), 50);
+                return socket;
+            } catch (IOException e) {
+                lastError = e;
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+                if (i + 1 < candidates.length) {
+                    int next = candidates[i + 1];
+                    logWarn("Port " + candidate + " in use, trying fallback "
+                            + (next == 0 ? "ephemeral" : String.valueOf(next)));
+                }
+            }
+        }
+        throw lastError != null ? lastError
+                : new IOException("No available loopback port for System Gateway");
+    }
+
+    private void publishGatewayState(int boundPort) {
+        try {
+            File baseDir = filesDir != null ? filesDir : (context != null ? context.getFilesDir() : null);
+            if (baseDir != null) {
+                File logsDir = new File(baseDir, "logs");
+                if (!logsDir.exists()) logsDir.mkdirs();
+                // Write the 0600 gateway token atomically before publishing the port file.
+                File tokenFile = new File(logsDir, "gateway.token");
+                writeSecretFileAtomic(tokenFile, gatewayToken + "\n");
+                File pFile = new File(logsDir, "gateway.port");
+                com.agy.util.AtomicFileWriter.writeText(pFile, String.valueOf(boundPort) + "\n");
+            }
+        } catch (Throwable t) {
+            logWarn("Failed to publish gateway state files: " + t.getMessage());
+        }
     }
 
     public synchronized void start() {
         if (running) return;
         running = true;
+        ready = false;
+        final int requestedPort = this.port;
+        final CountDownLatch readyLatch = new CountDownLatch(1);
 
         acceptThread = new Thread(() -> {
+            ServerSocket boundSocket;
             try {
-                try {
-                    serverSocket = new ServerSocket();
-                    serverSocket.setReuseAddress(true);
-                    serverSocket.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 50);
-                    port = serverSocket.getLocalPort();
-                } catch (IOException e) {
-                    logWarn("Port " + port + " in use, trying fallback " + (port + 2));
-                    port = port + 2;
-                    serverSocket = new ServerSocket();
-                    serverSocket.setReuseAddress(true);
-                    serverSocket.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 50);
-                    port = serverSocket.getLocalPort();
-                }
-                logInfo("System Gateway listening on http://127.0.0.1:" + port + "/gateway");
-                try {
-                    File baseDir = filesDir != null ? filesDir : (context != null ? context.getFilesDir() : null);
-                    if (baseDir != null) {
-                        File logsDir = new File(baseDir, "logs");
-                        if (!logsDir.exists()) logsDir.mkdirs();
-                        // Write the 0600 gateway token atomically before publishing the port file.
-                        File tokenFile = new File(logsDir, "gateway.token");
-                        writeSecretFileAtomic(tokenFile, gatewayToken + "\n");
-                        File pFile = new File(logsDir, "gateway.port");
-                        com.agy.util.AtomicFileWriter.writeText(pFile, String.valueOf(port) + "\n");
-                    }
-                } catch (Throwable ignored) {}
-
-                while (running && !serverSocket.isClosed()) {
-                    try {
-                        Socket client = serverSocket.accept();
-                        client.setSoTimeout(3000);
-                        executor.submit(() -> handleClient(client));
-                    } catch (Exception e) {
-                        if (!running) break;
-                    }
-                }
+                boundSocket = bindLoopbackSocket(requestedPort);
+                serverSocket = boundSocket;
+                int boundPort = boundSocket.getLocalPort();
+                port = boundPort;
+                logInfo("System Gateway listening on http://127.0.0.1:" + boundPort + "/gateway");
+                publishGatewayState(boundPort);
+                ready = true;
             } catch (Exception e) {
-                logWarn("Gateway server bind failed on port " + port + ": " + e.getMessage());
+                running = false;
+                ready = false;
+                logWarn("Gateway server bind failed on port " + requestedPort + ": " + e.getMessage());
+                return;
+            } finally {
+                readyLatch.countDown();
+            }
+
+            while (running && !boundSocket.isClosed()) {
+                try {
+                    Socket client = boundSocket.accept();
+                    client.setSoTimeout(3000);
+                    executor.submit(() -> handleClient(client));
+                } catch (Exception e) {
+                    if (!running) break;
+                }
             }
         }, "AgyGatewayServer");
         acceptThread.setDaemon(true);
         acceptThread.start();
+
+        try {
+            if (!readyLatch.await(START_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                logWarn("Timed out waiting " + START_READY_TIMEOUT_MS
+                        + "ms for System Gateway bind and state publish");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     public synchronized void stop() {
         running = false;
-        if (serverSocket != null) {
+        ready = false;
+        ServerSocket sock = serverSocket;
+        if (sock != null) {
             try {
-                serverSocket.close();
+                sock.close();
             } catch (Exception ignored) {}
         }
         if (acceptThread != null) {

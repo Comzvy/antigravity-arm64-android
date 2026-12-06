@@ -67,7 +67,7 @@ public final class AgentBrowserTabManager {
     private static AgentBrowserTabManager instance;
 
     private final Context appContext;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Handler mainHandler;
     private final CopyOnWriteArrayList<TabEntry> tabs = new CopyOnWriteArrayList<>();
     private final Object targetSyncLock = new Object();
 
@@ -89,23 +89,52 @@ public final class AgentBrowserTabManager {
 
     private AgentBrowserTabManager(Context context) {
         this.appContext = context.getApplicationContext();
+        this.mainHandler = new Handler(Looper.getMainLooper());
         BrowserProcessInit.ensureInit(this.appContext);
-        runOnMainSync(this::initOffscreenHost);
     }
 
-    public static synchronized AgentBrowserTabManager getInstance(Context context) {
-        if (instance == null) {
-            instance = new AgentBrowserTabManager(context);
+    /** Package-private constructor for pure-JVM singleton lifecycle tests. */
+    AgentBrowserTabManager() {
+        this.appContext = null;
+        this.mainHandler = null;
+    }
+
+    public static AgentBrowserTabManager getInstance(Context context) {
+        AgentBrowserTabManager created = null;
+        AgentBrowserTabManager current;
+        synchronized (AgentBrowserTabManager.class) {
+            if (instance == null || instance.destroyed) {
+                created = new AgentBrowserTabManager(context);
+                instance = created;
+            }
+            current = instance;
         }
-        return instance;
+        if (created != null) {
+            created.runOnMainSync(created::initOffscreenHost);
+        }
+        return current;
     }
 
     public static synchronized AgentBrowserTabManager peekInstance() {
-        return instance;
+        return (instance != null && !instance.destroyed) ? instance : null;
+    }
+
+    boolean isDestroyed() {
+        return destroyed;
+    }
+
+    /** Package-private singleton acquisition helper for pure-JVM lifecycle tests. */
+    static AgentBrowserTabManager getOrCreateForTest() {
+        synchronized (AgentBrowserTabManager.class) {
+            if (instance == null || instance.destroyed) {
+                instance = new AgentBrowserTabManager();
+            }
+            return instance;
+        }
     }
 
     private void initOffscreenHost() {
-        if (offscreenContainer != null) {
+        if (destroyed || offscreenContainer != null) {
             return;
         }
         try {
@@ -580,7 +609,12 @@ public final class AgentBrowserTabManager {
     }
 
     public void destroyAll() {
-        destroyed = true;
+        synchronized (AgentBrowserTabManager.class) {
+            destroyed = true;
+            if (instance == this) {
+                instance = null;
+            }
+        }
         runOnMainSync(() -> {
             activityContainer = null;
             uiListener = null;
@@ -696,7 +730,7 @@ public final class AgentBrowserTabManager {
     }
 
     private void runOnMainSync(Runnable r) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        if (mainHandler == null || Looper.myLooper() == Looper.getMainLooper()) {
             r.run();
             return;
         }

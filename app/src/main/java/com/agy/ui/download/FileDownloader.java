@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -11,6 +12,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.CookieManager;
@@ -32,6 +34,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Handles file downloads initiated from the WebView with explicit runtime storage permission checks.
@@ -61,22 +66,105 @@ public final class FileDownloader {
         }
     }
 
-    private static DownloadTask pendingTask;
+    // Holds only download metadata (never Activity/WebView refs) while awaiting runtime permission.
+    private static final ArrayDeque<DownloadTask> PENDING_TASKS = new ArrayDeque<>();
 
     private FileDownloader() {
     }
 
-    public static boolean hasStoragePermission(Context context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            return context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED;
+    static boolean isStoragePermissionGrantedForSdk(int sdkInt,
+                                                    boolean isExternalStorageManager,
+                                                    boolean hasWriteExternalStorage) {
+        if (sdkInt >= Build.VERSION_CODES.R) {
+            return isExternalStorageManager;
+        }
+        if (sdkInt >= Build.VERSION_CODES.M) {
+            return hasWriteExternalStorage;
         }
         return true;
     }
 
+    static boolean isPermissionResultGranted(int[] grantResults) {
+        return grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static void enqueuePendingTask(DownloadTask task) {
+        if (task == null) {
+            return;
+        }
+        synchronized (PENDING_TASKS) {
+            PENDING_TASKS.addLast(task);
+        }
+    }
+
+    static List<DownloadTask> drainPendingTasks() {
+        synchronized (PENDING_TASKS) {
+            if (PENDING_TASKS.isEmpty()) {
+                return new ArrayList<>();
+            }
+            List<DownloadTask> drained = new ArrayList<>(PENDING_TASKS);
+            PENDING_TASKS.clear();
+            return drained;
+        }
+    }
+
+    static void clearPendingTasks() {
+        synchronized (PENDING_TASKS) {
+            PENDING_TASKS.clear();
+        }
+    }
+
+    static int pendingTaskCount() {
+        synchronized (PENDING_TASKS) {
+            return PENDING_TASKS.size();
+        }
+    }
+
+    public static boolean hasStoragePermission(Context context) {
+        if (context == null) {
+            return false;
+        }
+        int sdkInt = Build.VERSION.SDK_INT;
+        if (sdkInt >= Build.VERSION_CODES.R) {
+            boolean manager = false;
+            try {
+                manager = Environment.isExternalStorageManager();
+            } catch (Throwable ignored) {
+            }
+            return isStoragePermissionGrantedForSdk(sdkInt, manager, false);
+        }
+        if (sdkInt >= Build.VERSION_CODES.M) {
+            boolean hasWrite = context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+            return isStoragePermissionGrantedForSdk(sdkInt, false, hasWrite);
+        }
+        return isStoragePermissionGrantedForSdk(sdkInt, false, false);
+    }
+
     public static void requestStoragePermission(Activity activity, DownloadTask task) {
-        pendingTask = task;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        if (activity == null || task == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (hasStoragePermission(activity)) {
+                executeTask(activity, null, task);
+                return;
+            }
+            Toast.makeText(activity, "All Files Access permission is required to download files",
+                    Toast.LENGTH_SHORT).show();
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + activity.getPackageName()));
+                activity.startActivity(intent);
+            } catch (Exception e) {
+                try {
+                    activity.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (Exception ignored) {
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            enqueuePendingTask(task);
             Toast.makeText(activity, "Storage permission is required to download files", Toast.LENGTH_SHORT).show();
             activity.requestPermissions(new String[]{
                     Manifest.permission.WRITE_EXTERNAL_STORAGE,
@@ -91,17 +179,16 @@ public final class FileDownloader {
         if (requestCode != REQUEST_STORAGE_DOWNLOAD) {
             return;
         }
-        boolean granted = grantResults != null && grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-        if (granted) {
-            if (pendingTask != null) {
-                DownloadTask task = pendingTask;
-                pendingTask = null;
+        if (isPermissionResultGranted(grantResults)) {
+            List<DownloadTask> tasks = drainPendingTasks();
+            for (DownloadTask task : tasks) {
                 executeTask(activity, webView, task);
             }
         } else {
-            pendingTask = null;
-            Toast.makeText(activity, "Storage permission denied", Toast.LENGTH_LONG).show();
+            clearPendingTasks();
+            if (activity != null) {
+                Toast.makeText(activity, "Storage permission denied", Toast.LENGTH_LONG).show();
+            }
         }
     }
 
@@ -296,9 +383,10 @@ public final class FileDownloader {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                HttpURLConnection conn = null;
                 try {
                     URL u = new URL(fileUrl);
-                    HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+                    conn = (HttpURLConnection) u.openConnection();
                     conn.setConnectTimeout(15000);
                     conn.setReadTimeout(30000);
                     conn.setRequestProperty("User-Agent", "Mozilla/5.0 Antigravity");
@@ -357,6 +445,10 @@ public final class FileDownloader {
                             Toast.makeText(activity, "Download failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
                         }
                     });
+                } finally {
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
                 }
             }
         }).start();

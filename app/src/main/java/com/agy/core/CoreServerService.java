@@ -94,7 +94,15 @@ public final class CoreServerService extends Service {
         runtime = new RuntimeManager(this);
         logBuffer = new com.agy.log.LogRingBuffer();
         gatewayServer = new com.agy.gateway.SystemGatewayServer(this, logBuffer, com.agy.BuildConfig.GATEWAY_PORT);
+        // start() awaits loopback bind + atomic gateway.token/gateway.port publish (bounded timeout)
+        // so CoreEnvironment/AiModelManager.resolveGatewayPort() never reads a stale port.
         gatewayServer.start();
+        if (!gatewayServer.isReady()) {
+            Log.w(TAG, "SystemGatewayServer not ready before supervisor start (port="
+                    + gatewayServer.getPort() + ")");
+        } else {
+            Log.i(TAG, "SystemGatewayServer ready on 127.0.0.1:" + gatewayServer.getPort());
+        }
         browserCdpRouter = new com.agy.browser.AgentBrowserCdpRouter(this);
         browserCdpRouter.start();
 

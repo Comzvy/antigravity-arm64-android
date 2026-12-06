@@ -7,9 +7,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -109,6 +112,73 @@ public final class SystemGatewayServerTest {
         assertFalse("constantTimeEquals null", SystemGatewayServer.constantTimeEquals(t1, null));
     }
 
+    private static void testFallbackPortCandidatesAvoidRemoteRelay() throws Exception {
+        int[] checkedPreferred = {45160, 45161, 45162, 45164, 45166, 45168, 50000};
+        for (int preferred : checkedPreferred) {
+            int[] candidates = SystemGatewayServer.buildBindPortCandidates(preferred);
+            assertTrue("candidates non-empty for " + preferred, candidates.length >= 2);
+            assertEq("last candidate is ephemeral 0 for " + preferred, 0, candidates[candidates.length - 1]);
+            for (int c : candidates) {
+                assertFalse("candidate for " + preferred + " never collides with 45162", c == 45162);
+                assertFalse("candidate for " + preferred + " never collides with 45164", c == 45164);
+            }
+        }
+
+        int[] defaultCandidates = SystemGatewayServer.buildBindPortCandidates(SystemGatewayServer.DEFAULT_PORT);
+        assertEq("default candidates exact sequence",
+                "[45160, 45166, 45168, 0]", Arrays.toString(defaultCandidates));
+
+        int[] ephemeralCandidates = SystemGatewayServer.buildBindPortCandidates(0);
+        assertEq("ephemeral candidates exact sequence", "[0]", Arrays.toString(ephemeralCandidates));
+
+        // Verify live fallback + synchronous bind & state file publish before start() returns
+        File tmpDir = createTempDir("agy-gw-fallback-");
+        File logsDir = new File(tmpDir, "logs");
+        assertTrue("mkdir logs", logsDir.mkdirs());
+        File portFile = new File(logsDir, "gateway.port");
+        File tokenFile = new File(logsDir, "gateway.token");
+        // Seed a stale port from a prior run to ensure start() overwrites it synchronously.
+        Files.write(portFile.toPath(), "45162\n".getBytes(StandardCharsets.UTF_8));
+
+        ServerSocket blocker = new ServerSocket();
+        SystemGatewayServer server = null;
+        try {
+            blocker.setReuseAddress(true);
+            blocker.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 10);
+            int occupiedPort = blocker.getLocalPort();
+
+            server = new SystemGatewayServer(tmpDir, null, null, occupiedPort);
+            server.start();
+
+            // ZERO polling: start() must complete bind + token/port publish before returning.
+            assertTrue("server ready immediately after start()", server.isReady());
+            assertTrue("gateway.token written before start() returns", tokenFile.isFile());
+            assertTrue("gateway.port written before start() returns", portFile.isFile());
+
+            int boundPort = server.getPort();
+            assertTrue("fallback bound port > 0", boundPort > 0);
+            assertFalse("fallback port differs from occupied port", boundPort == occupiedPort);
+            assertFalse("fallback port never collides with 45162", boundPort == 45162);
+            assertFalse("fallback port never collides with 45164", boundPort == 45164);
+
+            int writtenPort = Integer.parseInt(
+                    new String(Files.readAllBytes(portFile.toPath()), StandardCharsets.UTF_8).trim());
+            String writtenToken = new String(Files.readAllBytes(tokenFile.toPath()), StandardCharsets.UTF_8).trim();
+            assertEq("gateway.port immediately matches bound fallback port", boundPort, writtenPort);
+            assertEq("gateway.token immediately matches server token", server.getGatewayToken(), writtenToken);
+
+            // Confirm bound socket is actively accepting requests immediately after start() returns.
+            String resp = sendRawHttp(boundPort,
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + boundPort
+                            + "\r\nX-Agy-Gateway-Token: " + writtenToken + "\r\n\r\n");
+            assertContains("fallback server serves 200 OK immediately", "HTTP/1.1 200 OK", resp);
+        } finally {
+            if (server != null) server.stop();
+            try { blocker.close(); } catch (IOException ignored) {}
+            deleteRecursive(tmpDir);
+        }
+    }
+
     private static void testLiveGatewayAuthAndOriginBlocking() throws Exception {
         File tmpDir = createTempDir("agy-gw-test-");
         SystemGatewayServer server = new SystemGatewayServer(tmpDir, null, null, 0);
@@ -116,12 +186,9 @@ public final class SystemGatewayServerTest {
             server.start();
             File tokenFile = new File(tmpDir, "logs/gateway.token");
             File portFile = new File(tmpDir, "logs/gateway.port");
-            long deadline = System.currentTimeMillis() + 5000L;
-            while (System.currentTimeMillis() < deadline && (!portFile.isFile() || !tokenFile.isFile())) {
-                Thread.sleep(25);
-            }
-            assertTrue("gateway.port written", portFile.isFile());
-            assertTrue("gateway.token written", tokenFile.isFile());
+            assertTrue("server isReady() immediately after start()", server.isReady());
+            assertTrue("gateway.port written immediately before start() returns", portFile.isFile());
+            assertTrue("gateway.token written immediately before start() returns", tokenFile.isFile());
 
             int port = Integer.parseInt(new String(Files.readAllBytes(portFile.toPath()), StandardCharsets.UTF_8).trim());
             String token = new String(Files.readAllBytes(tokenFile.toPath()), StandardCharsets.UTF_8).trim();
@@ -226,6 +293,7 @@ public final class SystemGatewayServerTest {
     public static void main(String[] args) throws Exception {
         testChunkedDecoderBounds();
         testOriginAndAuthHelpers();
+        testFallbackPortCandidatesAvoidRemoteRelay();
         testLiveGatewayAuthAndOriginBlocking();
         System.out.println("SystemGatewayServerTest: ALL " + passed + " ASSERTIONS PASSED");
     }
