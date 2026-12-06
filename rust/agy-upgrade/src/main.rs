@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_ROOT: &str = "/storage/emulated/0/Documents/antigravity-backup";
@@ -158,20 +159,485 @@ fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn is_safe_tar_entry(entry: &str) -> bool {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.starts_with('/') {
-        return false;
+    normalize_relative_tar_path(trimmed, true).is_ok()
+}
+
+const MAX_TAR_META_BYTES: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct PaxOverrides {
+    path: Option<String>,
+    linkpath: Option<String>,
+    size: Option<u64>,
+}
+
+fn normalize_relative_tar_path(raw: &str, allow_empty_dir: bool) -> Result<Vec<String>, String> {
+    if raw.contains('\0') {
+        return Err("NUL byte in tar entry path".to_string());
     }
-    for comp in trimmed.split('/') {
-        if comp == ".." {
-            return false;
+    if raw.starts_with('/') {
+        return Err(format!("Absolute path not permitted in archive: {}", raw));
+    }
+    let mut comps = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(format!("Path traversal '..' in archive entry: {}", raw));
+            }
+            other => comps.push(other.to_string()),
         }
     }
-    true
+    if !allow_empty_dir && comps.is_empty() {
+        return Err(format!("Empty or root-only archive entry path: {}", raw));
+    }
+    Ok(comps)
+}
+
+fn validate_symlink_target(entry_comps: &[String], target: &str) -> Result<Vec<String>, String> {
+    if target.is_empty() {
+        return Err("Empty symlink target in archive".to_string());
+    }
+    if target.contains('\0') {
+        return Err("NUL byte in symlink target".to_string());
+    }
+    if target.starts_with('/') {
+        return Err(format!("Absolute symlink target not permitted: {}", target));
+    }
+    let mut resolved: Vec<String> = entry_comps[..entry_comps.len().saturating_sub(1)].to_vec();
+    let mut descended = false;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if descended {
+                    return Err(format!(
+                        "Non-canonical '..' after path segment in symlink target: {}",
+                        target
+                    ));
+                }
+                if resolved.pop().is_none() {
+                    return Err(format!("Symlink target escapes extraction root: {}", target));
+                }
+            }
+            other => {
+                descended = true;
+                resolved.push(other.to_string());
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn parse_tar_number(field: &[u8]) -> Result<u64, String> {
+    if field.is_empty() {
+        return Ok(0);
+    }
+    if field[0] & 0x80 != 0 {
+        // GNU base-256 encoding: bit 7 set, bit 6 is two's-complement sign bit.
+        if field[0] & 0x40 != 0 {
+            return Err("Negative base-256 number in tar header".to_string());
+        }
+        let mut val: u64 = (field[0] & 0x3f) as u64;
+        for &b in &field[1..] {
+            val = val
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(b as u64))
+                .ok_or_else(|| "Tar base-256 number overflow".to_string())?;
+        }
+        return Ok(val);
+    }
+    let nul_end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..nul_end])
+        .map_err(|_| "Invalid UTF-8 in tar numeric field".to_string())?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    let mut val = 0u64;
+    for ch in s.bytes() {
+        if !(b'0'..=b'7').contains(&ch) {
+            return Err(format!("Invalid octal digit in tar header field: {:?}", s));
+        }
+        val = val
+            .checked_mul(8)
+            .and_then(|v| v.checked_add((ch - b'0') as u64))
+            .ok_or_else(|| "Tar octal number overflow".to_string())?;
+    }
+    Ok(val)
+}
+
+fn verify_tar_checksum(block: &[u8; 512]) -> Result<(), String> {
+    let stored = parse_tar_number(&block[148..156])?;
+    let mut unsigned_sum = 0u64;
+    let mut signed_sum = 0i64;
+    for (idx, &b) in block.iter().enumerate() {
+        let eff = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += eff as u64;
+        signed_sum += (eff as i8) as i64;
+    }
+    if stored == unsigned_sum || (signed_sum >= 0 && stored == signed_sum as u64) {
+        Ok(())
+    } else {
+        Err("Invalid tar header checksum".to_string())
+    }
+}
+
+fn cstr_field(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn read_block_or_eof<R: Read>(reader: &mut R, block: &mut [u8; 512]) -> Result<bool, String> {
+    let mut filled = 0usize;
+    while filled < 512 {
+        match reader.read(&mut block[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err("Truncated tar header block".to_string());
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed reading tar stream: {}", e)),
+        }
+    }
+    Ok(true)
+}
+
+fn read_exact_bytes<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<(), String> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return Err("Unexpected EOF while reading tar entry".to_string()),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed reading tar entry: {}", e)),
+        }
+    }
+    Ok(())
+}
+
+fn skip_exact_bytes<R: Read>(reader: &mut R, mut remaining: u64) -> Result<(), String> {
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(scratch.len());
+        match reader.read(&mut scratch[..to_read]) {
+            Ok(0) => return Err("Unexpected EOF while skipping tar entry data".to_string()),
+            Ok(n) => remaining -= n as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed skipping tar entry data: {}", e)),
+        }
+    }
+    Ok(())
+}
+
+fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), String> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(rel_sp) = data[pos..].iter().position(|&b| b == b' ') else {
+            return Err("Malformed PAX header record (missing length delimiter)".to_string());
+        };
+        let len_str = std::str::from_utf8(&data[pos..pos + rel_sp])
+            .map_err(|_| "Invalid UTF-8 in PAX record length".to_string())?;
+        let rec_len: usize = len_str
+            .parse()
+            .map_err(|_| format!("Invalid PAX record length: {:?}", len_str))?;
+        if rec_len <= rel_sp + 2 || pos + rec_len > data.len() {
+            return Err("Invalid PAX record length bounds".to_string());
+        }
+        let rec_end = pos + rec_len;
+        if data[rec_end - 1] != b'\n' {
+            return Err("PAX record missing trailing newline".to_string());
+        }
+        let body = &data[pos + rel_sp + 1..rec_end - 1];
+        let Some(eq_idx) = body.iter().position(|&b| b == b'=') else {
+            return Err("Malformed PAX record (missing '=')".to_string());
+        };
+        let key = &body[..eq_idx];
+        let val = &body[eq_idx + 1..];
+        match key {
+            b"path" => {
+                out.path = Some(String::from_utf8_lossy(val).into_owned());
+            }
+            b"linkpath" => {
+                out.linkpath = Some(String::from_utf8_lossy(val).into_owned());
+            }
+            b"size" => {
+                let s = std::str::from_utf8(val)
+                    .map_err(|_| "Invalid UTF-8 in PAX size".to_string())?;
+                let sz = s
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid PAX size: {:?}", s))?;
+                out.size = Some(sz);
+            }
+            b"GNU.sparse.major" | b"GNU.sparse.minor" | b"GNU.sparse.name" | b"GNU.sparse.realsize" => {
+                return Err("Sparse PAX entries are not permitted in backup archives".to_string());
+            }
+            _ => {}
+        }
+        pos = rec_end;
+    }
+    Ok(())
+}
+
+fn validate_tar_stream<R: Read>(mut reader: R) -> Result<(), String> {
+    let mut symlinks: HashSet<Vec<String>> = HashSet::new();
+    let mut seen_parents: HashSet<Vec<String>> = HashSet::new();
+    let mut pending_gnu_name: Option<String> = None;
+    let mut pending_gnu_link: Option<String> = None;
+    let mut pending_pax: Option<PaxOverrides> = None;
+    let mut global_pax = PaxOverrides::default();
+    let mut zero_blocks = 0usize;
+    let mut block = [0u8; 512];
+
+    while read_block_or_eof(&mut reader, &mut block)? {
+        if block.iter().all(|&b| b == 0) {
+            zero_blocks += 1;
+            if zero_blocks >= 2 {
+                io::copy(&mut reader, &mut io::sink())
+                    .map_err(|e| format!("Failed draining tar trailer: {}", e))?;
+                break;
+            }
+            continue;
+        }
+        zero_blocks = 0;
+
+        verify_tar_checksum(&block)?;
+        let typeflag = block[156];
+        let hdr_size = parse_tar_number(&block[124..136])?;
+
+        match typeflag {
+            b'L' | b'K' | b'x' | b'g' => {
+                if hdr_size > MAX_TAR_META_BYTES {
+                    return Err(format!(
+                        "Oversized tar metadata header ({} bytes)",
+                        hdr_size
+                    ));
+                }
+                let padded = hdr_size
+                    .checked_add(511)
+                    .map(|v| (v / 512) * 512)
+                    .ok_or_else(|| "Tar metadata size overflow".to_string())?;
+                let mut meta = vec![0u8; hdr_size as usize];
+                read_exact_bytes(&mut reader, &mut meta)?;
+                skip_exact_bytes(&mut reader, padded - hdr_size)?;
+                match typeflag {
+                    b'L' => {
+                        while meta.last() == Some(&0) {
+                            meta.pop();
+                        }
+                        pending_gnu_name = Some(String::from_utf8_lossy(&meta).into_owned());
+                    }
+                    b'K' => {
+                        while meta.last() == Some(&0) {
+                            meta.pop();
+                        }
+                        pending_gnu_link = Some(String::from_utf8_lossy(&meta).into_owned());
+                    }
+                    b'x' => {
+                        let pax = pending_pax.get_or_insert_with(PaxOverrides::default);
+                        parse_pax_records(&meta, pax)?;
+                    }
+                    b'g' => {
+                        parse_pax_records(&meta, &mut global_pax)?;
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let pax = pending_pax.take();
+        let gnu_name = pending_gnu_name.take();
+        let gnu_link = pending_gnu_link.take();
+
+        let raw_name = pax
+            .as_ref()
+            .and_then(|p| p.path.clone())
+            .or(gnu_name)
+            .or_else(|| global_pax.path.clone())
+            .unwrap_or_else(|| {
+                let name = cstr_field(&block[0..100]);
+                if &block[257..263] == b"ustar\0" {
+                    let prefix = cstr_field(&block[345..500]);
+                    if !prefix.is_empty() {
+                        return format!("{}/{}", prefix, name);
+                    }
+                }
+                name
+            });
+
+        let raw_link = pax
+            .as_ref()
+            .and_then(|p| p.linkpath.clone())
+            .or(gnu_link)
+            .or_else(|| global_pax.linkpath.clone())
+            .unwrap_or_else(|| cstr_field(&block[157..257]));
+
+        let entry_size = pax
+            .as_ref()
+            .and_then(|p| p.size)
+            .or(global_pax.size)
+            .unwrap_or(hdr_size);
+
+        match typeflag {
+            b'0' | b'\0' | b'7' => {
+                let is_legacy_dir = raw_name.ends_with('/');
+                if is_legacy_dir && (entry_size != 0 || hdr_size != 0) {
+                    return Err(format!(
+                        "Non-zero size on legacy directory tar entry not permitted: {}",
+                        raw_name
+                    ));
+                }
+                let comps = normalize_relative_tar_path(&raw_name, is_legacy_dir)?;
+                for k in 1..=comps.len() {
+                    if symlinks.contains(&comps[..k]) {
+                        return Err(format!(
+                            "Archive entry traverses or overwrites symlinked path: {}",
+                            raw_name
+                        ));
+                    }
+                }
+                for k in 1..comps.len() {
+                    seen_parents.insert(comps[..k].to_vec());
+                }
+            }
+            b'5' => {
+                if entry_size != 0 || hdr_size != 0 {
+                    return Err(format!(
+                        "Non-zero size on directory tar entry not permitted: {}",
+                        raw_name
+                    ));
+                }
+                let comps = normalize_relative_tar_path(&raw_name, true)?;
+                for k in 1..=comps.len() {
+                    if symlinks.contains(&comps[..k]) {
+                        return Err(format!(
+                            "Archive directory traverses or overwrites symlinked path: {}",
+                            raw_name
+                        ));
+                    }
+                }
+                for k in 1..comps.len() {
+                    seen_parents.insert(comps[..k].to_vec());
+                }
+            }
+            b'2' => {
+                if entry_size != 0 || hdr_size != 0 {
+                    return Err(format!(
+                        "Non-zero size on symlink tar entry not permitted: {}",
+                        raw_name
+                    ));
+                }
+                let comps = normalize_relative_tar_path(&raw_name, false)?;
+                for k in 1..=comps.len() {
+                    if symlinks.contains(&comps[..k]) {
+                        return Err(format!(
+                            "Symlink entry traverses or duplicates symlinked path: {}",
+                            raw_name
+                        ));
+                    }
+                }
+                if seen_parents.contains(&comps) {
+                    return Err(format!(
+                        "Symlink entry collides with existing parent directory: {}",
+                        raw_name
+                    ));
+                }
+                let _resolved_target = validate_symlink_target(&comps, &raw_link)?;
+                for k in 1..comps.len() {
+                    seen_parents.insert(comps[..k].to_vec());
+                }
+                symlinks.insert(comps);
+            }
+            b'1' => {
+                return Err(format!(
+                    "Hardlink entry not permitted in backup archive: {} -> {}",
+                    raw_name, raw_link
+                ));
+            }
+            b'3' => {
+                return Err(format!(
+                    "Character device entry not permitted in backup archive: {}",
+                    raw_name
+                ));
+            }
+            b'4' => {
+                return Err(format!(
+                    "Block device entry not permitted in backup archive: {}",
+                    raw_name
+                ));
+            }
+            b'6' => {
+                return Err(format!(
+                    "FIFO entry not permitted in backup archive: {}",
+                    raw_name
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported tar entry type '{}' (0x{:02x}) for: {}",
+                    other as char, other, raw_name
+                ));
+            }
+        }
+
+        let padded = entry_size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| "Tar entry size overflow".to_string())?;
+        if padded > 0 {
+            skip_exact_bytes(&mut reader, padded)?;
+        }
+    }
+
+    if pending_gnu_name.is_some() || pending_gnu_link.is_some() || pending_pax.is_some() {
+        return Err("Dangling tar metadata header at end of archive".to_string());
+    }
+    Ok(())
+}
+
+fn validate_tar_gz(archive: &Path) -> Result<(), String> {
+    let mut child = Command::new("gzip")
+        .args(["-dc", "--"])
+        .arg(archive)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run gzip for archive validation: {}", e))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture gzip stdout".to_string())?;
+    let validation = validate_tar_stream(BufReader::new(stdout));
+    if let Err(err) = validation {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for gzip: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Invalid gzip archive (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_pkg_names_from_manifest_json(json_str: &str) -> Vec<String> {
@@ -360,26 +826,10 @@ fn cmd_restore(src_arg: Option<&str>) -> i32 {
     println!("[*] Source: {}", src.display());
     println!("[*] Restoring to: {}", home.display());
 
-    // Validate archive paths against traversal before extraction
-    let list_out = match Command::new("tar").arg("-tzf").arg(&src).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        Ok(o) => {
-            eprintln!(
-                "[ERROR] Invalid backup archive (tar -tzf failed: {:?})",
-                o.status.code()
-            );
-            return 1;
-        }
-        Err(e) => {
-            eprintln!("[ERROR] Failed to run tar: {}", e);
-            return 1;
-        }
-    };
-    for line in list_out.lines() {
-        if !is_safe_tar_entry(line) {
-            eprintln!("[SECURITY ERROR] Unsafe path in backup archive: {}", line);
-            return 1;
-        }
+    // Validate archive headers, entry types, symlink targets, and paths before extraction
+    if let Err(reason) = validate_tar_gz(&src) {
+        eprintln!("[SECURITY ERROR] Unsafe or invalid backup archive: {}", reason);
+        return 1;
     }
 
     let extract = Command::new("tar")
@@ -604,6 +1054,266 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_tar_header(name: &str, typeflag: u8, linkname: &str, size: u64) -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz_str = format!("{:011o}\0", size);
+        hdr[124..136].copy_from_slice(sz_str.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        let lb = linkname.as_bytes();
+        hdr[157..157 + lb.len().min(100)].copy_from_slice(&lb[..lb.len().min(100)]);
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u64 = hdr.iter().map(|&b| b as u64).sum();
+        let chk_str = format!("{:06o}\0 ", sum);
+        hdr[148..156].copy_from_slice(chk_str.as_bytes());
+        hdr
+    }
+
+    fn append_tar_entry(buf: &mut Vec<u8>, name: &str, typeflag: u8, linkname: &str, data: &[u8]) {
+        buf.extend_from_slice(&build_tar_header(name, typeflag, linkname, data.len() as u64));
+        buf.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            buf.extend(std::iter::repeat(0u8).take(512 - rem));
+        }
+    }
+
+    fn finalize_tar(mut buf: Vec<u8>) -> Vec<u8> {
+        buf.extend_from_slice(&[0u8; 1024]);
+        buf
+    }
+
+    #[test]
+    fn tar_validator_accepts_normal_files_and_safe_relative_symlink() {
+        let mut tar = Vec::new();
+        append_tar_entry(&mut tar, "./", b'5', "", &[]);
+        append_tar_entry(&mut tar, ".gemini/", b'5', "", &[]);
+        append_tar_entry(&mut tar, ".gemini/config/settings.json", b'0', "", b"{}");
+        append_tar_entry(&mut tar, ".gemini/skills/shared/", b'5', "", &[]);
+        append_tar_entry(&mut tar, ".gemini/skills/shared/SKILL.md", b'0', "", b"# Skill");
+        append_tar_entry(
+            &mut tar,
+            ".gemini/skills/link_skill",
+            b'2',
+            "../skills/shared",
+            &[],
+        );
+        append_tar_entry(&mut tar, ".bashrc", b'0', "", b"export PATH=$PATH\n");
+        let tar = finalize_tar(tar);
+        assert!(validate_tar_stream(&tar[..]).is_ok());
+    }
+
+    #[test]
+    fn tar_validator_rejects_absolute_symlink_escape_and_symlink_parent_traversal() {
+        // Classic two-stage escape: evil -> /data/user/0/com.agy/files, then evil/.bashrc
+        let mut tar = Vec::new();
+        append_tar_entry(&mut tar, "evil", b'2', "/data/user/0/com.agy/files", &[]);
+        append_tar_entry(&mut tar, "evil/.bashrc", b'0', "", b"pwned");
+        let tar = finalize_tar(tar);
+        let err = validate_tar_stream(&tar[..]).unwrap_err();
+        assert!(err.contains("Absolute symlink target"), "unexpected err: {}", err);
+
+        // Even with a safe relative symlink, later entries must NOT traverse through the symlinked parent.
+        let mut tar2 = Vec::new();
+        append_tar_entry(&mut tar2, "safe_link", b'2', "real_dir", &[]);
+        append_tar_entry(&mut tar2, "safe_link/.bashrc", b'0', "", b"sneaky");
+        let tar2 = finalize_tar(tar2);
+        let err2 = validate_tar_stream(&tar2[..]).unwrap_err();
+        assert!(
+            err2.contains("traverses or overwrites symlinked path"),
+            "unexpected err: {}",
+            err2
+        );
+    }
+
+    #[test]
+    fn tar_validator_rejects_relative_symlink_escaping_root() {
+        let mut tar = Vec::new();
+        append_tar_entry(&mut tar, "sub/escape", b'2', "../../etc/passwd", &[]);
+        let tar = finalize_tar(tar);
+        let err = validate_tar_stream(&tar[..]).unwrap_err();
+        assert!(err.contains("escapes extraction root"), "unexpected err: {}", err);
+
+        // Also reject non-canonical '..' after a path segment (symlink-chain escape vector).
+        let mut tar2 = Vec::new();
+        append_tar_entry(&mut tar2, "a/up", b'2', "..", &[]);
+        append_tar_entry(&mut tar2, "chain", b'2', "a/up/..", &[]);
+        let tar2 = finalize_tar(tar2);
+        assert!(validate_tar_stream(&tar2[..]).is_err());
+    }
+
+    #[test]
+    fn tar_validator_rejects_hardlinks_devices_and_fifos() {
+        // Hardlink ('1')
+        let mut hardlink_tar = Vec::new();
+        append_tar_entry(&mut hardlink_tar, "hl", b'1', ".bashrc", &[]);
+        assert!(validate_tar_stream(&finalize_tar(hardlink_tar)[..])
+            .unwrap_err()
+            .contains("Hardlink"));
+
+        // Char device ('3')
+        let mut char_dev = Vec::new();
+        append_tar_entry(&mut char_dev, "dev/null", b'3', "", &[]);
+        assert!(validate_tar_stream(&finalize_tar(char_dev)[..])
+            .unwrap_err()
+            .contains("Character device"));
+
+        // Block device ('4')
+        let mut blk_dev = Vec::new();
+        append_tar_entry(&mut blk_dev, "dev/sda", b'4', "", &[]);
+        assert!(validate_tar_stream(&finalize_tar(blk_dev)[..])
+            .unwrap_err()
+            .contains("Block device"));
+
+        // FIFO ('6')
+        let mut fifo_tar = Vec::new();
+        append_tar_entry(&mut fifo_tar, "my_pipe", b'6', "", &[]);
+        assert!(validate_tar_stream(&finalize_tar(fifo_tar)[..])
+            .unwrap_err()
+            .contains("FIFO"));
+    }
+
+    #[test]
+    fn tar_validator_handles_gnu_longlink_and_pax_escape() {
+        // GNU LongLink ('K') hiding an absolute symlink target
+        let mut tar = Vec::new();
+        let long_target = b"/data/user/0/com.agy/files\0";
+        append_tar_entry(&mut tar, "././@LongLink", b'K', "", long_target);
+        append_tar_entry(&mut tar, "sneaky_link", b'2', "harmless", &[]);
+        assert!(validate_tar_stream(&finalize_tar(tar)[..]).is_err());
+
+        // PAX extended header ('x') hiding a traversal path
+        let mut pax_tar = Vec::new();
+        let body = " path=../../etc/evil\n";
+        let pax_rec = format!("{}{}", body.len() + 2, body);
+        assert_eq!(pax_rec.len(), body.len() + 2);
+        append_tar_entry(&mut pax_tar, "PaxHeader/a", b'x', "", pax_rec.as_bytes());
+        append_tar_entry(&mut pax_tar, "safe_name.txt", b'0', "", b"hi");
+        let err = validate_tar_stream(&finalize_tar(pax_tar)[..]).unwrap_err();
+        assert!(err.contains("Path traversal"), "unexpected err: {}", err);
+    }
+
+    #[test]
+    fn validate_tar_gz_end_to_end() {
+        let tmp_dir = env::temp_dir().join(format!("agy_upgrade_test_{}", process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let good_gz = tmp_dir.join("good.tar.gz");
+        let bad_gz = tmp_dir.join("bad.tar.gz");
+
+        let mut good_tar = Vec::new();
+        append_tar_entry(&mut good_tar, ".gemini/ok.txt", b'0', "", b"hello");
+        let good_tar = finalize_tar(good_tar);
+        let mut gz = Command::new("gzip")
+            .args(["-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn gzip");
+        gz.stdin.as_mut().unwrap().write_all(&good_tar).unwrap();
+        let gz_out = gz.wait_with_output().unwrap();
+        assert!(gz_out.status.success());
+        fs::write(&good_gz, &gz_out.stdout).unwrap();
+        assert!(validate_tar_gz(&good_gz).is_ok());
+
+        let mut bad_tar = Vec::new();
+        append_tar_entry(&mut bad_tar, "evil", b'2', "../../etc/passwd", &[]);
+        let bad_tar = finalize_tar(bad_tar);
+        let mut gz2 = Command::new("gzip")
+            .args(["-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn gzip");
+        gz2.stdin.as_mut().unwrap().write_all(&bad_tar).unwrap();
+        let gz2_out = gz2.wait_with_output().unwrap();
+        assert!(gz2_out.status.success());
+        fs::write(&bad_gz, &gz2_out.stdout).unwrap();
+        assert!(validate_tar_gz(&bad_gz).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn tar_validator_rejects_nonzero_size_on_dir_symlink_and_v7_dir() {
+        // Directory ('5') with size=512 hiding a malicious symlink header
+        let mut dir_smuggle = Vec::new();
+        dir_smuggle.extend_from_slice(&build_tar_header("dir1/", b'5', "", 512));
+        dir_smuggle.extend_from_slice(&build_tar_header("evil_hidden", b'2', "/etc/passwd", 0));
+        let err = validate_tar_stream(&finalize_tar(dir_smuggle)[..]).unwrap_err();
+        assert!(
+            err.contains("Non-zero size on directory"),
+            "unexpected err: {}",
+            err
+        );
+
+        // Symlink ('2') with size=512 hiding a malicious symlink header
+        let mut sym_smuggle = Vec::new();
+        sym_smuggle.extend_from_slice(&build_tar_header("link1", b'2', "target", 512));
+        sym_smuggle.extend_from_slice(&build_tar_header("evil_hidden", b'2', "/etc/passwd", 0));
+        let err2 = validate_tar_stream(&finalize_tar(sym_smuggle)[..]).unwrap_err();
+        assert!(
+            err2.contains("Non-zero size on symlink"),
+            "unexpected err: {}",
+            err2
+        );
+
+        // V7 legacy directory ('0' with trailing '/') with size=512 hiding a malicious header
+        let mut v7_smuggle = Vec::new();
+        v7_smuggle.extend_from_slice(&build_tar_header("legacy_dir/", b'0', "", 512));
+        v7_smuggle.extend_from_slice(&build_tar_header("evil_hidden", b'2', "/etc/passwd", 0));
+        let err3 = validate_tar_stream(&finalize_tar(v7_smuggle)[..]).unwrap_err();
+        assert!(
+            err3.contains("Non-zero size on legacy directory"),
+            "unexpected err: {}",
+            err3
+        );
+
+        // Valid zero-size V7 legacy directory should still be accepted
+        let mut v7_ok = Vec::new();
+        v7_ok.extend_from_slice(&build_tar_header("legacy_dir/", b'0', "", 0));
+        assert!(validate_tar_stream(&finalize_tar(v7_ok)[..]).is_ok());
+    }
+
+    #[test]
+    fn parse_tar_number_base256_detects_overflow_and_negative() {
+        // Valid 256
+        let mut ok_256 = [0u8; 12];
+        ok_256[0] = 0x80;
+        ok_256[10] = 0x01;
+        assert_eq!(parse_tar_number(&ok_256).unwrap(), 256);
+
+        // Valid u64::MAX
+        let max_u64 = [
+            0x80, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(parse_tar_number(&max_u64).unwrap(), u64::MAX);
+
+        // Overflow (u64::MAX + 1): byte 3 non-zero shifts out of u64
+        let overflow_1 = [
+            0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(parse_tar_number(&overflow_1)
+            .unwrap_err()
+            .contains("overflow"));
+
+        // Overflow in first byte
+        let overflow_2 = [0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(parse_tar_number(&overflow_2)
+            .unwrap_err()
+            .contains("overflow"));
+
+        // Negative base-256
+        let neg = [0xff; 12];
+        assert!(parse_tar_number(&neg).unwrap_err().contains("Negative"));
+    }
 
     #[test]
     fn tar_traversal_guard() {

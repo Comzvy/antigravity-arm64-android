@@ -356,5 +356,9 @@ pub fn parse(input: &str) -> Result<Json, String> {
         bytes: input.as_bytes(),
         pos: 0,
     };
-    p.parse_val()
+    let val = p.parse_val()?;
+    if p.peek().is_some() {
+        return Err("trailing characters after JSON value".into());
+    }
+    Ok(val)
 }

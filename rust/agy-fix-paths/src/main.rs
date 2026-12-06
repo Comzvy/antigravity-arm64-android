@@ -1,9 +1,12 @@
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
+
+const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+const BINARY_PROBE_BYTES: usize = 8192;
 
 fn resolve_prefix() -> PathBuf {
     if let Ok(p) = env::var("PREFIX") {
@@ -21,9 +24,52 @@ fn resolve_prefix() -> PathBuf {
     PathBuf::from("/data/user/0/com.agy/files/usr")
 }
 
-fn is_text_bytes(bytes: &[u8]) -> bool {
-    let check_len = bytes.len().min(8192);
-    !bytes[..check_len].contains(&0)
+fn read_text_from_reader<R: Read>(mut reader: R, meta_len: u64) -> Option<Vec<u8>> {
+    if meta_len == 0 || meta_len > MAX_TEXT_FILE_BYTES {
+        return None;
+    }
+    let mut probe = [0u8; BINARY_PROBE_BYTES];
+    let mut probe_len = 0usize;
+    while probe_len < BINARY_PROBE_BYTES {
+        match reader.read(&mut probe[probe_len..]) {
+            Ok(0) => break,
+            Ok(n) => probe_len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if probe_len == 0 || probe[..probe_len].contains(&0) {
+        return None;
+    }
+    let cap = (meta_len as usize)
+        .min(MAX_TEXT_FILE_BYTES as usize)
+        .max(probe_len);
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(&probe[..probe_len]);
+    if probe_len == BINARY_PROBE_BYTES {
+        let remaining_limit = (MAX_TEXT_FILE_BYTES as usize)
+            .saturating_sub(probe_len)
+            .saturating_add(1);
+        if reader
+            .take(remaining_limit as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return None;
+        }
+        if buf.len() as u64 > MAX_TEXT_FILE_BYTES {
+            return None;
+        }
+    }
+    Some(buf)
+}
+
+fn read_text_file_bounded(path: &Path, meta_len: u64) -> Option<Vec<u8>> {
+    if meta_len == 0 || meta_len > MAX_TEXT_FILE_BYTES {
+        return None;
+    }
+    let f = File::open(path).ok()?;
+    read_text_from_reader(f, meta_len)
 }
 
 /// Replaces `/data/(data|user/<digits>)/<pkg>/files/usr` with `new_prefix`.
@@ -126,16 +172,9 @@ fn process_file(path: &Path, new_prefix: &[u8], count: &mut usize) {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return;
     }
-    let Ok(mut f) = File::open(path) else {
+    let Some(buf) = read_text_file_bounded(path, meta.len()) else {
         return;
     };
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
-        return;
-    }
-    if !is_text_bytes(&buf) {
-        return;
-    }
 
     let mut modified = false;
     let mut current = buf;
@@ -224,7 +263,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{rewrite_android_prefixes, rewrite_env_shebang};
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        bytes_read: Rc<Cell<usize>>,
+    }
+
+    impl<'a> Read for CountingReader<'a> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let rem = self.data.len().saturating_sub(self.pos);
+            let n = rem.min(out.len());
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            self.bytes_read.set(self.bytes_read.get() + n);
+            Ok(n)
+        }
+    }
 
     #[test]
     fn rewrites_termux_prefixes() {
@@ -246,5 +304,65 @@ mod tests {
             String::from_utf8_lossy(&out),
             "#!/data/user/0/com.agy/files/usr/bin/python3 -u\nprint(1)\n"
         );
+    }
+
+    #[test]
+    fn skips_oversized_and_binary_files_without_full_read() {
+        let large_count = Rc::new(Cell::new(0usize));
+        let large_reader = CountingReader {
+            data: b"#!/data/data/com.termux/files/usr/bin/sh\n",
+            pos: 0,
+            bytes_read: Rc::clone(&large_count),
+        };
+        assert!(read_text_from_reader(large_reader, MAX_TEXT_FILE_BYTES + 1).is_none());
+        assert_eq!(large_count.get(), 0);
+
+        let mut bin_payload = vec![b'B'; 256 * 1024];
+        bin_payload[0..8].copy_from_slice(b"\x7fELF\x02\x01\x01\x00");
+        let bin_count = Rc::new(Cell::new(0usize));
+        let bin_reader = CountingReader {
+            data: &bin_payload,
+            pos: 0,
+            bytes_read: Rc::clone(&bin_count),
+        };
+        assert!(read_text_from_reader(bin_reader, bin_payload.len() as u64).is_none());
+        assert!(bin_count.get() <= BINARY_PROBE_BYTES);
+    }
+
+    #[test]
+    fn process_file_skips_binary_and_oversized_but_rewrites_text() {
+        let root = env::temp_dir().join(format!("agy_fix_paths_test_{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let text_file = root.join("script.sh");
+        fs::write(&text_file, b"#!/data/data/com.termux/files/usr/bin/sh\n").unwrap();
+
+        let bin_file = root.join("bin.elf");
+        let mut bin_data = b"\x7fELF\x02\x01\x01\x00/data/data/com.termux/files/usr/bin/sh".to_vec();
+        bin_data.resize(32 * 1024, b'X');
+        fs::write(&bin_file, &bin_data).unwrap();
+
+        let large_file = root.join("huge.txt");
+        {
+            let mut f = File::create(&large_file).unwrap();
+            f.write_all(b"/data/data/com.termux/files/usr/bin/sh\n").unwrap();
+            f.set_len(MAX_TEXT_FILE_BYTES + 4096).unwrap();
+        }
+
+        let target = b"/data/user/0/com.agy/files/usr";
+        let mut count = 0usize;
+        walk_dir(&root, target, &mut count);
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read_to_string(&text_file).unwrap(),
+            "#!/data/user/0/com.agy/files/usr/bin/sh\n"
+        );
+        assert_eq!(fs::read(&bin_file).unwrap(), bin_data);
+        let mut head = [0u8; 39];
+        File::open(&large_file).unwrap().read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"/data/data/com.termux/files/usr/bin/sh\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

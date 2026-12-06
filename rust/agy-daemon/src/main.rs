@@ -16,11 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const LOCK_EX: i32 = 2;
+const LOCK_UN: i32 = 8;
+
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -105,8 +109,10 @@ struct Paths {
     notify_bin: PathBuf,
     config_dir: PathBuf,
     tasks_file: PathBuf,
+    tasks_lock_file: PathBuf,
     log_file: PathBuf,
     pid_file: PathBuf,
+    is_daemon_child: bool,
 }
 
 impl Paths {
@@ -139,12 +145,14 @@ impl Paths {
             bash_bin: prefix.join("bin").join("bash"),
             notify_bin: prefix.join("bin").join("agy-notify"),
             tasks_file: config_dir.join("tasks.json"),
+            tasks_lock_file: config_dir.join("tasks.lock"),
             log_file: config_dir.join("daemon.log"),
             pid_file: config_dir.join("daemon.pid"),
             prefix,
             home,
             app_id,
             config_dir,
+            is_daemon_child: false,
         }
     }
 }
@@ -173,14 +181,20 @@ fn now_millis() -> u128 {
 fn log_msg(paths: &Paths, msg: &str) {
     let ts = cron::format_timestamp(now_secs_i64());
     let line = format!("[{}] {}", ts, msg);
-    println!("{}", line);
     let _ = fs::create_dir_all(&paths.config_dir);
-    if let Ok(mut f) = OpenOptions::new()
+    let wrote_file = if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&paths.log_file)
     {
-        let _ = writeln!(f, "{}", line);
+        writeln!(f, "{}", line).is_ok()
+    } else {
+        false
+    };
+    // When running inside --daemon-child, stdout is already dup2'd to daemon.log;
+    // do not write a duplicate line to stdout when daemon.log append succeeded.
+    if !paths.is_daemon_child || !wrote_file {
+        println!("{}", line);
     }
 }
 
@@ -199,25 +213,168 @@ fn notify(paths: &Paths, title: &str, message: &str, tag: Option<&str>) {
     let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-fn load_tasks(paths: &Paths) -> Vec<Json> {
-    let Ok(raw) = fs::read_to_string(&paths.tasks_file) else {
-        return Vec::new();
-    };
-    match json::parse(&raw) {
-        Ok(Json::Arr(arr)) => arr,
-        _ => Vec::new(),
+struct TasksFileLock {
+    file: File,
+}
+
+impl TasksFileLock {
+    fn acquire(paths: &Paths) -> Result<Self, String> {
+        fs::create_dir_all(&paths.config_dir)
+            .map_err(|e| format!("failed to create config dir: {}", e))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&paths.tasks_lock_file)
+            .map_err(|e| {
+                format!(
+                    "failed to open lock file {}: {}",
+                    paths.tasks_lock_file.display(),
+                    e
+                )
+            })?;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { flock(fd, LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("flock(LOCK_EX) failed: {}", err));
+        }
     }
 }
 
-fn save_tasks(paths: &Paths, tasks: &[Json]) {
-    let _ = fs::create_dir_all(&paths.config_dir);
-    let tmp = paths.tasks_file.with_extension("json.tmp");
-    let content = Json::Arr(tasks.to_vec()).to_pretty_string();
-    if let Ok(mut f) = File::create(&tmp) {
-        if f.write_all(content.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &paths.tasks_file);
+impl Drop for TasksFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
         }
     }
+}
+
+fn save_tasks_atomic_path(tasks_file: &Path, pid: u32) -> PathBuf {
+    let fname = tasks_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tasks.json");
+    tasks_file.with_file_name(format!("{}.{}.tmp", fname, pid))
+}
+
+fn backup_corrupt_tasks_file(paths: &Paths, raw_bytes: &[u8]) -> Option<PathBuf> {
+    let base_name = paths
+        .tasks_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tasks.json");
+    let corrupt_prefix = format!("{}.corrupt.", base_name);
+
+    // Avoid creating duplicate backup files on repeated daemon ticks if an identical backup exists.
+    if let Ok(entries) = fs::read_dir(&paths.config_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if let Some(s) = fname.to_str() {
+                if s.starts_with(&corrupt_prefix) {
+                    if let Ok(existing) = fs::read(entry.path()) {
+                        if existing == raw_bytes {
+                            return Some(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ts = now_secs_i64();
+    let mut candidate = paths
+        .tasks_file
+        .with_file_name(format!("{}{}", corrupt_prefix, ts));
+    if candidate.exists() {
+        candidate = paths
+            .tasks_file
+            .with_file_name(format!("{}{}.{}", corrupt_prefix, ts, process::id()));
+    }
+    if fs::write(&candidate, raw_bytes).is_ok() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn load_tasks_locked(paths: &Paths, _flock: &TasksFileLock) -> Result<Vec<Json>, String> {
+    let raw_bytes = match fs::read(&paths.tasks_file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read {}: {}",
+                paths.tasks_file.display(),
+                e
+            ));
+        }
+    };
+
+    let parse_res: Result<Vec<Json>, String> = match std::str::from_utf8(&raw_bytes) {
+        Ok(raw) => match json::parse(raw) {
+            Ok(Json::Arr(arr)) => Ok(arr),
+            Ok(_) => Err("root JSON value is not an array".to_string()),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(format!("invalid UTF-8: {}", e)),
+    };
+
+    match parse_res {
+        Ok(arr) => Ok(arr),
+        Err(reason) => {
+            let backup_note = match backup_corrupt_tasks_file(paths, &raw_bytes) {
+                Some(p) => format!("backed up to {}", p.display()),
+                None => "backup failed".to_string(),
+            };
+            Err(format!(
+                "Corrupt {} ({}; {}); refusing to wipe tasks file",
+                paths.tasks_file.display(),
+                reason,
+                backup_note
+            ))
+        }
+    }
+}
+
+fn save_tasks_locked(
+    paths: &Paths,
+    tasks: &[Json],
+    _flock: &TasksFileLock,
+) -> Result<(), String> {
+    fs::create_dir_all(&paths.config_dir)
+        .map_err(|e| format!("failed to create config dir: {}", e))?;
+    let tmp = save_tasks_atomic_path(&paths.tasks_file, process::id());
+    let content = Json::Arr(tasks.to_vec()).to_pretty_string();
+    let mut f = File::create(&tmp)
+        .map_err(|e| format!("failed to create temp tasks file {}: {}", tmp.display(), e))?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to write/sync temp tasks file {}: {}",
+            tmp.display(),
+            e
+        ));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, &paths.tasks_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to atomically replace {}: {}",
+            paths.tasks_file.display(),
+            e
+        ));
+    }
+    if let Ok(dir) = File::open(&paths.config_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn get_running_pid(paths: &Paths) -> Option<i32> {
@@ -263,12 +420,152 @@ fn wake_antigravity_app(paths: &Paths) {
     }
 }
 
+fn execute_task_sync(
+    paths: &Paths,
+    task: &Json,
+    tasks_lock: &Arc<Mutex<()>>,
+) -> bool {
+    let task_id = task.get_str("id").unwrap_or("unknown").to_string();
+    let name = task.get_str("name").unwrap_or(&task_id).to_string();
+    let mut command = task.get_str("command").unwrap_or("").to_string();
+    let prompt = task.get_str("prompt").unwrap_or("").to_string();
+    let project = task.get_str("project").unwrap_or("").to_string();
+    let convo_id = task.get_str("conversation_id").unwrap_or("").to_string();
+    let wake_app = task.get_bool("wake_app").unwrap_or(false);
+
+    log_msg(paths, &format!("Worker started for task [{}] (ID: {})", name, task_id));
+
+    if command.is_empty() && !prompt.is_empty() {
+        let clipped: String = prompt.chars().take(100).collect();
+        command = format!(
+            "agy-notify post -t 'AI Task Trigger' -m {}",
+            shell_quote(&clipped)
+        );
+    }
+
+    notify(
+        paths,
+        "Antigravity Daemon",
+        &format!("Running task: {}", name),
+        Some(&format!("task_{}", task_id)),
+    );
+
+    let start_t = now_secs_i64();
+    let shell = if paths.bash_bin.is_file() {
+        paths.bash_bin.to_string_lossy().into_owned()
+    } else {
+        "/system/bin/sh".to_string()
+    };
+    let cwd = if !project.is_empty() && Path::new(&project).is_dir() {
+        PathBuf::from(&project)
+    } else {
+        paths.home.clone()
+    };
+
+    let existing_path = env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}/bin:{}", paths.prefix.display(), existing_path);
+
+    let mut cmd = Command::new(&shell);
+    cmd.arg("-c")
+        .arg(&command)
+        .current_dir(&cwd)
+        .env("PATH", &new_path)
+        .env("HOME", &paths.home)
+        .env("PREFIX", &paths.prefix)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !convo_id.is_empty() {
+        cmd.env("AGY_CONVERSATION_ID", &convo_id);
+    }
+    if !project.is_empty() {
+        cmd.env("AGY_PROJECT_DIR", &project);
+    }
+
+    let (success, output) = match cmd.output() {
+        Ok(out) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            if !err_s.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&err_s);
+            }
+            (out.status.success(), combined.trim().to_string())
+        }
+        Err(e) => (false, format!("Execution error: {}", e)),
+    };
+
+    let duration = (now_secs_i64() - start_t).max(0);
+    let status_str = if success {
+        "Completed successfully"
+    } else {
+        "Failed"
+    };
+    let summary: String = output.chars().take(200).collect();
+    log_msg(
+        paths,
+        &format!(
+            "Task [{}] {} in {}s. Output summary: {}",
+            name, status_str, duration, summary
+        ),
+    );
+
+    let short_out: String = output.chars().take(120).collect();
+    notify(
+        paths,
+        &format!("Task {}: {}", status_str, name),
+        &format!("Finished in {}s. {}", duration, short_out),
+        Some(&format!("task_done_{}", task_id)),
+    );
+
+    if wake_app {
+        wake_antigravity_app(paths);
+    }
+
+    {
+        let _lock = tasks_lock.lock().unwrap();
+        match TasksFileLock::acquire(paths) {
+            Ok(flock) => match load_tasks_locked(paths, &flock) {
+                Ok(mut all_tasks) => {
+                    for t in &mut all_tasks {
+                        if t.get_str("id") == Some(&task_id) {
+                            if let Some(obj) = t.as_obj_mut() {
+                                obj.insert(
+                                    "last_run_status".into(),
+                                    Json::Str(if success { "success" } else { "failed" }.into()),
+                                );
+                                obj.insert("last_run_duration".into(), Json::Num(duration as f64));
+                                obj.insert("last_run_ts".into(), Json::Num(now_secs_f64()));
+                                let stored: String = output.chars().take(1000).collect();
+                                obj.insert("last_output".into(), Json::Str(stored));
+                            }
+                            break;
+                        }
+                    }
+                    if let Err(e) = save_tasks_locked(paths, &all_tasks, &flock) {
+                        log_msg(paths, &format!("Failed saving task state: {}", e));
+                    }
+                }
+                Err(e) => {
+                    log_msg(paths, &format!("Skipped updating task state: {}", e));
+                }
+            },
+            Err(e) => {
+                log_msg(paths, &format!("Failed acquiring tasks lock: {}", e));
+            }
+        }
+    }
+
+    success
+}
+
 fn execute_task_async(
     paths: Paths,
     task: Json,
     running: Arc<Mutex<HashSet<String>>>,
     tasks_lock: Arc<Mutex<()>>,
-) {
+) -> Option<thread::JoinHandle<bool>> {
     let task_id = task
         .get_str("id")
         .unwrap_or("unknown")
@@ -277,133 +574,17 @@ fn execute_task_async(
         let mut guard = running.lock().unwrap();
         if guard.contains(&task_id) {
             log_msg(&paths, &format!("Task [{}] already running. Skipping overlap.", task_id));
-            return;
+            return None;
         }
         guard.insert(task_id.clone());
     }
 
-    thread::spawn(move || {
-        let name = task.get_str("name").unwrap_or(&task_id).to_string();
-        let mut command = task.get_str("command").unwrap_or("").to_string();
-        let prompt = task.get_str("prompt").unwrap_or("").to_string();
-        let project = task.get_str("project").unwrap_or("").to_string();
-        let convo_id = task.get_str("conversation_id").unwrap_or("").to_string();
-        let wake_app = task.get_bool("wake_app").unwrap_or(false);
-
-        log_msg(&paths, &format!("Worker started for task [{}] (ID: {})", name, task_id));
-
-        if command.is_empty() && !prompt.is_empty() {
-            let clipped: String = prompt.chars().take(100).collect();
-            command = format!(
-                "agy-notify post -t 'AI Task Trigger' -m {}",
-                shell_quote(&clipped)
-            );
-        }
-
-        notify(
-            &paths,
-            "Antigravity Daemon",
-            &format!("Running task: {}", name),
-            Some(&format!("task_{}", task_id)),
-        );
-
-        let start_t = now_secs_i64();
-        let shell = if paths.bash_bin.is_file() {
-            paths.bash_bin.to_string_lossy().into_owned()
-        } else {
-            "/system/bin/sh".to_string()
-        };
-        let cwd = if !project.is_empty() && Path::new(&project).is_dir() {
-            PathBuf::from(&project)
-        } else {
-            paths.home.clone()
-        };
-
-        let existing_path = env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}/bin:{}", paths.prefix.display(), existing_path);
-
-        let mut cmd = Command::new(&shell);
-        cmd.arg("-c")
-            .arg(&command)
-            .current_dir(&cwd)
-            .env("PATH", &new_path)
-            .env("HOME", &paths.home)
-            .env("PREFIX", &paths.prefix)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if !convo_id.is_empty() {
-            cmd.env("AGY_CONVERSATION_ID", &convo_id);
-        }
-        if !project.is_empty() {
-            cmd.env("AGY_PROJECT_DIR", &project);
-        }
-
-        let (success, output) = match cmd.output() {
-            Ok(out) => {
-                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                let err_s = String::from_utf8_lossy(&out.stderr);
-                if !err_s.is_empty() {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&err_s);
-                }
-                (out.status.success(), combined.trim().to_string())
-            }
-            Err(e) => (false, format!("Execution error: {}", e)),
-        };
-
-        let duration = (now_secs_i64() - start_t).max(0);
-        let status_str = if success {
-            "Completed successfully"
-        } else {
-            "Failed"
-        };
-        let summary: String = output.chars().take(200).collect();
-        log_msg(
-            &paths,
-            &format!(
-                "Task [{}] {} in {}s. Output summary: {}",
-                name, status_str, duration, summary
-            ),
-        );
-
-        let short_out: String = output.chars().take(120).collect();
-        notify(
-            &paths,
-            &format!("Task {}: {}", status_str, name),
-            &format!("Finished in {}s. {}", duration, short_out),
-            Some(&format!("task_done_{}", task_id)),
-        );
-
-        if wake_app {
-            wake_antigravity_app(&paths);
-        }
-
-        {
-            let _lock = tasks_lock.lock().unwrap();
-            let mut all_tasks = load_tasks(&paths);
-            for t in &mut all_tasks {
-                if t.get_str("id") == Some(&task_id) {
-                    if let Some(obj) = t.as_obj_mut() {
-                        obj.insert(
-                            "last_run_status".into(),
-                            Json::Str(if success { "success" } else { "failed" }.into()),
-                        );
-                        obj.insert("last_run_duration".into(), Json::Num(duration as f64));
-                        obj.insert("last_run_ts".into(), Json::Num(now_secs_f64()));
-                        let stored: String = output.chars().take(1000).collect();
-                        obj.insert("last_output".into(), Json::Str(stored));
-                    }
-                    break;
-                }
-            }
-            save_tasks(&paths, &all_tasks);
-        }
-
+    Some(thread::spawn(move || {
+        let ok = execute_task_sync(&paths, &task, &tasks_lock);
         let mut guard = running.lock().unwrap();
         guard.remove(&task_id);
-    });
+        ok
+    }))
 }
 
 fn check_github_repo(paths: &Paths, trigger: &mut BTreeMap<String, Json>, endpoint: &str) -> bool {
@@ -601,7 +782,21 @@ fn handle_webhook_conn(
 
     let tasks = {
         let _lock = tasks_lock.lock().unwrap();
-        load_tasks(paths)
+        match TasksFileLock::acquire(paths)
+            .and_then(|flock| load_tasks_locked(paths, &flock))
+        {
+            Ok(t) => t,
+            Err(e) => {
+                log_msg(paths, &format!("Webhook failed loading tasks: {}", e));
+                send_resp(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    "{\"status\":\"tasks_unavailable\"}",
+                );
+                return;
+            }
+        }
     };
     let mut authorized = Vec::new();
     for task in tasks {
@@ -687,127 +882,137 @@ fn daemon_loop(paths: Paths) {
         let mut to_run = Vec::new();
         {
             let _lock = tasks_lock.lock().unwrap();
-            let mut tasks = load_tasks(&paths);
-            let now = now_secs_f64();
-            let now_i = now as i64;
-            let now_lt = cron::local_now(now_i);
-            let mut changed = false;
-
-            for task in &mut tasks {
-                if !task.get_bool("enabled").unwrap_or(true) {
-                    continue;
+            let locked_tasks = TasksFileLock::acquire(&paths)
+                .and_then(|flock| load_tasks_locked(&paths, &flock).map(|t| (flock, t)));
+            match locked_tasks {
+                Err(e) => {
+                    log_msg(&paths, &format!("Daemon loop skipped tick: {}", e));
                 }
-                let mut should_run = false;
-                let executed = task.get_bool("executed").unwrap_or(false);
+                Ok((flock, mut tasks)) => {
+                    let now = now_secs_f64();
+                    let now_i = now as i64;
+                    let now_lt = cron::local_now(now_i);
+                    let mut changed = false;
 
-                let ttype = task
-                    .get("trigger")
-                    .and_then(|t| t.get_str("type"))
-                    .unwrap_or("delay")
-                    .to_string();
+                    for task in &mut tasks {
+                        if !task.get_bool("enabled").unwrap_or(true) {
+                            continue;
+                        }
+                        let mut should_run = false;
+                        let executed = task.get_bool("executed").unwrap_or(false);
 
-                if let Some(obj) = task.as_obj_mut() {
-                    if let Some(Json::Obj(trig)) = obj.get_mut("trigger") {
-                        match ttype.as_str() {
-                            "once" | "delay" => {
-                                let run_at = trig.get("run_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if now >= run_at && !executed {
-                                    should_run = true;
-                                    changed = true;
-                                }
-                            }
-                            "interval" => {
-                                let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(300.0);
-                                let last_run = trig.get("last_run").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if (now - last_run) >= interval {
-                                    should_run = true;
-                                    trig.insert("last_run".into(), Json::Num(now));
-                                    changed = true;
-                                }
-                            }
-                            "cron" => {
-                                let expr = trig.get("cron").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let last_min = trig.get("last_cron_min").and_then(|v| v.as_i64()).unwrap_or(0);
-                                let curr_min = now_i / 60;
-                                if curr_min > last_min && cron::matches_cron(&expr, now_lt) {
-                                    should_run = true;
-                                    trig.insert("last_cron_min".into(), Json::Num(curr_min as f64));
-                                    changed = true;
-                                }
-                            }
-                            "github_pr" => {
-                                let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
-                                let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if (now - last_check) >= interval {
-                                    if check_github_repo(&paths, trig, "pulls") {
-                                        should_run = true;
+                        let ttype = task
+                            .get("trigger")
+                            .and_then(|t| t.get_str("type"))
+                            .unwrap_or("delay")
+                            .to_string();
+
+                        if let Some(obj) = task.as_obj_mut() {
+                            if let Some(Json::Obj(trig)) = obj.get_mut("trigger") {
+                                match ttype.as_str() {
+                                    "once" | "delay" => {
+                                        let run_at = trig.get("run_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        if now >= run_at && !executed {
+                                            should_run = true;
+                                            changed = true;
+                                        }
                                     }
-                                    changed = true;
-                                }
-                            }
-                            "github_issue" => {
-                                let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
-                                let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if (now - last_check) >= interval {
-                                    if check_github_repo(&paths, trig, "issues") {
-                                        should_run = true;
+                                    "interval" => {
+                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(300.0);
+                                        let last_run = trig.get("last_run").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        if (now - last_run) >= interval {
+                                            should_run = true;
+                                            trig.insert("last_run".into(), Json::Num(now));
+                                            changed = true;
+                                        }
                                     }
-                                    changed = true;
-                                }
-                            }
-                            "watch_file" => {
-                                let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(15.0);
-                                let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if (now - last_check) >= interval {
-                                    trig.insert("last_check_ts".into(), Json::Num(now));
-                                    if check_file_watcher(&paths, trig) {
-                                        should_run = true;
+                                    "cron" => {
+                                        let expr = trig.get("cron").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let last_min = trig.get("last_cron_min").and_then(|v| v.as_i64()).unwrap_or(0);
+                                        let curr_min = now_i / 60;
+                                        if curr_min > last_min && cron::matches_cron(&expr, now_lt) {
+                                            should_run = true;
+                                            trig.insert("last_cron_min".into(), Json::Num(curr_min as f64));
+                                            changed = true;
+                                        }
                                     }
-                                    changed = true;
-                                }
-                            }
-                            "battery" => {
-                                let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(300.0);
-                                let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if (now - last_check) >= interval {
-                                    trig.insert("last_check_ts".into(), Json::Num(now));
-                                    if check_battery(&paths, trig) {
-                                        should_run = true;
+                                    "github_pr" => {
+                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
+                                        let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        if (now - last_check) >= interval {
+                                            if check_github_repo(&paths, trig, "pulls") {
+                                                should_run = true;
+                                            }
+                                            changed = true;
+                                        }
                                     }
-                                    changed = true;
+                                    "github_issue" => {
+                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
+                                        let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        if (now - last_check) >= interval {
+                                            if check_github_repo(&paths, trig, "issues") {
+                                                should_run = true;
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                    "watch_file" => {
+                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(15.0);
+                                        let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        if (now - last_check) >= interval {
+                                            trig.insert("last_check_ts".into(), Json::Num(now));
+                                            if check_file_watcher(&paths, trig) {
+                                                should_run = true;
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                    "battery" => {
+                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(300.0);
+                                        let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        if (now - last_check) >= interval {
+                                            trig.insert("last_check_ts".into(), Json::Num(now));
+                                            if check_battery(&paths, trig) {
+                                                should_run = true;
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                    "webhook" => {
+                                        let port = trig.get("port").and_then(|v| v.as_f64()).unwrap_or(45199.0) as u16;
+                                        if !webhook_ports.contains(&port) {
+                                            webhook_ports.insert(port);
+                                            spawn_webhook_listener(
+                                                port,
+                                                paths.clone(),
+                                                Arc::clone(&running),
+                                                Arc::clone(&tasks_lock),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            "webhook" => {
-                                let port = trig.get("port").and_then(|v| v.as_f64()).unwrap_or(45199.0) as u16;
-                                if !webhook_ports.contains(&port) {
-                                    webhook_ports.insert(port);
-                                    spawn_webhook_listener(
-                                        port,
-                                        paths.clone(),
-                                        Arc::clone(&running),
-                                        Arc::clone(&tasks_lock),
-                                    );
-                                }
+
+                            if should_run && (ttype == "once" || ttype == "delay") {
+                                obj.insert("executed".into(), Json::Bool(true));
+                                obj.insert("enabled".into(), Json::Bool(false));
+                            } else if should_run && ttype == "battery" {
+                                obj.insert("enabled".into(), Json::Bool(false));
                             }
-                            _ => {}
+                        }
+
+                        if should_run {
+                            to_run.push(task.clone());
                         }
                     }
 
-                    if should_run && (ttype == "once" || ttype == "delay") {
-                        obj.insert("executed".into(), Json::Bool(true));
-                        obj.insert("enabled".into(), Json::Bool(false));
-                    } else if should_run && ttype == "battery" {
-                        obj.insert("enabled".into(), Json::Bool(false));
+                    if changed {
+                        if let Err(e) = save_tasks_locked(&paths, &tasks, &flock) {
+                            log_msg(&paths, &format!("Daemon loop failed saving tasks: {}", e));
+                        }
                     }
                 }
-
-                if should_run {
-                    to_run.push(task.clone());
-                }
-            }
-
-            if changed {
-                save_tasks(&paths, &tasks);
             }
         }
 
@@ -932,7 +1137,12 @@ fn cmd_stop(paths: &Paths) {
 
 fn cmd_status(paths: &Paths) {
     let pid = get_running_pid(paths);
-    let tasks = load_tasks(paths);
+    let tasks_res = TasksFileLock::acquire(paths)
+        .and_then(|flock| load_tasks_locked(paths, &flock));
+    let (tasks, load_err) = match tasks_res {
+        Ok(t) => (t, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     let active_count = tasks
         .iter()
         .filter(|t| t.get_bool("enabled").unwrap_or(true))
@@ -946,7 +1156,11 @@ fn cmd_status(paths: &Paths) {
     } else {
         println!("Status:       STOPPED");
     }
-    println!("Tasks:        {} active / {} total", active_count, tasks.len());
+    if let Some(err) = load_err {
+        println!("Tasks:        ERROR ({})", err);
+    } else {
+        println!("Tasks:        {} active / {} total", active_count, tasks.len());
+    }
     println!("Config Dir:   {}", paths.config_dir.display());
     println!("Tasks File:   {}", paths.tasks_file.display());
     println!("Log File:     {}", paths.log_file.display());
@@ -1132,9 +1346,22 @@ fn cmd_task_add(paths: &Paths, args: &[String]) {
     obj.insert("created_at".into(), Json::Num(now));
 
     let new_task = Json::Obj(obj);
-    let mut tasks = load_tasks(paths);
-    tasks.push(new_task.clone());
-    save_tasks(paths, &tasks);
+    let save_res = TasksFileLock::acquire(paths).and_then(|flock| {
+        let mut tasks = load_tasks_locked(paths, &flock)?;
+        tasks.push(new_task.clone());
+        save_tasks_locked(paths, &tasks, &flock)
+    });
+    if let Err(err) = save_res {
+        if json_out {
+            let mut out = BTreeMap::new();
+            out.insert("status".into(), Json::Str("error".into()));
+            out.insert("error".into(), Json::Str(err));
+            println!("{}", Json::Obj(out).to_pretty_string());
+        } else {
+            eprintln!("[agy-daemon] error: {}", err);
+        }
+        process::exit(1);
+    }
 
     if json_out {
         let mut out = BTreeMap::new();
@@ -1155,7 +1382,22 @@ fn cmd_task_add(paths: &Paths, args: &[String]) {
 fn cmd_task_list(paths: &Paths, args: &[String]) {
     let json_out = args.iter().any(|a| a == "--json");
     let active_only = args.iter().any(|a| a == "--active-only");
-    let mut tasks = load_tasks(paths);
+    let mut tasks = match TasksFileLock::acquire(paths)
+        .and_then(|flock| load_tasks_locked(paths, &flock))
+    {
+        Ok(t) => t,
+        Err(err) => {
+            if json_out {
+                let mut out = BTreeMap::new();
+                out.insert("status".into(), Json::Str("error".into()));
+                out.insert("error".into(), Json::Str(err));
+                println!("{}", Json::Obj(out).to_pretty_string());
+            } else {
+                eprintln!("[agy-daemon] error: {}", err);
+            }
+            process::exit(1);
+        }
+    };
     if active_only {
         tasks.retain(|t| t.get_bool("enabled").unwrap_or(true));
     }
@@ -1191,6 +1433,37 @@ fn cmd_task_list(paths: &Paths, args: &[String]) {
     }
 }
 
+fn run_task_now(paths: &Paths, target: &str, json_out: bool) -> Result<Option<bool>, String> {
+    let task_clone = {
+        let flock = TasksFileLock::acquire(paths)?;
+        let tasks = load_tasks_locked(paths, &flock)?;
+        tasks
+            .into_iter()
+            .find(|t| t.get_str("id") == Some(target) || t.get_str("name") == Some(target))
+    };
+
+    let Some(task) = task_clone else {
+        return Ok(None);
+    };
+
+    let task_id = task.get_str("id").unwrap_or("").to_string();
+    if !json_out {
+        println!("[agy-daemon] Triggering immediate run for task [{}]...", task_id);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    let success = execute_task_sync(paths, &task, &lock);
+    if json_out {
+        let mut out = BTreeMap::new();
+        out.insert(
+            "status".into(),
+            Json::Str(if success { "completed" } else { "failed" }.into()),
+        );
+        out.insert("id".into(), Json::Str(task_id));
+        println!("{}", Json::Obj(out).to_pretty_string());
+    }
+    Ok(Some(success))
+}
+
 fn cmd_task_modify(paths: &Paths, args: &[String], mode: &str) {
     let json_out = args.iter().any(|a| a == "--json");
     let target = args
@@ -1203,89 +1476,153 @@ fn cmd_task_modify(paths: &Paths, args: &[String], mode: &str) {
         process::exit(1);
     }
 
-    let mut tasks = load_tasks(paths);
-    let mut found = false;
-
-    if mode == "remove" {
-        let before = tasks.len();
-        tasks.retain(|t| t.get_str("id") != Some(target) && t.get_str("name") != Some(target));
-        found = tasks.len() < before;
-    } else {
-        for t in &mut tasks {
-            if t.get_str("id") == Some(target) || t.get_str("name") == Some(target) {
-                found = true;
-                if mode == "pause" {
-                    if let Some(obj) = t.as_obj_mut() {
-                        obj.insert("enabled".into(), Json::Bool(false));
-                    }
-                } else if mode == "resume" {
-                    if let Some(obj) = t.as_obj_mut() {
-                        obj.insert("enabled".into(), Json::Bool(true));
-                        obj.insert("executed".into(), Json::Bool(false));
-                    }
-                } else if mode == "run-now" {
-                    let task_clone = t.clone();
-                    let running = Arc::new(Mutex::new(HashSet::new()));
-                    let lock = Arc::new(Mutex::new(()));
-                    println!(
-                        "[agy-daemon] Triggering immediate run for task [{}]...",
-                        task_clone.get_str("id").unwrap_or("")
-                    );
-                    execute_task_async(paths.clone(), task_clone.clone(), running, lock);
-                    thread::sleep(Duration::from_millis(200));
-                    if json_out {
-                        println!(
-                            "{{\"status\":\"triggered\",\"id\":\"{}\"}}",
-                            task_clone.get_str("id").unwrap_or("")
-                        );
-                    }
-                    return;
-                } else if mode == "logs" {
-                    println!(
-                        "Task: {} [{}]",
-                        t.get_str("name").unwrap_or(""),
-                        t.get_str("id").unwrap_or("")
-                    );
-                    println!(
-                        "Last Status:   {}",
-                        t.get_str("last_run_status").unwrap_or("none")
-                    );
-                    println!(
-                        "Last Duration: {}s",
-                        t.get_f64("last_run_duration").unwrap_or(0.0) as i64
-                    );
-                    let ts_str = t
-                        .get_f64("last_run_ts")
-                        .map(|v| cron::format_timestamp(v as i64))
-                        .unwrap_or_else(|| "never".to_string());
-                    println!("Last Run Time: {}", ts_str);
-                    println!("Last Output:");
-                    println!(
-                        "{}",
-                        t.get_str("last_output")
-                            .unwrap_or("(no output recorded)")
-                    );
-                    return;
+    if mode == "run-now" {
+        match run_task_now(paths, target, json_out) {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let msg = format!("Task not found: {}", target);
+                if json_out {
+                    let mut out = BTreeMap::new();
+                    out.insert("status".into(), Json::Str("error".into()));
+                    out.insert("message".into(), Json::Str(msg));
+                    println!("{}", Json::Obj(out).to_pretty_string());
+                } else {
+                    println!("[agy-daemon] {}", msg);
                 }
-                break;
+                return;
+            }
+            Err(err) => {
+                if json_out {
+                    let mut out = BTreeMap::new();
+                    out.insert("status".into(), Json::Str("error".into()));
+                    out.insert("error".into(), Json::Str(err));
+                    println!("{}", Json::Obj(out).to_pretty_string());
+                } else {
+                    eprintln!("[agy-daemon] error: {}", err);
+                }
+                process::exit(1);
             }
         }
     }
 
-    if found {
-        save_tasks(paths, &tasks);
-        let msg = format!("Task {}d: {}", mode, target);
-        if json_out {
-            println!("{{\"status\":\"success\",\"message\":\"{}\"}}", msg);
-        } else {
-            println!("[agy-daemon] {}", msg);
+    if mode == "logs" {
+        let task_res = TasksFileLock::acquire(paths).and_then(|flock| {
+            let tasks = load_tasks_locked(paths, &flock)?;
+            Ok(tasks
+                .into_iter()
+                .find(|t| t.get_str("id") == Some(target) || t.get_str("name") == Some(target)))
+        });
+        match task_res {
+            Ok(Some(t)) => {
+                println!(
+                    "Task: {} [{}]",
+                    t.get_str("name").unwrap_or(""),
+                    t.get_str("id").unwrap_or("")
+                );
+                println!(
+                    "Last Status:   {}",
+                    t.get_str("last_run_status").unwrap_or("none")
+                );
+                println!(
+                    "Last Duration: {}s",
+                    t.get_f64("last_run_duration").unwrap_or(0.0) as i64
+                );
+                let ts_str = t
+                    .get_f64("last_run_ts")
+                    .map(|v| cron::format_timestamp(v as i64))
+                    .unwrap_or_else(|| "never".to_string());
+                println!("Last Run Time: {}", ts_str);
+                println!("Last Output:");
+                println!(
+                    "{}",
+                    t.get_str("last_output")
+                        .unwrap_or("(no output recorded)")
+                );
+                return;
+            }
+            Ok(None) => {
+                let msg = format!("Task not found: {}", target);
+                if json_out {
+                    println!("{{\"status\":\"error\",\"message\":\"{}\"}}", msg);
+                } else {
+                    println!("[agy-daemon] {}", msg);
+                }
+                return;
+            }
+            Err(err) => {
+                if json_out {
+                    let mut out = BTreeMap::new();
+                    out.insert("status".into(), Json::Str("error".into()));
+                    out.insert("error".into(), Json::Str(err));
+                    println!("{}", Json::Obj(out).to_pretty_string());
+                } else {
+                    eprintln!("[agy-daemon] error: {}", err);
+                }
+                process::exit(1);
+            }
         }
-    } else {
-        let msg = format!("Task not found: {}", target);
-        if json_out {
-            println!("{{\"status\":\"error\",\"message\":\"{}\"}}", msg);
+    }
+
+    let mod_res = TasksFileLock::acquire(paths).and_then(|flock| {
+        let mut tasks = load_tasks_locked(paths, &flock)?;
+        let mut found = false;
+
+        if mode == "remove" {
+            let before = tasks.len();
+            tasks.retain(|t| t.get_str("id") != Some(target) && t.get_str("name") != Some(target));
+            found = tasks.len() < before;
         } else {
-            println!("[agy-daemon] {}", msg);
+            for t in &mut tasks {
+                if t.get_str("id") == Some(target) || t.get_str("name") == Some(target) {
+                    found = true;
+                    if mode == "pause" {
+                        if let Some(obj) = t.as_obj_mut() {
+                            obj.insert("enabled".into(), Json::Bool(false));
+                        }
+                    } else if mode == "resume" {
+                        if let Some(obj) = t.as_obj_mut() {
+                            obj.insert("enabled".into(), Json::Bool(true));
+                            obj.insert("executed".into(), Json::Bool(false));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        if found {
+            save_tasks_locked(paths, &tasks, &flock)?;
+        }
+        Ok(found)
+    });
+
+    match mod_res {
+        Ok(true) => {
+            let msg = format!("Task {}d: {}", mode, target);
+            if json_out {
+                println!("{{\"status\":\"success\",\"message\":\"{}\"}}", msg);
+            } else {
+                println!("[agy-daemon] {}", msg);
+            }
+        }
+        Ok(false) => {
+            let msg = format!("Task not found: {}", target);
+            if json_out {
+                println!("{{\"status\":\"error\",\"message\":\"{}\"}}", msg);
+            } else {
+                println!("[agy-daemon] {}", msg);
+            }
+        }
+        Err(err) => {
+            if json_out {
+                let mut out = BTreeMap::new();
+                out.insert("status".into(), Json::Str("error".into()));
+                out.insert("error".into(), Json::Str(err));
+                println!("{}", Json::Obj(out).to_pretty_string());
+            } else {
+                eprintln!("[agy-daemon] error: {}", err);
+            }
+            process::exit(1);
         }
     }
 }
@@ -1311,9 +1648,11 @@ fn main() {
 
     match args[0].as_str() {
         "--daemon-child" => {
-            let _ = fs::create_dir_all(&paths.config_dir);
-            let _ = fs::write(&paths.pid_file, process::id().to_string());
-            daemon_loop(paths);
+            let mut daemon_paths = paths;
+            daemon_paths.is_daemon_child = true;
+            let _ = fs::create_dir_all(&daemon_paths.config_dir);
+            let _ = fs::write(&daemon_paths.pid_file, process::id().to_string());
+            daemon_loop(daemon_paths);
         }
         "start" => {
             let fg = args[1..].iter().any(|a| a == "--foreground" || a == "-f");
@@ -1330,7 +1669,12 @@ fn main() {
         "list" => cmd_task_list(&paths, &args[1..]),
         "remove" => cmd_task_modify(&paths, &args[1..], "remove"),
         "clear" => {
-            save_tasks(&paths, &[]);
+            let clear_res = TasksFileLock::acquire(&paths)
+                .and_then(|flock| save_tasks_locked(&paths, &[], &flock));
+            if let Err(err) = clear_res {
+                eprintln!("[agy-daemon] error: {}", err);
+                process::exit(1);
+            }
             if args[1..].iter().any(|a| a == "--json") {
                 println!("{{\"status\":\"cleared\"}}");
             } else {
@@ -1415,5 +1759,197 @@ mod tests {
         assert_eq!(shell_quote("com.agy"), "'com.agy'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_quote("$(id)`id`;\n"), "'$(id)`id`;\n'");
+    }
+
+    fn make_test_paths(tag: &str) -> (PathBuf, Paths) {
+        let root = env::temp_dir().join(format!(
+            "agy_daemon_test_{}_{}_{}",
+            tag,
+            process::id(),
+            now_millis()
+        ));
+        let config_dir = root.join("daemon");
+        let _ = fs::create_dir_all(&config_dir);
+        let bash_bin = env::var("PREFIX")
+            .ok()
+            .map(|p| PathBuf::from(p).join("bin/bash"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = PathBuf::from("/bin/sh");
+                p.is_file().then_some(p)
+            })
+            .unwrap_or_else(|| PathBuf::from("/system/bin/sh"));
+        let notify_bin = env::var("PREFIX")
+            .ok()
+            .map(|p| PathBuf::from(p).join("bin/true"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = PathBuf::from("/system/bin/true");
+                p.is_file().then_some(p)
+            })
+            .or_else(|| {
+                let p = PathBuf::from("/bin/true");
+                p.is_file().then_some(p)
+            })
+            .unwrap_or_else(|| root.join("usr/bin/nonexistent-notify"));
+        let paths = Paths {
+            prefix: root.join("usr"),
+            home: root.clone(),
+            app_id: "com.agy".to_string(),
+            rish_bin: root.join("usr/bin/rish"),
+            bash_bin,
+            notify_bin,
+            tasks_file: config_dir.join("tasks.json"),
+            tasks_lock_file: config_dir.join("tasks.lock"),
+            log_file: config_dir.join("daemon.log"),
+            pid_file: config_dir.join("daemon.pid"),
+            config_dir,
+            is_daemon_child: false,
+        };
+        (root, paths)
+    }
+
+    #[test]
+    fn corrupt_tasks_json_is_backed_up_and_not_wiped() {
+        let (root, paths) = make_test_paths("corrupt");
+        let bad_payload = "{ this is not valid json !!!";
+        fs::write(&paths.tasks_file, bad_payload).unwrap();
+
+        let flock = TasksFileLock::acquire(&paths).unwrap();
+        let err = load_tasks_locked(&paths, &flock).unwrap_err();
+        assert!(err.contains("Corrupt"), "unexpected err: {}", err);
+        assert!(err.contains("refusing to wipe"), "unexpected err: {}", err);
+
+        // Original tasks.json must remain untouched (not overwritten with []).
+        assert_eq!(fs::read_to_string(&paths.tasks_file).unwrap(), bad_payload);
+
+        // A tasks.json.corrupt.<ts> backup must exist with identical contents.
+        let backups: Vec<PathBuf> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("tasks.json.corrupt."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected 1 corrupt backup, got {:?}", backups);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), bad_payload);
+
+        // Repeated load must not spam duplicate backups for identical corrupt content.
+        assert!(load_tasks_locked(&paths, &flock).is_err());
+        let backups_after: Vec<PathBuf> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("tasks.json.corrupt."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(backups_after.len(), 1);
+
+        // Non-array JSON and trailing garbage must also be rejected without wiping.
+        fs::write(&paths.tasks_file, "{\"not\":\"array\"}").unwrap();
+        assert!(load_tasks_locked(&paths, &flock).is_err());
+        assert_eq!(
+            fs::read_to_string(&paths.tasks_file).unwrap(),
+            "{\"not\":\"array\"}"
+        );
+
+        fs::write(&paths.tasks_file, "[] trailing").unwrap();
+        assert!(load_tasks_locked(&paths, &flock).is_err());
+
+        drop(flock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_pid_temp_save_and_flock_roundtrip() {
+        let (root, paths) = make_test_paths("atomic");
+        let tmp_path = save_tasks_atomic_path(&paths.tasks_file, 4242);
+        assert_eq!(
+            tmp_path.file_name().and_then(|n| n.to_str()),
+            Some("tasks.json.4242.tmp")
+        );
+
+        let mut obj = BTreeMap::new();
+        obj.insert("id".into(), Json::Str("task_1".into()));
+        obj.insert("name".into(), Json::Str("sample".into()));
+        let tasks = vec![Json::Obj(obj)];
+
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &tasks, &flock).unwrap();
+            assert!(paths.tasks_lock_file.is_file());
+            assert!(!save_tasks_atomic_path(&paths.tasks_file, process::id()).exists());
+
+            let loaded = load_tasks_locked(&paths, &flock).unwrap();
+            assert_eq!(loaded, tasks);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_now_waits_for_completion_over_250ms() {
+        let (root, paths) = make_test_paths("run_now");
+        let marker = root.join("done_marker.txt");
+        let cmd_str = format!(
+            "sleep 0.35 && printf 'completed_ok' > {}",
+            shell_quote(&marker.to_string_lossy())
+        );
+
+        let mut obj = BTreeMap::new();
+        obj.insert("id".into(), Json::Str("task_slow".into()));
+        obj.insert("name".into(), Json::Str("slow_job".into()));
+        obj.insert("command".into(), Json::Str(cmd_str));
+        obj.insert("enabled".into(), Json::Bool(true));
+
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(obj)], &flock).unwrap();
+        }
+
+        let start = std::time::Instant::now();
+        let res = run_task_now(&paths, "task_slow", false).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(res, Some(true));
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "run-now returned too early: {:?}",
+            elapsed
+        );
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "completed_ok",
+            "task output marker missing after run_task_now returned"
+        );
+
+        let flock = TasksFileLock::acquire(&paths).unwrap();
+        let tasks = load_tasks_locked(&paths, &flock).unwrap();
+        assert_eq!(tasks[0].get_str("last_run_status"), Some("success"));
+
+        drop(flock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_child_log_msg_writes_once_without_duplication() {
+        let (root, mut paths) = make_test_paths("log_dedup");
+        paths.is_daemon_child = true;
+        log_msg(&paths, "single entry check");
+        let content = fs::read_to_string(&paths.log_file).unwrap();
+        let matching: Vec<&str> = content
+            .lines()
+            .filter(|l| l.contains("single entry check"))
+            .collect();
+        assert_eq!(matching.len(), 1, "expected exactly 1 log line, got {:?}", matching);
+        let _ = fs::remove_dir_all(&root);
     }
 }
