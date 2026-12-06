@@ -83,6 +83,7 @@ public final class CloudCodeHybridProxy {
     private static final Object AUTH_REFRESH_LOCK = new Object();
     private static final AtomicInteger PROXY_EPOCH = new AtomicInteger(0);
     private static volatile String switchedAccountOverrideId = null;
+    private static volatile boolean coreRoutedThroughProxy = false;
     private static volatile String syntheticOrchestratorFallbackModel = null;
     private static volatile boolean hasNativeEnabledOrchestrator = false;
 
@@ -108,7 +109,24 @@ public final class CloudCodeHybridProxy {
     /** Clears any seamless-switch account override (called when core launches or restarts). */
     public static void clearSwitchedAccountOverride() {
         switchedAccountOverrideId = null;
+        coreRoutedThroughProxy = false;
         ACCOUNT_CACHE.clear();
+    }
+
+    /** True while a seamless Google account-switch override is active for the current core lifetime. */
+    public static boolean hasSwitchedAccountOverride() {
+        String id = switchedAccountOverrideId;
+        return id != null && !id.isEmpty();
+    }
+
+    /** Records whether the running {@code language_server} is currently pointed at the local proxy. */
+    public static void setCoreRoutedThroughProxy(boolean routedThroughProxy) {
+        coreRoutedThroughProxy = routedThroughProxy;
+    }
+
+    /** True when the running {@code language_server} is currently routed through {@code /cloudcode}. */
+    public static boolean isCoreRoutedThroughProxy() {
+        return coreRoutedThroughProxy;
     }
 
     /**

@@ -492,6 +492,41 @@ public final class AiModelManager {
     }
 
     /**
+     * True when {@code language_server} must route CloudCode traffic through the local
+     * {@link CloudCodeHybridProxy} (Hybrid BYOK with at least one usable profile, or an active
+     * seamless Google account-switch override). Returning {@code false} in Google-only mode lets
+     * {@code language_server} talk directly to Google over Go's native HTTP/2 stack.
+     */
+    public static boolean shouldUseLocalCloudCodeProxy(boolean hybridMode,
+                                                       boolean byokEnabled,
+                                                       int usableByokProfileCount,
+                                                       boolean hasSwitchedAccountOverride) {
+        return hybridMode && ((byokEnabled && usableByokProfileCount > 0) || hasSwitchedAccountOverride);
+    }
+
+    /** Context-backed check for {@link #shouldUseLocalCloudCodeProxy(boolean, boolean, int, boolean)}. */
+    public static boolean shouldUseLocalCloudCodeProxy(Context context,
+                                                       boolean hasSwitchedAccountOverride) {
+        if (context == null) {
+            return false;
+        }
+        Context app = context.getApplicationContext();
+        boolean hybridMode = isHybridModeActive(app);
+        if (!hybridMode) {
+            return false;
+        }
+        if (hasSwitchedAccountOverride) {
+            return true;
+        }
+        JSONObject cfg = getConfig(app);
+        if (!cfg.optBoolean("enabled", false)) {
+            return false;
+        }
+        List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(AiProfileStore.extractSpecs(cfg));
+        return shouldUseLocalCloudCodeProxy(true, true, usable.size(), false);
+    }
+
+    /**
      * Returns true when a Google OAuth token is present on disk (or an {@code + Add Account}
      * sign-in is pending), so {@code language_server} runs in Google OAuth mode through our
      * local {@link CloudCodeHybridProxy} instead of Pure BYOK mode.
@@ -572,7 +607,18 @@ public final class AiModelManager {
                 syncSettingsFileLocked(appContext, cfg, hybridMode);
 
                 int gwPort = resolveGatewayPort(appContext);
-                env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
+                boolean enabled = cfg.optBoolean("enabled", false);
+                List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+                List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+                boolean useLocalProxy = shouldUseLocalCloudCodeProxy(
+                        hybridMode, enabled, usable.size(),
+                        CloudCodeHybridProxy.hasSwitchedAccountOverride());
+                CloudCodeHybridProxy.setCoreRoutedThroughProxy(useLocalProxy);
+                if (useLocalProxy) {
+                    env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
+                } else {
+                    env.remove("CLOUD_CODE_URL");
+                }
 
                 if (hybridMode) {
                     env.remove("AGY_LLM_GATEWAY_URL");
@@ -581,14 +627,15 @@ public final class AiModelManager {
                     env.remove("AGY_LLM_GATEWAY_HEADERS");
                     env.remove("AGY_LLM_GATEWAY_MODELS");
                     env.remove("GEMINI_API_KEY");
-                    Log.i(TAG, "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
-                            + "/cloudcode (BYOK coexistence=" + cfg.optBoolean("enabled", false) + ")");
+                    if (useLocalProxy) {
+                        Log.i(TAG, "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
+                                + "/cloudcode (BYOK coexistence=" + enabled + ", usableProfiles=" + usable.size() + ")");
+                    } else {
+                        Log.i(TAG, "Configured Direct Google HTTP/2 mode (bypassing local CloudCode proxy)");
+                    }
                     return;
                 }
 
-                boolean enabled = cfg.optBoolean("enabled", false);
-                List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
-                List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
                 if (!enabled || usable.isEmpty()) {
                     // No Google token and no usable key yet: still boot in Gateway mode so the
                     // app is reachable without Google login (user adds a BYOK key afterwards).

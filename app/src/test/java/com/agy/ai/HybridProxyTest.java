@@ -529,6 +529,33 @@ public final class HybridProxyTest {
         assertEq("stopped watcher ignores close", Boolean.FALSE, cleanFired.get());
     }
 
+    private static void testDirectCloudCodeBypassGate() {
+        assertEq("google-only direct bypass (no BYOK, no switch)",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(true, false, 0, false));
+        assertEq("BYOK disabled with saved profiles still bypasses proxy",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(true, false, 2, false));
+        assertEq("BYOK enabled with 0 usable profiles still bypasses proxy",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(true, true, 0, false));
+        assertEq("BYOK enabled with usable profile uses local proxy",
+                Boolean.TRUE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(true, true, 1, false));
+        assertEq("seamless account switch override uses local proxy even with BYOK off",
+                Boolean.TRUE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(true, false, 0, true));
+        assertEq("BYOK + seamless account switch uses local proxy",
+                Boolean.TRUE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(true, true, 1, true));
+        assertEq("no-login BYOK gateway mode never uses CloudCode proxy",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(false, false, 0, false));
+        assertEq("non-hybrid mode ignores BYOK and account override for CloudCode proxy",
+                Boolean.FALSE,
+                AiModelManager.shouldUseLocalCloudCodeProxy(false, true, 2, true));
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -539,6 +566,7 @@ public final class HybridProxyTest {
         testStreamingTimeoutAndKeepAliveHelpers();
         testChunkedStreamCleanAndMidStreamAbort();
         testPreHeaderRetryAndCancelWatcher();
+        testDirectCloudCodeBypassGate();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }
