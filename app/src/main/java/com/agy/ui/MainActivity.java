@@ -349,8 +349,7 @@ public class MainActivity extends Activity
     @Override
     protected void onDestroy() {
         activityResumed = false;
-        com.agy.voice.VoiceBridge.cancelListening(this, null);
-        com.agy.voice.VoiceBridge.stopSpeaking();
+        com.agy.voice.VoiceBridge.shutdown();
         if (activeActivity == this) {
             activeActivity = null;
         }

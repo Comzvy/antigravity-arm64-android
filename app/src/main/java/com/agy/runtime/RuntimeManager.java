@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class RuntimeManager {
 
     public static final String CORE_VERSION = RuntimeConfig.CORE_VERSION;
+    /** Env var read (and immediately unset) by language_server's ResolveCsrfTokensFromEnv. */
+    public static final String ENV_SERVER_CSRF_TOKEN = "ANTIGRAVITY_SERVER_CSRF_TOKEN";
 
     private final Context appContext;
     private final String csrfToken;
@@ -152,8 +154,9 @@ public final class RuntimeManager {
         cmd.add("antigravity");
         cmd.add("--https_server_port");
         cmd.add(String.valueOf(getHttpsPort()));
-        cmd.add("--csrf_token");
-        cmd.add(csrfToken);
+        // CSRF token is passed via ANTIGRAVITY_SERVER_CSRF_TOKEN in applyEnvironment()
+        // (read and immediately unset by language_server's ResolveCsrfTokensFromEnv)
+        // instead of --csrf_token argv so it stays out of /proc/<pid>/cmdline.
         // Stable across builds: HOME/.gemini/<APP_DATA_DIR_NAME>.
         cmd.add("--app_data_dir");
         cmd.add(RuntimePaths.APP_DATA_DIR_NAME);
@@ -171,6 +174,7 @@ public final class RuntimeManager {
 
     public void applyEnvironment(ProcessBuilder pb) {
         CoreEnvironment.apply(this, pb);
+        applyCsrfTokenEnv(pb);
     }
 
     public void applyEnvironment(final ProcessBuilder pb, boolean useLocalCloudCodeProxy) {
@@ -180,6 +184,13 @@ public final class RuntimeManager {
                 CoreEnvironment.apply(RuntimeManager.this, pb);
             }
         });
+        applyCsrfTokenEnv(pb);
+    }
+
+    private void applyCsrfTokenEnv(ProcessBuilder pb) {
+        if (pb != null && csrfToken != null && !csrfToken.isEmpty()) {
+            pb.environment().put(ENV_SERVER_CSRF_TOKEN, csrfToken);
+        }
     }
 
     // ---- network config ---------------------------------------------------

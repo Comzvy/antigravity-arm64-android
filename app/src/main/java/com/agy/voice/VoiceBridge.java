@@ -27,7 +27,7 @@ import java.util.Locale;
 public final class VoiceBridge {
 
     private static final String TAG = "VoiceBridge";
-    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
 
     private static SpeechRecognizer speechRecognizer;
     private static String activeSessionId = null;
@@ -39,13 +39,30 @@ public final class VoiceBridge {
     private static boolean usingActivityDialog = false;
     private static final StringBuilder accumulatedTranscript = new StringBuilder();
     private static String lastPartialSegment = "";
+    private static Runnable pendingRestartRunnable = null;
+    private static Runnable pendingStopTimeoutRunnable = null;
 
     private static TextToSpeech ttsEngine;
     private static boolean ttsReady = false;
+    private static int ttsGeneration = 0;
     private static String pendingTtsText = null;
     private static String pendingTtsLang = null;
 
     private VoiceBridge() {
+    }
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            synchronized (VoiceBridge.class) {
+                h = mainHandler;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    mainHandler = h;
+                }
+            }
+        }
+        return h;
     }
 
     public static boolean isRecognitionAvailable(Context context) {
@@ -73,7 +90,7 @@ public final class VoiceBridge {
         if (activity == null) {
             return;
         }
-        MAIN_HANDLER.post(new Runnable() {
+        mainHandler().post(new Runnable() {
             @Override
             public void run() {
                 activity.ensureRecordAudioPermission(new Runnable() {
@@ -245,9 +262,13 @@ public final class VoiceBridge {
     }
 
     private static void restartSegmentListening(final MainActivity activity, final String sessionId) {
-        MAIN_HANDLER.postDelayed(new Runnable() {
+        clearPendingRestartCallback();
+        final Runnable task = new Runnable() {
             @Override
             public void run() {
+                if (pendingRestartRunnable == this) {
+                    pendingRestartRunnable = null;
+                }
                 if (!isListening || stopRequested || !TextUtils.equals(activeSessionId, sessionId)) {
                     return;
                 }
@@ -261,11 +282,13 @@ public final class VoiceBridge {
                     finishSessionSuccess(activity, sessionId);
                 }
             }
-        }, 80);
+        };
+        pendingRestartRunnable = task;
+        mainHandler().postDelayed(task, 80);
     }
 
     public static void stopListening(final MainActivity activity, final String sessionId) {
-        MAIN_HANDLER.post(new Runnable() {
+        mainHandler().post(new Runnable() {
             @Override
             public void run() {
                 if (activeSessionId == null) {
@@ -274,6 +297,7 @@ public final class VoiceBridge {
                 final String targetSession = !TextUtils.isEmpty(sessionId) ? sessionId : activeSessionId;
                 stopRequested = true;
                 isListening = false;
+                clearPendingRestartCallback();
                 if (usingActivityDialog) {
                     return;
                 }
@@ -283,14 +307,20 @@ public final class VoiceBridge {
                     } catch (Throwable ignored) {
                     }
                     // Safety timeout in case onResults is not called after stopListening()
-                    MAIN_HANDLER.postDelayed(new Runnable() {
+                    clearPendingStopTimeoutCallback();
+                    final Runnable timeoutTask = new Runnable() {
                         @Override
                         public void run() {
+                            if (pendingStopTimeoutRunnable == this) {
+                                pendingStopTimeoutRunnable = null;
+                            }
                             if (TextUtils.equals(activeSessionId, targetSession)) {
                                 finishSessionSuccess(activity, targetSession);
                             }
                         }
-                    }, 600);
+                    };
+                    pendingStopTimeoutRunnable = timeoutTask;
+                    mainHandler().postDelayed(timeoutTask, 600);
                 } else {
                     finishSessionSuccess(activity, targetSession);
                 }
@@ -299,14 +329,11 @@ public final class VoiceBridge {
     }
 
     public static void cancelListening(final MainActivity activity, final String sessionId) {
-        MAIN_HANDLER.post(new Runnable() {
+        mainHandler().post(new Runnable() {
             @Override
             public void run() {
-                stopRequested = true;
-                isListening = false;
-                activeSessionId = null;
-                accumulatedTranscript.setLength(0);
-                lastPartialSegment = "";
+                clearPendingCallbacks();
+                resetSessionState();
                 destroyRecognizerInternal();
             }
         });
@@ -362,24 +389,78 @@ public final class VoiceBridge {
             emitEvent(activity, sessionId, "final", finalText, null);
         }
         emitEvent(activity, sessionId, "complete", finalText, null);
-        activeSessionId = null;
-        isListening = false;
-        stopRequested = false;
-        accumulatedTranscript.setLength(0);
+        clearPendingCallbacks();
+        resetSessionState();
         destroyRecognizerInternal();
     }
 
+    private static void clearPendingRestartCallback() {
+        Handler h = mainHandler;
+        if (pendingRestartRunnable != null) {
+            if (h != null) {
+                h.removeCallbacks(pendingRestartRunnable);
+            }
+            pendingRestartRunnable = null;
+        }
+    }
+
+    private static void clearPendingStopTimeoutCallback() {
+        Handler h = mainHandler;
+        if (pendingStopTimeoutRunnable != null) {
+            if (h != null) {
+                h.removeCallbacks(pendingStopTimeoutRunnable);
+            }
+            pendingStopTimeoutRunnable = null;
+        }
+    }
+
+    private static void clearPendingCallbacks() {
+        clearPendingRestartCallback();
+        clearPendingStopTimeoutCallback();
+    }
+
+    private static void resetSessionState() {
+        activeSessionId = null;
+        activeContinuous = false;
+        activeLang = null;
+        isListening = false;
+        stopRequested = false;
+        hasReceivedAnySpeech = false;
+        usingActivityDialog = false;
+        accumulatedTranscript.setLength(0);
+        lastPartialSegment = "";
+    }
+
+    static void releaseQuietly(Runnable first, Runnable second) {
+        if (first != null) {
+            try {
+                first.run();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (second != null) {
+            try {
+                second.run();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static void destroyRecognizerInternal() {
-        if (speechRecognizer != null) {
-            try {
-                speechRecognizer.cancel();
-            } catch (Throwable ignored) {
-            }
-            try {
-                speechRecognizer.destroy();
-            } catch (Throwable ignored) {
-            }
-            speechRecognizer = null;
+        final SpeechRecognizer recognizer = speechRecognizer;
+        speechRecognizer = null;
+        if (recognizer != null) {
+            releaseQuietly(new Runnable() {
+                @Override
+                public void run() {
+                    recognizer.cancel();
+                }
+            }, new Runnable() {
+                @Override
+                public void run() {
+                    recognizer.destroy();
+                }
+            });
         }
     }
 
@@ -412,8 +493,8 @@ public final class VoiceBridge {
         return "";
     }
 
-    private static void appendSegment(String segment) {
-        if (TextUtils.isEmpty(segment)) {
+    static void appendSegment(String segment) {
+        if (segment == null || segment.isEmpty()) {
             return;
         }
         String trimmed = segment.trim();
@@ -427,11 +508,11 @@ public final class VoiceBridge {
         accumulatedTranscript.append(trimmed);
     }
 
-    private static String buildCombinedPreview(String partial) {
+    static String buildCombinedPreview(String partial) {
         if (accumulatedTranscript.length() == 0) {
             return partial != null ? partial.trim() : "";
         }
-        if (TextUtils.isEmpty(partial)) {
+        if (partial == null || partial.isEmpty()) {
             return accumulatedTranscript.toString();
         }
         return accumulatedTranscript.toString() + " " + partial.trim();
@@ -468,7 +549,7 @@ public final class VoiceBridge {
         if (activity == null) {
             return;
         }
-        MAIN_HANDLER.post(new Runnable() {
+        mainHandler().post(new Runnable() {
             @Override
             public void run() {
                 WebView wv = activity.getWebView();
@@ -499,27 +580,26 @@ public final class VoiceBridge {
         if (context == null || TextUtils.isEmpty(text)) {
             return;
         }
-        MAIN_HANDLER.post(new Runnable() {
+        mainHandler().post(new Runnable() {
             @Override
             public void run() {
                 if (ttsEngine == null) {
                     pendingTtsText = text;
                     pendingTtsLang = lang;
-                    ttsEngine = new TextToSpeech(context.getApplicationContext(), new TextToSpeech.OnInitListener() {
+                    final int gen = ++ttsGeneration;
+                    final TextToSpeech[] created = new TextToSpeech[1];
+                    created[0] = new TextToSpeech(context.getApplicationContext(), new TextToSpeech.OnInitListener() {
                         @Override
-                        public void onInit(int status) {
-                            if (status == TextToSpeech.SUCCESS) {
-                                ttsReady = true;
-                                if (pendingTtsText != null) {
-                                    String t = pendingTtsText;
-                                    String l = pendingTtsLang;
-                                    pendingTtsText = null;
-                                    pendingTtsLang = null;
-                                    speakTextInternal(t, l);
+                        public void onInit(final int status) {
+                            mainHandler().post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    onTtsInitResult(gen, status, created[0]);
                                 }
-                            }
+                            });
                         }
                     });
+                    ttsEngine = created[0];
                 } else if (ttsReady) {
                     speakTextInternal(text, lang);
                 } else {
@@ -528,6 +608,28 @@ public final class VoiceBridge {
                 }
             }
         });
+    }
+
+    static boolean onTtsInitResult(int gen, int status, TextToSpeech createdEngine) {
+        if (gen != ttsGeneration || (createdEngine != null && createdEngine != ttsEngine)) {
+            if (createdEngine != null && createdEngine != ttsEngine) {
+                shutdownTtsEngine(createdEngine);
+            }
+            return false;
+        }
+        if (status == TextToSpeech.SUCCESS) {
+            ttsReady = true;
+            if (pendingTtsText != null) {
+                String t = pendingTtsText;
+                String l = pendingTtsLang;
+                pendingTtsText = null;
+                pendingTtsLang = null;
+                speakTextInternal(t, l);
+            }
+            return true;
+        }
+        shutdownTtsInternal();
+        return false;
     }
 
     private static void speakTextInternal(String text, String lang) {
@@ -548,10 +650,11 @@ public final class VoiceBridge {
     }
 
     public static void stopSpeaking() {
-        MAIN_HANDLER.post(new Runnable() {
+        mainHandler().post(new Runnable() {
             @Override
             public void run() {
                 pendingTtsText = null;
+                pendingTtsLang = null;
                 if (ttsEngine != null) {
                     try {
                         ttsEngine.stop();
@@ -560,5 +663,71 @@ public final class VoiceBridge {
                 }
             }
         });
+    }
+
+    /**
+     * Releases any active {@link SpeechRecognizer} and {@link TextToSpeech} instances
+     * and clears pending voice callbacks. Null-safe and idempotent.
+     */
+    public static void shutdown() {
+        Looper main = Looper.getMainLooper();
+        if (main == null || Looper.myLooper() == main) {
+            shutdownInternal();
+        } else {
+            mainHandler().post(new Runnable() {
+                @Override
+                public void run() {
+                    shutdownInternal();
+                }
+            });
+        }
+    }
+
+    static void shutdownInternal() {
+        clearPendingCallbacks();
+        resetSessionState();
+        destroyRecognizerInternal();
+        shutdownTtsInternal();
+    }
+
+    private static void shutdownTtsInternal() {
+        ttsGeneration++;
+        ttsReady = false;
+        pendingTtsText = null;
+        pendingTtsLang = null;
+        TextToSpeech engine = ttsEngine;
+        ttsEngine = null;
+        if (engine != null) {
+            shutdownTtsEngine(engine);
+        }
+    }
+
+    private static void shutdownTtsEngine(final TextToSpeech engine) {
+        releaseQuietly(new Runnable() {
+            @Override
+            public void run() {
+                engine.stop();
+            }
+        }, new Runnable() {
+            @Override
+            public void run() {
+                engine.shutdown();
+            }
+        });
+    }
+
+    static int getTtsGenerationForTest() {
+        return ttsGeneration;
+    }
+
+    static boolean isTtsReadyForTest() {
+        return ttsReady;
+    }
+
+    static void seedPendingTtsForTest(String text, String lang) {
+        ttsGeneration++;
+        ttsReady = false;
+        pendingTtsText = text;
+        pendingTtsLang = lang;
     }
 }

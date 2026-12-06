@@ -4,12 +4,22 @@ import java.util.regex.Pattern;
 
 /**
  * Redacts tokens, keys, and authorization secrets from log lines and reports.
+ * Delegates to native Rust {@code redact_log} when available and mirrors its
+ * key, header, and boundary rules in the pure-Java fallback.
  */
 public final class LogRedactor {
 
-    private static final Pattern BEARER_PATTERN = Pattern.compile("Bearer\\s+[A-Za-z0-9_\\-\\.~]+", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CSRF_PATTERN = Pattern.compile("csrf[_-]?token[=:\\s]+([A-Za-z0-9_\\-]+)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern KEY_PATTERN = Pattern.compile("(api[_-]?key|secret|password)[=:\\s]+([A-Za-z0-9_\\-]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SENSITIVE_HEADER = Pattern.compile(
+            "(?i)(?<![A-Za-z0-9])((?:authorization|cookie)[\"']?[ \\t]*[:=][ \\t]*+)[^ \\t,}\\r\\n][^,}\\r\\n]*");
+
+    private static final Pattern BEARER = Pattern.compile(
+            "(?i)(?<![A-Za-z0-9_-])(Bearer\\s+)[A-Za-z0-9._~+/=-]+");
+
+    private static final Pattern SECRET_FIELD = Pattern.compile(
+            "(?i)(?<![A-Za-z0-9])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|"
+                    + "csrf[_-]?token|auth[_-]?token|oauth[_-]?token|client[_-]?secret|"
+                    + "device[_-]?code|code[_-]?verifier|session[_-]?state|password|passwd|"
+                    + "api[_-]?key|secret)[\"']?\\s*[:=]\\s*[\"']?)([^\"'\\s,;&}]+)");
 
     private LogRedactor() {
     }
@@ -24,9 +34,16 @@ public final class LogRedactor {
                 return out;
             }
         }
-        String s = BEARER_PATTERN.matcher(line).replaceAll("Bearer [REDACTED]");
-        s = CSRF_PATTERN.matcher(s).replaceAll("csrf_token=[REDACTED]");
-        s = KEY_PATTERN.matcher(s).replaceAll("$1=[REDACTED]");
-        return s;
+        return redactJava(line);
+    }
+
+    /** Pure-Java fallback aligned with {@code rust/libagy_native/src/redact.rs::redact_log}. */
+    static String redactJava(String line) {
+        if (line == null || line.isEmpty()) {
+            return line;
+        }
+        String s = SENSITIVE_HEADER.matcher(line).replaceAll("$1<redacted>");
+        s = BEARER.matcher(s).replaceAll("$1<redacted>");
+        return SECRET_FIELD.matcher(s).replaceAll("$1<redacted>");
     }
 }

@@ -132,7 +132,7 @@ impl Sha256 {
 pub fn sha256_file(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 128 * 1024];
+    let mut buf = vec![0u8; 128 * 1024];
     loop {
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
@@ -145,7 +145,7 @@ pub fn sha256_file(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Sha256;
+    use super::{sha256_file, Sha256};
 
     #[test]
     fn sha256_known_vectors() {
@@ -160,5 +160,20 @@ mod tests {
             h2.finalize(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn sha256_file_multi_chunk() {
+        let tmp = std::env::temp_dir().join(format!("agy_sha256_test_{}.bin", std::process::id()));
+        // 300 KiB spans multiple 128 KiB heap buffer reads.
+        let payload = vec![b'a'; 300 * 1024];
+        std::fs::write(&tmp, &payload).expect("write temp file");
+        let got = sha256_file(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut expected = Sha256::new();
+        expected.update(&payload);
+        assert_eq!(got, Some(expected.finalize()));
+        assert_eq!(sha256_file(&tmp), None);
     }
 }
