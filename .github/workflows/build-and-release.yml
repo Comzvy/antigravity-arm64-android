@@ -45,7 +45,6 @@ env:
   ANDROID_JSON_URL: 'https://repo1.maven.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar'
   ANDROID_JSON_SHA256: 'dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79'
   LANGUAGE_SERVER_URL: 'https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/unsigned/language_server-linux-arm64'
-  LANGUAGE_SERVER_SHA256: 'd54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec'
 
 jobs:
   test:
@@ -57,6 +56,21 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Check Bundled Core TLS Certificate Expiry
+        run: |
+          set -euo pipefail
+          CERT="app/src/main/res/raw/agy_core_cert.pem"
+          test -f "$CERT"
+          ENDDATE="$(openssl x509 -in "$CERT" -noout -enddate)"
+          if ! openssl x509 -in "$CERT" -noout -checkend $((30 * 86400)); then
+            echo "::error::Bundled TLS certificate $CERT is expired or expires within 30 days ($ENDDATE)" >&2
+            exit 1
+          fi
+          if ! openssl x509 -in "$CERT" -noout -checkend $((60 * 86400)); then
+            echo "::warning::Bundled TLS certificate $CERT expires within 60 days ($ENDDATE)" >&2
+          fi
+          echo "[OK] Bundled TLS certificate valid for >30 days ($ENDDATE)"
 
       - name: Setup Java JDK (Java 17)
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
@@ -97,6 +111,7 @@ jobs:
           # Bash syntax check on CI, build, web, env, and module shell scripts
           for shfile in \
             .github/scripts/release_notes.sh \
+            build.sh \
             test_all_modules.sh \
             web/build.sh \
             web/tests/selftest.sh \
@@ -132,6 +147,7 @@ jobs:
           import test_builder
           suite = unittest.TestSuite([
               test_builder.TestBuilder("test_python_zipalign"),
+              test_builder.TestBuilder("test_python_zipalign_data_descriptor"),
               test_builder.TestBuilder("test_01_gen_config_build_dir"),
           ])
           res = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -252,9 +268,14 @@ jobs:
           fi
           bash env/build.sh assets
 
-          # 2. Hydrate pristine Antigravity v2.38.0 Linux ARM64 language_server if absent
+          # 2. Hydrate pristine Antigravity Linux ARM64 language_server if absent
           if [ ! -f "modules/core/pristine/language_server.tar.gz" ]; then
-            echo "[CI] Downloading Antigravity v2.38.0 Linux ARM64 language_server..."
+            LANGUAGE_SERVER_SHA256="$(python3 -B -c 'import json; print(json.load(open("modules/core/spec/checksums.json"))["binary"]["sha256"])')"
+            if ! [[ "$LANGUAGE_SERVER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid language_server sha256 in modules/core/spec/checksums.json" >&2
+              exit 1
+            fi
+            echo "[CI] Downloading Antigravity Linux ARM64 language_server..."
             curl -fsSL --retry 3 -o /tmp/language_server "$LANGUAGE_SERVER_URL"
             echo "${LANGUAGE_SERVER_SHA256}  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
@@ -300,7 +321,6 @@ jobs:
           INPUT_TAG_NAME: ${{ github.event.inputs.tag_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           APP_VER="$(grep '^APP_VERSION_NAME=' config/app.env | cut -d= -f2)"
@@ -317,12 +337,8 @@ jobs:
 
           VERSION="${TAG#v}"
           if [ "$VERSION" != "$APP_VER" ]; then
-            if [ "$REF_TYPE" = "tag" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::error::Tag $TAG does not match APP_VERSION_NAME=$APP_VER in config/app.env" >&2
-              exit 1
-            else
-              echo "::warning::Tag $TAG does not match APP_VERSION_NAME=$APP_VER"
-            fi
+            echo "::error::Tag $TAG does not match APP_VERSION_NAME=$APP_VER in config/app.env" >&2
+            exit 1
           fi
 
           APK="antigravity-v${VERSION}-arm64.apk"

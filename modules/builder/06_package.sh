@@ -4,6 +4,10 @@ set -euo pipefail
 
 export ANDROID_DATA="${ANDROID_DATA:-/data}"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${PROJECT_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+APP_DIR="${APP_DIR:-$PROJECT_ROOT/app}"
+
 UNALIGNED_APK="${1:-$BUILD_DIR/unaligned.apk}"
 MANIFEST="${2:-$APP_DIR/src/main/AndroidManifest.xml}"
 RES_DIR="${3:-$APP_DIR/src/main/res}"
@@ -11,6 +15,7 @@ ANDROID_JAR="${4:-$TOOLS_DIR/android.jar}"
 STAGE_ASSETS="${5:-$BUILD_DIR/staging/assets}"
 DEX_FILE="${6:-$BUILD_DIR/dex/classes.dex}"
 BUILD_RES_DIR="${7:-${BUILD_DIR:-}/res}"
+JNILIBS_DIR="${8:-$APP_DIR/src/main/jniLibs}"
 
 RES_ARGS=()
 if [ -n "${BUILD_RES_DIR:-}" ] && [ -d "$BUILD_RES_DIR" ]; then
@@ -26,12 +31,13 @@ aapt package -f \
     -F "$UNALIGNED_APK"
 
 echo "[*] [06_package] Injecting classes.dex and assets into APK..."
-python3 - "$UNALIGNED_APK" "$DEX_FILE" "$STAGE_ASSETS" <<'PY'
+python3 - "$UNALIGNED_APK" "$DEX_FILE" "$STAGE_ASSETS" "$JNILIBS_DIR" <<'PY'
 import sys, zipfile, os
 
 apk_path = sys.argv[1]
 dex_path = sys.argv[2]
 assets_dir = sys.argv[3]
+jnilibs_dir = sys.argv[4]
 
 with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED) as z:
     z.write(dex_path, "classes.dex")
@@ -44,9 +50,7 @@ with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED) as z:
                 # Avoid recompressing already-compressed archives
                 comp = zipfile.ZIP_STORED if f.endswith(('.gz', '.tgz', '.zip', '.png', '.jpg')) else zipfile.ZIP_DEFLATED
                 z.write(full, rel, compress_type=comp)
-    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(dex_path))))
-    jnilibs_dir = os.path.join(project_root, "app", "src", "main", "jniLibs")
-    if os.path.isdir(jnilibs_dir):
+    if jnilibs_dir and os.path.isdir(jnilibs_dir):
         for root, dirs, files in os.walk(jnilibs_dir):
             for f in files:
                 if f.endswith(".so"):

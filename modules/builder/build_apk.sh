@@ -19,7 +19,6 @@ fi
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
 
-export FAST_BUILD=0
 export DEV_MODE=0
 export NO_BYPASS="${NO_BYPASS:-1}"
 if [ "${REGION_BYPASS:-0}" = "1" ] || [ "${BYPASS:-0}" = "1" ]; then export NO_BYPASS=0; fi
@@ -29,10 +28,6 @@ export CUSTOM_OUT=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --fast)
-            export FAST_BUILD=1
-            shift
-            ;;
         --dev|-d)
             export DEV_MODE=1
             shift
@@ -87,9 +82,6 @@ fi
 echo "============================================================"
 echo "  ANTIGRAVITY V2 APK BUILD PIPELINE"
 echo "  $EDITION_LABEL"
-if [ "$FAST_BUILD" = "1" ]; then
-    echo "  [MODE: FAST ITERATION (UNCOMPRESSED ASSETS & CACHE)]"
-fi
 echo "============================================================"
 
 # Check host tools

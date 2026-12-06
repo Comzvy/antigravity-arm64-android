@@ -47,7 +47,7 @@ def stage_assets(staging_dir, no_bypass=False):
                     ignored.add(name)
             rel_dir = os.path.relpath(directory, web_src)
             if rel_dir == ".":
-                for name in ("main.js", "src", "tests", "build.sh", "patch_main.py", "patch_main.js", "src.manifest", "__pycache__", "README.md"):
+                for name in ("main.js", "src", "tests", "build.sh", "patch_main.py", "src.manifest", "__pycache__", "README.md"):
                     if name in files:
                         ignored.add(name)
             return ignored

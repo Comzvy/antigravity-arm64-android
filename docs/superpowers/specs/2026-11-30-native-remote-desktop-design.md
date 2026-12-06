@@ -241,5 +241,5 @@ The user wants Remote Desktop to run **directly inside the Antigravity Android a
 ### Verification Plan (Local Only)
 1. Run `bash web/build.sh` and `bash web/tests/selftest.sh` (verifies `web/main.js` stays unmodified and all generated patches pass `node --check`).
 2. Run Java unit tests covering `RelayWebSocket` (RFC 6455 handshake + frame encode/decode), `RemoteRelayClient` (SSE + JSON-array chunk streaming, Base64 payload roundtrip, error/status mapping, self-instance filtering), `RemoteDesktopManager` (UUID extraction, config persistence), and `RemoteRelayServer` (token auth, WS multiplexing, stream cancellation, static asset path traversal guard).
-3. Run `bash test_all_modules.sh` and build the local APK (`bash build.sh --fast` or full build) without committing or pushing to GitHub.
+3. Run `bash test_all_modules.sh` and build the local APK (`bash build.sh`) without committing or pushing to GitHub.
 4. Smoke-test on the local environment to verify `GetHubOAuthAccessToken` + `listInstances` cleanly.

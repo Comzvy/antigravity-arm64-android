@@ -13,7 +13,7 @@ Manages extraction, ELF64/AArch64 validation, glibc dependency packaging, Linux 
 | `manifest/` | Streaming SHA-256 `file_hasher.py`, `manifest_builder.py`, and `manifest_verifier.py` (`manifest.json`). |
 | `bundle/` | `layout.py`, `pack_binaries.py`, `pack_libraries.py`, `pack_certs.py`, `pack_seed.py`, and orchestrator `assemble.py`. |
 | `glibc/` | AArch64 `ld-linux-aarch64.so.1`, `libc.so.6`, `liblse_compat.so`, and base `etc/{hosts,resolv.conf,nsswitch.conf}`. |
-| `certs/` & `seed/` & `shims/` | Root CA bundle (`ca-certificates.crt`), onboarding state seeds, and POSIX wrappers (`xdg-open`, `open`, `rish`). |
+| `certs/` & `seed/` & `shims/` | Root CA bundle (`ca-certificates.crt`), onboarding state seeds (`AGENTS.md` synced with `config/AGENTS.md`), and POSIX wrappers (canonical `shims/system/xdg_open.sh`, browser delegates, `rish`). |
 | `tests/` | `test_extractor.py`, `test_elf_validator.py`, `test_manifest.py`, `test_bundle.py`, `test_shims.py`, `run_all.sh`. |
 
 ## Verification

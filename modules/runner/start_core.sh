@@ -99,7 +99,15 @@ fi
 
 export SSL_CERT_FILE="$RT/certs/ca-certificates.crt"
 export PATH="$RT/bin:${PREFIX:-$HOME/usr}/bin:$PATH"
-export SHELL="$RT/bin/bash"
+if [ -x "$RT/bin/bash" ]; then
+    export SHELL="$RT/bin/bash"
+elif [ -x "${PREFIX:-$HOME/usr}/bin/bash" ]; then
+    export SHELL="${PREFIX:-$HOME/usr}/bin/bash"
+elif [ -x "/system/bin/sh" ]; then
+    export SHELL="/system/bin/sh"
+else
+    export SHELL="/bin/sh"
+fi
 export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
 export GODEBUG="netdns=go"

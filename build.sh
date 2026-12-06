@@ -3,7 +3,6 @@
 # Usage:
 #   bash build.sh                 # Build standard release edition (dist/antigravity.apk)
 #   bash build.sh --dev           # Build dev edition (dist/antigravity-dev.apk)
-#   bash build.sh --fast          # Fast uncompressed assets iteration
 
 set -euo pipefail
 

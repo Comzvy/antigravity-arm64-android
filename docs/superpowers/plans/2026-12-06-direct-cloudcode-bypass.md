@@ -8,7 +8,7 @@
 
 **Tech Stack:** Pure Java 8 (`javac -source 1.8 -target 1.8`, Android SDK API 24–34 `tools/android.jar`, D8 `tools/r8.jar`), zero external JAR dependencies, verified on both Android ART (`app_process64`) and OpenJDK 21 JVM.
 
-**Spec:** [docs/superpowers/specs/2026-12-06-direct-cloudcode-bypass-design.md](file:///storage/emulated/0/Documents/Porting/antigravity-arm64-android/docs/superpowers/specs/2026-12-06-direct-cloudcode-bypass-design.md)
+**Spec:** [docs/superpowers/specs/2026-12-06-direct-cloudcode-bypass-design.md](../specs/2026-12-06-direct-cloudcode-bypass-design.md)
 
 ## Global Constraints
 
@@ -63,7 +63,7 @@ Add `testTcpKeepAliveAndConnectTunnelSocketTuning()` to `LoopbackHttpProxyTest.j
 
 Run:
 ```bash
-OUT=/data/user/0/com.agy/files/.gemini/antigravity-app/brain/1bd35081-ee0b-4041-8524-67f373476185/scratch/t1_red
+OUT="${TMPDIR:-/tmp}/t1_red"
 rm -rf "$OUT" && mkdir -p "$OUT"
 javac -encoding UTF-8 -source 1.8 -target 1.8 -d "$OUT" \
   app/src/main/java/com/agy/gateway/LoopbackHttpProxy.java \
@@ -88,7 +88,7 @@ Implement pure-Java `TcpKeepAlive` (ZERO `android.*` imports) with:
 
 Run:
 ```bash
-OUT=/data/user/0/com.agy/files/.gemini/antigravity-app/brain/1bd35081-ee0b-4041-8524-67f373476185/scratch/t1_green
+OUT="${TMPDIR:-/tmp}/t1_green"
 rm -rf "$OUT" && mkdir -p "$OUT/pure" "$OUT/classes" "$OUT/dex"
 # 1. Pure JVM compile & test WITHOUT android.jar (proves zero android.* imports!)
 javac -encoding UTF-8 -source 1.8 -target 1.8 -d "$OUT/pure" \

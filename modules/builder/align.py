@@ -41,6 +41,8 @@ def align_with_python(in_apk, out_apk, alignment=4):
             if len(hdr) < 30:
                 raise ValueError(f"Corrupt local header at offset {info.header_offset}")
             sig, ver, flag, method, time, date, crc, csize, usize, nlen, elen = struct.unpack("<IHHHHHIIIHH", hdr)
+            if sig != 0x04034b50:
+                raise ValueError(f"Invalid local header signature at offset {info.header_offset}: {sig:#x}")
 
             # Seek to start of raw payload
             fin.seek(info.header_offset + 30 + nlen + elen)
@@ -65,13 +67,15 @@ def align_with_python(in_apk, out_apk, alignment=4):
                     extra.extend(pad_data)
 
             mtime, mdate = dostime(info.date_time)
+            # Clear bit 3 (Data Descriptor) since CRC and sizes are written directly in the Local File Header
+            out_flag_bits = info.flag_bits & ~0x0008
 
             # Write Local File Header
             header = struct.pack(
                 "<IHHHHHIIIHH",
                 0x04034b50,                 # Local header signature
                 info.extract_version,        # Version needed
-                info.flag_bits,              # General purpose bit flag
+                out_flag_bits,               # General purpose bit flag
                 info.compress_type,          # Compression method
                 mtime,                       # Mod time
                 mdate,                       # Mod date
@@ -85,8 +89,9 @@ def align_with_python(in_apk, out_apk, alignment=4):
             fout.write(filename_bytes)
             fout.write(extra)
 
-            # Copy raw compressed/uncompressed payload in 64KB chunks
-            bytes_left = csize
+            # Copy raw compressed/uncompressed payload in 64KB chunks.
+            # Always use Central Directory info.compress_size (LFH csize is 0 when bit-3 Data Descriptor is set).
+            bytes_left = info.compress_size
             while bytes_left > 0:
                 chunk = fin.read(min(bytes_left, 65536))
                 if not chunk:
@@ -95,18 +100,18 @@ def align_with_python(in_apk, out_apk, alignment=4):
                 bytes_left -= len(chunk)
 
             # Record central directory entry info
-            central_dirs.append((info, filename_bytes, bytes(extra), local_header_offset))
+            central_dirs.append((info, out_flag_bits, filename_bytes, bytes(extra), local_header_offset))
 
         # Central Directory
         cd_start = fout.tell()
-        for info, filename_bytes, extra, local_header_offset in central_dirs:
+        for info, out_flag_bits, filename_bytes, extra, local_header_offset in central_dirs:
             mtime, mdate = dostime(info.date_time)
             cd_header = struct.pack(
                 "<IHHHHHHIIIHHHHHII",
                 0x02014b50,                 # Central header signature
                 info.create_version,         # Version made by
                 info.extract_version,        # Version needed
-                info.flag_bits,              # Flags
+                out_flag_bits,               # Flags
                 info.compress_type,          # Compression
                 mtime,
                 mdate,

@@ -37,10 +37,8 @@ def pack_binaries(core_bin_path: str, loader_path: str, shims_dir: str, dest_bin
     installed.append("ld-linux-aarch64.so.1")
 
     # 3. Shims
-    # Install xdg-open first from system or browser shims
+    # Install canonical xdg-open from system shims
     xdg_src = os.path.join(shims_dir, "system", "xdg_open.sh")
-    if not os.path.isfile(xdg_src):
-        xdg_src = os.path.join(shims_dir, "browser", "xdg_open.sh")
     if os.path.isfile(xdg_src):
         dst_xdg = os.path.join(dest_bin_dir, "xdg-open")
         shutil.copyfile(xdg_src, dst_xdg)

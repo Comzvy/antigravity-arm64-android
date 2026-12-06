@@ -164,9 +164,9 @@ agy-daemon clear
 ### Android Status Notifications (`agy-notify`)
 Post or manage notifications directly in the Android status bar:
 ```bash
-agy-notify post -t "Build Finished" -m "Tests passed without errors"
+agy-notify post -t "Build Finished" -m "Tests passed without errors" --tag "build"
 agy-notify list
-agy-notify cancel -t "Build Finished"
+agy-notify cancel "build"          # or: agy-notify cancel -t "build" / --tag "build"
 ```
 
 ---

@@ -187,7 +187,7 @@ flowchart LR
 #### 7. Privacy & Local-First Security
 - **Loopback-Only Binding:** Core (`45157`), Gateway (`45160`), and Remote Relay (`45162`) bind strictly to `127.0.0.1`.
 - **Token-Gated Bridge & Redacted Logs:** `AndroidBridge` authenticates calls using constant-time `MessageDigest.isEqual` token checks, while `LogRedactor` / `libagy_native.so` scrubs secrets before writing diagnostic logs.
-- **Local Credential Vaults:** BYOK keys stay in Android `SharedPreferences` (`agy_ai_models_prefs`), and Google OAuth tokens stay in `0600` private file storage (`agy-google-accounts.json`), transmitted only to the endpoints you configure.
+- **Local Credential Vaults:** BYOK keys stay in Android `SharedPreferences` (`agy_ai_models_prefs`), and Google OAuth tokens stay in `0600` private file storage (`agy-google-accounts.json`), transmitted only to the endpoints you configure. See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities and full security controls.
 
 ---
 
@@ -289,7 +289,6 @@ Requires Java 17, Python 3.11+, Rust (`aarch64-linux-android`), Android NDK `r26
 bash build.sh                              # Production APK -> dist/antigravity.apk (com.agy, port 45157)
                                            # CI names release assets antigravity-v<APP_VERSION_NAME>-arm64.apk
 bash build.sh --dev                        # Dev APK -> dist/antigravity-dev.apk (com.agy.dev, port 45158)
-bash build.sh --fast                       # Fast iteration build (uncompressed assets)
 
 bash test_all_modules.sh                   # Full modular & live core test suite
 cargo test --manifest-path rust/Cargo.toml # Rust unit tests
@@ -303,18 +302,18 @@ cargo test --manifest-path rust/Cargo.toml # Rust unit tests
 | :--- | :--- | :--- |
 | [`.github/`](.github/) | CI build workflow and release-notes generator | [`release_notes.sh`](.github/scripts/release_notes.sh) |
 | [`app/`](app/) | Android host — `WebViewHost`, `AndroidBridge`, `SidecarAuthProxy`, AI router, `CloudCodeHybridProxy`, `GoogleAccountManager`, Remote Desktop, `CatalogueManager`, foreground service | [`app/README.md`](app/README.md) |
-| [`web/`](web/) | Workbench bundle, `patch_main.py` / `patch_main.js`, and modular UI patches (`ai_models_menu`, `google_accounts`, `remote_desktop`, `catalogue`, `voice_input`, `web_optimizations`) | [`web/README.md`](web/README.md) |
+| [`web/`](web/) | Workbench bundle, `patch_main.py`, and modular UI patches (`ai_models_menu`, `google_accounts`, `remote_desktop`, `catalogue`, `voice_input`, `web_optimizations`) | [`web/README.md`](web/README.md) |
 | [`modules/`](modules/) | APK builder, core runtime packager, ELF binary patch pipeline, I/O & env tests, standalone runner | [`patches`](modules/patches/README.md) · [`core`](modules/core/README.md) · [`builder`](modules/builder/README.md) · [`env`](modules/env/README.md) · [`io`](modules/io/README.md) · [`runner`](modules/runner/README.md) |
 | [`env/`](env/) | Bionic userspace bootstrap, `pkg` package manager, overlay scripts, and `liblse_compat.so` | [`env/README.md`](env/README.md) |
 | [`rust/`](rust/) | Zero-dependency ARMv8.0-A Rust binaries (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`) and `libagy_native.so` JNI | [`rust/README.md`](rust/README.md) |
-| [`config/`](config/) | Single source of truth for versions (`app.env`), paths, and tool constants | [`config/app.env`](config/app.env) |
+| [`config/`](config/) | Single source of truth for versions (`app.env`) and bundled agent rules (`AGENTS.md`) | [`config/app.env`](config/app.env) |
 | [`docs/`](docs/) | Logo, hero screenshots, and architecture specs | [`docs/assets/`](docs/assets/) |
 
 ---
 
 ## License and Notices
 
-- **Repository Code ([`LICENSE`](LICENSE) / [`NOTICE`](NOTICE)):** Original source code, build scripts, ELF/web patchers, Rust runtime utilities, and documentation created in this repository (`app/`, `modules/`, `web/src/`, `web/patch_main.*`, `rust/`, `env/`, `config/`, `.github/`) are licensed under the **Apache License, Version 2.0**.
+- **Repository Code ([`LICENSE`](LICENSE) / [`NOTICE`](NOTICE)):** Original source code, build scripts, ELF/web patchers, Rust runtime utilities, and documentation created in this repository (`app/`, `modules/`, `web/src/`, `web/patch_main.py`, `rust/`, `env/`, `config/`, `.github/`) are licensed under the **Apache License, Version 2.0**.
 - **Upstream Antigravity Core & Web Assets (Not Apache-2.0):** The upstream Linux ARM64 `language_server` binary and Google's upstream web workbench assets (`web/main.js`, upstream workbench CSS, and notification audio) are **proprietary components provided by Google LLC** and are **not** licensed under Apache-2.0; they remain governed by Google's applicable Terms of Service and software terms.
 - **Third-Party Open-Source Components Bundled in the Repository / at Runtime ([`LICENSES/`](LICENSES/) · [`NOTICE`](NOTICE)):**
 

@@ -36,9 +36,14 @@ esac
 INPUT_DATA="$1"
 [ -z "$INPUT_DATA" ] && INPUT_DATA="default_payload"
 
-# Step 2: Build JSON envelope
+# Step 2: Build JSON envelope safely
 TIMESTAMP=$(date +%s%3N 2>/dev/null || date +%s)
-JSON_EVENT="{\"event\":\"custom.my_event\",\"timestamp\":$TIMESTAMP,\"source\":\"input:custom\",\"data\":{\"value\":\"$INPUT_DATA\"}}"
+if command -v python3 >/dev/null 2>&1; then
+    JSON_EVENT="$(python3 -c 'import json, sys; print(json.dumps({"event": "custom.my_event", "timestamp": int(sys.argv[1]), "source": "input:custom", "data": {"value": sys.argv[2]}}, ensure_ascii=False))' "$TIMESTAMP" "$INPUT_DATA")"
+else
+    ESCAPED_DATA="$(printf '%s' "$INPUT_DATA" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    JSON_EVENT="{\"event\":\"custom.my_event\",\"timestamp\":$TIMESTAMP,\"source\":\"input:custom\",\"data\":{\"value\":\"$ESCAPED_DATA\"}}"
+fi
 
 # Step 3: Send to bus safely (non-blocking write)
 if [ -p "$FIFO_PATH" ]; then

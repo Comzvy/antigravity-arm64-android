@@ -5,6 +5,8 @@ test_builder.py - Unit tests for modules/builder components.
 import unittest
 import tempfile
 import zipfile
+import zlib
+import struct
 import shutil
 import sys
 import os
@@ -55,6 +57,81 @@ class TestBuilder(unittest.TestCase):
                     header_offset = info.header_offset
                     data_offset = header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
                     self.assertEqual(data_offset % 4, 0, f"Entry {info.filename} at offset {data_offset} not 4-byte aligned!")
+
+    def test_python_zipalign_data_descriptor(self):
+        """Ensure bit-3 Data Descriptor entries (LFH csize=0) align without payload corruption."""
+        raw_zip = os.path.join(self.tmp_dir, "dd_raw.zip")
+        aligned_zip = os.path.join(self.tmp_dir, "dd_aligned.zip")
+
+        stored_payload = b"stored-dd-payload-123"
+        deflated_raw = b"deflated data descriptor payload " * 10
+        comp = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -zlib.MAX_WBITS)
+        deflated_payload = comp.compress(deflated_raw) + comp.flush()
+
+        entries = [
+            (b"stored.bin", zipfile.ZIP_STORED, stored_payload, stored_payload),
+            (b"deflated.txt", zipfile.ZIP_DEFLATED, deflated_raw, deflated_payload),
+        ]
+
+        cd_records = []
+        with open(raw_zip, "wb") as f:
+            for name, method, raw_bytes, comp_bytes in entries:
+                offset = f.tell()
+                crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+                # Local File Header with bit 3 (0x0008) set and crc/csize/usize zeroed
+                f.write(struct.pack(
+                    "<IHHHHHIIIHH",
+                    0x04034b50, 20, 0x0008, method, 0, 0,
+                    0, 0, 0, len(name), 0
+                ))
+                f.write(name)
+                f.write(comp_bytes)
+                # Trailing Data Descriptor (PK\x07\x08 + crc + csize + usize)
+                f.write(struct.pack("<IIII", 0x08074b50, crc, len(comp_bytes), len(raw_bytes)))
+                cd_records.append((name, method, crc, len(comp_bytes), len(raw_bytes), offset))
+
+            cd_start = f.tell()
+            for name, method, crc, csize, usize, offset in cd_records:
+                f.write(struct.pack(
+                    "<IHHHHHHIIIHHHHHII",
+                    0x02014b50, 20, 20, 0x0008, method, 0, 0,
+                    crc, csize, usize, len(name), 0, 0, 0, 0, 0, offset
+                ))
+                f.write(name)
+            cd_size = f.tell() - cd_start
+            f.write(struct.pack(
+                "<IHHHHIIH",
+                0x06054b50, 0, 0, len(cd_records), len(cd_records), cd_size, cd_start, 0
+            ))
+
+        # Sanity-check input ZIP has LFH csize == 0 and valid ZipFile structure
+        with zipfile.ZipFile(raw_zip, "r") as zin, open(raw_zip, "rb") as fin:
+            self.assertIsNone(zin.testzip())
+            for info in zin.infolist():
+                fin.seek(info.header_offset)
+                _, _, flag, _, _, _, _, lfh_csize, _, _, _ = struct.unpack("<IHHHHHIIIHH", fin.read(30))
+                self.assertEqual(flag & 0x0008, 0x0008)
+                self.assertEqual(lfh_csize, 0)
+
+        self.assertTrue(align.align_with_python(raw_zip, aligned_zip, alignment=4))
+
+        with zipfile.ZipFile(aligned_zip, "r") as zout, open(aligned_zip, "rb") as fout:
+            self.assertIsNone(zout.testzip(), "Aligned data-descriptor ZIP failed CRC check")
+            self.assertEqual(zout.read("stored.bin"), stored_payload)
+            self.assertEqual(zout.read("deflated.txt"), deflated_raw)
+            for info in zout.infolist():
+                self.assertEqual(info.flag_bits & 0x0008, 0, f"Bit-3 flag still set on {info.filename}")
+                fout.seek(info.header_offset)
+                _, _, lfh_flag, _, _, _, lfh_crc, lfh_csize, lfh_usize, nlen, elen = struct.unpack(
+                    "<IHHHHHIIIHH", fout.read(30)
+                )
+                self.assertEqual(lfh_flag & 0x0008, 0)
+                self.assertEqual(lfh_crc, info.CRC)
+                self.assertEqual(lfh_csize, info.compress_size)
+                self.assertEqual(lfh_usize, info.file_size)
+                if info.compress_type == zipfile.ZIP_STORED:
+                    data_offset = info.header_offset + 30 + nlen + elen
+                    self.assertEqual(data_offset % 4, 0)
 
     def test_01_gen_config_build_dir(self):
         import subprocess
@@ -130,6 +207,73 @@ class TestBuilder(unittest.TestCase):
         self.assertEqual(res_dex.returncode, 0, res_dex.stderr)
         self.assertTrue(os.path.isfile(os.path.join(build_dir, "class_files.txt")))
         self.assertTrue(os.path.isfile(os.path.join(dex_dir, "classes.dex")))
+
+    def test_04_dex_paths_with_spaces(self):
+        import subprocess
+        project_root = os.path.abspath(os.path.join(BUILDER_DIR, "..", ".."))
+        tools_dir = os.path.join(project_root, "tools")
+        android_jar = os.path.join(tools_dir, "android.jar")
+        r8_jar = os.path.join(tools_dir, "r8.jar")
+
+        space_build = os.path.join(self.tmp_dir, "build with spaces")
+        src_dir = os.path.join(space_build, "src")
+        obj_dir = os.path.join(space_build, "obj")
+        dex_dir = os.path.join(space_build, "dex")
+        os.makedirs(src_dir, exist_ok=True)
+        os.makedirs(obj_dir, exist_ok=True)
+        java_file = os.path.join(src_dir, "SpaceSample.java")
+        with open(java_file, "w", encoding="utf-8") as f:
+            f.write("public class SpaceSample { public static class Inner {} }\n")
+
+        subprocess.run(["javac", "-source", "1.8", "-target", "1.8", "-d", obj_dir, java_file], check=True)
+        res = subprocess.run(
+            ["bash", os.path.join(BUILDER_DIR, "04_dex.sh"), dex_dir, obj_dir, r8_jar, android_jar, "24"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "BUILD_DIR": space_build},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(dex_dir, "classes.dex")))
+
+    def test_06_package_custom_build_dir_includes_jnilibs(self):
+        import subprocess
+        project_root = os.path.abspath(os.path.join(BUILDER_DIR, "..", ".."))
+        jnilib = os.path.join(project_root, "app", "src", "main", "jniLibs", "arm64-v8a", "libagy_native.so")
+        if not os.path.isfile(jnilib):
+            self.skipTest("libagy_native.so not built yet")
+
+        custom_build = os.path.join(self.tmp_dir, "custom_out")
+        subprocess.run([sys.executable, os.path.join(BUILDER_DIR, "01_gen_config.py"), custom_build], check=True, cwd=project_root)
+
+        dex_dir = os.path.join(custom_build, "dex")
+        stage_assets = os.path.join(custom_build, "staging", "assets")
+        os.makedirs(dex_dir, exist_ok=True)
+        os.makedirs(stage_assets, exist_ok=True)
+        dummy_dex = os.path.join(dex_dir, "classes.dex")
+        with open(dummy_dex, "wb") as f:
+            f.write(b"dex\n035\x00")
+        unaligned_apk = os.path.join(custom_build, "unaligned.apk")
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("PROJECT_ROOT", "APP_DIR", "BUILD_DIR")}
+        res = subprocess.run(
+            [
+                "bash",
+                os.path.join(BUILDER_DIR, "06_package.sh"),
+                unaligned_apk,
+                os.path.join(custom_build, "AndroidManifest.xml"),
+                os.path.join(project_root, "app", "src", "main", "res"),
+                os.path.join(project_root, "tools", "android.jar"),
+                stage_assets,
+                dummy_dex,
+                os.path.join(custom_build, "res"),
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with zipfile.ZipFile(unaligned_apk, "r") as z:
+            self.assertIn("lib/arm64-v8a/libagy_native.so", z.namelist())
 
 
 if __name__ == "__main__":

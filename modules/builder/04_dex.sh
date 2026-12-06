@@ -14,11 +14,11 @@ CLASS_LIST="$BUILD_DIR/class_files.txt"
 echo "[*] [04_dex] Running D8 dexer..."
 mkdir -p "$DEX_DIR" "$BUILD_DIR"
 
-find "$OBJ_DIR" -name '*.class' > "$CLASS_LIST"
+# D8 @argfile reads one raw path per line without whitespace splitting (quotes are treated literally),
+# so unquoted one-per-line entries safely preserve paths containing spaces while avoiding ARG_MAX.
+find "$OBJ_DIR" -type f -name '*.class' | LC_ALL=C sort > "$CLASS_LIST"
 [ -s "$CLASS_LIST" ] || { echo "Error: no class files found under $OBJ_DIR" >&2; exit 1; }
 
-# D8 CLI does not accept raw directories directly (throws 'Unsupported source file type').
-# We pass classes via @argfile to eliminate ARG_MAX command line overflow.
 java -cp "$R8_JAR" com.android.tools.r8.D8 \
     --output "$DEX_DIR" \
     --lib "$ANDROID_JAR" \
