@@ -163,13 +163,10 @@ for cand in python3 python; do
 done
 
 if [ -n "$PYTHON_BIN" ]; then
-    "$PYTHON_BIN" -B "$SCRIPT_DIR/patch_main.py" "$GEN_DIR/main.js" \
+    PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -B "$SCRIPT_DIR/patch_main.py" "$GEN_DIR/main.js" \
         || die "web/patch_main.py failed"
-elif command -v node >/dev/null 2>&1; then
-    node "$SCRIPT_DIR/patch_main.js" "$GEN_DIR/main.js" \
-        || die "web/patch_main.js failed"
 else
-    die "neither python3 nor node found to patch main.js"
+    die "python3 not found to patch main.js"
 fi
 
 printf 'web: generated %d bundle(s) from %d fragment(s)\n' \

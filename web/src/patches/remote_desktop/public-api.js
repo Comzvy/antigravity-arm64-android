@@ -10,5 +10,6 @@ window.__agRemoteDesktop = {
   connectDesktop: connectRemoteDesktop,
   disconnectDesktop: disconnectRemoteDesktop,
   getWorkspaceState: getWorkspaceState,
-  fetchOnlineInstances: fetchOnlineDesktopInstances
+  fetchOnlineInstances: fetchOnlineDesktopInstances,
+  parseQrPayload: parseRemoteQrPayload
 };

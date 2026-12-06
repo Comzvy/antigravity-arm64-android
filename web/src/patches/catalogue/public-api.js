@@ -8,6 +8,7 @@ window.__agCatalogue = {
   closeModal: closeCatalogueModal,
   syncInstalled: syncCustomizationsStore,
   getSyncedState: buildSyncedCatalogueState,
+  validateRepoUrl: validateCatalogueRepoUrl,
   PLUGINS: CATALOGUE_PLUGINS,
   SKILLS: CATALOGUE_SKILLS
 };

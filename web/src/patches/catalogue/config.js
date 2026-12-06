@@ -657,6 +657,25 @@ function buildSyncedCatalogueState() {
 
 function installCatalogueItemViaBridge(item) {
   try {
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: 'Invalid catalogue item.' };
+    }
+    var itemId = String(item.id || '').trim();
+    if (!itemId || itemId === '.' || itemId === '..' || itemId.indexOf('..') !== -1
+        || /[\u0000-\u001f\u007f/\\]/.test(itemId) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(itemId)) {
+      return { ok: false, error: 'Invalid catalogue item identifier.' };
+    }
+    if (item.repoUrl) {
+      var check = validateCatalogueRepoUrl(String(item.repoUrl), item.subPath || '');
+      if (!check.ok) {
+        return { ok: false, error: check.error || 'Invalid catalogue repository URL.' };
+      }
+    } else if (item.subPath) {
+      var subCheck = validateCatalogueSubPath(item.subPath);
+      if (!subCheck.ok) {
+        return { ok: false, error: subCheck.error || 'Invalid catalogue subpath.' };
+      }
+    }
     if (window.Android && typeof window.Android.installCatalogueItem === 'function') {
       var raw = window.Android.installCatalogueItem(getCatalogueBridgeToken(), JSON.stringify(item));
       return JSON.parse(raw || '{}');

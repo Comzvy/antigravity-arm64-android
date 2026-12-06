@@ -28,17 +28,79 @@ function rpcPathFrom(url) {
   return s.slice(best).replace(/^\/+/, '') || null;
 }
 
+function isAbortError(err, signal) {
+  if (signal && signal.aborted) return true;
+  if (!err) return false;
+  if (err.name === 'AbortError') return true;
+  if (typeof err.code === 'number' && err.code === 20) return true;
+  return false;
+}
+
+function isTransientStartupError(err) {
+  if (!err) return false;
+  var code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'ENOTFOUND' || code === 'ETIMEDOUT') {
+    return true;
+  }
+  var msg = String(err.message || err || '').toLowerCase();
+  if (err.name === 'TypeError') {
+    return /failed to fetch|fetch failed|networkerror|network request failed|load failed|connection refused|econnrefused|err_connection_refused/.test(msg);
+  }
+  return /connection refused|econnrefused|err_connection_refused/.test(msg);
+}
+
 function installFetchRewrite() {
   if (global.__AG_FETCH_REWRITE__ || typeof global.fetch !== 'function') return;
   if (global.__APP_CONFIG__ && global.__APP_CONFIG__.isRemoteControl) return;
   var origFetch = global.fetch.bind(global);
+  var coreHasResponded = false;
+  var startupWindowEnd = Date.now() + 15000;
 
   function fetchWithStartupRetry(u, opts, retries) {
-    return origFetch(u, opts).catch(function (err) {
-      if (retries > 0) {
-        return new Promise(function (resolve) {
-          setTimeout(function () {
-            resolve(fetchWithStartupRetry(u, opts, retries - 1));
+    var signal = opts && opts.signal;
+    return origFetch(u, opts).then(function (resp) {
+      coreHasResponded = true;
+      return resp;
+    }, function (err) {
+      if (retries > 0
+          && !coreHasResponded
+          && Date.now() < startupWindowEnd
+          && !isAbortError(err, signal)
+          && isTransientStartupError(err)) {
+        return new Promise(function (resolve, reject) {
+          var timer = null;
+          function onAbort() {
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (signal && typeof signal.removeEventListener === 'function') {
+              signal.removeEventListener('abort', onAbort);
+            }
+            var abortErr = (signal && signal.reason !== undefined) ? signal.reason : err;
+            if (!abortErr || typeof abortErr !== 'object') {
+              abortErr = new Error('The operation was aborted.');
+              abortErr.name = 'AbortError';
+            }
+            reject(abortErr);
+          }
+          if (signal && signal.aborted) {
+            onAbort();
+            return;
+          }
+          if (signal && typeof signal.addEventListener === 'function') {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+          timer = setTimeout(function () {
+            timer = null;
+            if (signal && typeof signal.removeEventListener === 'function') {
+              signal.removeEventListener('abort', onAbort);
+            }
+            if (signal && signal.aborted) {
+              onAbort();
+              return;
+            }
+            fetchWithStartupRetry(u, opts, retries - 1).then(resolve, reject);
           }, 120);
         });
       }
@@ -46,9 +108,14 @@ function installFetchRewrite() {
     });
   }
 
+  function startupRetryBudget(signal) {
+    if (signal && signal.aborted) return 0;
+    return (!coreHasResponded && Date.now() < startupWindowEnd) ? 30 : 0;
+  }
+
   global.fetch = function (resource, init) {
     try {
-      // Request object: rebuild against the core origin, keep method/body.
+      // Request object: rebuild against the core origin, keep method/body/signal.
       if (resource && typeof resource === 'object' && typeof resource.url === 'string') {
         var rpath = rpcPathFrom(resource.url);
         if (rpath) {
@@ -57,6 +124,9 @@ function installFetchRewrite() {
             var reqMethod = resource.method || (init && init.method) || 'POST';
             var reqHeaders = new Headers(resource.headers || (init && init.headers) || {});
             ensureCsrf(reqHeaders);
+            var reqSignal = (init && Object.prototype.hasOwnProperty.call(init, 'signal'))
+              ? init.signal
+              : resource.signal;
 
             var bodyPromise;
             if (init && init.body !== undefined) {
@@ -78,7 +148,10 @@ function installFetchRewrite() {
                 body: bodyData,
                 credentials: 'omit'
               };
-              return fetchWithStartupRetry(targetUrl, nextOpts, 30);
+              if (reqSignal) {
+                nextOpts.signal = reqSignal;
+              }
+              return fetchWithStartupRetry(targetUrl, nextOpts, startupRetryBudget(reqSignal));
             });
           } catch (e) { warn('fetch rewrite (Request)', e); }
         }
@@ -100,7 +173,7 @@ function installFetchRewrite() {
           }
           next.headers = headers;
 
-          return fetchWithStartupRetry(url, next, 30);
+          return fetchWithStartupRetry(url, next, startupRetryBudget(next.signal));
         }
       }
     } catch (e) { warn('fetch rewrite', e); }

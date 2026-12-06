@@ -8,7 +8,7 @@ function triggerNativeHaptic(type) {
   try {
     var a = window.Android || window.AndroidBridge;
     if (a && typeof a.performHapticFeedback === 'function') {
-      a.performHapticFeedback(type || 'tap');
+      a.performHapticFeedback(window.__AG_NATIVE_BRIDGE_TOKEN__ || '', type || 'tap');
     }
   } catch (e) {}
 }

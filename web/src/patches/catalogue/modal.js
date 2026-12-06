@@ -2,6 +2,127 @@
  * patches/catalogue/modal.js - Interactive Skills & Plugins Catalogue modal UI.
  */
 
+function validateCatalogueSubPath(rawSubPath) {
+  if (rawSubPath === undefined || rawSubPath === null || rawSubPath === '') {
+    return { ok: true, subPath: '' };
+  }
+  var sp = String(rawSubPath).trim();
+  if (!sp) return { ok: true, subPath: '' };
+  if (sp.length > 512 || /[\u0000-\u001f\u007f]/.test(sp) || sp.indexOf('\\') !== -1) {
+    return { ok: false, error: 'Subpath contains invalid characters.' };
+  }
+  if (sp.charAt(0) === '/' || sp.indexOf('..') !== -1 || /%2e%2e/i.test(sp)) {
+    return { ok: false, error: 'Subpath must not contain path traversal.' };
+  }
+  var parts = sp.split('/');
+  for (var i = 0; i < parts.length; i++) {
+    var seg = parts[i];
+    if (!seg || seg === '.' || seg === '..' || seg.indexOf('..') !== -1) {
+      return { ok: false, error: 'Subpath contains an invalid path segment.' };
+    }
+  }
+  return { ok: true, subPath: sp };
+}
+
+function validateCatalogueRepoUrl(rawUrl, rawSubPath) {
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, error: 'Enter a valid HTTPS repository or ZIP URL.' };
+  }
+  var u = rawUrl.trim();
+  if (!u) {
+    return { ok: false, error: 'Enter a GitHub repository URL first.' };
+  }
+  if (u.length > 2048 || /[\u0000-\u001f\u007f\s]/.test(u) || u.indexOf('\\') !== -1) {
+    return { ok: false, error: 'Repository URL contains invalid or control characters.' };
+  }
+  var schemeMatch = u.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/);
+  if (!schemeMatch) {
+    return { ok: false, error: 'Invalid repository URL format.' };
+  }
+  if (schemeMatch[1].toLowerCase() !== 'https') {
+    return { ok: false, error: 'Only HTTPS repository or archive URLs are allowed.' };
+  }
+  var rawPath = schemeMatch[3] || '';
+  if (rawPath.indexOf('..') !== -1 || /%2e%2e|\.%2e|%2e\./i.test(rawPath) || /(?:^|\/)\.(?:\/|$)/.test(rawPath)) {
+    return { ok: false, error: 'Repository URL must not contain path traversal.' };
+  }
+
+  var parsed;
+  try {
+    parsed = new URL(u);
+  } catch (_) {
+    return { ok: false, error: 'Invalid repository URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only HTTPS repository or archive URLs are allowed.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Repository URL must not include embedded credentials.' };
+  }
+  var host = String(parsed.hostname || '').toLowerCase();
+  if (!host || host.length > 253 || host.indexOf('..') !== -1
+      || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}$/.test(host)) {
+    return { ok: false, error: 'Repository URL must use a valid public hostname.' };
+  }
+  if (parsed.port) {
+    if (!/^[1-9][0-9]{0,4}$/.test(parsed.port)) {
+      return { ok: false, error: 'Repository URL has an invalid port.' };
+    }
+    var portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { ok: false, error: 'Repository URL port out of range.' };
+    }
+  }
+
+  var rawSegments = parsed.pathname.split('/').filter(Boolean);
+  var decodedSegments = [];
+  for (var i = 0; i < rawSegments.length; i++) {
+    var dec;
+    try {
+      dec = decodeURIComponent(rawSegments[i]);
+    } catch (_) {
+      return { ok: false, error: 'Repository URL has malformed path encoding.' };
+    }
+    if (!dec || dec === '.' || dec === '..' || dec.indexOf('..') !== -1
+        || dec.indexOf('/') !== -1 || dec.indexOf('\\') !== -1 || /[\u0000-\u001f\u007f]/.test(dec)) {
+      return { ok: false, error: 'Repository URL path contains unsafe segments.' };
+    }
+    decodedSegments.push(dec);
+  }
+
+  if (host === 'github.com' && decodedSegments.length < 2) {
+    return { ok: false, error: 'GitHub URL must include owner and repository name.' };
+  }
+  if (decodedSegments.length === 0) {
+    return { ok: false, error: 'Repository URL must include a repository or archive path.' };
+  }
+
+  var subCheck = validateCatalogueSubPath(rawSubPath);
+  if (!subCheck.ok) {
+    return subCheck;
+  }
+
+  var tail;
+  if (host === 'github.com' && decodedSegments.length >= 2) {
+    tail = decodedSegments[1].replace(/\.git$/i, '');
+  } else {
+    tail = decodedSegments[decodedSegments.length - 1].replace(/\.(?:git|zip)$/i, '');
+  }
+  var cleanId = tail.toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^\.+/, '');
+  if (!cleanId || cleanId === '.' || cleanId === '..' || cleanId.indexOf('..') !== -1
+      || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(cleanId)) {
+    return { ok: false, error: 'Derived package identifier is invalid.' };
+  }
+
+  return {
+    ok: true,
+    url: parsed.toString(),
+    id: cleanId,
+    name: tail,
+    subPath: subCheck.subPath
+  };
+}
+
 var activeCatalogueBackdrop = null;
 var activeCatalogueRender = null;
 var activeCatalogueCleanup = null;
@@ -535,30 +656,28 @@ function openCatalogueModal(initialTab) {
       urlBtn.className = 'agy-cat-btn agy-cat-btn-primary';
       urlBtn.textContent = 'Install URL';
       urlBtn.addEventListener('click', function () {
-        var u = customRepoUrl.trim();
-        if (!u) {
-          catalogueStatus = { type: 'err', message: 'Enter a GitHub repository URL first.' };
+        var check = validateCatalogueRepoUrl(customRepoUrl, '');
+        if (!check.ok) {
+          catalogueStatus = { type: 'err', message: check.error || 'Invalid repository URL.' };
           render();
           return;
         }
-        var tail = u.replace(/\/+$/, '').replace(/\.git$/i, '').split('/').pop() || 'custom-item';
-        var cleanId = tail.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
         var res = installCatalogueItemViaBridge({
-          id: cleanId,
-          name: tail,
-          description: 'Custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from ' + u,
+          id: check.id,
+          name: check.name,
+          description: 'Custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from ' + check.url,
           category: 'Custom',
           isPlugin: activeTab === 'plugins',
-          repoUrl: u,
-          subPath: ''
+          repoUrl: check.url,
+          subPath: check.subPath
         });
         if (!res.ok) {
           catalogueStatus = { type: 'err', message: res.error || 'Failed starting installation' };
           render();
         } else {
           customRepoUrl = '';
-          catalogueJobsInFlight[(activeTab === 'plugins' ? 'plugin:' : 'skill:') + cleanId] = true;
-          catalogueStatus = { type: 'info', message: 'Installing ' + tail + '...' };
+          catalogueJobsInFlight[(activeTab === 'plugins' ? 'plugin:' : 'skill:') + check.id] = true;
+          catalogueStatus = { type: 'info', message: 'Installing ' + check.name + '...' };
           render();
         }
       });

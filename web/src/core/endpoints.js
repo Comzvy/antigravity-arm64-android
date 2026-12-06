@@ -5,11 +5,60 @@
  * `baseOrigin()` prefers a full injected URL, then a bare port mapped to
  * https. Also owns the CSRF header/query helpers shared with fetch-rewrite.
  */
+function isForbiddenEndpointKey(key) {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function parseValidPort(raw) {
+  if (raw === undefined || raw === null) return null;
+  var s = String(raw).trim();
+  if (!/^[1-9][0-9]{0,4}$/.test(s)) return null;
+  var n = Number(s);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+  return String(n);
+}
+
+function isLoopbackHost(hostname) {
+  if (!hostname) return false;
+  var h = String(hostname).toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+}
+
+function isLoopbackHttpUrl(raw) {
+  if (!raw) return false;
+  var s = String(raw).trim();
+  if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false;
+  try {
+    var u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    if (!isLoopbackHost(u.hostname)) return false;
+    if (u.port && !parseValidPort(u.port)) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function sanitizeEndpointEntry(key, value) {
+  if (!key || isForbiddenEndpointKey(key)) return null;
+  if (value === undefined || value === null) return null;
+  if (key === 'enginePort' || key === 'port') {
+    return parseValidPort(value);
+  }
+  var s = String(value).trim();
+  return isLoopbackHttpUrl(s) ? s : null;
+}
+
 function parseEndpointSpec(raw) {
   var out = {};
   if (!raw) return out;
   if (typeof raw === 'object') {
-    for (var k in raw) { if (Object.prototype.hasOwnProperty.call(raw, k)) out[k] = String(raw[k]); }
+    for (var k in raw) {
+      if (Object.prototype.hasOwnProperty.call(raw, k) && !isForbiddenEndpointKey(k)) {
+        out[k] = String(raw[k]);
+      }
+    }
     return out;
   }
   var s = String(raw).trim();
@@ -28,9 +77,11 @@ function parseEndpointSpec(raw) {
   s.split(/[&,]/).forEach(function (pair) {
     var i = pair.indexOf('=');
     if (i > 0) {
-      var k = decodeURIComponent(pair.slice(0, i).trim());
-      var v = decodeURIComponent(pair.slice(i + 1).trim());
-      if (k) out[k] = v;
+      try {
+        var k = decodeURIComponent(pair.slice(0, i).trim());
+        var v = decodeURIComponent(pair.slice(i + 1).trim());
+        if (k && !isForbiddenEndpointKey(k)) out[k] = v;
+      } catch (e) {}
     }
   });
   return out;
@@ -38,16 +89,39 @@ function parseEndpointSpec(raw) {
 
 var ENDPOINTS = {};
 try {
-  ENDPOINTS = parseEndpointSpec(global.__AG_ENDPOINTS__);
+  var initialEndpoints = parseEndpointSpec(global.__AG_ENDPOINTS__);
+  for (var ik in initialEndpoints) {
+    if (Object.prototype.hasOwnProperty.call(initialEndpoints, ik)) {
+      var validInit = sanitizeEndpointEntry(ik, initialEndpoints[ik]);
+      if (validInit !== null) ENDPOINTS[ik] = validInit;
+    }
+  }
   if (global.location && global.location.search) {
     var qp = new URLSearchParams(global.location.search);
     var q = qp.get('endpoints') || qp.get('ag_endpoints');
     if (q) {
       var fromQuery = parseEndpointSpec(q);
-      for (var qk in fromQuery) { if (Object.prototype.hasOwnProperty.call(fromQuery, qk)) ENDPOINTS[qk] = fromQuery[qk]; }
+      for (var qk in fromQuery) {
+        if (Object.prototype.hasOwnProperty.call(fromQuery, qk)) {
+          var validQueryVal = sanitizeEndpointEntry(qk, fromQuery[qk]);
+          if (validQueryVal !== null) {
+            ENDPOINTS[qk] = validQueryVal;
+          } else {
+            warn('rejected non-loopback endpoint query param', qk);
+          }
+        }
+      }
     }
-    var port = qp.get('port') || qp.get('enginePort');
-    if (port) { ENDPOINTS.core_http = 'http://127.0.0.1:' + port; ENDPOINTS.enginePort = port; }
+    var rawPort = qp.get('port') || qp.get('enginePort');
+    if (rawPort) {
+      var validPort = parseValidPort(rawPort);
+      if (validPort) {
+        ENDPOINTS.core_http = 'http://127.0.0.1:' + validPort;
+        ENDPOINTS.enginePort = validPort;
+      } else {
+        warn('rejected invalid port query param', rawPort);
+      }
+    }
   }
 } catch (e) { warn('endpoint parse', e); }
 global.__AG_ENDPOINTS__ = ENDPOINTS;
@@ -60,8 +134,9 @@ function endpoint(name) {
 }
 
 function setEndpoint(name, value) {
-  if (!name || value === undefined || value === null) return;
-  ENDPOINTS[name] = String(value);
+  var valid = sanitizeEndpointEntry(name, value);
+  if (valid === null) return null;
+  ENDPOINTS[name] = valid;
   global.__AG_ENDPOINTS__ = ENDPOINTS;
   return ENDPOINTS[name];
 }
@@ -69,18 +144,24 @@ function setEndpoint(name, value) {
 // The base origin of the core server. Prefer full injected URLs (the core
 // serves ConnectRPC over TLS) over a bare port, which must map to https.
 function baseOrigin() {
-  if (CONFIG.engineBaseUrl) return String(CONFIG.engineBaseUrl).replace(/\/$/, '');
-  if (ENDPOINTS.core) return String(ENDPOINTS.core).replace(/\/$/, '');
-  if (ENDPOINTS.core_https) return String(ENDPOINTS.core_https).replace(/\/$/, '');
-  if (CONFIG.apiPrefix) return String(CONFIG.apiPrefix).replace(/\/$/, '');
-  if (ENDPOINTS.core_http) return String(ENDPOINTS.core_http).replace(/\/$/, '');
-  if (CONFIG.enginePort) return 'https://127.0.0.1:' + CONFIG.enginePort;
-  if (ENDPOINTS.enginePort) return 'https://127.0.0.1:' + ENDPOINTS.enginePort;
+  if (CONFIG.engineBaseUrl && isLoopbackHttpUrl(CONFIG.engineBaseUrl)) return String(CONFIG.engineBaseUrl).replace(/\/$/, '');
+  if (ENDPOINTS.core && isLoopbackHttpUrl(ENDPOINTS.core)) return String(ENDPOINTS.core).replace(/\/$/, '');
+  if (ENDPOINTS.core_https && isLoopbackHttpUrl(ENDPOINTS.core_https)) return String(ENDPOINTS.core_https).replace(/\/$/, '');
+  if (CONFIG.apiPrefix && isLoopbackHttpUrl(CONFIG.apiPrefix)) return String(CONFIG.apiPrefix).replace(/\/$/, '');
+  if (ENDPOINTS.core_http && isLoopbackHttpUrl(ENDPOINTS.core_http)) return String(ENDPOINTS.core_http).replace(/\/$/, '');
+  var cfgPort = parseValidPort(CONFIG.enginePort);
+  if (cfgPort) return 'https://127.0.0.1:' + cfgPort;
+  var epPort = parseValidPort(ENDPOINTS.enginePort);
+  if (epPort) return 'https://127.0.0.1:' + epPort;
   return '';
 }
 
 function coreBase() {
-  var p = (CONFIG.enginePort || ENDPOINTS.enginePort || (global.__APP_CONFIG__ && global.__APP_CONFIG__.enginePort) || (global.__AG_ENDPOINTS__ && global.__AG_ENDPOINTS__.enginePort) || 45157);
+  var p = parseValidPort(CONFIG.enginePort)
+    || parseValidPort(ENDPOINTS.enginePort)
+    || parseValidPort(global.__APP_CONFIG__ && global.__APP_CONFIG__.enginePort)
+    || parseValidPort(global.__AG_ENDPOINTS__ && global.__AG_ENDPOINTS__.enginePort)
+    || '45157';
   return (baseOrigin() || ('https://127.0.0.1:' + p)).replace(/\/$/, '');
 }
 

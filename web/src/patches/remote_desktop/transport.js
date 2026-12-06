@@ -11,13 +11,41 @@
  * loopback RFC 6455 WebSocket to RemoteRelayServer.
  */
 
+function isLoopbackWsUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  var s = raw.trim();
+  if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false;
+  try {
+    var u = new URL(s);
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return false;
+    if (u.username || u.password) return false;
+    var h = String(u.hostname || '').toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '[::1]' && h !== '::1') {
+      return false;
+    }
+    if (u.port) {
+      if (!/^[1-9][0-9]{0,4}$/.test(u.port)) return false;
+      var p = Number(u.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function installNativeRemoteTransport() {
   if (typeof window === 'undefined') return;
   if (!window.__APP_CONFIG__ || !window.__APP_CONFIG__.isRemoteControl) return;
   var target = window.__AG_REMOTE_TARGET__;
   if (!target || !target.wsUrl || !target.uuid) return;
+  if (!isLoopbackWsUrl(target.wsUrl)) {
+    console.error('[AgyRemoteTransport] Refusing non-loopback relay WebSocket URL');
+    return;
+  }
   if (window.__AG_REMOTE_TRANSPORT_INSTALLED__) return;
   window.__AG_REMOTE_TRANSPORT_INSTALLED__ = true;
+  var validatedWsUrl = String(target.wsUrl).trim();
 
   var sessionId = String(target.sessionId || ('agy-rc-' + Date.now()));
   var channel = new MessageChannel();
@@ -104,9 +132,14 @@ function installNativeRemoteTransport() {
       return;
     }
     if (wsConnecting) return;
+    if (!isLoopbackWsUrl(validatedWsUrl)) {
+      console.error('[AgyRemoteTransport] Blocked non-loopback relay WebSocket URL');
+      failAllInflight('Blocked non-loopback relay WebSocket URL');
+      return;
+    }
     wsConnecting = true;
     try {
-      var socket = new WebSocket(target.wsUrl);
+      var socket = new WebSocket(validatedWsUrl);
       ws = socket;
 
       socket.onopen = function () {
@@ -255,9 +288,11 @@ function installNativeRemoteTransport() {
     handshakeSent = true;
     ensureWebSocket();
     try {
+      var origin = window.location && window.location.origin;
+      var targetOrigin = (origin && origin !== 'null') ? origin : '/';
       window.postMessage({
         type: 'INITIAL_CONFIG',
-        parentOrigin: window.location.origin,
+        parentOrigin: origin || '',
         initialPath: '/',
         isByoa: false,
         remoteControlVersion: 'v2',
@@ -265,7 +300,7 @@ function installNativeRemoteTransport() {
         binaryUnaryEnabled: false,
         voiceTransportEnabled: false,
         portSessionId: sessionId
-      }, '*', [clientPort]);
+      }, targetOrigin, [clientPort]);
     } catch (e) {
       console.error('[AgyRemoteTransport] Failed to dispatch INITIAL_CONFIG:', e);
     }

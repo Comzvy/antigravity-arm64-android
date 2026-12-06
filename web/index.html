@@ -2,6 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'self' 'unsafe-inline' https:; img-src 'self' https: data: blob:; font-src 'self' https: data:; media-src 'self' https: data: blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:* wss: ws:; frame-src 'self' https: http://localhost:* http://127.0.0.1:* data: blob:; worker-src 'self' blob: data:; object-src 'none'; base-uri 'self'"
+    />
     <title>Antigravity</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, interactive-widget=resizes-content" />
     <!-- Preconnect secondary CDNs for dynamic UI icons (Drive, Docs, Colab) -->
@@ -11,7 +15,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 
-    <link rel="icon" type="image/png" href="./antigravity-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0e17'/%3E%3Cpath fill-rule='evenodd' d='M32 12L50 50H40.5L36.5 41H27.5L23.5 50H14L32 12ZM32 24.5L28.8 33.5H35.2L32 24.5Z' fill='%2338bdf8'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./jetbox.css" />
     <link rel="stylesheet" href="./compiled_tailwind.css" />
 

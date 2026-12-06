@@ -15,10 +15,11 @@ function notify() {
   try {
     if (window.Android) {
       state.hasAndroid = true;
+      var bridgeToken = window.__AG_NATIVE_BRIDGE_TOKEN__ || '';
       if (typeof window.Android.onVisualThemeChanged === 'function') {
-        window.Android.onVisualThemeChanged(theme);
+        window.Android.onVisualThemeChanged(bridgeToken, theme);
       } else if (typeof window.Android.setTheme === 'function') {
-        window.Android.setTheme(theme);
+        window.Android.setTheme(bridgeToken, theme);
       }
     }
   } catch (e) { /* never throw into JS */ }

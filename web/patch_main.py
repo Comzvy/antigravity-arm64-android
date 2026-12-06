@@ -60,7 +60,7 @@ def patch_appearance(content):
         "var s=localStorage.getItem('ag_desktop_mode');return s===null?!1:s==='true'}catch(_){return !1}});"
         f"var onDesktopToggle=(0,{react_id}.useCallback)(v=>{{"
         "setIsDesktop(v);try{localStorage.setItem('ag_desktop_mode',String(v));"
-        "if(window.Android&&typeof window.Android.setDesktopMode==='function')window.Android.setDesktopMode(v)}catch(_){}},[]);"
+        "if(window.Android&&typeof window.Android.setDesktopMode==='function')window.Android.setDesktopMode(window.__AG_NATIVE_BRIDGE_TOKEN__||'',v)}catch(_){}},[]);"
         + orig_hook
     )
 
@@ -1495,6 +1495,7 @@ def verify_patched_content(content):
     checks = [
         # Appearance
         ("appearance:desktop_mode", "Desktop Mode" in content and "ag_desktop_mode" in content),
+        ("appearance:desktop_mode_token", "window.Android.setDesktopMode(window.__AG_NATIVE_BRIDGE_TOKEN__||'',v)" in content),
         ("appearance:no_legacy_ai_models", "AI Models & API Keys" not in content),
         ("appearance:no_legacy_catalogue", "Skills & Plugins Catalogue" not in content),
         # Voice input

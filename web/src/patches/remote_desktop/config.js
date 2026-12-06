@@ -212,10 +212,37 @@ function fetchOnlineDesktopInstances() {
   });
 }
 
+function hasControlChars(s) {
+  return /[\u0000-\u001f\u007f]/.test(s);
+}
+
+function isValidRemoteHost(hostname) {
+  if (!hostname) return false;
+  var h = String(hostname).toLowerCase();
+  if (h.length > 253 || h.indexOf('..') !== -1 || hasControlChars(h) || /\s/.test(h)) return false;
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(h);
+}
+
+function isValidRemotePort(port) {
+  if (!port) return true;
+  if (!/^[1-9][0-9]{0,4}$/.test(port)) return false;
+  var n = Number(port);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function hasUnsafeUrlPath(rawUrl) {
+  var m = String(rawUrl || '').match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*([^?#]*)/);
+  if (!m) return true;
+  var rawPath = m[1] || '';
+  if (rawPath.indexOf('\\') !== -1 || hasControlChars(rawPath)) return true;
+  if (rawPath.indexOf('..') !== -1 || /%2e%2e|\.%2e|%2e\./i.test(rawPath)) return true;
+  return false;
+}
+
 function parseRemoteQrPayload(rawText) {
-  if (!rawText) return null;
+  if (typeof rawText !== 'string' && typeof rawText !== 'number') return null;
   var text = String(rawText).trim();
-  if (!text) return null;
+  if (!text || text.length > 4096 || hasControlChars(text)) return null;
 
   // Handle JSON QR payloads if any
   if (text.charAt(0) === '{') {
@@ -227,6 +254,7 @@ function parseRemoteQrPayload(rawText) {
         text = obj.uuid.trim();
       }
     } catch (_) {}
+    if (!text || text.length > 4096 || hasControlChars(text)) return null;
   }
 
   // Recursively unwrap antigravity://?url=... and accounts.google.com/AccountChooser?Email=...&continue=...
@@ -236,24 +264,43 @@ function parseRemoteQrPayload(rawText) {
         var deep = new URL(text);
         var inner = deep.searchParams.get('url');
         if (inner && inner.trim()) {
-          text = inner.trim();
-          continue;
+          var candInner = inner.trim();
+          if (hasControlChars(candInner)) return null;
+          if (/^https:\/\//i.test(candInner) || /^[a-zA-Z0-9_-]{8,128}$/.test(candInner)) {
+            text = candInner;
+            continue;
+          }
+          return null;
         }
       } catch (_) {}
       break;
     }
-    if (/^https?:\/\//i.test(text)) {
+    if (/^https:\/\//i.test(text)) {
       try {
+        if (hasUnsafeUrlPath(text)) return null;
         var wrapper = new URL(text);
-        var nextUrl = wrapper.searchParams.get('continue') || wrapper.searchParams.get('url');
-        if (nextUrl && /^https?:\/\//i.test(nextUrl.trim())) {
-          text = nextUrl.trim();
-          continue;
+        if (wrapper.protocol !== 'https:' || wrapper.username || wrapper.password
+            || !isValidRemoteHost(wrapper.hostname) || !isValidRemotePort(wrapper.port)) {
+          return null;
         }
-      } catch (_) {}
+        var nextUrl = wrapper.searchParams.get('continue') || wrapper.searchParams.get('url');
+        if (nextUrl && nextUrl.trim()) {
+          var candNext = nextUrl.trim();
+          if (hasControlChars(candNext)) return null;
+          if (/^https:\/\//i.test(candNext)) {
+            text = candNext;
+            continue;
+          }
+          return null;
+        }
+      } catch (_) {
+        return null;
+      }
     }
     break;
   }
+
+  if (!text || text.length > 4096 || hasControlChars(text)) return null;
 
   // Accept bare instance UUID directly
   if (/^[a-zA-Z0-9_-]{8,128}$/.test(text)) {
@@ -266,16 +313,21 @@ function parseRemoteQrPayload(rawText) {
   }
 
   try {
+    if (hasUnsafeUrlPath(text)) return null;
     var u = new URL(text);
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-    if (!u.hostname) return null;
+    if (u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    if (!isValidRemoteHost(u.hostname)) return null;
+    if (!isValidRemotePort(u.port)) return null;
+    if (u.pathname.indexOf('..') !== -1 || u.pathname.indexOf('\\') !== -1) return null;
 
     var instanceId = '';
     var m = u.pathname.match(/\/r\/([^/?#]+)/);
     if (m && m[1]) {
       instanceId = decodeURIComponent(m[1]);
     }
-    if (!instanceId) return null;
+    if (!instanceId || hasControlChars(instanceId) || instanceId.indexOf('..') !== -1) return null;
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(instanceId)) return null;
 
     var shortId = instanceId.slice(0, 8);
     return {

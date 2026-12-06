@@ -735,33 +735,472 @@ if grep -Fq 'sandboxMode:!0' "$TMP/web/generated/main.js"; then
     exit 1
 fi
 
-# Python-vs-Node byte-for-byte SHA-256 parity and fail-closed verification (on disposable copies).
-if command -v python3 >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+# Dead-code & dedup verification (#38-Web): unused assets and duplicate patch_main.js must be absent.
+if [ -e "$TMP/web/google_signin.svg" ]; then
+    echo "Dead asset regression: web/google_signin.svg still present" >&2
+    exit 1
+fi
+if [ -e "$TMP/web/patch_main.js" ]; then
+    echo "Duplicate patcher regression: web/patch_main.js still present" >&2
+    exit 1
+fi
+
+# WebView index.html fallback CSP & valid favicon (#25, #37).
+grep -Fq 'http-equiv="Content-Security-Policy"' "$TMP/web/index.html" || {
+    echo "Fallback CSP meta tag missing in web/index.html" >&2; exit 1; }
+grep -Fq "object-src 'none'; base-uri 'self'" "$TMP/web/index.html" || {
+    echo "Fallback CSP missing object-src/base-uri directives in web/index.html" >&2; exit 1; }
+if grep -Fq 'antigravity-icon.png' "$TMP/web/index.html"; then
+    echo "Broken 404 favicon ./antigravity-icon.png still referenced in web/index.html" >&2
+    exit 1
+fi
+grep -Fq 'rel="icon" type="image/svg+xml" href="data:image/svg+xml,' "$TMP/web/index.html" || {
+    echo "Inline SVG data URI favicon missing in web/index.html" >&2; exit 1; }
+
+# Bridge token gating (#32-Web) & remote transport static guards (#25).
+grep -Fq "window.Android.setDesktopMode(window.__AG_NATIVE_BRIDGE_TOKEN__||'',v)" "$TMP/web/generated/main.js" || {
+    echo "Bridge token regression: setDesktopMode in generated/main.js missing __AG_NATIVE_BRIDGE_TOKEN__" >&2; exit 1; }
+if grep -Eq "postMessage\([^;]*['\"]\*['\"]" "$TMP/web/generated/patches/remote_desktop.js"; then
+    echo "Security regression: wildcard postMessage('*') found in remote_desktop.js" >&2
+    exit 1
+fi
+
+if command -v node >/dev/null 2>&1; then
+    node - \
+        "$TMP/web/generated/bridge.core.js" \
+        "$TMP/web/generated/patches/remote_desktop.js" \
+        "$TMP/web/generated/patches/catalogue.js" \
+        "$TMP/web/generated/patches/theme_sync.js" \
+        "$TMP/web/generated/patches/web_optimizations.js" <<'EOF'
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const bridgeCoreCode = fs.readFileSync(process.argv[2], 'utf8');
+const remoteDesktopCode = fs.readFileSync(process.argv[3], 'utf8');
+const catalogueCode = fs.readFileSync(process.argv[4], 'utf8');
+const themeSyncCode = fs.readFileSync(process.argv[5], 'utf8');
+const webOptCode = fs.readFileSync(process.argv[6], 'utf8');
+
+function runBridgeCore({ search = '', hash = '', pathname = '/', injectedEndpoints, injectedCsrf, fetchImpl }) {
+  const cookies = [];
+  const replacedUrls = [];
+  const locationObj = {
+    search,
+    hash,
+    pathname,
+    origin: 'https://127.0.0.1:45157',
+  };
+  const historyObj = {
+    state: null,
+    replaceState(_st, _title, url) {
+      replacedUrls.push(url);
+      const parsed = new URL(url, 'https://127.0.0.1:45157');
+      locationObj.pathname = parsed.pathname;
+      locationObj.search = parsed.search;
+      locationObj.hash = parsed.hash;
+    },
+  };
+  const doc = {
+    querySelector: () => null,
+    get cookie() { return cookies.join('; '); },
+    set cookie(v) { cookies.push(String(v)); },
+  };
+  const win = {
+    location: locationObj,
+    history: historyObj,
+    document: doc,
+    __APP_CONFIG__: {},
+    __AG_ENDPOINTS__: injectedEndpoints,
+    __AG_CSRF__: injectedCsrf,
+    fetch: fetchImpl || (async () => ({ ok: true })),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    URL,
+    URLSearchParams,
+    Headers,
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Date,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(bridgeCoreCode, ctx);
+  return { win, locationObj, cookies, replacedUrls };
+}
+
+(async () => {
+  // 1. endpoints.js: reject ?port=80@evil.tld and non-loopback ?endpoints=
+  {
+    const { win } = runBridgeCore({
+      search: '?port=80@evil.tld&endpoints=core=https://evil.com,core_http=http://127.0.0.1.evil.com,bad=javascript:alert(1)',
+    });
+    assert.strictEqual(win.__AG_ENDPOINTS__.enginePort, undefined, 'invalid port must be rejected');
+    assert.strictEqual(win.__AG_ENDPOINTS__.core, undefined, 'non-loopback core endpoint must be rejected');
+    assert.strictEqual(win.__AG_ENDPOINTS__.core_http, undefined, 'non-loopback core_http must be rejected');
+    assert.strictEqual(win.__AG_ENDPOINTS__.bad, undefined, 'javascript: endpoint must be rejected');
+    assert.strictEqual(win.__agBridgeCore.baseOrigin(), '', 'baseOrigin must remain empty when only invalid query params given');
+  }
+
+  // 2. endpoints.js: accept valid numeric port and loopback http/https endpoints (127.0.0.1, localhost, [::1])
+  {
+    const { win } = runBridgeCore({
+      search: '?port=45158&endpoints=core=https://127.0.0.1:45157,local=http://localhost:8080,v6=https://[::1]:45159',
+    });
+    assert.strictEqual(win.__AG_ENDPOINTS__.enginePort, '45158');
+    assert.strictEqual(win.__AG_ENDPOINTS__.core_http, 'http://127.0.0.1:45158');
+    assert.strictEqual(win.__AG_ENDPOINTS__.core, 'https://127.0.0.1:45157');
+    assert.strictEqual(win.__AG_ENDPOINTS__.local, 'http://localhost:8080');
+    assert.strictEqual(win.__AG_ENDPOINTS__.v6, 'https://[::1]:45159');
+    assert.strictEqual(win.__agBridgeCore.baseOrigin(), 'https://127.0.0.1:45157');
+    assert.strictEqual(win.__agBridgeCore.setEndpoint('core', 'https://evil.com'), null, 'setEndpoint must reject non-loopback');
+    assert.strictEqual(win.__agBridgeCore.setEndpoint('__proto__', 'https://127.0.0.1:45157'), null, 'setEndpoint must reject __proto__');
+    assert.strictEqual(win.__agBridgeCore.setEndpoint('constructor', 'https://127.0.0.1:45157'), null, 'setEndpoint must reject constructor');
+    assert.strictEqual(win.__agBridgeCore.setEndpoint('prototype', 'https://127.0.0.1:45157'), null, 'setEndpoint must reject prototype');
+  }
+
+  // 3. csrf.js: strip ?csrf_token= via history.replaceState and encodeURIComponent cookie values
+  {
+    const { win, locationObj, cookies, replacedUrls } = runBridgeCore({
+      search: '?csrf_token=tok%3Bbad%3D1&port=45158',
+      hash: '#chat',
+    });
+    assert.strictEqual(replacedUrls.length, 1, 'history.replaceState must be called to strip csrf_token');
+    assert.ok(!locationObj.search.includes('csrf_token'), 'csrf_token must be stripped from location.search');
+    assert.strictEqual(locationObj.search, '?port=45158', 'other query params must be preserved');
+    assert.strictEqual(locationObj.hash, '#chat', 'URL hash must be preserved');
+    assert.strictEqual(win.__APP_CONFIG__.csrfToken, 'tok;bad=1');
+    assert.ok(cookies.some((c) => c.startsWith('csrfToken=tok%3Bbad%3D1;')), 'csrfToken cookie must be URI-encoded');
+    assert.ok(cookies.some((c) => c.startsWith('csrf_token=tok%3Bbad%3D1;')), 'csrf_token cookie must be URI-encoded');
+    assert.ok(cookies.every((c) => !c.includes('=tok;bad=1')), 'raw unencoded semicolon must never appear in cookie value');
+  }
+
+  // 4. fetch-rewrite.js: preserve Request AbortSignal, never retry aborts, scope retries to startup connection errors
+  {
+    let calls = [];
+    const { win } = runBridgeCore({
+      injectedEndpoints: { core: 'https://127.0.0.1:45157' },
+      injectedCsrf: 'csrf-ok',
+      fetchImpl: async (u, opts) => {
+        calls.push({ u, opts });
+        if (calls.length <= 2) {
+          throw new TypeError('Failed to fetch');
+        }
+        return { ok: true, status: 200 };
+      },
+    });
+
+    // 4a. Startup transient connection failure retries until core responds
+    const reqController = new AbortController();
+    const fakeReq = {
+      url: 'file://exa.language_server_pb.languageserverservice/Boot',
+      method: 'POST',
+      headers: new Headers({ 'content-type': 'application/json' }),
+      signal: reqController.signal,
+      clone() { return { arrayBuffer: async () => new Uint8Array([1, 2]).buffer }; },
+    };
+    const bootResp = await win.fetch(fakeReq);
+    assert.strictEqual(bootResp.ok, true);
+    assert.strictEqual(calls.length, 3, 'startup transient errors should retry until core responds');
+    assert.strictEqual(calls[0].opts.signal, reqController.signal, 'Request.signal must be preserved');
+
+    // 4b. After core has responded once (normal operation), network errors must NOT retry 30x
+    let normalCalls = 0;
+    const { win: winNormal } = runBridgeCore({
+      injectedEndpoints: { core: 'https://127.0.0.1:45157' },
+      injectedCsrf: 'csrf-ok',
+      fetchImpl: async () => {
+        normalCalls++;
+        if (normalCalls === 1) return { ok: true, status: 200 };
+        throw new TypeError('Failed to fetch');
+      },
+    });
+    await winNormal.fetch('file://exa.language_server_pb.languageserverservice/Init');
+    await assert.rejects(
+      () => winNormal.fetch('file://exa.language_server_pb.languageserverservice/Rpc'),
+      /Failed to fetch/
+    );
+    assert.strictEqual(normalCalls, 2, 'normal operation failed RPC must not retry after core has already responded');
+
+    // 4c. Aborted requests NEVER retry even during startup
+    let abortCalls = 0;
+    const { win: winAbort } = runBridgeCore({
+      injectedEndpoints: { core: 'https://127.0.0.1:45157' },
+      injectedCsrf: 'csrf-ok',
+      fetchImpl: async (_u, opts) => {
+        abortCalls++;
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        if (opts && opts.signal && opts.signal.aborted) throw err;
+        throw err;
+      },
+    });
+    const abortedCtrl = new AbortController();
+    abortedCtrl.abort();
+    const abortedReq = {
+      url: 'file://exa.language_server_pb.languageserverservice/CancelMe',
+      method: 'POST',
+      headers: new Headers(),
+      signal: abortedCtrl.signal,
+      clone() { return { arrayBuffer: async () => new ArrayBuffer(0) }; },
+    };
+    await assert.rejects(() => winAbort.fetch(abortedReq), (e) => e && e.name === 'AbortError');
+    assert.strictEqual(abortCalls, 1, 'aborted Request must never retry');
+
+    // 4d. Non-transient error during startup NEVER retries
+    let nonTransientCalls = 0;
+    const { win: winErr } = runBridgeCore({
+      injectedEndpoints: { core: 'https://127.0.0.1:45157' },
+      injectedCsrf: 'csrf-ok',
+      fetchImpl: async () => {
+        nonTransientCalls++;
+        throw new Error('Malformed payload');
+      },
+    });
+    await assert.rejects(
+      () => winErr.fetch('file://exa.language_server_pb.languageserverservice/Bad'),
+      /Malformed payload/
+    );
+    assert.strictEqual(nonTransientCalls, 1, 'non-transient error must not retry');
+  }
+
+  // 5. remote_desktop transport.js & parseRemoteQrPayload (#25, #37)
+  {
+    function runRemote({ wsUrl, origin = 'http://127.0.0.1:45162' }) {
+      const openedSockets = [];
+      const postedMessages = [];
+      const listeners = [];
+      function MockWebSocket(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.send = () => {};
+        openedSockets.push(this);
+      }
+      MockWebSocket.OPEN = 1;
+      MockWebSocket.CONNECTING = 0;
+      const win = {
+        __APP_CONFIG__: { isRemoteControl: true },
+        __AG_REMOTE_TARGET__: { wsUrl, uuid: '12345678-abcd-ef01' },
+        location: { origin },
+        addEventListener: (t, fn) => { listeners.push({ t, fn }); },
+        removeEventListener: () => {},
+        postMessage: (msg, targetOrigin, transfer) => {
+          postedMessages.push({ msg, targetOrigin, transfer });
+        },
+        MessageChannel: function () {
+          this.port1 = {};
+          this.port2 = { _port: 2 };
+        },
+        WebSocket: MockWebSocket,
+      };
+      const doc = {
+        readyState: 'loading',
+        documentElement: {},
+        body: {},
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const ctx = {
+        window: win,
+        document: doc,
+        MessageChannel: win.MessageChannel,
+        WebSocket: MockWebSocket,
+        MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+        URL,
+        Uint8Array,
+        Promise,
+        btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        console: { log: () => {}, warn: () => {}, error: () => {} },
+      };
+      vm.createContext(ctx);
+      vm.runInContext(remoteDesktopCode, ctx);
+      return { win, openedSockets, postedMessages };
+    }
+
+    // 5a. Reject non-loopback wsUrl
+    const badWs = runRemote({ wsUrl: 'wss://evil.example/ws' });
+    assert.strictEqual(badWs.openedSockets.length, 0, 'non-loopback wsUrl must not open WebSocket');
+    assert.strictEqual(badWs.win.__AG_REMOTE_TRANSPORT_INSTALLED__, undefined);
+
+    // 5b. Accept loopback wsUrl and postMessage with explicit origin (never '*')
+    const goodWs = runRemote({ wsUrl: 'ws://127.0.0.1:45162/ws', origin: 'http://127.0.0.1:45162' });
+    assert.strictEqual(goodWs.openedSockets.length, 1);
+    assert.strictEqual(goodWs.openedSockets[0].url, 'ws://127.0.0.1:45162/ws');
+    goodWs.win.addEventListener('message', function INITIAL_CONFIG_listener() {});
+    await Promise.resolve();
+    assert.strictEqual(goodWs.postedMessages.length, 1);
+    assert.strictEqual(goodWs.postedMessages[0].targetOrigin, 'http://127.0.0.1:45162');
+
+    // 5c. Opaque origin ('null') uses '/' fallback instead of '*' or 'null'
+    const opaqueWs = runRemote({ wsUrl: 'wss://[::1]:45162/ws', origin: 'null' });
+    assert.strictEqual(opaqueWs.openedSockets.length, 1);
+    opaqueWs.win.addEventListener('message', function INITIAL_CONFIG_listener() {});
+    await Promise.resolve();
+    assert.strictEqual(opaqueWs.postedMessages.length, 1);
+    assert.strictEqual(opaqueWs.postedMessages[0].targetOrigin, '/');
+
+    // 5d. parseRemoteQrPayload validation
+    const parseQr = goodWs.win.__agRemoteDesktop.parseQrPayload;
+    assert.strictEqual(typeof parseQr, 'function');
+    assert.strictEqual(parseQr('12345678-abcd-ef01').instanceId, '12345678-abcd-ef01');
+    assert.strictEqual(parseQr('https://antigravity.google/remote/r/12345678-abcd-ef01').instanceId, '12345678-abcd-ef01');
+    assert.strictEqual(
+      parseQr('antigravity://?url=' + encodeURIComponent('https://antigravity.google/remote/r/12345678-abcd-ef01')).instanceId,
+      '12345678-abcd-ef01'
+    );
+    assert.strictEqual(parseQr('http://antigravity.google/remote/r/12345678-abcd-ef01'), null, 'non-HTTPS QR URL must be rejected');
+    assert.strictEqual(parseQr('javascript:alert(1)'), null, 'javascript: QR payload must be rejected');
+    assert.strictEqual(parseQr('https://antigravity.google/remote/../r/12345678-abcd-ef01'), null, '.. traversal must be rejected');
+    assert.strictEqual(parseQr('https://antigravity.google/r/..%2Fetc%2Fpasswd'), null, 'encoded .. traversal must be rejected');
+    assert.strictEqual(parseQr('https://antigravity.google/r/12345678\r\nEvil:1'), null, 'control chars must be rejected');
+    assert.strictEqual(parseQr('https://bad_host/r/12345678-abcd-ef01'), null, 'invalid host must be rejected');
+    assert.strictEqual(parseQr('https://user:pass@antigravity.google/r/12345678-abcd-ef01'), null, 'embedded credentials must be rejected');
+    assert.strictEqual(parseQr('antigravity://?url=http://evil.com/r/12345678-abcd-ef01'), null, 'unwrapped http URL must be rejected');
+  }
+
+  // 6. catalogue/modal.js URL validation (#37)
+  {
+    const win = {
+      __APP_CONFIG__: {},
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-cat',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const doc = {
+      readyState: 'loading',
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const ctx = {
+      window: win,
+      document: doc,
+      URL,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(catalogueCode, ctx);
+    const validate = win.__agCatalogue.validateRepoUrl;
+    assert.strictEqual(typeof validate, 'function');
+    assert.strictEqual(validate('https://github.com/obra/superpowers.git', '').ok, true);
+    assert.strictEqual(validate('https://github.com/pbakaus/impeccable.git', '.gemini/skills/impeccable').ok, true);
+    assert.strictEqual(validate('https://github.com/owner/repo/archive/HEAD.zip', '').ok, true);
+    assert.strictEqual(validate('http://github.com/obra/superpowers.git', '').ok, false, 'non-HTTPS must be rejected');
+    assert.strictEqual(validate('file:///etc/passwd', '').ok, false, 'file:// must be rejected');
+    assert.strictEqual(validate('javascript:alert(1)', '').ok, false, 'javascript: must be rejected');
+    assert.strictEqual(validate('https://github.com/owner/../evil', '').ok, false, '.. traversal in URL must be rejected');
+    assert.strictEqual(validate('https://github.com/owner/..', '').ok, false, '.. package name must be rejected');
+    assert.strictEqual(validate('https://github.com/owner/repo', '../../etc/passwd').ok, false, '.. in subPath must be rejected');
+    assert.strictEqual(validate('https://github.com/owner/repo\nfoo', '').ok, false, 'control chars must be rejected');
+    assert.strictEqual(validate('https://127.0.0.1/repo.zip', '').ok, false, 'loopback IP host must be rejected');
+    assert.strictEqual(validate('https://localhost/repo.zip', '').ok, false, 'localhost host must be rejected');
+    assert.strictEqual(validate('https://user:pass@github.com/owner/repo', '').ok, false, 'credentials in URL must be rejected');
+  }
+
+  // 7. theme_sync/notify.js & web_optimizations/taps.js bridge token arguments (#32-Web)
+  {
+    const visualCalls = [];
+    const setThemeCalls = [];
+    function runThemeSync(androidObj, hostTheme) {
+      const doc = {
+        readyState: 'complete',
+        documentElement: {
+          classList: { contains: () => false, toggle: () => {} },
+          style: {},
+        },
+        body: { classList: { contains: () => false } },
+      };
+      const win = {
+        document: doc,
+        __AG_NATIVE_BRIDGE_TOKEN__: 'tok-theme-123',
+        __AG_HOST_THEME__: hostTheme,
+        Android: androidObj,
+        addEventListener: () => {},
+      };
+      const ctx = { window: win, document: doc, console: { log: () => {}, warn: () => {} } };
+      vm.createContext(ctx);
+      vm.runInContext(themeSyncCode, ctx);
+    }
+    runThemeSync({
+      getTheme: () => 'dark',
+      getSystemTheme: () => 'dark',
+      onVisualThemeChanged: (tok, theme) => visualCalls.push([tok, theme]),
+    }, 'dark');
+    assert.deepStrictEqual(visualCalls, [['tok-theme-123', 'dark']], 'onVisualThemeChanged must pass bridge token first');
+
+    runThemeSync({
+      getTheme: () => 'light',
+      getSystemTheme: () => 'light',
+      setTheme: (tok, theme) => setThemeCalls.push([tok, theme]),
+    }, 'light');
+    assert.deepStrictEqual(setThemeCalls, [['tok-theme-123', 'light']], 'setTheme fallback must pass bridge token first');
+
+    // web_optimizations/taps.js performHapticFeedback token check
+    const hapticCalls = [];
+    const docListeners = {};
+    const doc = {
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {}, style: {}, setAttribute: () => {}, getAttribute: () => null },
+      createElement: () => ({ setAttribute: () => {}, textContent: '' }),
+      querySelector: () => null,
+      addEventListener: (ev, fn) => { docListeners[ev] = fn; },
+    };
+    const win = {
+      document: doc,
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-haptic-456',
+      Android: {
+        isDesktopMode: () => false,
+        performHapticFeedback: (tok, type) => hapticCalls.push([tok, type]),
+      },
+      addEventListener: () => {},
+    };
+    const ctx = { window: win, document: doc, Date, console: { log: () => {}, warn: () => {} } };
+    vm.createContext(ctx);
+    vm.runInContext(webOptCode, ctx);
+    assert.strictEqual(typeof docListeners.pointerdown, 'function');
+    const fakeBtn = {
+      disabled: false,
+      getAttribute: () => null,
+      closest: () => fakeBtn,
+    };
+    docListeners.pointerdown({ target: fakeBtn });
+    assert.deepStrictEqual(hapticCalls, [['tok-haptic-456', 'tap']], 'performHapticFeedback must pass bridge token first');
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+EOF
+fi
+
+# patch_main.py determinism, idempotency, and fail-closed verification (on disposable copies).
+if command -v python3 >/dev/null 2>&1; then
     cp -f "$TMP/web/main.js" "$TMP/parity_py.js"
-    cp -f "$TMP/web/main.js" "$TMP/parity_js.js"
     PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$TMP/parity_py.js" >/dev/null
-    node "$TMP/web/patch_main.js" "$TMP/parity_js.js" >/dev/null
     py_sha="$(sha256sum "$TMP/parity_py.js" | cut -d' ' -f1)"
-    js_sha="$(sha256sum "$TMP/parity_js.js" | cut -d' ' -f1)"
     gen_sha="$(sha256sum "$TMP/web/generated/main.js" | cut -d' ' -f1)"
-    if [ "$py_sha" != "$js_sha" ]; then
-        echo "Python-vs-Node patch_main SHA-256 mismatch: py=$py_sha js=$js_sha" >&2
-        exit 1
-    fi
     if [ "$py_sha" != "$gen_sha" ]; then
         echo "generated/main.js SHA-256 mismatch: expected=$py_sha got=$gen_sha" >&2
         exit 1
     fi
 
-    # Idempotency check for both patchers
+    # Idempotency check
     PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$TMP/parity_py.js" >/dev/null
-    node "$TMP/web/patch_main.js" "$TMP/parity_js.js" >/dev/null
     [ "$(sha256sum "$TMP/parity_py.js" | cut -d' ' -f1)" = "$py_sha" ] || {
         echo "patch_main.py is not idempotent" >&2; exit 1; }
-    [ "$(sha256sum "$TMP/parity_js.js" | cut -d' ' -f1)" = "$js_sha" ] || {
-        echo "patch_main.js is not idempotent" >&2; exit 1; }
 
-    # Fail-closed check: breaking any mandatory sub-patch must exit non-zero in BOTH patchers
+    # Fail-closed check: breaking any mandatory sub-patch must exit non-zero
     # and must not leave a half-patched file written to disk.
     PYTHONDONTWRITEBYTECODE=1 python3 -B - "$TMP/web/main.js" "$TMP" <<'EOF'
 import os, sys
@@ -779,29 +1218,20 @@ cases = [
 for name, old, new in cases:
     assert old in raw, f"selftest setup failed: {old!r} not in main.js"
     mutated = raw.replace(old, new, 1)
-    for ext in ("py", "js"):
-        out = os.path.join(tmp_dir, f"fail_{name}_{ext}.js")
-        with open(out, "w", encoding="utf-8", newline="") as wf:
-            wf.write(mutated)
+    out = os.path.join(tmp_dir, f"fail_{name}_py.js")
+    with open(out, "w", encoding="utf-8", newline="") as wf:
+        wf.write(mutated)
 EOF
 
     for name in onboarding_sandbox vpd_c1 hybrid_locked portrait_aux appearance; do
         f_py="$TMP/fail_${name}_py.js"
-        f_js="$TMP/fail_${name}_js.js"
         pre_py="$(sha256sum "$f_py" | cut -d' ' -f1)"
-        pre_js="$(sha256sum "$f_js" | cut -d' ' -f1)"
         if PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$f_py" >/dev/null 2>&1; then
             echo "Fail-closed regression: patch_main.py exited 0 when '$name' was broken" >&2
             exit 1
         fi
-        if node "$TMP/web/patch_main.js" "$f_js" >/dev/null 2>&1; then
-            echo "Fail-closed regression: patch_main.js exited 0 when '$name' was broken" >&2
-            exit 1
-        fi
         [ "$(sha256sum "$f_py" | cut -d' ' -f1)" = "$pre_py" ] || {
             echo "Fail-closed regression: patch_main.py modified file on failure ($name)" >&2; exit 1; }
-        [ "$(sha256sum "$f_js" | cut -d' ' -f1)" = "$pre_js" ] || {
-            echo "Fail-closed regression: patch_main.js modified file on failure ($name)" >&2; exit 1; }
     done
 fi
 
