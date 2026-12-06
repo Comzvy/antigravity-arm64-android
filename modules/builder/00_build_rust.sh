@@ -28,7 +28,7 @@ if [ -z "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-}" ]; then
 fi
 
 echo "[*] [00_build_rust] Building Rust workspace ($TARGET, ARMv8.0-A -lse)..."
-cargo build --manifest-path "$RUST_DIR/Cargo.toml" --release --target "$TARGET"
+(cd "$RUST_DIR" && cargo build --release --target "$TARGET")
 
 OUT_DIR="$RUST_DIR/target/$TARGET/release"
 mkdir -p "$OVERLAY_BIN" "$JNILIBS_DIR"
