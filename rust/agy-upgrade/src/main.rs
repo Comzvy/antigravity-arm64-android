@@ -34,6 +34,24 @@ fn resolve_home_and_prefix() -> (PathBuf, PathBuf) {
     (home, prefix)
 }
 
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn build_pm_install_cmd(apk_path: &Path) -> String {
+    format!("pm install -r {}", shell_quote(&apk_path.to_string_lossy()))
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -409,7 +427,15 @@ fn cmd_apply(apk_arg: &str) -> i32 {
         eprintln!("[ERROR] APK file not found: {}", apk_arg);
         return 1;
     }
-    let abs_apk = fs::canonicalize(apk_path).unwrap_or_else(|_| apk_path.to_path_buf());
+    let abs_apk = fs::canonicalize(apk_path).unwrap_or_else(|_| {
+        if apk_path.is_absolute() {
+            apk_path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|cwd| cwd.join(apk_path))
+                .unwrap_or_else(|_| apk_path.to_path_buf())
+        }
+    });
 
     println!("============================================================");
     println!("  AGY IN-PLACE SAFE UPGRADE");
@@ -429,7 +455,7 @@ fn cmd_apply(apk_arg: &str) -> i32 {
 
     if rish_ok {
         println!("[*] Shizuku is active! Performing silent in-place upgrade via pm install -r...");
-        let cmd_str = format!("pm install -r \"{}\"", abs_apk.to_string_lossy());
+        let cmd_str = build_pm_install_cmd(&abs_apk);
         match Command::new("rish").args(["-c", &cmd_str]).status() {
             Ok(s) if s.success() => println!("[OK] APK installed successfully via Shizuku!"),
             _ => println!("[WARN] Shizuku pm install returned non-zero code."),
@@ -601,5 +627,34 @@ mod tests {
         assert_eq!(format_human_size(512), "512 B");
         assert_eq!(format_human_size(2048), "2.0 KB");
         assert_eq!(format_human_size(5 * 1024 * 1024), "5.00 MB");
+    }
+
+    #[test]
+    fn shell_quote_neutralizes_injection_payloads() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("/sdcard/app.apk"), "'/sdcard/app.apk'");
+        assert_eq!(shell_quote("/tmp/$(id).apk"), "'/tmp/$(id).apk'");
+        assert_eq!(shell_quote("/tmp/`id`.apk"), "'/tmp/`id`.apk'");
+        assert_eq!(shell_quote("/tmp/a\"b;id.apk"), "'/tmp/a\"b;id.apk'");
+        assert_eq!(shell_quote("/tmp/a'b.apk"), "'/tmp/a'\\''b.apk'");
+        assert_eq!(shell_quote("/tmp/a b\nid.apk"), "'/tmp/a b\nid.apk'");
+
+        let cmd = build_pm_install_cmd(Path::new("/tmp/a'$(id)`id`\"; \n.apk"));
+        assert_eq!(
+            cmd,
+            "pm install -r '/tmp/a'\\''$(id)`id`\"; \n.apk'"
+        );
+    }
+
+    #[test]
+    fn shell_quote_roundtrips_literally_in_posix_sh() {
+        let payload = "/tmp/evil $(id) `uname` \"dq\" 'sq'; echo pwned\nsecond_line.apk";
+        let script = format!("printf '%s' {}", shell_quote(payload));
+        let out = Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh execution failed");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), payload);
     }
 }

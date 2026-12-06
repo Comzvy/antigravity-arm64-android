@@ -29,6 +29,72 @@ extern "C" fn handle_sigterm(_sig: i32) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn is_valid_android_app_id(s: &str) -> bool {
+    if s.is_empty() || s.len() > 255 {
+        return false;
+    }
+    let mut segment_count = 0usize;
+    for seg in s.split('.') {
+        let mut chars = seg.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_alphabetic() => {}
+            _ => return false,
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        segment_count += 1;
+    }
+    segment_count >= 2
+}
+
+fn resolve_app_id(
+    agy_app_id: Option<&str>,
+    rish_app_id: Option<&str>,
+    prefix: &Path,
+) -> String {
+    agy_app_id
+        .filter(|s| is_valid_android_app_id(s))
+        .or_else(|| rish_app_id.filter(|s| is_valid_android_app_id(s)))
+        .or_else(|| {
+            let files_dir = prefix.parent()?;
+            if files_dir.file_name()?.to_str()? != "files" {
+                return None;
+            }
+            files_dir
+                .parent()?
+                .file_name()?
+                .to_str()
+                .filter(|s| is_valid_android_app_id(s))
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn build_wake_am_cmd(app_id: &str) -> Option<String> {
+    if !is_valid_android_app_id(app_id) {
+        return None;
+    }
+    Some(format!(
+        "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {}",
+        shell_quote(app_id)
+    ))
+}
+
 #[derive(Clone)]
 struct Paths {
     prefix: PathBuf,
@@ -63,18 +129,9 @@ impl Paths {
             .or_else(|| prefix.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("/data/user/0/com.agy/files"));
 
-        let app_id = env::var("AGY_APPLICATION_ID")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| env::var("RISH_APPLICATION_ID").ok().filter(|s| !s.is_empty()))
-            .or_else(|| {
-                let files_dir = prefix.parent()?;
-                if files_dir.file_name()?.to_str()? != "files" {
-                    return None;
-                }
-                files_dir.parent()?.file_name()?.to_str().map(|s| s.to_string())
-            })
-            .unwrap_or_default();
+        let agy_env = env::var("AGY_APPLICATION_ID").ok();
+        let rish_env = env::var("RISH_APPLICATION_ID").ok();
+        let app_id = resolve_app_id(agy_env.as_deref(), rish_env.as_deref(), &prefix);
 
         let config_dir = home.join(".gemini").join("antigravity-app").join("daemon");
         Self {
@@ -178,15 +235,11 @@ fn get_running_pid(paths: &Paths) -> Option<i32> {
 }
 
 fn wake_antigravity_app(paths: &Paths) {
-    if paths.app_id.is_empty() {
-        log_msg(paths, "Cannot wake app: application id unavailable");
+    let Some(am_cmd) = build_wake_am_cmd(&paths.app_id) else {
+        log_msg(paths, "Cannot wake app: application id unavailable or invalid");
         return;
-    }
+    };
     log_msg(paths, "Waking Antigravity activity to foreground...");
-    let am_cmd = format!(
-        "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {}",
-        paths.app_id
-    );
     if paths.rish_bin.is_file() {
         let _ = Command::new(&paths.rish_bin)
             .args(["-c", &am_cmd])
@@ -241,8 +294,10 @@ fn execute_task_async(
 
         if command.is_empty() && !prompt.is_empty() {
             let clipped: String = prompt.chars().take(100).collect();
-            let safe = clipped.replace('\'', "'\\''");
-            command = format!("agy-notify post -t 'AI Task Trigger' -m '{}'", safe);
+            command = format!(
+                "agy-notify post -t 'AI Task Trigger' -m {}",
+                shell_quote(&clipped)
+            );
         }
 
         notify(
@@ -1297,5 +1352,68 @@ fn main() {
             }
         }
         _ => print_help(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_android_app_id_strictly() {
+        assert!(is_valid_android_app_id("com.agy"));
+        assert!(is_valid_android_app_id("com.agy.dev"));
+        assert!(is_valid_android_app_id("org.example_1.app2"));
+
+        assert!(!is_valid_android_app_id(""));
+        assert!(!is_valid_android_app_id("com"));
+        assert!(!is_valid_android_app_id(".com.agy"));
+        assert!(!is_valid_android_app_id("com.agy."));
+        assert!(!is_valid_android_app_id("com..agy"));
+        assert!(!is_valid_android_app_id("1com.agy"));
+        assert!(!is_valid_android_app_id("com.1agy"));
+        assert!(!is_valid_android_app_id("com.agy-dev"));
+        assert!(!is_valid_android_app_id("com.agy; id"));
+        assert!(!is_valid_android_app_id("$(touch /tmp/x)"));
+        assert!(!is_valid_android_app_id("`id`"));
+        assert!(!is_valid_android_app_id("com.agy\nid"));
+        assert!(!is_valid_android_app_id("com.agy'$(id)'"));
+    }
+
+    #[test]
+    fn resolve_and_wake_cmd_reject_malicious_app_ids() {
+        let prefix = Path::new("/data/user/0/com.agy/files/usr");
+        assert_eq!(resolve_app_id(Some("com.agy.dev"), None, prefix), "com.agy.dev");
+        assert_eq!(
+            resolve_app_id(Some("com.agy; id"), Some("com.agy.dev"), prefix),
+            "com.agy.dev"
+        );
+        assert_eq!(
+            resolve_app_id(Some("$(touch /tmp/x)"), Some("bad;id"), prefix),
+            "com.agy"
+        );
+        assert_eq!(
+            resolve_app_id(Some("com.agy; id"), None, Path::new("/tmp/custom/usr")),
+            ""
+        );
+
+        assert_eq!(
+            build_wake_am_cmd("com.agy").as_deref(),
+            Some("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p 'com.agy'")
+        );
+        assert_eq!(
+            build_wake_am_cmd("com.agy.dev").as_deref(),
+            Some("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p 'com.agy.dev'")
+        );
+        assert_eq!(build_wake_am_cmd("com.agy; id"), None);
+        assert_eq!(build_wake_am_cmd("$(touch /tmp/x)"), None);
+        assert_eq!(build_wake_am_cmd(""), None);
+    }
+
+    #[test]
+    fn shell_quote_handles_special_chars() {
+        assert_eq!(shell_quote("com.agy"), "'com.agy'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote("$(id)`id`;\n"), "'$(id)`id`;\n'");
     }
 }
