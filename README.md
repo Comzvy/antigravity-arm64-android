@@ -25,6 +25,8 @@
     &nbsp;·&nbsp;
     <a href="RELEASE_NOTES.md">Release Notes</a>
     &nbsp;·&nbsp;
+    <a href="SECURITY.md">Security</a>
+    &nbsp;·&nbsp;
     <a href="#license-and-notices">License</a>
   </p>
 </div>
@@ -51,7 +53,8 @@
 | **Multi-Account Google OAuth** | Save multiple Google sign-ins in a `0600` vault, view Weekly & 5-Hour quotas, and switch accounts seamlessly without core restarts | **Settings ➔ Account ➔ Google Accounts** or **Saved Accounts** | `v2.38.1` |
 | **Native Remote Desktop** | Dual-WebView **Android ⇄ Desktop** workspace switcher via QR scan or link with OAuth auto-refresh | **Settings ➔ Remote** / **Settings ➔ Application** | `v2.38.0` |
 | **Bionic PTY Terminal & `pkg`** | Full `xterm-256color` Bash PTY shell with Termux-compatible `pkg` manager (`git`, `python`, `nodejs`) | Built-in terminal | `v2.38.0` |
-| **Native Rust Tools & JNI** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`) | Terminal & background service | `v2.38.0` |
+| **Native Rust Tools, `OverlaySync` & Safe Upgrade** | Zero-dependency ARMv8.0-A tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`, `libagy_native.so`), atomic binary refresh on APK upgrade, and live backup/restore | Terminal & background service | `v2.38.4` |
+| **Hardened Security & SLSA Provenance** | Dedicated RSA-4096 v2/v3 signing, immutable releases + SLSA attestations, `0600` gateway token & SSRF guard, env-only CSRF, and token-gated bridges | Built-in & CI release | `v2.38.4` |
 | **Skills & Plugins Catalogue** | One-tap install/uninstall for **10 plugins & 23 skills** (bi-directionally synced with **Installed**), plus Loopback DNS proxy & `agy-core`/`runtime/agy-ex` plugin CLI support | **Settings ➔ Skills & Plugins** or `/customizations` | `v2.38.1` |
 | **Voice Mode** | On-device `SpeechRecognizer` or cloud Whisper/Gemini transcription + native Android TTS | Composer mic button | `v2.38.0` |
 | **Mobile UX & Sidecar Auth** | Swipe-down sheets, portrait **Desktop Mode** full-screen & Settings drawer swipe, Swarm/sidecar swipe-to-close & cookie/token proxy, and large local APK/file opener (`> 20 MB`) | Workbench UI, **Appearance**, sidecar plugins | `v2.38.2` |
@@ -65,13 +68,15 @@ Get the signed production APK from [GitHub Releases](https://github.com/Comzvy/a
 
 | Asset | Details |
 | :--- | :--- |
-| **`antigravity-vX.Y.Z-arm64.apk`** | Production release (~125 MB, package `com.agy`, port `45157`, Android 7.0+ ARM64) |
+| **`antigravity-vX.Y.Z-arm64.apk`** | Production release (~126.5 MB, package `com.agy`, port `45157`, Android 7.0+ ARM64) |
 | **`SHA256SUMS.txt`** | SHA-256 checksum manifest for download verification |
 
-Verify checksum integrity before installing:
+Verify checksum integrity, SLSA provenance, and signing certificate before installing:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
+gh attestation verify antigravity-vX.Y.Z-arm64.apk --repo Comzvy/antigravity-arm64-android
+apksigner verify --verbose --print-certs antigravity-vX.Y.Z-arm64.apk
 ```
 
 > [!IMPORTANT]
@@ -85,7 +90,7 @@ sha256sum -c SHA256SUMS.txt
 | :--- | :--- |
 | **OS** | Android 7.0+ (API 24) |
 | **Architecture** | ARM64 (`aarch64` / ARMv8.0-A+, LSE/SIMD emulated via `liblse_compat.so`) |
-| **Storage** | ~125 MB APK plus space for extracted Bionic `$PREFIX`, runtime binary, and installed packages |
+| **Storage** | ~126.5 MB APK plus space for extracted Bionic `$PREFIX`, runtime binary, and installed packages |
 | **Permissions** | **All Files Access** (recommended for `/storage/emulated/0` projects); **Microphone** (optional, Voice Mode); **Camera** (optional, Remote QR scan) |
 | **Optional** | [Shizuku](https://shizuku.rikka.app/) for elevated ADB shell (`rish`) |
 
@@ -186,10 +191,10 @@ flowchart LR
 - **Skills & Plugins Catalogue (`CatalogueManager`):** Bundles **10 plugins** and **23 skills** with path-traversal-guarded extraction and automatic `rtk` ARM64 binary setup, bi-directionally synced with **Customizations ➔ Installed**.
 - **Voice Mode:** Combines streaming Android `SpeechRecognizer` (or 16 kHz PCM WebAudio capture routed to Gemini Audio / Groq Whisper / OpenAI Whisper) with native Android `TextToSpeech`.
 
-#### 7. Privacy & Local-First Security
-- **Loopback-Only Binding:** Core (`45157`), Gateway (`45160`), and Remote Relay (`45162`) bind strictly to `127.0.0.1`.
-- **Token-Gated Bridge & Redacted Logs:** `AndroidBridge` authenticates calls using constant-time `MessageDigest.isEqual` token checks, while `LogRedactor` / `libagy_native.so` scrubs secrets before writing diagnostic logs.
-- **Local Credential Vaults:** BYOK keys stay in Android `SharedPreferences` (`agy_ai_models_prefs`), and Google OAuth tokens stay in `0600` private file storage (`agy-google-accounts.json`), transmitted only to the endpoints you configure. See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities and full security controls.
+#### 7. Privacy, Loopback Isolation & Supply-Chain Security
+- **Loopback-Only Binding & Gateway Auth:** Core (`45157`), Gateway (`45160`), and Remote Relay (`45162`) bind strictly to `127.0.0.1`. `/gateway*` requires a per-boot `0600` `logs/gateway.token` (`X-Agy-Gateway-Token`) and blocks cross-origin browser requests; `LoopbackHttpProxy` enforces SSRF checks across every resolved IP.
+- **Token-Gated Bridge, Env CSRF & Redacted Logs:** `AndroidBridge` authenticates mutating calls using constant-time `MessageDigest.isEqual` checks, core CSRF tokens pass via `ANTIGRAVITY_SERVER_CSRF_TOKEN` (never exposed in `/proc/<pid>/cmdline`), and `LogRedactor` / `libagy_native.so` scrub secrets before writing diagnostic logs.
+- **Local Credential Vaults & Release Provenance:** BYOK keys stay in Android `SharedPreferences` (`agy_ai_models_prefs`, never `localStorage`), Google OAuth tokens stay in `0600` private storage (`agy-google-accounts.json`), and official releases (`v2.38.3+`) are signed with the RSA-4096 production key and attested via GitHub SLSA provenance (`gh attestation verify`). See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities and full security controls.
 
 ---
 
@@ -261,8 +266,13 @@ agy-daemon task add --name "Review Code" --delay 30m --prompt "Check test result
 # Watch a file or monitor battery level
 agy-daemon task add --name "Battery Alert" --battery-below 15 --command "agy-notify post -t 'Low Battery' -m 'Save your work'"
 
-# List or inspect scheduled tasks
+# List or inspect scheduled tasks, and manage notifications
 agy-daemon task list
+agy-notify cancel -t "Battery Alert"
+
+# Back up / restore agent brain, skills, configs, and pkg manifests across clean installs
+agy-upgrade backup                   # or: agy-upgrade backup --exclude-secrets
+agy-upgrade restore
 ```
 
 ### 8. Voice Mode, Mobile Controls & Optional Shizuku
@@ -302,14 +312,14 @@ cargo test --manifest-path rust/Cargo.toml # Rust unit tests
 
 | Directory | Purpose | Module Docs |
 | :--- | :--- | :--- |
-| [`.github/`](.github/) | CI build workflow and release-notes generator | [`release_notes.sh`](.github/scripts/release_notes.sh) |
+| [`.github/`](.github/) | CI/CD workflow, Dependabot, issue & PR templates, and release-notes generator | [`release_notes.sh`](.github/scripts/release_notes.sh) · [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 | [`app/`](app/) | Android host — `WebViewHost`, `AndroidBridge`, `SidecarAuthProxy`, AI router, `CloudCodeHybridProxy`, `GoogleAccountManager`, Remote Desktop, `CatalogueManager`, foreground service | [`app/README.md`](app/README.md) |
 | [`web/`](web/) | Workbench bundle, `patch_main.py`, and modular UI patches (`ai_models_menu`, `google_accounts`, `remote_desktop`, `catalogue`, `voice_input`, `web_optimizations`) | [`web/README.md`](web/README.md) |
 | [`modules/`](modules/) | APK builder, core runtime packager, ELF binary patch pipeline, I/O & env tests, standalone runner | [`patches`](modules/patches/README.md) · [`core`](modules/core/README.md) · [`builder`](modules/builder/README.md) · [`env`](modules/env/README.md) · [`io`](modules/io/README.md) · [`runner`](modules/runner/README.md) |
 | [`env/`](env/) | Bionic userspace bootstrap, `pkg` package manager, overlay scripts, and `liblse_compat.so` | [`env/README.md`](env/README.md) |
 | [`rust/`](rust/) | Zero-dependency ARMv8.0-A Rust binaries (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`) and `libagy_native.so` JNI | [`rust/README.md`](rust/README.md) |
 | [`config/`](config/) | Single source of truth for versions (`app.env`) and bundled agent rules (`AGENTS.md`) | [`config/app.env`](config/app.env) |
-| [`docs/`](docs/) | Logo, hero screenshots, and architecture specs | [`docs/assets/`](docs/assets/) |
+| [`docs/`](docs/) | Logo, hero screenshots, and architecture specs | [`docs/assets/`](docs/assets/) · [`LICENSES/`](LICENSES/) |
 
 ---
 

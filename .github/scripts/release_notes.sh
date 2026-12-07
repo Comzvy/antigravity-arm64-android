@@ -68,7 +68,14 @@ cat <<EOF
 | **\`SHA256SUMS.txt\`** | — | SHA-256 checksum manifest for package verification |
 
 \`\`\`bash
+# 1. Verify SHA-256 checksum
 sha256sum -c SHA256SUMS.txt
+
+# 2. Verify GitHub SLSA build provenance attestation
+gh attestation verify ${APK} --repo Comzvy/antigravity-arm64-android
+
+# 3. Verify APK v2/v3 signing certificate (expected SHA-256: bf132f22...137ea004)
+apksigner verify --verbose --print-certs ${APK}
 \`\`\`
 EOF
 
@@ -82,7 +89,7 @@ fi
 cat <<EOF
 
 > [!IMPORTANT]
-> **Production Signing & Provenance (\`v2.38.3+\`):** Official releases are signed with the dedicated RSA-4096 production release keystore (\`SHA-256: BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04\`) and carry GitHub SLSA build provenance attestations. Upgrading from \`v2.38.2\` or earlier requires a one-time clean install (\`agy-upgrade backup\` -> uninstall old app -> install new APK -> \`agy-upgrade restore\`). All \`v2.38.3+\` builds upgrade seamlessly in place.
+> **Production Signing (\`v2.38.3+\`):** Signed with the dedicated RSA-4096 production release keystore (\`SHA-256: BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04\`). Releases \`v2.38.3+\` upgrade seamlessly in place; upgrading from \`<= v2.38.2\` requires a one-time clean install (\`agy-upgrade backup\` -> uninstall old app -> install new APK -> \`agy-upgrade restore\`).
 
 ## What's New in v${V}
 
