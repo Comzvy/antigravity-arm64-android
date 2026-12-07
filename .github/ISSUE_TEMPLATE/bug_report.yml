@@ -11,8 +11,8 @@ body:
     id: app_version
     attributes:
       label: App Version
-      description: Release tag or APK version (e.g. `v2.38.4`).
-      placeholder: "v2.38.4"
+      description: "Release tag or APK version (e.g. `vX.Y.Z` — check Settings -> About or GitHub Releases)."
+      placeholder: "vX.Y.Z"
     validations:
       required: true
   - type: input

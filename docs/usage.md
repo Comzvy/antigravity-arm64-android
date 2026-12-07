@@ -1,0 +1,98 @@
+# Usage Guide
+
+[README](../README.md) · [Architecture](architecture.md) · [Docs Index](README.md) · [Release Notes](../RELEASE_NOTES.md)
+
+## 1. Install & First Launch
+
+1. Download `antigravity-vX.Y.Z-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases/latest) and verify with `sha256sum -c SHA256SUMS.txt` (see [`.github/SECURITY.md`](../.github/SECURITY.md#apk-signing--provenance-v2383) for SLSA provenance and signing certificate verification).
+2. Install the APK (enable *Install unknown apps* if prompted). First launch extracts `$PREFIX` and verifies the core SHA-256 manifest.
+3. Grant **All Files Access** so the agent and terminal can work in `/storage/emulated/0/` (grant **Microphone** for Voice Mode and **Camera** for Remote QR scanning if needed).
+4. **No Google login required:** the core starts in local BYOK Gateway mode, so you can tap **Without Account** on the welcome screen and add a key in **Settings ➔ Account ➔ AI Models & API Keys**. Google sign-in is optional — only needed for Google-account models or **Hybrid** mode (**Use BYOK Only** and **Sign in with Google** switch between them at any time).
+
+## 2. Terminal, `pkg` & Shared Storage (`noexec`)
+
+Open the built-in terminal and bootstrap common CLI tools:
+
+```bash
+pkg update && pkg install git python nodejs bash
+```
+
+If you install global Node or Python packages, rewrite hardcoded shebangs once:
+
+```bash
+agy-fix-paths
+```
+
+> [!TIP]
+> **Running scripts in `/storage/emulated/0/`:** Android mounts shared storage with `noexec`, so `./script.sh` fails with `Permission denied`. Always invoke scripts via their interpreter (`bash script.sh` or `python script.py`), and keep native compiled binaries inside `$PREFIX/bin` or `$HOME/`.
+>
+> For git repositories on shared storage, configure safe directory once:
+> ```bash
+> export GIT_CONFIG_NOSYSTEM=1
+> git config --global --add safe.directory "$(pwd)"
+> ```
+
+## 3. Configuring BYOK Keys, Failover & Hybrid Orchestrator
+
+1. Open **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, or tap **Without Account** on the welcome screen (or **Use API Key** on inline sign-in prompts).
+2. In **Edit Profile**, choose a provider preset (e.g., Gemini API, OpenRouter, Anthropic, Custom Anthropic, or Local Ollama), enter your API key/Base URL, and tap **Test Connection** to verify reachability and discover supported models.
+3. In **Profiles**, enable multiple profiles and drag/order them by priority. When a profile hits quota limits or errors, Antigravity automatically fails over to the next healthy profile.
+4. Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
+
+## 4. Managing Multiple Google Accounts
+
+1. Open **Settings ➔ Account ➔ Google Accounts** (or tap **Saved Accounts** on the sign-in screen).
+2. Tap **+ Add Account** to sign in with an additional Google account via Chrome Custom Tabs.
+3. Inspect each account's isolated **Weekly** and **5-Hour** quota bars, and tap an account to switch immediately without restarting the core server.
+
+## 5. Pairing Remote Desktop
+
+1. Start Antigravity on your computer and open its Remote Control pairing QR code or link.
+2. On Android, open **Settings ➔ Remote** (or **Settings ➔ Application ➔ Open Remote**).
+3. Scan the QR code with your camera or paste the link, then use the **Android ⇄ Desktop** switcher to jump between local mobile projects and your desktop workspace.
+
+## 6. Installing Skills & Plugins
+
+1. Open **Settings ➔ Skills & Plugins** (or type `/customizations` in chat to browse Marketplace).
+2. Install any of the **10 plugins** or **23 skills** with one tap.
+3. Manage or uninstall extensions anytime from the **Installed** tab (bi-directionally synced).
+
+## 7. Background Tasks (`agy-daemon`), Notifications (`agy-notify`) & Backups (`agy-upgrade`)
+
+Schedule persistent jobs that run under the foreground service even when the screen is off:
+
+```bash
+# Check daemon status
+agy-daemon status
+
+# Schedule a recurring cron shell job
+agy-daemon task add --name "Nightly Clean" --cron "0 3 * * *" --command "rm -rf ~/.gemini/tmp/*"
+
+# Schedule a delayed AI prompt
+agy-daemon task add --name "Review Code" --delay 30m --prompt "Check test results and summarize changes"
+
+# Watch a file or monitor battery level
+agy-daemon task add --name "Battery Alert" --battery-below 15 --command "agy-notify post -t 'Low Battery' -m 'Save your work'"
+
+# List or inspect scheduled tasks, and manage notifications
+agy-daemon task list
+agy-notify cancel -t "Battery Alert"
+
+# Back up / restore agent brain, skills, configs, and pkg manifests across clean installs
+agy-upgrade backup                   # or: agy-upgrade backup --exclude-secrets
+agy-upgrade restore
+```
+
+## 8. Voice Mode, Mobile Controls & Optional Shizuku
+
+- **Voice Input & TTS:** Tap the microphone button in the composer to dictate via Android `SpeechRecognizer` or cloud transcription.
+- **Touch & Layout Shortcuts:** Long-press any project folder to open **Project Settings**. Toggle **Desktop Mode** under **Settings ➔ Appearance**. Use swipe-down gestures or the Android hardware **Back** button to dismiss sheets cleanly.
+- **Clean Shutdown:** Tap **Stop** on the persistent Android notification to stop the core server, gateway, wake locks, and `agy-daemon` cleanly.
+- **Shizuku (`rish`):** Start the [Shizuku](https://shizuku.rikka.app/) app on your device, then run `rish -c "pm list packages -3"` or `rish -c "logcat -d -t 100"` from the built-in terminal.
+
+## Troubleshooting & Upgrades
+
+- **Upgrading without losing data:** Releases `v2.38.3+` install directly over earlier `v2.38.3+` installs while preserving data. If upgrading from `<= v2.38.2` (legacy debug keystore), run `agy-upgrade backup`, uninstall the old app once, install **`v2.38.4+`** directly, and run `agy-upgrade restore`.
+- **`Permission denied` running a script in `/storage/emulated/0/`:** Caused by Android's `noexec` mount flag on shared storage. Run `bash your_script.sh` or `python your_script.py` instead of `./your_script.sh`.
+- **`rish: Server is not running`:** Open the Shizuku app and ensure its service is running and authorized for Antigravity (`com.agy`).
+- **Remote Desktop shows offline recovery:** Verify the desktop Antigravity host is awake and connected to the internet, then tap retry on the recovery overlay.

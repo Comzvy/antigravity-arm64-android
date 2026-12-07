@@ -1,53 +1,63 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+> Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
+
 ## v2.38.4
 
-App release `v2.38.4` (`versionCode 42`), targeting upstream Antigravity `language_server` `v2.38.0`. Upgrades seamlessly in place over `v2.38.3`; users migrating from `<= v2.38.2` should jump directly to `v2.38.4` (one-time clean install).
+App release `v2.38.4` (`versionCode 42`, upstream `language_server` `v2.38.0`). Upgrades seamlessly in place over `v2.38.3`; users migrating from `<= v2.38.2` should clean-install `v2.38.4+` directly.
 
-### `agy-upgrade` Live Backup & Plugin Restore Hotfix
-- **Live `~/.gemini` Backup Reliability (`create_tar_gz`):** Tolerates GNU `tar` exit code `1` strictly when `gzip` succeeds and every non-empty `tar` stderr line is a benign live-file-change warning (`file changed as we read it`, `File removed before we read it`, `file shrank by` — normal while `language_server` is writing SQLite WAL/SHM files inside `~/.gemini`), immediately verifying archive integrity via `validate_tar_gz_for_home()` while remaining fail-closed on real I/O or permission errors.
-- **Plugin Symlink Restore Compatibility (`validate_symlink_target_with_root`):** Allows absolute symlinks inside `.gemini/` created by official plugins (such as `gdrive`) strictly when their normalized target stays inside `<home>/.gemini/` with zero `..` segments, while continuing to reject any symlink pointing outside `<home>/.gemini/` (`/etc`, `<home>/usr`, `shared_prefs`, etc.).
+- **Live `~/.gemini` Backup Reliability (`create_tar_gz`):** Tolerates GNU `tar` exit code `1` strictly when `gzip` succeeds and every non-empty `tar` stderr line is a benign live-file-change warning (`file changed as we read it`, `File removed before we read it`, `file shrank by` — normal while `language_server` writes SQLite WAL/SHM files inside `~/.gemini`), verifying archive integrity via `validate_tar_gz_for_home()` while staying fail-closed on real I/O or permission errors.
+- **Plugin Symlink Restore Compatibility (`validate_symlink_target_with_root`):** Allows absolute symlinks inside `.gemini/` created by official plugins (such as `gdrive`) strictly when their normalized target stays inside `<home>/.gemini/` with zero `..` segments, while continuing to reject targets outside `<home>/.gemini/` (`/etc`, `<home>/usr`, `shared_prefs`, etc.).
 
 ---
 
 ## v2.38.3
 
-App release `v2.38.3` (`versionCode 41`), targeting upstream Antigravity `language_server` `v2.38.0`.
+App release `v2.38.3` (`versionCode 41`, upstream `language_server` `v2.38.0`). **Superseded by [`v2.38.4`](https://github.com/Comzvy/antigravity-arm64-android/releases/tag/v2.38.4)** — users migrating from `<= v2.38.2` should clean-install `v2.38.4+` directly.
 
-> [!NOTE]
-> **Superseded by `v2.38.4`:** Users migrating from `<= v2.38.2` should install [`v2.38.4`](https://github.com/Comzvy/antigravity-arm64-android/releases/tag/v2.38.4) directly, which fixes live `agy-upgrade backup` and `.gemini` plugin symlink restore.
+- **Production RSA-4096 Signing Key Rotation:** Replaced the legacy `debug.keystore` with a dedicated RSA-4096 production release keystore ([signing details & certificate SHA-256](https://github.com/Comzvy/antigravity-arm64-android/blob/main/.github/SECURITY.md#apk-signing--provenance-v2383)); requires a one-time clean install from `<= v2.38.2`, after which `v2.38.3+` upgrades in place.
+- **Loopback, Bridge & WebView Security Hardening:** Added `0600` per-boot token auth on `/gateway*` and `RemoteRelayServer`, SSRF/CDP restrictions, env-based core CSRF token (`ANTIGRAVITY_SERVER_CSRF_TOKEN`), origin/path-isolated WebView & `AndroidBridge` APIs, and web CSP/token hardening.
+- **Rust Tools, `liblse_compat`, `pkg` & Proxy Reliability:** Rewrote `liblse_compat.so` with raw AArch64 syscalls, hardened `agy-daemon`/`agy-upgrade`/`agy-fix-paths`/`pkg` and atomic `OverlaySync`, standardized RFC 9112 chunked streaming, pinned `rtk` `v1.3.0`, and fixed WebView/catalogue performance.
+- **Supply Chain & Build Pipeline:** SHA-pinned Node 24 Actions, SLSA build provenance (`actions/attest-build-provenance`), v2/v3-only APK signing, core TLS cert expiry checks, `LICENSES/`, and ~1,700+ lines of dead code removed.
 
-> [!IMPORTANT]
-> **Production Signing Key Rotation (One-Time Clean Install Required from `<= v2.38.2`):**
-> Official releases starting with `v2.38.3` are signed with a dedicated RSA-4096 production release keystore (`CN=Antigravity Android Release, O=Comzvy, C=ID`, certificate SHA-256 `BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04`), completely severing trust from the legacy public `debug.keystore`.
->
-> **How to migrate without losing settings or packages:**
-> 1. In your current Antigravity terminal (`<= v2.38.2`), run `agy-upgrade backup` (backs up `~/.gemini` and installed `pkg` list to `/storage/emulated/0/Documents/antigravity-backup`).
-> 2. Uninstall the old `com.agy` app signed with the legacy debug key.
-> 3. Install `antigravity-v2.38.3-arm64.apk`.
-> 4. Open Antigravity and run `agy-upgrade restore` in the terminal.
->
-> All future `v2.38.3+` releases signed with this production key will upgrade seamlessly in place.
+<details>
+<summary>Full v2.38.3 changelog &amp; migration steps</summary>
 
-### Loopback, Bridge & WebView Security Hardening
+#### Migration Steps (from `<= v2.38.2`)
+
+Official releases starting with `v2.38.3` are signed with the dedicated RSA-4096 production release keystore (`CN=Antigravity Android Release, O=Comzvy, C=ID` — see [Security & Signing](https://github.com/Comzvy/antigravity-arm64-android/blob/main/.github/SECURITY.md#apk-signing--provenance-v2383) for the certificate SHA-256 fingerprint), completely severing trust from the legacy public `debug.keystore`.
+
+1. In your current Antigravity terminal (`<= v2.38.2`), run `agy-upgrade backup` (backs up `~/.gemini` and installed `pkg` list to `/storage/emulated/0/Documents/antigravity-backup`).
+2. Uninstall the old `com.agy` app signed with the legacy debug key.
+3. Install the latest production APK (`antigravity-v2.38.4-arm64.apk` or newer; originally `antigravity-v2.38.3-arm64.apk`).
+4. Open Antigravity and run `agy-upgrade restore` in the terminal.
+
+All `v2.38.3+` releases signed with this production key upgrade seamlessly in place.
+
+#### Loopback, Bridge & WebView Security Hardening
 - **Authenticated Loopback Services (`SystemGatewayServer`, `RemoteRelayServer`, CDP):** Added per-boot `0600` `logs/gateway.token` with constant-time `X-Agy-Gateway-Token` authentication (`401`) and browser `Origin` rejection (`403`) on `/gateway*`; enforced SSRF blocking across hostname and all resolved IP addresses in `LoopbackHttpProxy`; disabled `file://`/`content://` and enforced `http(s)`/`about:blank` allowlists + secret `0600` `DevToolsActivePort` paths on `:browser` CDP; gated `RemoteRelayServer` `/` with a boot-token cookie (`HttpOnly; SameSite=Strict`).
 - **Core CSRF Token Moved Out of Process Argv (`RuntimeManager`, `modules/runner/start_core.sh`):** Switched both Android core launches and the standalone runner from `--csrf_token` CLI flags to the `ANTIGRAVITY_SERVER_CSRF_TOKEN` environment variable (which `language_server` reads and immediately unsets on startup), removing the CSRF secret from `/proc/<pid>/cmdline`.
 - **WebView, Bridge & Storage Isolation (`AgyWebChromeClient`, `AndroidBridge`, `AppFileProvider`, `FileDownloader`, `PopupWindowHandler`):** Locked WebView mic/camera permission grants to trusted core/active relay origins; required `matchesNativeBridgeToken` on all mutating `AndroidBridge` UI methods and strict `PathSafety.isInside` on plugin paths; removed plaintext BYOK `apiKey`/`customHeaders` from `localStorage` and froze `window.__agAiModels`; added canonical sensitive-path denylists to `AppFileProvider`; stopped auto-launching package installer on downloaded `.apk` files; hardened `PopupWindowHandler` URL validation and lifecycle teardown.
 - **Web Hardening (`endpoints.js`, `csrf.js`, `web/index.html`, `transport.js`, `Catalogue`, `Remote QR`):** Strictly validated `?port=`/`?endpoints=`/`wsUrl` to loopback origins, stripped `?csrf_token=` via `history.replaceState` with `encodeURIComponent` cookies, added fallback CSP and inline SVG favicon to `web/index.html`, replaced `postMessage('*')` with `window.location.origin`, and validated HTTPS hosts/paths in Remote QR and Catalogue modals.
 
-### Rust Tools, `liblse_compat`, `pkg` & Runtime Reliability
+#### Rust Tools, `liblse_compat`, `pkg` & Runtime Reliability
 - **ARMv8.0-A `liblse_compat.so` & JNI Hardening:** Replaced async-signal-unsafe `signal()`/`raise()`/`write()` in `liblse_compat.c` with raw AArch64 syscalls (`raw_rt_sigaction`, `raw_tgkill`, `raw_write`), saved/restored `old_ksa`, and added 6-bit `AT_HWCAP` feature gating (pure glibc `NEEDED: [libc.so.6]`, 0 LSE); migrated `libagy_native` JNI strings to UTF-16 (`NewString`/`GetStringChars`), fixed `-`/`_` redaction boundaries across `redact.rs` and `LogRedactor.java`, moved the 128 KiB `sha256_file` buffer to the heap, and bounded `env_tree` file probes + `kill_orphan_cores` matching.
 - **CLI & Daemon Hardening (`agy-daemon`, `agy-upgrade`, `agy-notify`, `agy-fix-paths`, `OverlaySync`):** Added POSIX `shell_quote` and strict package-ID validation on `rish` calls, atomic `0755` shell-owned icon staging, `flock` locking + 2 MiB log rotation + `curl -K -` stdin auth + bounded webhook concurrency/headers + JSON depth limit (`64`) + `/proc/<pid>/cmdline` stop verification in `agy-daemon`, pure-Rust tar stream validation + `--exclude-secrets` + exit-code propagation in `agy-upgrade`, `#!/usr/bin/env -S` & `--version`/strict flag handling in `agy-fix-paths`, `agy-notify cancel -t <tag>` support, and atomic `Os.rename(2)` `OverlaySync` so in-place APK upgrades reliably refresh `$PREFIX/bin/agy-*`.
 - **Package Manager `pkg` & App Bug Fixes:** Fixed `deb.sh` symlink-chain tar validation, fail-closed SHA-256 verification and `Essential`/reverse-dep removal guards, `resolver.sh` comma-joined `Pre-Depends`, `vercmp.awk` `dpkg` parity, and `pkg upgrade` dependency resolution; eliminated `SystemGatewayServer` port collision with `RemoteRelayServer` (`45162`/`45164`), enabled full SHA-256 verification on `liblanguage_server.so` in `ManifestVerifier`, fixed Android 11+ `FileDownloader` permissions & connection cleanup, fixed `AgentBrowserTabManager.destroyAll()` singleton reset, added `VIBRATE` permission, replaced Yandex DNS fallback with `1.1.1.1`/`8.8.8.8`/`9.9.9.9`/`1.0.0.1`, and wired `VoiceBridge.shutdown()` in `MainActivity.onDestroy()`.
 
-### Streaming, Proxy & Web Performance
+#### Streaming, Proxy & Web Performance
 - **Consistent Streaming & Pinning (`CloudCodeHybridProxy`, `AiModelManager`, `RemoteRelayClient`, `LoopbackHttpProxy`, `SidecarAuthProxy`):** Standardized RFC 9112 `Transfer-Encoding: chunked` (`0\r\n\r\n` strictly on clean EOF) and `StreamMetrics` across Pure/Hybrid BYOK streams, pinned `postSetCloudCodeUrl` to `res/raw/agy_core_cert`, fixed `CLOUD_CODE_URL_LOCK` races and pre-200 `CONNECT` error handling, added committed-response retry guard & `TcpKeepAlive` to `RemoteRelayClient`, added dual-stack IPv6/IPv4 fallback to `LoopbackHttpProxy`, and added 300s SSE timeout + 16 MiB response cap to `SidecarAuthProxy`.
 - **Catalogue & Web Performance:** Pinned `rtk` download in `CatalogueManager` to `v1.3.0` with fail-closed SHA-256 verification, URI-first host/traversal validation (preventing Android ART `URL` normalization bypass), zip-bomb caps, and pipe draining; fixed `matchMedia('(prefers-color-scheme: light)')` inversion in `theme-bootstrap.js`, debounced DOM `MutationObserver`s, added TTL caching with boot-time resume invalidation for `getGoogleAccounts()`, scoped `fetch-rewrite.js` retries to startup while preserving `AbortSignal`, and bounded `RemoteDesktop` `pendingQueue` (256) with jittered exponential backoff.
 
-### Supply Chain, Build Pipeline & Repo Hygiene
+#### Supply Chain, Build Pipeline & Repo Hygiene
 - **Production CI/CD & SLSA Provenance:** Pinned all GitHub Actions to verified Node 24 40-char commit SHAs on `ubuntu-24.04`, split `test` / `build` / `release` jobs with least-privilege permissions, added SLSA build provenance attestations (`actions/attest-build-provenance`), pinned checksums on all external build inputs, added bundled core TLS certificate expiry monitoring, stripped ~153 KB of unused v1 `META-INF/` JAR signatures (`--v1-signing-enabled false`), enforced fail-closed core & web patching (fixing `v2.38` `patch_onboarding_layout`), fixed `00_build_rust.sh` `.cargo/config.toml` loading + `align.py` Data Descriptors, added `LICENSES/`, `SECURITY.md`, and `.github/dependabot.yml`, and removed `web/patch_main.js` and ~1,700+ lines of verified dead code.
 
+</details>
+
 ---
+
+<details>
+<summary><strong>Earlier Releases (v2.38.2 – v2.33.0)</strong></summary>
 
 ## v2.38.2
 
@@ -94,7 +104,7 @@ App release `v2.38.1` (`versionCode 39`), targeting upstream Antigravity `langua
 - **Hybrid Orchestrator Without a Google Account:** The Orchestrator submenu is now usable in **No-Google-Login BYOK mode**. Previously the BYOK-row filter (`_hideByok`) suppressed every row when the Hybrid toggle was OFF and there were no Google Account models, leaving the submenu empty. The filter now only hides BYOK rows when Google rows exist (`_showB = !(_hideByok && _gR.length > 0)`).
 - **Orchestrator Model Advertised by the BYOK Gateway:** Added `AiModelManager.BYOK_ORCHESTRATOR_MODEL_ID` (`gemini-pro-orchestrator-hybrid`) plus the pure gate `shouldAdvertiseByokOrchestrator(byokEnabled, usableProfileCount)`. The synthetic orchestrator entry is now written to `~/.antigravity/settings.json` (`models.list`) and to the local `/v1/models` response whenever BYOK is enabled with at least one usable profile, instead of only in combined mult-profile mode. `proxyChatCompletions` routes a request for that synthetic id to the active profile's first enabled model (HTTP 400 `BYOK_SETUP_ERROR` when no profile is usable).
 - **Regression Guards:** `web/tests/selftest.sh` now fails the build if the stale `_isP=_showHyb&&(v.kind===` pattern reappears or if the `_isFam` snapshot / `_showB` BYOK-row gate disappear; `HybridProxyTest` covers the three `shouldAdvertiseByokOrchestrator` cases (53 assertions).
-- **Refreshed v2.38.0 Release Asset:** The `v2.38.0` APK on GitHub Releases was rebuilt from the latest `main` to carry these fixes; `SHA256SUMS.txt` was updated with the new digest. The tag `v2.38.0` still points at the original source commit (`9431542`) and the signing certificate is unchanged, so existing installs update in place.
+- **Refreshed v2.38.0 Release Asset:** The `v2.38.0` APK on GitHub Releases was rebuilt from the latest `main` to carry these fixes; `SHA256SUMS.txt` was updated with the new digest. The tag `v2.38.0` still points at the original source commit (`9431542`) and used the same legacy debug signing certificate at the time (upgrading to `v2.38.3+` requires a one-time clean install due to the production signing key rotation).
 
 ### Core Runtime & Web Sync
 - **Upstream Antigravity v2.38.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`227,562,472` bytes, Go `go1.28-20261102-RC01`, build `2.38.0-4725664708952064`) and the upstream web workbench assets (`main.js`, `compiled_tailwind.css`).
@@ -210,3 +220,5 @@ App release `v2.38.1` (`versionCode 39`), targeting upstream Antigravity `langua
 - **Voice Mode & AudioWorklet CSP:** Fixed microphone capture and `AudioWorklet` CSP handling alongside real-time `SpeechRecognizer`, `RecognizerIntent` dialog fallback, 16 kHz PCM WebAudio cloud transcription (Gemini Audio / Groq Whisper / OpenAI Whisper), and native `TextToSpeech`.
 - **Android UI & Lifecycle:** Dynamic Dark/Light system theme sync, `FLAG_KEEP_SCREEN_ON`, `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY` lockscreen persistence, universal media/file picker, tactile haptics, smart double-back exit guard, and responsive bottom-sheet modals.
 - **Remote GitHub Project Loading & Diagnostics:** Eager remote GitHub project loading in `OnboardingSeeder` / `WebViewLifecycle`, one-tap log export overlay, Shizuku (`rish`) elevated shell, Torch bridge, `pkg` manager, and `agy-daemon` background task engine.
+
+</details>
