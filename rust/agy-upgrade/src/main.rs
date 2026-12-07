@@ -1694,7 +1694,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let fake_rish = root.join("fake_rish.sh");
-        fs::write(&fake_rish, "#!/system/bin/sh\nexit 7\n").unwrap();
+        let sh = if Path::new("/system/bin/sh").exists() {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        };
+        fs::write(&fake_rish, format!("#!{}\nexit 7\n", sh)).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_rish, fs::Permissions::from_mode(0o755)).unwrap();
 
