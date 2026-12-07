@@ -1,0 +1,295 @@
+/**
+ * patches/media_zoom/filter.js - Strict DOM filtering for tap-to-inspect inline
+ * images and inline SVG diagrams, plus safe SVG serialization.
+ *
+ * Ensures UI icons, avatars, badges, buttons, small decorative graphics (<= 48px),
+ * interactive controls, and media that already opens upstream media-modal are
+ * never hijacked.
+ */
+
+var MZ_EXCLUDED_CONTAINER_SELECTOR = [
+  '[data-testid="media-modal"]',
+  '.agy-mz-overlay',
+  '[data-testid="zoomable-media-viewport"]',
+  '[data-testid="image-file-viewer"]',
+  '[data-testid="media-modal-video-player"]',
+  '.xterm',
+  '.monaco-editor',
+  '.pdf-sdk-root',
+  '.agy-ai-backdrop',
+  '.agy-ga-backdrop',
+  '.agy-cat-backdrop',
+  '.agy-remote-backdrop',
+  '.agy-picker-backdrop',
+  '.agy-term-copy-backdrop',
+  '#plugin-detail-tabpanel',
+  'section[aria-label="Accounts"]',
+  'section[aria-label="Connections"]',
+  '[data-testid="sidebar"]',
+  '[data-testid="media-overflow-menu"]'
+].join(',');
+
+var MZ_UPSTREAM_LIGHTBOX_TRIGGER_SELECTOR = [
+  '.mermaid-wrapper[role="button"]',
+  '[data-carousel-media-src]',
+  '[aria-label="Open image preview"]',
+  '[aria-label="Open Mermaid diagram preview"]',
+  '[aria-label="Open video preview"]'
+].join(',');
+
+var MZ_INTERACTIVE_ANCESTOR_SELECTOR = [
+  'button',
+  'a[href]',
+  '[role="button"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="option"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="combobox"]',
+  '[role="toolbar"]',
+  '[role="menubar"]',
+  'input',
+  'select',
+  'textarea',
+  'label',
+  'summary',
+  '[contenteditable="true"]',
+  'nav',
+  'header',
+  '[data-window-controls]'
+].join(',');
+
+var MZ_CONTENT_SCOPE_SELECTOR = [
+  '.prose',
+  '[data-markdown-scope]',
+  '[data-testid="chat-container"]',
+  '[data-testid="notebook-viewer"]',
+  '.mermaid',
+  '.mermaid-wrapper',
+  'figure',
+  'article'
+].join(',');
+
+var MZ_DECORATIVE_TOKEN_RE = /\b(avatar|icon|icons|lucide|material-symbols|spinner|loader|badge|emoji|favicon|symbol|glyph|checkmark|chevron)\b/i;
+var MZ_LOGO_TOKEN_RE = /\b(logo|brand|app-icon|plugin-icon)\b/i;
+var MZ_ICON_SRC_RE = /(?:symbols-icons|favicon|\/icons?\/|emoji|avatar)/i;
+
+function mzSafeClosest(el, selector) {
+  if (!el || typeof el.closest !== 'function') return null;
+  try {
+    return el.closest(selector);
+  } catch (_) {
+    return null;
+  }
+}
+
+function mzGetClassString(el) {
+  if (!el) return '';
+  var c = el.className;
+  if (typeof c === 'string') return c;
+  if (c && typeof c.baseVal === 'string') return c.baseVal;
+  if (typeof el.getAttribute === 'function') return el.getAttribute('class') || '';
+  return '';
+}
+
+function mzGetElementRect(el) {
+  if (!el) return { width: 0, height: 0 };
+  if (typeof el.getBoundingClientRect === 'function') {
+    try {
+      var r = el.getBoundingClientRect();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height)) {
+        return { width: r.width, height: r.height };
+      }
+    } catch (_) {}
+  }
+  return {
+    width: Number(el.offsetWidth || el.clientWidth || 0),
+    height: Number(el.offsetHeight || el.clientHeight || 0)
+  };
+}
+
+function mzIsDecorativeElement(el, rect) {
+  if (!el) return true;
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('aria-hidden') === 'true') return true;
+    var role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'presentation' || role === 'none' || role === 'img-icon') return true;
+    if (el.hasAttribute && el.hasAttribute('data-agy-no-zoom')) return true;
+  }
+
+  var cls = mzGetClassString(el);
+  var alt = typeof el.getAttribute === 'function' ? (el.getAttribute('alt') || '') : (el.alt || '');
+  var testId = typeof el.getAttribute === 'function' ? (el.getAttribute('data-testid') || '') : '';
+  var ariaLabel = typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '';
+  var combined = cls + ' ' + alt + ' ' + testId + ' ' + ariaLabel;
+
+  if (MZ_DECORATIVE_TOKEN_RE.test(combined)) return true;
+
+  // Exclude small logos / brand icons (<= 96px) while still allowing large logo illustrations.
+  if (MZ_LOGO_TOKEN_RE.test(combined) && rect.width <= 96 && rect.height <= 96) {
+    return true;
+  }
+
+  var tag = (el.tagName || '').toLowerCase();
+  if (tag === 'img') {
+    var src = el.currentSrc || el.src || (typeof el.getAttribute === 'function' ? (el.getAttribute('src') || '') : '');
+    if (!src || MZ_ICON_SRC_RE.test(src)) return true;
+    // Broken or unloaded raster images
+    if (el.complete === true && typeof el.naturalWidth === 'number' && el.naturalWidth === 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isInspectableInlineMedia(el) {
+  if (!el || !el.tagName) return false;
+  var tag = el.tagName.toLowerCase();
+  if (tag !== 'img' && tag !== 'svg') return false;
+
+  // Exclude anything inside lightboxes, editors, settings/plugin cards, or video players.
+  if (mzSafeClosest(el, MZ_EXCLUDED_CONTAINER_SELECTOR)) return false;
+
+  // Exclude media that already opens upstream media-modal on click.
+  if (mzSafeClosest(el, MZ_UPSTREAM_LIGHTBOX_TRIGGER_SELECTOR)) return false;
+
+  // Exclude anything inside interactive UI controls (buttons, links, tabs, menus, headers, nav).
+  if (mzSafeClosest(el, MZ_INTERACTIVE_ANCESTOR_SELECTOR)) return false;
+
+  // Exclude non-content dialogs (modals/popovers) unless explicitly inside a markdown/prose scope.
+  if (mzSafeClosest(el, '[role="dialog"], [role="alertdialog"], [data-bottom-sheet-popup]') &&
+      !mzSafeClosest(el, MZ_CONTENT_SCOPE_SELECTOR)) {
+    return false;
+  }
+
+  var rect = mzGetElementRect(el);
+  if (mzIsDecorativeElement(el, rect)) return false;
+
+  if (tag === 'img') {
+    if (rect.width <= MZ_MIN_INLINE_IMG_PX || rect.height <= MZ_MIN_INLINE_IMG_PX) {
+      return false;
+    }
+    var natW = Number(el.naturalWidth) || 0;
+    var natH = Number(el.naturalHeight) || 0;
+    if (natW > 0 && natH > 0 && natW <= MZ_MIN_INLINE_IMG_PX && natH <= MZ_MIN_INLINE_IMG_PX) {
+      return false;
+    }
+    return true;
+  }
+
+  // Inline <svg>: require content scope + substantial diagram size so UI/chart chrome isn't hijacked.
+  if (tag === 'svg') {
+    if (!mzSafeClosest(el, MZ_CONTENT_SCOPE_SELECTOR)) return false;
+    if (rect.width < MZ_MIN_INLINE_SVG_W || rect.height < MZ_MIN_INLINE_SVG_H) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function findInspectableInlineTarget(eventTarget) {
+  if (!eventTarget) return null;
+  var el = eventTarget;
+  if (el.nodeType && el.nodeType !== 1) {
+    el = el.parentElement || null;
+  }
+  if (!el || !el.tagName) return null;
+
+  var tag = el.tagName.toLowerCase();
+  if (tag === 'img') {
+    return isInspectableInlineMedia(el) ? el : null;
+  }
+
+  var svg = tag === 'svg' ? el : mzSafeClosest(el, 'svg');
+  if (svg && isInspectableInlineMedia(svg)) {
+    return svg;
+  }
+  return null;
+}
+
+function serializeSvgToDataUrl(svgEl) {
+  if (!svgEl) return null;
+  try {
+    var clone = typeof svgEl.cloneNode === 'function' ? svgEl.cloneNode(true) : svgEl;
+    var rect = mzGetElementRect(svgEl);
+    var w = Math.max(1, Math.round(rect.width || 400));
+    var h = Math.max(1, Math.round(rect.height || 300));
+
+    if (typeof clone.getAttribute === 'function' && typeof clone.setAttribute === 'function') {
+      if (!clone.getAttribute('xmlns')) {
+        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      }
+      var vb = clone.getAttribute('viewBox');
+      var targetW = w;
+      var targetH = h;
+      if (vb) {
+        var parts = String(vb).trim().split(/[\s,]+/);
+        if (parts.length === 4) {
+          var vbW = Number(parts[2]);
+          var vbH = Number(parts[3]);
+          if (Number.isFinite(vbW) && vbW > 0 && Number.isFinite(vbH) && vbH > 0) {
+            targetW = Math.round(vbW);
+            targetH = Math.round(vbH);
+          }
+        }
+      } else {
+        clone.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+      }
+      var attrW = clone.getAttribute('width');
+      var attrH = clone.getAttribute('height');
+      if (!attrW || /%$/.test(String(attrW).trim())) clone.setAttribute('width', String(targetW));
+      if (!attrH || /%$/.test(String(attrH).trim())) clone.setAttribute('height', String(targetH));
+    }
+
+    var xml = '';
+    if (typeof XMLSerializer === 'function') {
+      xml = new XMLSerializer().serializeToString(clone);
+    } else if (clone.outerHTML) {
+      xml = clone.outerHTML;
+    }
+    if (!xml) return null;
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+  } catch (_) {
+    return null;
+  }
+}
+
+function extractInlineMediaInfo(el) {
+  if (!el || !el.tagName) return null;
+  var tag = el.tagName.toLowerCase();
+  if (tag === 'img') {
+    var src = el.currentSrc || el.src || (typeof el.getAttribute === 'function' ? el.getAttribute('src') : '') || '';
+    if (!src) return null;
+    var alt = (typeof el.getAttribute === 'function' ? el.getAttribute('alt') : el.alt) || '';
+    var isSvg = /^data:image\/svg\+xml[;,]/i.test(src) || /\.svg(?:$|[?#])/i.test(src);
+    var bg = '';
+    try {
+      if (el.style && el.style.backgroundColor) bg = el.style.backgroundColor;
+    } catch (_) {}
+    return {
+      src: src,
+      alt: alt || (isSvg ? 'Diagram preview' : 'Image preview'),
+      filename: isSvg ? 'diagram.svg' : 'image.png',
+      isSvg: isSvg,
+      bg: bg
+    };
+  }
+  if (tag === 'svg') {
+    var dataUrl = serializeSvgToDataUrl(el);
+    if (!dataUrl) return null;
+    var label = (typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || el.getAttribute('data-title')) : '') || 'Diagram preview';
+    return {
+      src: dataUrl,
+      alt: label,
+      filename: 'diagram.svg',
+      isSvg: true,
+      bg: ''
+    };
+  }
+  return null;
+}

@@ -110,3 +110,14 @@ src/patches/terminal_mobile/copy.js
 src/patches/terminal_mobile/toolbar.js
 src/patches/terminal_mobile/manager.js
 src/patches/terminal_mobile/public-api.js
+
+bundle iife patches/media_zoom.js
+src/patches/media_zoom/config.js
+src/patches/media_zoom/math.js
+src/patches/media_zoom/filter.js
+src/patches/media_zoom/styles.js
+src/patches/media_zoom/controller.js
+src/patches/media_zoom/toolbar.js
+src/patches/media_zoom/lightbox.js
+src/patches/media_zoom/manager.js
+src/patches/media_zoom/public-api.js

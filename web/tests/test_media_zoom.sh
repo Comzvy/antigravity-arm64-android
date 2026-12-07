@@ -1,0 +1,861 @@
+#!/usr/bin/env bash
+# Automated verification for Image & Diagram Zoom/Pan (patches/media_zoom.js).
+set -euo pipefail
+
+WEB_DIR="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+GEN_MEDIA_ZOOM="$WEB_DIR/generated/patches/media_zoom.js"
+
+if [ ! -f "$GEN_MEDIA_ZOOM" ]; then
+    bash "$WEB_DIR/build.sh" >/dev/null
+fi
+
+[ -s "$GEN_MEDIA_ZOOM" ] || { echo "Missing generated bundle: $GEN_MEDIA_ZOOM" >&2; exit 1; }
+grep -Fq 'src="./generated/patches/media_zoom.js"' "$WEB_DIR/index.html" || {
+    echo "media_zoom.js script tag missing in web/index.html" >&2; exit 1; }
+
+# Ensure media_zoom.js loads before bridge.core.js and deferred main.js in index.html
+mz_line="$(grep -n 'generated/patches/media_zoom.js' "$WEB_DIR/index.html" | head -n1 | cut -d: -f1)"
+bridge_line="$(grep -n 'generated/bridge.core.js' "$WEB_DIR/index.html" | head -n1 | cut -d: -f1)"
+main_line="$(grep -n 'generated/main.js' "$WEB_DIR/index.html" | head -n1 | cut -d: -f1)"
+[ "$mz_line" -lt "$bridge_line" ] && [ "$mz_line" -lt "$main_line" ] || {
+    echo "media_zoom.js must load before bridge.core.js and main.js in web/index.html" >&2; exit 1; }
+
+grep -Fq 'media_zoom/' "$WEB_DIR/README.md" || {
+    echo "web/README.md missing media_zoom/ documentation" >&2; exit 1; }
+
+if command -v node >/dev/null 2>&1; then
+    node --check "$GEN_MEDIA_ZOOM"
+    node - "$GEN_MEDIA_ZOOM" "$WEB_DIR/main.js" <<'EOF'
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+const mediaZoomCode = fs.readFileSync(process.argv[2], 'utf8');
+const mainJs = fs.readFileSync(process.argv[3], 'utf8');
+
+// ---------------------------------------------------------------------------
+// Minimal DOM + Event + Clock harness for deterministic tests
+// ---------------------------------------------------------------------------
+function createClassList(el) {
+  const set = new Set();
+  const sync = () => { el._className = Array.from(set).join(' '); };
+  return {
+    add(...names) { for (const n of names) if (n) set.add(n); sync(); },
+    remove(...names) { for (const n of names) set.delete(n); sync(); },
+    contains(n) { return set.has(n); },
+    _syncFromString(str) {
+      set.clear();
+      for (const tok of String(str || '').split(/\s+/)) if (tok) set.add(tok);
+    },
+  };
+}
+
+function matchesSimple(el, sel) {
+  sel = sel.trim();
+  if (!sel) return false;
+  // Support :not([attr])
+  const notMatch = /^(.*):not\(\[([^\]=]+)\]\)$/.exec(sel);
+  if (notMatch) {
+    if (el.hasAttribute(notMatch[2])) return false;
+    sel = notMatch[1].trim();
+  }
+  // Handle tag + optional [attr] or .class chains
+  const parts = [];
+  const re = /([a-zA-Z0-9_-]+)|(\.[a-zA-Z0-9_-]+)|(#[a-zA-Z0-9_-]+)|(\[[^\]=]+(?:="[^"]*")?\])/g;
+  let m;
+  let consumed = '';
+  while ((m = re.exec(sel)) !== null) {
+    parts.push(m[0]);
+    consumed += m[0];
+  }
+  if (consumed !== sel || parts.length === 0) return false;
+  for (const p of parts) {
+    if (p.startsWith('.')) {
+      if (!el.classList.contains(p.slice(1))) return false;
+    } else if (p.startsWith('#')) {
+      if (el.id !== p.slice(1)) return false;
+    } else if (p.startsWith('[')) {
+      const am = /^\[([^\]=]+)(?:="([^"]*)")?\]$/.exec(p);
+      if (!am) return false;
+      const k = am[1];
+      const v = am[2];
+      if (!el.hasAttribute(k)) return false;
+      if (v !== undefined && el.getAttribute(k) !== v) return false;
+    } else {
+      if ((el.tagName || '').toLowerCase() !== p.toLowerCase()) return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, selectorList) {
+  if (!el || el.nodeType !== 1) return false;
+  for (const raw of String(selectorList).split(',')) {
+    const sel = raw.trim();
+    if (!sel) continue;
+    // Direct descendant `a > b` or space descendant not needed for simple tests, handle simple tokens
+    if (matchesSimple(el, sel)) return true;
+  }
+  return false;
+}
+
+function createHarness({ isRemoteControl = false, useHead = true, token = 'tok-mz-789' } = {}) {
+  let fakeNow = 10000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const haptics = [];
+  const listenerCounts = { win: 0, doc: 0 };
+
+  function makeEventTarget(counterKey) {
+    const map = new Map(); // `${type}:${capture}` -> Set(fn)
+    return {
+      _listeners: map,
+      addEventListener(type, fn, opts) {
+        const cap = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+        const key = `${type}:${cap}`;
+        if (!map.has(key)) map.set(key, new Set());
+        if (!map.get(key).has(fn)) {
+          map.get(key).add(fn);
+          if (counterKey) listenerCounts[counterKey]++;
+        }
+      },
+      removeEventListener(type, fn, opts) {
+        const cap = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+        const key = `${type}:${cap}`;
+        if (map.has(key) && map.get(key).delete(fn)) {
+          if (counterKey) listenerCounts[counterKey]--;
+        }
+      },
+      dispatch(type, ev = {}, { captureOnly = false } = {}) {
+        const event = Object.assign({
+          type,
+          target: this,
+          currentTarget: this,
+          defaultPrevented: false,
+          cancelable: true,
+          _stopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this._stopped = true; },
+        }, ev);
+        const phases = captureOnly ? [true] : [true, false];
+        for (const cap of phases) {
+          const set = map.get(`${type}:${cap}`);
+          if (set) {
+            for (const fn of Array.from(set)) {
+              fn.call(this, event);
+            }
+          }
+        }
+        return event;
+      },
+    };
+  }
+
+  function makeElement(tag, ownerDoc) {
+    const attrs = {};
+    const target = makeEventTarget(null);
+    const el = {
+      _listeners: target._listeners,
+      addEventListener: target.addEventListener,
+      removeEventListener: target.removeEventListener,
+      dispatch: target.dispatch,
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      ownerDocument: ownerDoc,
+      parentNode: null,
+      get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; },
+      children: [],
+      get firstElementChild() { return this.children[0] || null; },
+      style: {},
+      _className: '',
+      get className() { return this._className; },
+      set className(v) { this._className = String(v || ''); this.classList._syncFromString(this._className); },
+      id: '',
+      textContent: '',
+      disabled: false,
+      src: '',
+      alt: '',
+      complete: true,
+      naturalWidth: 0,
+      naturalHeight: 0,
+      offsetWidth: 0,
+      offsetHeight: 0,
+      clientWidth: 0,
+      clientHeight: 0,
+      _rect: { left: 0, top: 0, width: 0, height: 0 },
+      _connected: false,
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === ownerDoc.documentElement || cur === ownerDoc.body || cur === ownerDoc.head) return true;
+          cur = cur.parentNode;
+        }
+        return this._connected;
+      },
+      setAttribute(k, v) {
+        attrs[k] = String(v);
+        if (k === 'id') this.id = String(v);
+        if (k === 'class') this.className = String(v);
+        if (k === 'src') this.src = String(v);
+        if (k === 'alt') this.alt = String(v);
+      },
+      getAttribute(k) {
+        if (k === 'id' && this.id) return this.id;
+        if (k === 'class') return this._className;
+        if (k === 'src' && !(k in attrs) && this.src) return this.src;
+        if (k === 'alt' && !(k in attrs) && this.alt) return this.alt;
+        return k in attrs ? attrs[k] : null;
+      },
+      hasAttribute(k) { return k in attrs; },
+      removeAttribute(k) { delete attrs[k]; },
+      appendChild(child) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = this;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur && cur.nodeType === 1) {
+          if (matchesSelector(cur, sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (matchesSelector(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      getBoundingClientRect() {
+        return {
+          left: this._rect.left,
+          top: this._rect.top,
+          width: this._rect.width || this.offsetWidth || this.clientWidth,
+          height: this._rect.height || this.offsetHeight || this.clientHeight,
+          right: this._rect.left + (this._rect.width || this.offsetWidth || this.clientWidth),
+          bottom: this._rect.top + (this._rect.height || this.offsetHeight || this.clientHeight),
+        };
+      },
+      click() {
+        return this.dispatch('click', { button: 0 });
+      },
+      focus() {},
+      cloneNode() {
+        const c = makeElement(this.tagName, ownerDoc);
+        Object.assign(c, { offsetWidth: this.offsetWidth, offsetHeight: this.offsetHeight, _rect: { ...this._rect } });
+        c.outerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${this._rect.width || 200}" height="${this._rect.height || 100}"><rect/></svg>`;
+        return c;
+      },
+    };
+    el.classList = createClassList(el);
+    return el;
+  }
+
+  const docTarget = makeEventTarget('doc');
+  const winTarget = makeEventTarget('win');
+
+  const doc = Object.assign(docTarget, {
+    readyState: 'complete',
+    createElement(tag) { return makeElement(tag, doc); },
+    createElementNS(_ns, tag) { return makeElement(tag, doc); },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    getElementById(id) { return this.querySelector('#' + id); },
+    dispatchEvent(ev) { return this.dispatch(ev.type || 'keydown', ev); },
+  });
+
+  doc.documentElement = makeElement('html', doc);
+  doc.head = useHead ? makeElement('head', doc) : null;
+  if (doc.head) doc.documentElement.appendChild(doc.head);
+  doc.body = makeElement('body', doc);
+  doc.documentElement.appendChild(doc.body);
+
+  const win = Object.assign(winTarget, {
+    document: doc,
+    __APP_CONFIG__: isRemoteControl ? { isRemoteControl: true } : {},
+    __AG_NATIVE_BRIDGE_TOKEN__: token,
+    Android: isRemoteControl ? null : {
+      performHapticFeedback(tok, type) { haptics.push([tok, type]); },
+    },
+    getSelection() { return { toString: () => '' }; },
+  });
+  doc.defaultView = win;
+
+  const setTimer = (fn, ms, repeat = false) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, at: fakeNow + (ms || 0), ms: ms || 0, repeat });
+    return id;
+  };
+  const clearTimer = (id) => { timers.delete(id); };
+  const advanceTime = (ms) => {
+    const target = fakeNow + ms;
+    while (true) {
+      let earliest = null;
+      let earliestId = null;
+      for (const [id, t] of timers.entries()) {
+        if (t.at <= target && (!earliest || t.at < earliest.at)) {
+          earliest = t;
+          earliestId = id;
+        }
+      }
+      if (!earliest) break;
+      fakeNow = earliest.at;
+      if (earliest.repeat) earliest.at = fakeNow + earliest.ms;
+      else timers.delete(earliestId);
+      earliest.fn(fakeNow);
+    }
+    fakeNow = target;
+  };
+
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+
+  const ctx = {
+    window: win,
+    document: doc,
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    performance: { now: () => fakeNow },
+    Date: Object.assign(function (...a) { return new Date(...a); }, { now: () => fakeNow }),
+    setTimeout: (fn, ms) => setTimer(fn, ms, false),
+    clearTimeout: clearTimer,
+    setInterval: (fn, ms) => setTimer(fn, ms, true),
+    clearInterval: clearTimer,
+    requestAnimationFrame: (fn) => setTimer(() => fn(fakeNow), 16, false),
+    cancelAnimationFrame: clearTimer,
+    MutationObserver: FakeMutationObserver,
+    KeyboardEvent: function (type, init) { return Object.assign({ type }, init); },
+    console,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(mediaZoomCode, ctx);
+
+  return { win, doc, haptics, listenerCounts, advanceTime, setNow: (t) => { fakeNow = t; }, api: win.__agMediaZoom };
+}
+
+// ===========================================================================
+// 1. Upstream main.js DOM anchor verification
+// ===========================================================================
+const upstreamAnchors = [
+  '"data-testid":"media-modal"',
+  '"data-testid":"media-modal-stage"',
+  '"data-testid":"media-modal-image"',
+  '"data-testid":"media-modal-zoom-controls"',
+  '"data-testid":"media-modal-copy"',
+  '"data-testid":"media-modal-download"',
+  '"data-testid":"media-modal-close"',
+  '"data-testid":"zoomable-media-viewport"',
+  '"data-testid":"media-viewport-toolbar"',
+  '"data-testid":"media-viewport-stage"',
+  '"data-testid":"image-file-viewer"',
+  'mermaid-wrapper relative my-4',
+];
+for (const anchor of upstreamAnchors) {
+  assert.ok(mainJs.includes(anchor), `upstream main.js anchor missing: ${anchor}`);
+}
+
+// ===========================================================================
+// 2. Installation, idempotency, Remote Control support & CSS theme neutrality
+// ===========================================================================
+const localEnv = createHarness({ isRemoteControl: false, useHead: true });
+assert.strictEqual(localEnv.api.installed, true, 'mediaZoom API must be installed');
+assert.strictEqual(localEnv.win.AGY.mediaZoom, localEnv.api, 'AGY.mediaZoom alias must match');
+assert.strictEqual(localEnv.api.MIN_ZOOM, 0.25);
+assert.strictEqual(localEnv.api.MAX_ZOOM, 10);
+assert.strictEqual(localEnv.api.install(localEnv.win, localEnv.doc), false, 'repeat install must be idempotent');
+
+const styleEl = localEnv.doc.getElementById('agy-media-zoom-styles');
+assert.ok(styleEl, 'style element must be injected');
+const css = styleEl.textContent;
+assert.ok(css.length > 1000, 'generated CSS must be substantial');
+
+// Brace/paren balance
+let braceDepth = 0;
+let parenDepth = 0;
+for (const ch of css) {
+  if (ch === '{') braceDepth++;
+  else if (ch === '}') { braceDepth--; assert.ok(braceDepth >= 0, 'unbalanced } in media_zoom CSS'); }
+  else if (ch === '(') parenDepth++;
+  else if (ch === ')') { parenDepth--; assert.ok(parenDepth >= 0, 'unbalanced ) in media_zoom CSS'); }
+}
+assert.strictEqual(braceDepth, 0, 'unclosed { in media_zoom CSS');
+assert.strictEqual(parenDepth, 0, 'unclosed ( in media_zoom CSS');
+
+// Strict CSS theme neutrality (no hardcoded hex/rgb/hsl colors)
+assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css), 'media_zoom CSS must not hardcode hex colors');
+assert.ok(!/\brgba?\s*\(/i.test(css), 'media_zoom CSS must not hardcode rgb/rgba colors');
+assert.ok(!/\bhsla?\s*\(/i.test(css), 'media_zoom CSS must not hardcode hsl/hsla colors');
+assert.ok(css.includes('var(--card)') && css.includes('var(--foreground)') && css.includes('var(--border)'),
+  'media_zoom CSS must use native Antigravity theme tokens');
+assert.ok(css.includes('touch-action: none !important;'), 'viewer stage must enforce touch-action: none');
+assert.ok(css.includes('@media (max-width: 640px)'), 'mobile viewport media query must be present');
+
+// Remote Control mode without document.head also installs cleanly
+const remoteEnv = createHarness({ isRemoteControl: true, useHead: false });
+assert.strictEqual(remoteEnv.api.installed, true, 'must install cleanly in Remote Control without document.head');
+assert.ok(remoteEnv.doc.getElementById('agy-media-zoom-styles'), 'style must inject into documentElement when head is null');
+
+// ===========================================================================
+// 3. Pure gesture math verification (pinch midpoint, pan bounds, double-tap,
+//    zoom limits/steps, actual size, wheel, inertia)
+// ===========================================================================
+const M = localEnv.api.math;
+
+// 3a. Zoom limits & steps (25% .. 1000%, well past upstream 400%)
+assert.strictEqual(M.clampZoom(0.05), 0.25);
+assert.strictEqual(M.clampZoom(25), 10);
+assert.strictEqual(M.clampZoom(6.5), 6.5);
+assert.strictEqual(M.getNextZoomStep(4, 1), 6, 'zoom in must step past 400% to 600%');
+assert.strictEqual(M.getNextZoomStep(6, 1), 8);
+assert.strictEqual(M.getNextZoomStep(8, 1), 10);
+assert.strictEqual(M.getNextZoomStep(10, 1), 10);
+assert.strictEqual(M.getNextZoomStep(0.5, -1), 0.25);
+assert.strictEqual(M.getNextZoomStep(0.25, -1), 0.25);
+
+// 3b. Pan bounds clamping for wide Mermaid flowchart (348x70 on 360x680 portrait mobile)
+const wideFitBounds = M.computePanBounds(360, 680, 348, 70, 1);
+assert.deepStrictEqual({ ...wideFitBounds }, { maxX: 0, maxY: 0 }, 'at Fit 1x pan bounds must be locked at 0');
+
+const wide4xBounds = M.computePanBounds(360, 680, 348, 70, 4);
+assert.ok(wide4xBounds.maxX > 500, `wide diagram at 400% must pan edge-to-edge horizontally, got maxX=${wide4xBounds.maxX}`);
+assert.strictEqual(wide4xBounds.maxY, 0, 'wide diagram shorter than stage height must stay vertically centered');
+
+const wide10xBounds = M.computePanBounds(360, 680, 348, 70, 10);
+assert.ok(wide10xBounds.maxX > 1500, 'wide diagram at 1000% must allow full horizontal pan');
+assert.ok(wide10xBounds.maxY > 0, 'wide diagram taller than stage at 1000% must allow vertical pan');
+
+const clampedOffscreen = M.clampPan(99999, -99999, 360, 680, 348, 70, 10);
+assert.strictEqual(clampedOffscreen.x, wide10xBounds.maxX, 'pan X must clamp to +maxX');
+assert.strictEqual(clampedOffscreen.y, -wide10xBounds.maxY, 'pan Y must clamp to -maxY');
+
+// 3c. Pinch midpoint anchoring (exact content point glued under moving midpoint)
+const squareMetrics = { stageW: 360, stageH: 680, baseW: 340, baseH: 340, naturalW: 1200, naturalH: 1200 };
+const startState = { scale: 2, tx: -40, ty: 20 };
+const startMid = { x: 60, y: -50 };
+const currMid = { x: 80, y: -30 };
+// Content point under startMid: p = (startMid - t0) / s0 = (50, -35)
+const px = (startMid.x - startState.tx) / startState.scale;
+const py = (startMid.y - startState.ty) / startState.scale;
+const pinched = M.computePinchTransform(startState, startMid, 100, currMid, 200, squareMetrics);
+assert.strictEqual(pinched.scale, 4, 'doubling finger distance must double scale from 2x to 4x');
+// Check where p maps: q = s1 * p + t1 should equal currMid (within bounds)
+assert.ok(Math.abs(pinched.scale * px + pinched.tx - currMid.x) < 1e-6, 'pinch must anchor X at moving midpoint');
+assert.ok(Math.abs(pinched.scale * py + pinched.ty - currMid.y) < 1e-6, 'pinch must anchor Y at moving midpoint');
+
+// Zero-distance guard must not produce NaN
+const safeZeroPinch = M.computePinchTransform({ scale: 1, tx: 0, ty: 0 }, { x: 0, y: 0 }, 0, { x: 10, y: 10 }, 0, squareMetrics);
+assert.ok(Number.isFinite(safeZeroPinch.scale) && Number.isFinite(safeZeroPinch.tx), 'zero pinch dist must remain finite');
+
+// 3d. Double-tap smart zoom & reset
+const mermaidMetrics = { stageW: 360, stageH: 680, baseW: 348, baseH: 70, naturalW: 1600, naturalH: 320 };
+const dtMermaid = M.computeSmartDoubleTapScale({ scale: 1, tx: 0, ty: 0 }, mermaidMetrics);
+assert.strictEqual(dtMermaid.isReset, false);
+assert.ok(dtMermaid.targetScale >= 3.0 && dtMermaid.targetScale <= 4.5,
+  `wide Mermaid double-tap should pick readable 3x-4.5x zoom, got ${dtMermaid.targetScale}`);
+
+const dtNormal = M.computeSmartDoubleTapScale({ scale: 1, tx: 0, ty: 0 }, { stageW: 360, stageH: 680, baseW: 340, baseH: 340, naturalW: 600, naturalH: 600 });
+assert.strictEqual(dtNormal.isReset, false);
+assert.strictEqual(dtNormal.targetScale, 2.5);
+
+const dtReset = M.computeSmartDoubleTapScale({ scale: 3.5, tx: -120, ty: 0 }, mermaidMetrics);
+assert.deepStrictEqual({ ...dtReset }, { targetScale: 1, isReset: true }, 'double-tap when zoomed in must reset to Fit');
+
+const dtResetZoomedOut = M.computeSmartDoubleTapScale({ scale: 0.5, tx: 0, ty: 0 }, mermaidMetrics);
+assert.deepStrictEqual({ ...dtResetZoomedOut }, { targetScale: 1, isReset: true }, 'double-tap when zoomed out must reset to Fit');
+
+// 3e. 1:1 actual size computation
+const actualMermaid = M.computeActualSizeScale(mermaidMetrics);
+assert.ok(Math.abs(actualMermaid - 4.6) < 0.05, `expected ~4.6x native 1:1 for 1600/348 Mermaid, got ${actualMermaid}`);
+assert.strictEqual(M.computeActualSizeScale({ baseW: 340, baseH: 340, naturalW: 300, naturalH: 300 }), 2.5);
+
+// 3f. Inertia physics decays and clamps cleanly at edge
+let inertiaState = { scale: 4, tx: 0, ty: 0 };
+let ivx = 2.0;
+let ivy = 0;
+let steps = 0;
+while (steps < 300) {
+  const res = M.stepInertia(inertiaState, ivx, ivy, 16.67, mermaidMetrics);
+  inertiaState = { scale: 4, tx: res.tx, ty: res.ty };
+  ivx = res.vx;
+  ivy = res.vy;
+  steps++;
+  if (res.done) break;
+}
+assert.ok(inertiaState.tx > 0 && inertiaState.tx <= wide4xBounds.maxX, 'inertia must advance within bounds');
+assert.strictEqual(ivx, 0, 'inertia must terminate with zero velocity');
+
+// ===========================================================================
+// 4. Inline DOM filtering (must inspect content media, NEVER hijack UI chrome)
+// ===========================================================================
+function makeNodeIn(doc, parent, tag, attrs = {}, rect = { width: 300, height: 200 }, extra = {}) {
+  const el = doc.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el._rect = { left: 0, top: 0, width: rect.width, height: rect.height };
+  el.offsetWidth = rect.width;
+  el.offsetHeight = rect.height;
+  Object.assign(el, extra);
+  parent.appendChild(el);
+  return el;
+}
+
+const fdoc = localEnv.doc;
+const prose = makeNodeIn(fdoc, fdoc.body, 'div', { class: 'prose' }, { width: 360, height: 600 });
+
+// Eligible: inline Markdown image with explicit width/height (not wrapped in upstream trigger)
+const goodImg = makeNodeIn(fdoc, prose, 'img', { src: 'data:image/png;base64,AAA', alt: 'Architecture photo' }, { width: 320, height: 180 }, { naturalWidth: 800, naturalHeight: 450 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(goodImg), true, 'eligible inline Markdown img must pass');
+
+// Eligible: substantial inline SVG diagram inside .prose
+const goodSvg = makeNodeIn(fdoc, prose, 'svg', { 'aria-label': 'System flow' }, { width: 280, height: 140 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(goodSvg), true, 'substantial content inline SVG must pass');
+const svgChild = makeNodeIn(fdoc, goodSvg, 'rect', {}, { width: 50, height: 30 });
+assert.strictEqual(localEnv.api.findInspectableInlineTarget(svgChild), goodSvg, 'tapping SVG child must resolve to parent SVG');
+
+// Rejected: <= 48px small icons / images
+const tiny48 = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/a.png', alt: 'small' }, { width: 48, height: 48 }, { naturalWidth: 48, naturalHeight: 48 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(tiny48), false, '48x48 image must be rejected');
+const tiny40x100 = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/b.png' }, { width: 40, height: 100 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(tiny40x100), false, 'width <= 48px must be rejected');
+
+// Rejected: avatars, badges, icons, aria-hidden, broken images, data-agy-no-zoom
+const avatarImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/u.png', class: 'rounded-full avatar', alt: 'User avatar' }, { width: 64, height: 64 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(avatarImg), false, 'avatar image must be rejected');
+const badgeImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/b.png', class: 'status-badge' }, { width: 80, height: 60 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(badgeImg), false, 'badge image must be rejected');
+const hiddenImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/h.png', 'aria-hidden': 'true' }, { width: 200, height: 200 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(hiddenImg), false, 'aria-hidden image must be rejected');
+const brokenImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/broken.png' }, { width: 200, height: 200 }, { complete: true, naturalWidth: 0 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(brokenImg), false, 'broken image must be rejected');
+const noZoomImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/nz.png', 'data-agy-no-zoom': 'true' }, { width: 240, height: 180 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(noZoomImg), false, 'data-agy-no-zoom image must be rejected');
+
+// Rejected: images inside interactive controls (button, a[href], role=button, header)
+const btn = makeNodeIn(fdoc, prose, 'button', {}, { width: 200, height: 100 });
+const btnImg = makeNodeIn(fdoc, btn, 'img', { src: 'https://example.com/btn.png' }, { width: 120, height: 80 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(btnImg), false, 'image inside <button> must be rejected');
+
+const link = makeNodeIn(fdoc, prose, 'a', { href: 'https://example.com' }, { width: 200, height: 100 });
+const linkImg = makeNodeIn(fdoc, link, 'img', { src: 'https://example.com/l.png' }, { width: 160, height: 90 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(linkImg), false, 'image inside <a href> must be rejected');
+
+// Rejected: upstream Mermaid & carousel lightbox triggers (avoid double lightbox!)
+const mermaidWrap = makeNodeIn(fdoc, prose, 'div', { class: 'mermaid-wrapper', role: 'button', 'aria-label': 'Open Mermaid diagram preview' }, { width: 340, height: 120 });
+const mermaidImg = makeNodeIn(fdoc, mermaidWrap, 'img', { src: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', alt: 'Mermaid diagram' }, { width: 340, height: 120 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(mermaidImg), false, 'upstream Mermaid trigger must not be double-hijacked');
+
+const carouselWrap = makeNodeIn(fdoc, prose, 'div', { 'data-carousel-media-src': 'a.png' }, { width: 340, height: 200 });
+const carouselImg = makeNodeIn(fdoc, carouselWrap, 'img', { src: 'https://example.com/c.png' }, { width: 340, height: 200 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(carouselImg), false, 'upstream carousel media must not be double-hijacked');
+
+// Rejected: inline SVG outside content scope or too small
+const looseSvg = makeNodeIn(fdoc, fdoc.body, 'svg', {}, { width: 200, height: 120 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(looseSvg), false, 'SVG outside content scope must be rejected');
+const smallSvg = makeNodeIn(fdoc, prose, 'svg', {}, { width: 64, height: 48 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(smallSvg), false, 'small SVG (<96x64) must be rejected');
+
+// Rejected: plugin detail / accounts images
+const pluginTab = makeNodeIn(fdoc, fdoc.body, 'div', { id: 'plugin-detail-tabpanel' }, { width: 360, height: 500 });
+const pluginImg = makeNodeIn(fdoc, pluginTab, 'img', { src: 'https://example.com/plugin.png' }, { width: 72, height: 72 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(pluginImg), false, 'plugin detail card image must be rejected');
+
+// ===========================================================================
+// 5. End-to-end upstream [data-testid="media-modal"] enhancement lifecycle
+// ===========================================================================
+function mountMockMediaModal(env) {
+  const d = env.doc;
+  const modal = makeNodeIn(d, d.body, 'div', { 'data-testid': 'media-modal', role: 'dialog', 'data-open': '' }, { width: 360, height: 800 });
+  const header = makeNodeIn(d, modal, 'div', { 'data-testid': 'media-modal-header' }, { width: 360, height: 56 });
+  let copyClicked = 0, downloadClicked = 0, closeClicked = 0;
+  const copyBtn = makeNodeIn(d, header, 'button', { 'data-testid': 'media-modal-copy' }, { width: 36, height: 36 });
+  copyBtn.addEventListener('click', () => { copyClicked++; });
+  const downloadBtn = makeNodeIn(d, header, 'button', { 'data-testid': 'media-modal-download' }, { width: 36, height: 36 });
+  downloadBtn.addEventListener('click', () => { downloadClicked++; });
+  const closeBtn = makeNodeIn(d, header, 'button', { 'data-testid': 'media-modal-close' }, { width: 36, height: 36 });
+  closeBtn.addEventListener('click', () => { closeClicked++; if (modal.parentNode) modal.parentNode.removeChild(modal); });
+
+  const bodyWrap = makeNodeIn(d, modal, 'div', {}, { width: 360, height: 744 });
+  const stage = makeNodeIn(d, bodyWrap, 'div', { 'data-testid': 'media-modal-stage' }, { width: 360, height: 680 });
+  let backdropDismissed = 0;
+  stage.addEventListener('click', (ev) => { if (!ev._stopped && ev.target === stage) backdropDismissed++; });
+
+  const innerWrap = makeNodeIn(d, stage, 'div', {}, { width: 360, height: 680 });
+  const img = makeNodeIn(d, innerWrap, 'img', {
+    'data-testid': 'media-modal-image',
+    src: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+    class: 'rounded-lg border border-border bg-card p-4',
+  }, { width: 348, height: 70 }, { naturalWidth: 1600, naturalHeight: 320 });
+
+  const footerBar = makeNodeIn(d, bodyWrap, 'div', {}, { width: 360, height: 64 });
+  makeNodeIn(d, footerBar, 'div', { 'data-testid': 'media-modal-zoom-controls' }, { width: 150, height: 40 });
+
+  return {
+    modal, stage, innerWrap, img, footerBar, copyBtn, downloadBtn, closeBtn,
+    getCounts: () => ({ copyClicked, downloadClicked, closeClicked, backdropDismissed }),
+  };
+}
+
+const m1 = mountMockMediaModal(localEnv);
+localEnv.api.scan(localEnv.doc);
+
+assert.strictEqual(m1.modal.classList.contains('agy-mz-enhanced'), true, 'media-modal must be marked enhanced');
+assert.strictEqual(localEnv.api.getActiveCount().modals, 1);
+
+// Copy / Download buttons remain untouched and functional
+m1.copyBtn.click();
+m1.downloadBtn.click();
+assert.strictEqual(m1.getCounts().copyClicked, 1, 'upstream Copy button must stay intact');
+assert.strictEqual(m1.getCounts().downloadClicked, 1, 'upstream Download button must stay intact');
+
+// Upgraded zoom controls step well past 400% all the way to 1000%
+const zoomInBtn = m1.footerBar.querySelector('[data-testid="agy-mz-zoom-in"]');
+const zoomOutBtn = m1.footerBar.querySelector('[data-testid="agy-mz-zoom-out"]');
+const zoomResetBtn = m1.footerBar.querySelector('[data-testid="agy-mz-zoom-reset"]');
+const zoomFitBtn = m1.footerBar.querySelector('[data-testid="agy-mz-zoom-fit"]');
+assert.ok(zoomInBtn && zoomOutBtn && zoomResetBtn && zoomFitBtn, 'all upgraded zoom pill controls must mount');
+assert.strictEqual(zoomResetBtn.textContent, '100%');
+assert.strictEqual(zoomFitBtn.textContent, '1:1');
+
+for (let i = 0; i < 12; i++) zoomInBtn.click();
+assert.strictEqual(zoomResetBtn.textContent, '1000%', 'zoom must reach 1000% max (past upstream 400%)');
+assert.strictEqual(zoomInBtn.disabled, true, '+ button must disable at 1000%');
+assert.strictEqual(zoomFitBtn.textContent, 'Fit', 'mode button must show Fit when zoomed');
+assert.ok(m1.innerWrap.style.transform.includes('scale(10)'), `transform must scale to 10, got ${m1.innerWrap.style.transform}`);
+
+// Tap % readout resets cleanly to 100% Fit
+zoomResetBtn.click();
+assert.strictEqual(zoomResetBtn.textContent, '100%', 'tapping % readout must reset to 100% Fit');
+assert.strictEqual(zoomFitBtn.textContent, '1:1');
+
+// Tap 1:1 jumps straight to readable native ratio (~460%) for 1600px Mermaid on 348px mobile
+zoomFitBtn.click();
+assert.strictEqual(zoomResetBtn.textContent, '460%', '1:1 must zoom 1600px Mermaid on 348px stage to ~460%');
+zoomFitBtn.click();
+assert.strictEqual(zoomResetBtn.textContent, '100%', 'tapping Fit must return to 100%');
+
+// Step down to 25% minimum
+for (let i = 0; i < 5; i++) zoomOutBtn.click();
+assert.strictEqual(zoomResetBtn.textContent, '25%', 'zoom out must reach 25% minimum');
+assert.strictEqual(zoomOutBtn.disabled, true, '- button must disable at 25%');
+zoomResetBtn.click();
+
+// Two-finger pinch-to-zoom + 2->1 finger pan handoff
+const pinchStart = m1.stage.dispatch('touchstart', {
+  touches: [
+    { identifier: 1, clientX: 130, clientY: 340, target: m1.img },
+    { identifier: 2, clientX: 230, clientY: 340, target: m1.img },
+  ],
+});
+assert.strictEqual(pinchStart.defaultPrevented, true, '2-finger pinch touchstart must call preventDefault');
+m1.stage.dispatch('touchmove', {
+  touches: [
+    { identifier: 1, clientX: 30, clientY: 340, target: m1.img },
+    { identifier: 2, clientX: 330, clientY: 340, target: m1.img },
+  ],
+});
+localEnv.advanceTime(20);
+assert.strictEqual(zoomResetBtn.textContent, '300%', 'tripling pinch distance must zoom to 300%');
+
+// Lift finger 2, keep finger 1 -> pan right without jump
+m1.stage.dispatch('touchend', {
+  touches: [{ identifier: 1, clientX: 30, clientY: 340, target: m1.img }],
+  changedTouches: [{ identifier: 2, clientX: 330, clientY: 340, target: m1.img }],
+});
+m1.stage.dispatch('touchmove', {
+  touches: [{ identifier: 1, clientX: 180, clientY: 340, target: m1.img }],
+});
+localEnv.advanceTime(20);
+assert.ok(m1.innerWrap.style.transform.includes('translate3d(150px, 0px, 0)'),
+  `2->1 finger pan must translate +150px cleanly, got ${m1.innerWrap.style.transform}`);
+m1.stage.dispatch('touchend', {
+  touches: [],
+  changedTouches: [{ identifier: 1, clientX: 180, clientY: 340, target: m1.img }],
+});
+
+// Stray click while zoomed must NOT dismiss modal
+const strayClick = m1.stage.dispatch('click', { target: m1.stage });
+assert.strictEqual(strayClick._stopped, true, 'click while zoomed must be suppressed');
+assert.strictEqual(m1.getCounts().backdropDismissed, 0, 'modal must not close on zoomed click');
+
+// Double-tap resets to Fit, then double-tap zooms in at tap point
+localEnv.advanceTime(600);
+m1.stage.dispatch('touchstart', { touches: [{ identifier: 3, clientX: 220, clientY: 340, target: m1.img }] });
+m1.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 3, clientX: 220, clientY: 340, target: m1.img }] });
+localEnv.advanceTime(120);
+m1.stage.dispatch('touchstart', { touches: [{ identifier: 4, clientX: 222, clientY: 341, target: m1.img }] });
+m1.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 4, clientX: 222, clientY: 341, target: m1.img }] });
+assert.strictEqual(zoomResetBtn.textContent, '100%', 'double-tap when zoomed must reset to 100% Fit');
+
+localEnv.advanceTime(400);
+m1.stage.dispatch('touchstart', { touches: [{ identifier: 5, clientX: 240, clientY: 340, target: m1.img }] });
+m1.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 5, clientX: 240, clientY: 340, target: m1.img }] });
+localEnv.advanceTime(120);
+m1.stage.dispatch('touchstart', { touches: [{ identifier: 6, clientX: 241, clientY: 340, target: m1.img }] });
+m1.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 6, clientX: 241, clientY: 340, target: m1.img }] });
+assert.ok(parseInt(zoomResetBtn.textContent, 10) >= 300, `double-tap on wide Mermaid must smart-zoom >=300%, got ${zoomResetBtn.textContent}`);
+
+// Hold-to-repeat on '+' button advances multiple steps and stops on release
+zoomResetBtn.click();
+assert.strictEqual(zoomResetBtn.textContent, '100%');
+zoomInBtn.dispatch('touchstart', { touches: [{ clientX: 200, clientY: 760 }] });
+localEnv.advanceTime(600); // 340ms delay + ~2 repeats
+zoomInBtn.dispatch('touchend', { touches: [] });
+const afterHoldPct = parseInt(zoomResetBtn.textContent, 10);
+assert.ok(afterHoldPct >= 150, `hold-to-repeat + must advance multiple steps, got ${afterHoldPct}%`);
+// Follow-up synthetic click immediately after hold must be suppressed; subsequent tap after settle works
+zoomInBtn.click();
+assert.strictEqual(parseInt(zoomResetBtn.textContent, 10), afterHoldPct, 'click right after hold-repeat must not double-step');
+localEnv.advanceTime(200);
+zoomResetBtn.click();
+
+// Cursor-anchored wheel zoom on desktop zooms smoothly past 100% toward cursor
+m1.stage.dispatch('wheel', { deltaY: -180, deltaMode: 0, ctrlKey: false, clientX: 280, clientY: 340 });
+localEnv.advanceTime(20);
+const afterWheelPct = parseInt(zoomResetBtn.textContent, 10);
+assert.ok(afterWheelPct > 120, `wheel scroll up must zoom in, got ${afterWheelPct}%`);
+assert.ok(m1.innerWrap.style.transform.includes('translate3d(-'),
+  `wheel zoom anchored right of center must shift tx negative, got ${m1.innerWrap.style.transform}`);
+
+// Keyboard shortcuts: 0 resets, ArrowLeft at Fit passes through, + zooms in, ArrowLeft when zoomed pans
+m1.modal.dispatch('keydown', { key: '0' });
+assert.strictEqual(zoomResetBtn.textContent, '100%', 'key 0 must reset to 100% Fit');
+const arrowAtFit = m1.modal.dispatch('keydown', { key: 'ArrowLeft' });
+assert.strictEqual(arrowAtFit.defaultPrevented, false, 'ArrowLeft at Fit must pass through to gallery nav');
+m1.modal.dispatch('keydown', { key: '+' });
+m1.modal.dispatch('keydown', { key: '+' });
+assert.ok(parseInt(zoomResetBtn.textContent, 10) >= 150, 'key + must zoom in');
+const arrowWhenZoomed = m1.modal.dispatch('keydown', { key: 'ArrowLeft' });
+assert.strictEqual(arrowWhenZoomed.defaultPrevented, true, 'ArrowLeft when zoomed must pan and preventDefault');
+m1.modal.dispatch('keydown', { key: '0' });
+
+// Desktop mouse double-click zooms in cleanly and second double-click resets to Fit
+localEnv.advanceTime(600);
+m1.stage.dispatch('dblclick', { clientX: 240, clientY: 340 });
+assert.ok(parseInt(zoomResetBtn.textContent, 10) >= 300, 'mouse dblclick at Fit must smart-zoom');
+m1.stage.dispatch('dblclick', { clientX: 240, clientY: 340 });
+assert.strictEqual(zoomResetBtn.textContent, '100%', 'mouse dblclick when zoomed must reset to Fit');
+
+// Android Back closes upstream media-modal cleanly and leaks zero active modals
+assert.strictEqual(localEnv.win.__agHandleAndroidBack(), true, 'Android Back must close upstream media-modal');
+assert.strictEqual(m1.getCounts().closeClicked, 1, 'Android Back must trigger media-modal-close');
+localEnv.api.scan(localEnv.doc);
+assert.strictEqual(localEnv.api.getActiveCount().modals, 0, 'closed modal must be pruned cleanly');
+
+// Repeated open/close cycles must not leak window listeners
+const baseWinListeners = localEnv.listenerCounts.win;
+for (let cycle = 0; cycle < 5; cycle++) {
+  const m = mountMockMediaModal(localEnv);
+  localEnv.api.scan(localEnv.doc);
+  assert.strictEqual(localEnv.api.getActiveCount().modals, 1);
+  m.closeBtn.click();
+  localEnv.api.scan(localEnv.doc);
+}
+assert.strictEqual(localEnv.api.getActiveCount().modals, 0);
+assert.strictEqual(localEnv.listenerCounts.win, baseWinListeners, 'repeated open/close must leak zero window listeners');
+
+// ===========================================================================
+// 6. Standalone [data-testid="zoomable-media-viewport"] enhancement
+// ===========================================================================
+const vp = makeNodeIn(fdoc, fdoc.body, 'div', { 'data-testid': 'zoomable-media-viewport' }, { width: 360, height: 600 });
+const vpToolbar = makeNodeIn(fdoc, vp, 'div', { 'data-testid': 'media-viewport-toolbar' }, { width: 360, height: 40 });
+const panBtn = makeNodeIn(fdoc, vpToolbar, 'button', { 'data-testid': 'media-mode-pan', 'aria-pressed': 'false' }, { width: 40, height: 28 });
+const vpStage = makeNodeIn(fdoc, vp, 'div', { 'data-testid': 'media-viewport-stage' }, { width: 360, height: 560 });
+const vpLayer = makeNodeIn(fdoc, vpStage, 'div', { 'data-testid': 'media-transform-layer' }, { width: 360, height: 560 });
+const vpViewer = makeNodeIn(fdoc, vpLayer, 'div', { 'data-testid': 'image-file-viewer' }, { width: 360, height: 560 });
+makeNodeIn(fdoc, vpViewer, 'img', { src: 'blob:img' }, { width: 340, height: 240 }, { naturalWidth: 1360, naturalHeight: 960 });
+
+localEnv.api.scan(localEnv.doc);
+assert.strictEqual(vp.classList.contains('agy-mz-viewport-enhanced'), true);
+const vpZoomIn = vpToolbar.querySelector('[data-testid="agy-mz-zoom-in"]');
+const vpReadout = vpToolbar.querySelector('[data-testid="agy-mz-zoom-reset"]');
+assert.ok(vpZoomIn && vpReadout, 'standalone viewport must receive upgraded zoom controls');
+for (let i = 0; i < 8; i++) vpZoomIn.click();
+assert.ok(parseInt(vpReadout.textContent, 10) > 400, `viewport zoom must exceed 400%, got ${vpReadout.textContent}`);
+
+// Annotate mode (pan aria-pressed=false) must NOT hijack left-button mouse drag
+const annotateMouseDown = vpStage.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 }, { captureOnly: true });
+assert.strictEqual(annotateMouseDown.defaultPrevented, false, 'Annotate mode left mouse drag must pass through');
+
+// Pan mode (pan aria-pressed=true) DOES handle left-button mouse drag
+panBtn.setAttribute('aria-pressed', 'true');
+const panMouseDown = vpStage.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 }, { captureOnly: true });
+assert.strictEqual(panMouseDown.defaultPrevented, true, 'Pan mode left mouse drag must be handled by controller');
+localEnv.win.dispatch('mouseup', {});
+
+vp.parentNode.removeChild(vp);
+localEnv.api.scan(localEnv.doc);
+assert.strictEqual(localEnv.api.getActiveCount().viewports, 0, 'unmounted viewport must clean up');
+
+// ===========================================================================
+// 7. Tap-to-inspect inline lightbox + Escape & Android Back + Haptic token
+// ===========================================================================
+// Tapping an eligible inline image opens standalone lightbox
+fdoc.dispatch('click', { button: 0, target: goodImg });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), true, 'tapping eligible inline img must open inline lightbox');
+const inlineOverlay = fdoc.querySelector('[data-testid="agy-media-zoom-lightbox"]');
+assert.ok(inlineOverlay, 'inline lightbox overlay must mount');
+assert.strictEqual(inlineOverlay.getAttribute('role'), 'dialog');
+assert.strictEqual(inlineOverlay.getAttribute('data-state'), 'open');
+
+// Token-gated haptic feedback check
+assert.ok(localEnv.haptics.length > 0 && localEnv.haptics.every(([tok]) => tok === 'tok-mz-789'),
+  `performHapticFeedback must pass __AG_NATIVE_BRIDGE_TOKEN__, got ${JSON.stringify(localEnv.haptics)}`);
+
+// Android Back closes inline lightbox cleanly
+assert.strictEqual(localEnv.win.__agHandleAndroidBack(), true, 'Android Back must close inline lightbox');
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'inline lightbox must be closed after Back');
+assert.strictEqual(fdoc.querySelector('[data-testid="agy-media-zoom-lightbox"]'), null);
+
+// Opening on inline SVG and closing via Escape key
+fdoc.dispatch('click', { button: 0, target: svgChild });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), true, 'tapping inline content SVG must open inline lightbox');
+fdoc.dispatch('keydown', { key: 'Escape' });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'Escape key must close inline lightbox');
+
+// Tapping a small avatar or button image must NEVER open inline lightbox
+fdoc.dispatch('click', { button: 0, target: avatarImg });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'tapping avatar must not open lightbox');
+fdoc.dispatch('click', { button: 0, target: btnImg });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'tapping button image must not open lightbox');
+
+// Scrolling (>10px touchmove) followed by stray click must NOT open inline lightbox
+fdoc.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
+fdoc.dispatch('touchmove', { touches: [{ clientX: 100, clientY: 240 }] });
+fdoc.dispatch('click', { button: 0, target: goodImg });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'scroll drag must not open inline lightbox');
+
+localEnv.api.teardown();
+console.log('media_zoom selftest: OK');
+EOF
+fi
