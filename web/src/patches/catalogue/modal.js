@@ -325,7 +325,6 @@ function openCatalogueModal(initialTab) {
 
     var actions = document.createElement('div');
     actions.className = 'agy-cat-row';
-    actions.style.flexWrap = 'nowrap';
 
     if (item.isPlugin) {
       if (isInstalled && item.livePlugin && store && !item.forceDisabled && typeof store.togglePlugin === 'function') {

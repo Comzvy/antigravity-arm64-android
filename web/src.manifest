@@ -80,6 +80,10 @@ src/patches/catalogue/modal.js
 src/patches/catalogue/inject.js
 src/patches/catalogue/public-api.js
 
+bundle iife patches/plugin_layout.js
+src/patches/plugin_layout/styles.js
+src/patches/plugin_layout/public-api.js
+
 bundle iife patches/voice_input.js
 src/patches/voice_input/config.js
 src/patches/voice_input/wav.js

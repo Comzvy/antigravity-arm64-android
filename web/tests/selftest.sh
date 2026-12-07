@@ -1183,6 +1183,8 @@ function runBridgeCore({ search = '', hash = '', pathname = '/', injectedEndpoin
 });
 EOF
 
+    bash "$TMP/web/tests/test_plugin_layout.sh" "$TMP/web"
+
     node - \
         "$TMP/web/generated/boot/theme-bootstrap.js" \
         "$TMP/web/generated/patches/ai_models_menu.js" \

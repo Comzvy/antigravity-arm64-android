@@ -20,7 +20,7 @@ var CATALOGUE_PLUGINS = [
     isPlugin: true,
     repoUrl: 'https://github.com/rtk-ai/rtk.git',
     subPath: '',
-    description: 'Runtime Tool Kit: condensates command output, saving context window tokens on terminal operations.'
+    description: 'Runtime Tool Kit: condenses command output, saving context window tokens on terminal operations.'
   },
   {
     id: 'antislop',
