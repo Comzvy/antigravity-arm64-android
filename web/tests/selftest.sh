@@ -2327,6 +2327,14 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
   };
 
   api.registerTerminal(mockTerm, containerEl, () => {}, () => {});
+  // Regression check: FitAddon reads border-box width/height of containerEl, so .agy-term-viewport-wrap must keep padding: 0 and width: auto
+  const injectedStyle = doc.getElementById('agy-terminal-mobile-styles');
+  assert.ok(injectedStyle && typeof injectedStyle.textContent === 'string', 'terminal mobile styles must be injected');
+  const vpWrapMatch = injectedStyle.textContent.match(/\.agy-term-viewport-wrap\s*\{([^}]*)\}/);
+  assert.ok(vpWrapMatch, '.agy-term-viewport-wrap CSS rule must exist');
+  assert.ok(/padding:\s*0\s*!important/.test(vpWrapMatch[1]), '.agy-term-viewport-wrap must keep padding: 0 !important for FitAddon sizing');
+  assert.ok(/width:\s*auto\s*!important/.test(vpWrapMatch[1]), '.agy-term-viewport-wrap must set width: auto !important with margins');
+  assert.ok(/margin:\s*8px 10px 4px 10px\s*!important/.test(vpWrapMatch[1]), '.agy-term-viewport-wrap must inset via margin rather than padding');
   const toolbar = hostEl.querySelector('[data-testid="terminal-mobile-toolbar"]');
   assert.ok(toolbar, 'mobile terminal toolbar must mount inside active terminal host');
   assert.ok(toolbar.querySelector('[data-term-key="up"]'), 'Up arrow key must exist');
