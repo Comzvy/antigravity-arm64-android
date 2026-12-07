@@ -381,6 +381,57 @@ function createZoomController(opts) {
     beginInteraction();
   }
 
+  var MZ_STAGE_INTERACTIVE_SELECTOR = [
+    'button',
+    'a[href]',
+    '[role="button"]',
+    '[role="menuitem"]',
+    '[role="option"]',
+    '[role="checkbox"]',
+    '[role="radio"]',
+    '[role="switch"]',
+    '[role="combobox"]',
+    'input',
+    'textarea',
+    'select',
+    '[contenteditable="true"]',
+    '[data-agy-no-zoom]'
+  ].join(',');
+
+  function getEventElement(target) {
+    if (!target) return null;
+    if (target.nodeType === 1) return target;
+    return target.parentElement || null;
+  }
+
+  function isEventInsideStage(ev) {
+    if (!ev || !stage) return false;
+    var t = getEventElement(ev.target);
+    if (!t) return false;
+    if (t === stage) return true;
+    return typeof stage.contains === 'function' ? stage.contains(t) : false;
+  }
+
+  function isInteractiveInsideStage(target) {
+    var el = getEventElement(target);
+    if (!el || el === stage || el === contentEl) return false;
+    var match = null;
+    try {
+      match = typeof el.closest === 'function' ? el.closest(MZ_STAGE_INTERACTIVE_SELECTOR) : null;
+    } catch (_) {
+      match = null;
+    }
+    if (!match || match === stage || match === contentEl) return false;
+    return typeof stage.contains === 'function' ? stage.contains(match) : true;
+  }
+
+  function stopEventCompletely(ev) {
+    if (!ev) return;
+    if (ev.cancelable !== false && typeof ev.preventDefault === 'function') ev.preventDefault();
+    if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+    if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  }
+
   function onTouchStart(ev) {
     if (destroyed || !ev.touches || ev.touches.length === 0) return;
     if (ev.touches.length >= 2) {
@@ -389,6 +440,7 @@ function createZoomController(opts) {
       return;
     }
     if (ev.touches.length === 1) {
+      if (isInteractiveInsideStage(ev.target)) return;
       initTouchPan(ev.touches[0], true);
     }
   }
@@ -487,8 +539,8 @@ function createZoomController(opts) {
           handleSmartDoubleTap(endX, endY);
           return;
         }
-        // Only arm double-tap when tapping media or when already zoomed (tapping empty backdrop at 1x should dismiss immediately)
-        if (tappedTarget !== stage || state.scale > 1.02) {
+        // Only arm double-tap when tapping media or when not at Fit (tapping empty backdrop at 1x should dismiss immediately)
+        if (tappedTarget !== stage || !mzIsAtFit(state)) {
           lastTap = { time: now, x: endX, y: endY };
         } else {
           lastTap = null;
@@ -530,9 +582,10 @@ function createZoomController(opts) {
 
   function onMouseDown(ev) {
     if (destroyed) return;
+    if (!isEventInsideStage(ev)) return;
+    if (isInteractiveInsideStage(ev.target)) return;
     if (!canStartMousePan(ev)) return;
-    ev.preventDefault();
-    ev.stopPropagation();
+    stopEventCompletely(ev);
     mouseDragging = true;
     dragStartX = ev.clientX;
     dragStartY = ev.clientY;
@@ -581,8 +634,9 @@ function createZoomController(opts) {
 
   function onDblClick(ev) {
     if (destroyed) return;
-    ev.preventDefault();
-    ev.stopPropagation();
+    if (!isEventInsideStage(ev)) return;
+    if (isInteractiveInsideStage(ev.target)) return;
+    stopEventCompletely(ev);
     if ((nowMs() - lastTouchEndMs) < MZ_SYNTH_DBLCLICK_SUPPRESS_MS) {
       return;
     }
@@ -592,10 +646,11 @@ function createZoomController(opts) {
 
   function onWheel(ev) {
     if (destroyed) return;
+    if (!isEventInsideStage(ev)) return;
+    if (isInteractiveInsideStage(ev.target)) return;
     var isPinchCtrl = Boolean(ev.ctrlKey || ev.metaKey);
     if (wheelZoomWithoutCtrl || isPinchCtrl) {
-      ev.preventDefault();
-      ev.stopPropagation();
+      stopEventCompletely(ev);
       beginInteraction();
       var nextScale = mzComputeWheelScale(state.scale, ev.deltaY, ev.deltaMode, isPinchCtrl);
       var m = measureMetrics();
@@ -608,8 +663,7 @@ function createZoomController(opts) {
       return;
     }
     // Non-ctrl wheel in standalone file viewer tab: smooth clamped pan
-    ev.preventDefault();
-    ev.stopPropagation();
+    stopEventCompletely(ev);
     if (state.scale <= 1.01) return;
     beginInteraction();
     var metrics = measureMetrics();
@@ -622,6 +676,7 @@ function createZoomController(opts) {
 
   function onStageClickCapture(ev) {
     if (destroyed) return;
+    if (isInteractiveInsideStage(ev.target)) return;
     var now = nowMs();
     if (now < suppressClickUntil || !mzIsAtFit(state)) {
       // Prevent zoomed/panned/dragged interactions from accidentally dismissing the modal.
@@ -716,15 +771,19 @@ function createZoomController(opts) {
     onResize();
   }
 
-  // Attach listeners
+  // Attach listeners:
+  // Capture-phase mousedown / wheel / dblclick live on `doc` (strictly above
+  // React #root and stage) so upstream AT_TARGET wheel listeners and React
+  // #root onMouseDownCapture never double-transform before we intercept.
+  var captureRoot = (doc && typeof doc.addEventListener === 'function') ? doc : stage;
   stage.addEventListener('touchstart', onTouchStart, { passive: false });
   stage.addEventListener('touchmove', onTouchMove, { passive: false });
   stage.addEventListener('touchend', onTouchEnd, { passive: false });
   stage.addEventListener('touchcancel', onTouchCancel, { passive: true });
-  stage.addEventListener('mousedown', onMouseDown, true);
-  stage.addEventListener('dblclick', onDblClick, true);
-  stage.addEventListener('wheel', onWheel, { passive: false, capture: true });
   stage.addEventListener('click', onStageClickCapture, true);
+  captureRoot.addEventListener('mousedown', onMouseDown, true);
+  captureRoot.addEventListener('dblclick', onDblClick, true);
+  captureRoot.addEventListener('wheel', onWheel, { passive: false, capture: true });
 
   if (win && typeof win.addEventListener === 'function') {
     win.addEventListener('mousemove', onMouseMove);
@@ -769,10 +828,10 @@ function createZoomController(opts) {
       stage.removeEventListener('touchmove', onTouchMove);
       stage.removeEventListener('touchend', onTouchEnd);
       stage.removeEventListener('touchcancel', onTouchCancel);
-      stage.removeEventListener('mousedown', onMouseDown, true);
-      stage.removeEventListener('dblclick', onDblClick, true);
-      stage.removeEventListener('wheel', onWheel, true);
       stage.removeEventListener('click', onStageClickCapture, true);
+      captureRoot.removeEventListener('mousedown', onMouseDown, true);
+      captureRoot.removeEventListener('dblclick', onDblClick, true);
+      captureRoot.removeEventListener('wheel', onWheel, true);
       if (stage.classList) {
         stage.classList.remove('agy-mz-interacting', 'agy-mz-animating', 'agy-mz-can-pan', 'agy-mz-dragging');
       }

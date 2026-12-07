@@ -39,7 +39,9 @@ function pruneDisconnectedEntries() {
   }
   for (var j = mzViewportEntries.length - 1; j >= 0; j--) {
     var v = mzViewportEntries[j];
-    if (!v.viewport || v.viewport.isConnected === false || !v.stage || v.stage.isConnected === false) {
+    if (!v.viewport || v.viewport.isConnected === false ||
+        !v.stage || v.stage.isConnected === false ||
+        !v.contentEl || v.contentEl.isConnected === false) {
       mzViewportEntries.splice(j, 1);
       try { v.destroy(); } catch (_) {}
     }
@@ -134,13 +136,21 @@ function enhanceMediaModal(modalEl) {
 function enhanceMediaViewport(viewportEl) {
   if (!viewportEl || typeof viewportEl.querySelector !== 'function') return null;
 
-  var existing = findViewportEntry(viewportEl);
-  if (existing) return existing;
-
   var stage = viewportEl.querySelector(MZ_VIEWPORT_STAGE_SELECTOR);
-  var contentEl = viewportEl.querySelector(MZ_VIEWPORT_CONTENT_SELECTOR) ||
-    viewportEl.querySelector('[data-testid="media-transform-layer"]');
+  // Strictly wait for [data-testid="image-file-viewer"] (rendered once blobUrl resolves)
+  // rather than falling back to React-owned [data-testid="media-transform-layer"].
+  var contentEl = viewportEl.querySelector(MZ_VIEWPORT_CONTENT_SELECTOR);
   if (!stage || !contentEl) return null;
+
+  var existing = findViewportEntry(viewportEl);
+  if (existing) {
+    if (existing.stage === stage && existing.contentEl === contentEl) {
+      return existing;
+    }
+    var oldIdx = mzViewportEntries.indexOf(existing);
+    if (oldIdx >= 0) mzViewportEntries.splice(oldIdx, 1);
+    try { existing.destroy(); } catch (_) {}
+  }
 
   var doc = viewportEl.ownerDocument || document;
   ensureMediaZoomStyles(doc);
@@ -260,6 +270,10 @@ function installInlineTapInspector(doc) {
       if (ev.button !== undefined && ev.button !== 0) return;
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       if (isInlineLightboxOpen()) return;
+      // Bail if upstream media-modal is open (or was just opened during bubble phase).
+      if (typeof doc.querySelector === 'function' && doc.querySelector(MZ_MODAL_SELECTOR + ':not([data-closed])')) {
+        return;
+      }
 
       // Ignore clicks while user has an active text selection.
       var win = doc.defaultView || window;

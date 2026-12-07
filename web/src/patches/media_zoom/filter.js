@@ -75,6 +75,47 @@ var MZ_CONTENT_SCOPE_SELECTOR = [
 var MZ_DECORATIVE_TOKEN_RE = /\b(avatar|icon|icons|lucide|material-symbols|spinner|loader|badge|emoji|favicon|symbol|glyph|checkmark|chevron)\b/i;
 var MZ_LOGO_TOKEN_RE = /\b(logo|brand|app-icon|plugin-icon)\b/i;
 var MZ_ICON_SRC_RE = /(?:symbols-icons|favicon|\/icons?\/|emoji|avatar)/i;
+var MZ_CLICKABLE_CLASS_RE = /\b(cursor-pointer|cursor-zoom-in)\b/;
+
+function mzHasReactOnClick(node) {
+  if (!node || typeof node !== 'object') return false;
+  try {
+    var keys = Object.keys(node);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k.indexOf('__reactProps$') === 0 || k.indexOf('__reactEventHandlers$') === 0) {
+        var props = node[k];
+        if (props && (typeof props.onClick === 'function' || typeof props.onClickCapture === 'function')) {
+          return true;
+        }
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
+function mzHasInlineClickHandler(el) {
+  var cur = el;
+  var depth = 0;
+  while (cur && cur.nodeType === 1 && depth < 4) {
+    if (typeof cur.onclick === 'function') return true;
+    if (typeof cur.hasAttribute === 'function' && cur.hasAttribute('onclick')) return true;
+    if (MZ_CLICKABLE_CLASS_RE.test(mzGetClassString(cur))) return true;
+    if (mzHasReactOnClick(cur)) return true;
+
+    // Stop walking once we reach a broad content container or document body
+    var tag = (cur.tagName || '').toLowerCase();
+    if (tag === 'body' || tag === 'html' || tag === 'article' || tag === 'main') break;
+    if (depth > 0 && cur.matches && (function () {
+      try { return cur.matches(MZ_CONTENT_SCOPE_SELECTOR); } catch (_) { return false; }
+    })()) {
+      break;
+    }
+    cur = cur.parentElement;
+    depth++;
+  }
+  return false;
+}
 
 function mzSafeClosest(el, selector) {
   if (!el || typeof el.closest !== 'function') return null;
@@ -158,6 +199,10 @@ function isInspectableInlineMedia(el) {
 
   // Exclude anything inside interactive UI controls (buttons, links, tabs, menus, headers, nav).
   if (mzSafeClosest(el, MZ_INTERACTIVE_ANCESTOR_SELECTOR)) return false;
+
+  // Exclude elements (or immediate wrappers) that already have their own click/zoom handler
+  // (e.g. upstream SUb diff `cursor-zoom-in`, ImageAnswer `cursor-pointer`, inline onclick, React onClick).
+  if (mzHasInlineClickHandler(el)) return false;
 
   // Exclude non-content dialogs (modals/popovers) unless explicitly inside a markdown/prose scope.
   if (mzSafeClosest(el, '[role="dialog"], [role="alertdialog"], [data-bottom-sheet-popup]') &&

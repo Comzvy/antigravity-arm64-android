@@ -134,17 +134,56 @@ function createHarness({ isRemoteControl = false, useHead = true, token = 'tok-m
           defaultPrevented: false,
           cancelable: true,
           _stopped: false,
+          _immediateStopped: false,
           preventDefault() { this.defaultPrevented = true; },
           stopPropagation() { this._stopped = true; },
+          stopImmediatePropagation() { this._stopped = true; this._immediateStopped = true; },
         }, ev);
-        const phases = captureOnly ? [true] : [true, false];
-        for (const cap of phases) {
-          const set = map.get(`${type}:${cap}`);
-          if (set) {
-            for (const fn of Array.from(set)) {
-              fn.call(this, event);
+        const invokeOn = (node, cap) => {
+          const set = node._listeners && node._listeners.get(`${type}:${cap}`);
+          if (!set) return;
+          event.currentTarget = node;
+          for (const fn of Array.from(set)) {
+            if (event._immediateStopped) break;
+            fn.call(node, event);
+          }
+        };
+        // Real DOM ancestor path propagation (doc -> ... -> target) for Elements
+        if (this.nodeType === 1) {
+          const ancestors = [];
+          let cur = this.parentNode;
+          while (cur) {
+            ancestors.unshift(cur);
+            cur = cur.parentNode;
+          }
+          if (this.ownerDocument && ancestors[0] !== this.ownerDocument) {
+            ancestors.unshift(this.ownerDocument);
+          }
+          // 1. Capture phase on ancestors
+          for (const anc of ancestors) {
+            if (event._stopped) break;
+            invokeOn(anc, true);
+          }
+          // 2. AT_TARGET phase on this element (capture then bubble)
+          if (!event._stopped) {
+            invokeOn(this, true);
+            if (!captureOnly && !event._immediateStopped) {
+              invokeOn(this, false);
             }
           }
+          // 3. Bubble phase on ancestors
+          if (!captureOnly && !event._stopped) {
+            for (let i = ancestors.length - 1; i >= 0; i--) {
+              if (event._stopped) break;
+              invokeOn(ancestors[i], false);
+            }
+          }
+          return event;
+        }
+        const phases = captureOnly ? [true] : [true, false];
+        for (const cap of phases) {
+          if (event._immediateStopped) break;
+          invokeOn(this, cap);
         }
         return event;
       },
@@ -244,6 +283,7 @@ function createHarness({ isRemoteControl = false, useHead = true, token = 'tok-m
         }
         return null;
       },
+      matches(sel) { return matchesSelector(this, sel); },
       querySelectorAll(sel) {
         const out = [];
         const walk = (node) => {
@@ -590,6 +630,24 @@ const pluginTab = makeNodeIn(fdoc, fdoc.body, 'div', { id: 'plugin-detail-tabpan
 const pluginImg = makeNodeIn(fdoc, pluginTab, 'img', { src: 'https://example.com/plugin.png' }, { width: 72, height: 72 });
 assert.strictEqual(localEnv.api.isInspectableInlineMedia(pluginImg), false, 'plugin detail card image must be rejected');
 
+// Rejected: clickable upstream <img>s without button/a/role=button (SUb cursor-zoom-in, ImageAnswer cursor-pointer, onclick, React __reactProps$ onClick)
+const subDiffImg = makeNodeIn(fdoc, prose, 'img', { src: 'data:image/png;base64,BBB', class: 'max-w-full object-contain cursor-zoom-in' }, { width: 300, height: 200 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(subDiffImg), false, 'SUb cursor-zoom-in img must be rejected');
+
+const answerImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/ans.png', class: 'w-full rounded-sm cursor-pointer' }, { width: 240, height: 240 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(answerImg), false, 'ImageAnswer cursor-pointer img must be rejected');
+
+const onclickAttrImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/oc.png', onclick: 'openZoom()' }, { width: 240, height: 180 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(onclickAttrImg), false, 'img with [onclick] attribute must be rejected');
+
+const reactClickImg = makeNodeIn(fdoc, prose, 'img', { src: 'https://example.com/rc.png' }, { width: 260, height: 180 }, { __reactProps$test123: { onClick: () => {} } });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(reactClickImg), false, 'img with React __reactProps$.onClick must be rejected');
+
+const zoomWrapOuter = makeNodeIn(fdoc, prose, 'div', { class: 'group/img cursor-zoom-in' }, { width: 300, height: 200 });
+const zoomWrapInner = makeNodeIn(fdoc, zoomWrapOuter, 'div', {}, { width: 300, height: 200 });
+const zoomWrapImg = makeNodeIn(fdoc, zoomWrapInner, 'img', { src: 'https://example.com/wrap.png' }, { width: 300, height: 200 });
+assert.strictEqual(localEnv.api.isInspectableInlineMedia(zoomWrapImg), false, 'img inside cursor-zoom-in wrapper must be rejected');
+
 // ===========================================================================
 // 5. End-to-end upstream [data-testid="media-modal"] enhancement lifecycle
 // ===========================================================================
@@ -608,7 +666,10 @@ function mountMockMediaModal(env) {
   const bodyWrap = makeNodeIn(d, modal, 'div', {}, { width: 360, height: 744 });
   const stage = makeNodeIn(d, bodyWrap, 'div', { 'data-testid': 'media-modal-stage' }, { width: 360, height: 680 });
   let backdropDismissed = 0;
+  let upstreamStageWheelFired = 0;
   stage.addEventListener('click', (ev) => { if (!ev._stopped && ev.target === stage) backdropDismissed++; });
+  // Simulate upstream rqb registering wheel listener on stage BEFORE media_zoom scans
+  stage.addEventListener('wheel', () => { upstreamStageWheelFired++; }, { passive: false });
 
   const innerWrap = makeNodeIn(d, stage, 'div', {}, { width: 360, height: 680 });
   const img = makeNodeIn(d, innerWrap, 'img', {
@@ -622,7 +683,7 @@ function mountMockMediaModal(env) {
 
   return {
     modal, stage, innerWrap, img, footerBar, copyBtn, downloadBtn, closeBtn,
-    getCounts: () => ({ copyClicked, downloadClicked, closeClicked, backdropDismissed }),
+    getCounts: () => ({ copyClicked, downloadClicked, closeClicked, backdropDismissed, upstreamStageWheelFired }),
   };
 }
 
@@ -740,12 +801,31 @@ localEnv.advanceTime(200);
 zoomResetBtn.click();
 
 // Cursor-anchored wheel zoom on desktop zooms smoothly past 100% toward cursor
-m1.stage.dispatch('wheel', { deltaY: -180, deltaMode: 0, ctrlKey: false, clientX: 280, clientY: 340 });
+// AND must block pre-registered upstream AT_TARGET wheel listener on stage (even when ev.target === stage!)
+m1.stage.dispatch('wheel', { deltaY: -180, deltaMode: 0, ctrlKey: true, clientX: 280, clientY: 340 });
 localEnv.advanceTime(20);
 const afterWheelPct = parseInt(zoomResetBtn.textContent, 10);
 assert.ok(afterWheelPct > 120, `wheel scroll up must zoom in, got ${afterWheelPct}%`);
 assert.ok(m1.innerWrap.style.transform.includes('translate3d(-'),
   `wheel zoom anchored right of center must shift tx negative, got ${m1.innerWrap.style.transform}`);
+assert.strictEqual(m1.getCounts().upstreamStageWheelFired, 0, 'pre-registered upstream stage wheel listener must NOT fire');
+
+// Double-tap on empty stage while zoomed OUT (50%) must reset cleanly to 100% Fit
+m1.modal.dispatch('keydown', { key: '0' });
+zoomOutBtn.click(); // 75%
+zoomOutBtn.click(); // 50%
+assert.strictEqual(zoomResetBtn.textContent, '50%');
+localEnv.advanceTime(600);
+m1.stage.dispatch('touchstart', { touches: [{ identifier: 11, clientX: 40, clientY: 80, target: m1.stage }] });
+m1.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 11, clientX: 40, clientY: 80, target: m1.stage }] });
+localEnv.advanceTime(120);
+m1.stage.dispatch('touchstart', { touches: [{ identifier: 12, clientX: 41, clientY: 81, target: m1.stage }] });
+m1.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 12, clientX: 41, clientY: 81, target: m1.stage }] });
+assert.strictEqual(zoomResetBtn.textContent, '100%', 'double-tap on empty stage while zoomed out (50%) must reset to 100% Fit');
+
+// Inline inspector must NOT open .agy-mz-overlay while upstream media-modal is open
+fdoc.dispatch('click', { button: 0, target: goodImg });
+assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'inline lightbox must not open while upstream media-modal is active');
 
 // Keyboard shortcuts: 0 resets, ArrowLeft at Fit passes through, + zooms in, ArrowLeft when zoomed pans
 m1.modal.dispatch('keydown', { key: '0' });
@@ -772,8 +852,9 @@ assert.strictEqual(m1.getCounts().closeClicked, 1, 'Android Back must trigger me
 localEnv.api.scan(localEnv.doc);
 assert.strictEqual(localEnv.api.getActiveCount().modals, 0, 'closed modal must be pruned cleanly');
 
-// Repeated open/close cycles must not leak window listeners
+// Repeated open/close cycles must not leak window or document listeners
 const baseWinListeners = localEnv.listenerCounts.win;
+const baseDocListeners = localEnv.listenerCounts.doc;
 for (let cycle = 0; cycle < 5; cycle++) {
   const m = mountMockMediaModal(localEnv);
   localEnv.api.scan(localEnv.doc);
@@ -783,39 +864,87 @@ for (let cycle = 0; cycle < 5; cycle++) {
 }
 assert.strictEqual(localEnv.api.getActiveCount().modals, 0);
 assert.strictEqual(localEnv.listenerCounts.win, baseWinListeners, 'repeated open/close must leak zero window listeners');
+assert.strictEqual(localEnv.listenerCounts.doc, baseDocListeners, 'repeated open/close must leak zero document listeners');
 
 // ===========================================================================
-// 6. Standalone [data-testid="zoomable-media-viewport"] enhancement
+// 6. Standalone [data-testid="zoomable-media-viewport"] enhancement:
+//    - Deferred [data-testid="image-file-viewer"] mounting (no media-transform-layer fallback)
+//    - Pre-registered #root mousedown capture (React 18 Mpd onMouseDownCapture) blocked in Pan mode
+//    - Pre-registered stage wheel blocked
+//    - Interactive comment controls inside image-file-viewer preserved when zoomed
 // ===========================================================================
-const vp = makeNodeIn(fdoc, fdoc.body, 'div', { 'data-testid': 'zoomable-media-viewport' }, { width: 360, height: 600 });
+const fakeRoot = makeNodeIn(fdoc, fdoc.body, 'div', { id: 'root' }, { width: 360, height: 800 });
+let rootMouseDownCaptureCount = 0;
+fakeRoot.addEventListener('mousedown', () => { rootMouseDownCaptureCount++; }, true);
+
+const vp = makeNodeIn(fdoc, fakeRoot, 'div', { 'data-testid': 'zoomable-media-viewport' }, { width: 360, height: 600 });
 const vpToolbar = makeNodeIn(fdoc, vp, 'div', { 'data-testid': 'media-viewport-toolbar' }, { width: 360, height: 40 });
 const panBtn = makeNodeIn(fdoc, vpToolbar, 'button', { 'data-testid': 'media-mode-pan', 'aria-pressed': 'false' }, { width: 40, height: 28 });
 const vpStage = makeNodeIn(fdoc, vp, 'div', { 'data-testid': 'media-viewport-stage' }, { width: 360, height: 560 });
+let vpUpstreamWheelCount = 0;
+vpStage.addEventListener('wheel', () => { vpUpstreamWheelCount++; }, { passive: false });
 const vpLayer = makeNodeIn(fdoc, vpStage, 'div', { 'data-testid': 'media-transform-layer' }, { width: 360, height: 560 });
+
+// Before image-file-viewer mounts (blob still loading), must NOT attach to React-owned media-transform-layer
+localEnv.api.scan(localEnv.doc);
+assert.strictEqual(localEnv.api.getActiveCount().viewports, 0, 'must wait for image-file-viewer before enhancing viewport');
+assert.strictEqual(vp.classList.contains('agy-mz-viewport-enhanced'), false);
+
+// Now blob resolves and Zpd mounts image-file-viewer
 const vpViewer = makeNodeIn(fdoc, vpLayer, 'div', { 'data-testid': 'image-file-viewer' }, { width: 360, height: 560 });
 makeNodeIn(fdoc, vpViewer, 'img', { src: 'blob:img' }, { width: 340, height: 240 }, { naturalWidth: 1360, naturalHeight: 960 });
+const commentPinBtn = makeNodeIn(fdoc, vpViewer, 'button', { 'aria-label': 'Open comment' }, { width: 28, height: 28 });
+const commentInput = makeNodeIn(fdoc, vpViewer, 'textarea', {}, { width: 160, height: 60 });
+let commentPinClicked = 0;
+commentPinBtn.addEventListener('click', () => { commentPinClicked++; });
 
 localEnv.api.scan(localEnv.doc);
+assert.strictEqual(localEnv.api.getActiveCount().viewports, 1, 'must enhance once image-file-viewer mounts');
 assert.strictEqual(vp.classList.contains('agy-mz-viewport-enhanced'), true);
 const vpZoomIn = vpToolbar.querySelector('[data-testid="agy-mz-zoom-in"]');
 const vpReadout = vpToolbar.querySelector('[data-testid="agy-mz-zoom-reset"]');
 assert.ok(vpZoomIn && vpReadout, 'standalone viewport must receive upgraded zoom controls');
 for (let i = 0; i < 8; i++) vpZoomIn.click();
 assert.ok(parseInt(vpReadout.textContent, 10) > 400, `viewport zoom must exceed 400%, got ${vpReadout.textContent}`);
+assert.ok(vpViewer.style.transform.includes('scale('), 'transform must apply to image-file-viewer, not media-transform-layer');
+assert.strictEqual(vpLayer.style.transform || '', '', 'React-owned media-transform-layer style must stay untouched');
 
-// Annotate mode (pan aria-pressed=false) must NOT hijack left-button mouse drag
-const annotateMouseDown = vpStage.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 }, { captureOnly: true });
+// Pre-registered stage wheel must NOT fire on viewport stage
+vpStage.dispatch('wheel', { deltaY: -120, deltaMode: 0, ctrlKey: true, clientX: 180, clientY: 280 });
+localEnv.advanceTime(20);
+assert.strictEqual(vpUpstreamWheelCount, 0, 'pre-registered viewport wheel listener must NOT fire');
+
+// Annotate mode (pan aria-pressed=false) must NOT hijack left-button mouse drag (#root receives it)
+rootMouseDownCaptureCount = 0;
+const annotateMouseDown = vpStage.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 });
 assert.strictEqual(annotateMouseDown.defaultPrevented, false, 'Annotate mode left mouse drag must pass through');
+assert.strictEqual(rootMouseDownCaptureCount, 1, 'Annotate mode mousedown must reach #root capture');
 
-// Pan mode (pan aria-pressed=true) DOES handle left-button mouse drag
+// Pan mode (pan aria-pressed=true) MUST intercept at doc capture BEFORE #root onMouseDownCapture
 panBtn.setAttribute('aria-pressed', 'true');
-const panMouseDown = vpStage.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 }, { captureOnly: true });
+rootMouseDownCaptureCount = 0;
+const panMouseDown = vpStage.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 });
 assert.strictEqual(panMouseDown.defaultPrevented, true, 'Pan mode left mouse drag must be handled by controller');
+assert.strictEqual(rootMouseDownCaptureCount, 0, 'Pan mode mousedown must block React #root onMouseDownCapture');
 localEnv.win.dispatch('mouseup', {});
 
-vp.parentNode.removeChild(vp);
+// Interactive comment pins & textareas inside image-file-viewer stay clickable/focusable even when zoomed
+commentPinBtn.click();
+assert.strictEqual(commentPinClicked, 1, 'comment pin button inside zoomed image-file-viewer must stay clickable');
+const pinMouseDown = commentPinBtn.dispatch('mousedown', { button: 0, clientX: 120, clientY: 140 });
+assert.strictEqual(pinMouseDown.defaultPrevented, false, 'mousedown on comment pin button must not be hijacked');
+const inputWheel = commentInput.dispatch('wheel', { deltaY: 40, deltaMode: 0, clientX: 120, clientY: 140 });
+assert.strictEqual(inputWheel.defaultPrevented, false, 'wheel inside comment textarea must not be hijacked');
+
+// Unmounting image-file-viewer alone cleanly prunes viewport entry
+vpLayer.removeChild(vpViewer);
 localEnv.api.scan(localEnv.doc);
-assert.strictEqual(localEnv.api.getActiveCount().viewports, 0, 'unmounted viewport must clean up');
+assert.strictEqual(localEnv.api.getActiveCount().viewports, 0, 'unmounting image-file-viewer must prune viewport');
+
+fakeRoot.parentNode.removeChild(fakeRoot);
+localEnv.api.scan(localEnv.doc);
+assert.strictEqual(localEnv.listenerCounts.win, baseWinListeners, 'viewport teardown must leak zero window listeners');
+assert.strictEqual(localEnv.listenerCounts.doc, baseDocListeners, 'viewport teardown must leak zero document listeners');
 
 // ===========================================================================
 // 7. Tap-to-inspect inline lightbox + Escape & Android Back + Haptic token
