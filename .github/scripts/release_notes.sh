@@ -81,8 +81,8 @@ fi
 
 cat <<EOF
 
-> [!NOTE]
-> **Seamless In-Place Upgrades:** Signed with the repository keystore — installs directly over earlier \`v2.x\` builds while preserving your workspace, \`\$PREFIX\` packages, and local configuration.
+> [!IMPORTANT]
+> **Production Signing & Provenance (\`v2.38.3+\`):** Official releases are signed with the dedicated RSA-4096 production release keystore (\`SHA-256: BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04\`) and carry GitHub SLSA build provenance attestations. Upgrading from \`v2.38.2\` or earlier requires a one-time clean install (\`agy-upgrade backup\` -> uninstall old app -> install new APK -> \`agy-upgrade restore\`). All \`v2.38.3+\` builds upgrade seamlessly in place.
 
 ## What's New in v${V}
 
@@ -108,7 +108,7 @@ See the [Architecture & Feature Mechanisms](${REPO_URL}#how-it-works) section in
 | **Permissions** | **All Files Access** (for \`/storage/emulated/0\` projects); **Microphone** & **Camera** optional |
 | **Optional** | [Shizuku](https://shizuku.rikka.app/) for elevated ADB shell (\`rish\`) |
 
-1. **Install & verify:** Download \`${APK}\` (and \`SHA256SUMS.txt\`), verify the checksum, and install over any existing \`v2.x\` release.
+1. **Install & verify:** Download \`${APK}\` (and \`SHA256SUMS.txt\`), verify the checksum and signing certificate, and install (in-place over \`v2.38.3+\`, or clean install once if upgrading from \`<= v2.38.2\`).
 2. **Grant permissions:** Allow **All Files Access** on first launch (**Microphone** optional for Voice Mode; **Camera** optional for Remote QR pairing).
 3. **Bootstrap CLI tools:** Open the built-in terminal and run:
    \`\`\`bash

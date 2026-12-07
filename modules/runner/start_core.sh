@@ -135,7 +135,6 @@ CMD+=(
     --override_ide_version "2.38.0"
     --override_user_agent_name "antigravity"
     --https_server_port "$PORT"
-    --csrf_token "$CSRF_TOKEN"
     --app_data_dir "antigravity-app-standalone"
     --enable_sidecars
 )
@@ -155,7 +154,8 @@ python3 -u "$MODULES_DIR/io/interceptors/stream_splitter.py" < "$FIFO_FILE" > "$
 SPLITTER_PID=$!
 
 # 2. Launch the core process directly with stdout and stderr redirected to FIFO
-"${CMD[@]}" > "$FIFO_FILE" 2>&1 &
+# Pass CSRF token via env (language_server reads & immediately unsets it, keeping it out of /proc/<pid>/cmdline).
+ANTIGRAVITY_SERVER_CSRF_TOKEN="$CSRF_TOKEN" "${CMD[@]}" > "$FIFO_FILE" 2>&1 &
 CORE_PID=$!
 
 # Determine PGID of the core process

@@ -330,6 +330,16 @@ class TestBuilder(unittest.TestCase):
             ]
             self.assertEqual(v1_entries, [], f"Unexpected v1 JAR signature entries: {v1_entries}")
 
+        # Verify AGY_REQUIRE_RELEASE_KEYSTORE=1 fails closed on debug.keystore
+        res_fail = subprocess.run(
+            ["bash", os.path.join(BUILDER_DIR, "08_sign.sh"), aligned_apk, os.path.join(self.tmp_dir, "blocked.apk"), keystore],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "AGY_REQUIRE_RELEASE_KEYSTORE": "1"},
+        )
+        self.assertNotEqual(res_fail.returncode, 0, "Expected AGY_REQUIRE_RELEASE_KEYSTORE=1 to reject debug.keystore")
+        self.assertIn("forbids signing with debug.keystore", res_fail.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
