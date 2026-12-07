@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_ROOT: &str = "/storage/emulated/0/Documents/antigravity-backup";
@@ -90,6 +91,32 @@ fn build_backup_tar_args(
     args
 }
 
+/// Returns true only when every non-empty stderr line from `tar` is a benign
+/// live-directory/file-change warning (GNU tar exits 1 on these while still
+/// producing a valid archive).
+fn is_live_file_change_tar_stderr(stderr: &str) -> bool {
+    let mut saw_warning = false;
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let benign = lower.ends_with(": file changed as we read it")
+            || lower.ends_with(": file removed before we read it")
+            || lower.contains(": file shrank by ")
+            || lower.contains(": file shrunk by ")
+            || lower == "tar: exiting with failure status due to previous errors";
+        if !benign {
+            return false;
+        }
+        if lower != "tar: exiting with failure status due to previous errors" {
+            saw_warning = true;
+        }
+    }
+    saw_warning
+}
+
 /// Creates a `.tar.gz` archive by piping `tar -cf -` directly into `gzip -c`
 /// (avoids GNU tar's internal `/data/data/com.termux/.../sh` compressor spawn).
 fn create_tar_gz(
@@ -105,6 +132,7 @@ fn create_tar_gz(
     let mut tar_child = Command::new("tar")
         .args(&tar_args)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to execute tar: {}", e))?;
 
@@ -112,6 +140,23 @@ fn create_tar_gz(
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture tar stdout".to_string())?;
+    let tar_stderr_pipe = tar_child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture tar stderr".to_string())?;
+
+    let stderr_handle = thread::spawn(move || {
+        let mut captured = String::new();
+        let reader = BufReader::new(tar_stderr_pipe);
+        for line_res in reader.lines() {
+            if let Ok(line) = line_res {
+                eprintln!("{}", line);
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+        }
+        captured
+    });
 
     let mut gzip_child = match Command::new("gzip")
         .arg("-c")
@@ -123,6 +168,7 @@ fn create_tar_gz(
         Err(e) => {
             let _ = tar_child.kill();
             let _ = tar_child.wait();
+            let _ = stderr_handle.join();
             let _ = fs::remove_file(dest);
             return Err(format!("Failed to execute gzip: {}", e));
         }
@@ -134,14 +180,28 @@ fn create_tar_gz(
     let tar_status = tar_child
         .wait()
         .map_err(|e| format!("Failed waiting for tar: {}", e))?;
+    let tar_stderr = stderr_handle.join().unwrap_or_default();
 
-    if !tar_status.success() {
-        let _ = fs::remove_file(dest);
-        return Err(format!("tar failed with exit code {:?}", tar_status.code()));
-    }
     if !gzip_status.success() {
         let _ = fs::remove_file(dest);
         return Err(format!("gzip failed with exit code {:?}", gzip_status.code()));
+    }
+    if !tar_status.success() {
+        if tar_status.code() == Some(1) && is_live_file_change_tar_stderr(&tar_stderr) {
+            if let Err(err) = validate_tar_gz_for_home(dest, Some(home)) {
+                let _ = fs::remove_file(dest);
+                return Err(format!(
+                    "tar reported live file changes and archive validation failed: {}",
+                    err
+                ));
+            }
+            eprintln!(
+                "[WARN] Some live files under ~/.gemini changed during backup (normal while Antigravity is running); archive verified intact."
+            );
+            return Ok(());
+        }
+        let _ = fs::remove_file(dest);
+        return Err(format!("tar failed with exit code {:?}", tar_status.code()));
     }
     Ok(())
 }
@@ -391,7 +451,34 @@ fn normalize_relative_tar_path(raw: &str, allow_empty_dir: bool) -> Result<Vec<S
     Ok(comps)
 }
 
-fn validate_symlink_target(entry_comps: &[String], target: &str) -> Result<Vec<String>, String> {
+fn split_clean_abs_components(path: &str) -> Result<Vec<&str>, String> {
+    if !path.starts_with('/') {
+        return Err(format!("Expected absolute path: {}", path));
+    }
+    let mut segs = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(format!(
+                    "Path traversal '..' not permitted in absolute symlink target: {}",
+                    path
+                ));
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        return Err(format!("Root-only absolute symlink target not permitted: {}", path));
+    }
+    Ok(segs)
+}
+
+fn validate_symlink_target_with_root(
+    entry_comps: &[String],
+    target: &str,
+    allowed_abs_gemini_root: Option<&Path>,
+) -> Result<Vec<String>, String> {
     if target.is_empty() {
         return Err("Empty symlink target in archive".to_string());
     }
@@ -399,6 +486,26 @@ fn validate_symlink_target(entry_comps: &[String], target: &str) -> Result<Vec<S
         return Err("NUL byte in symlink target".to_string());
     }
     if target.starts_with('/') {
+        // Official plugins (e.g. gdrive) create absolute symlinks inside ~/.gemini/ pointing
+        // to scripts strictly inside the same <home>/.gemini/ tree. Allow only those; reject
+        // everything else (including <home>/usr, shared_prefs, /etc, or any '..' segment).
+        if let Some(gemini_root) = allowed_abs_gemini_root {
+            if entry_comps.first().map(|s| s.as_str()) == Some(".gemini") {
+                let root_str = gemini_root.to_string_lossy();
+                let root_segs = split_clean_abs_components(&root_str)?;
+                let target_segs = split_clean_abs_components(target)?;
+                if target_segs.len() > root_segs.len()
+                    && target_segs[..root_segs.len()] == root_segs[..]
+                {
+                    let mut rel = Vec::with_capacity(1 + target_segs.len() - root_segs.len());
+                    rel.push(".gemini".to_string());
+                    for seg in &target_segs[root_segs.len()..] {
+                        rel.push((*seg).to_string());
+                    }
+                    return Ok(rel);
+                }
+            }
+        }
         return Err(format!("Absolute symlink target not permitted: {}", target));
     }
     let mut resolved: Vec<String> = entry_comps[..entry_comps.len().saturating_sub(1)].to_vec();
@@ -579,7 +686,15 @@ fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), String> 
     Ok(())
 }
 
-fn validate_tar_stream<R: Read>(mut reader: R) -> Result<(), String> {
+#[cfg(test)]
+fn validate_tar_stream<R: Read>(reader: R) -> Result<(), String> {
+    validate_tar_stream_with_root(reader, None)
+}
+
+fn validate_tar_stream_with_root<R: Read>(
+    mut reader: R,
+    allowed_abs_gemini_root: Option<&Path>,
+) -> Result<(), String> {
     let mut symlinks: HashSet<Vec<String>> = HashSet::new();
     let mut seen_parents: HashSet<Vec<String>> = HashSet::new();
     let mut pending_gnu_name: Option<String> = None;
@@ -744,7 +859,8 @@ fn validate_tar_stream<R: Read>(mut reader: R) -> Result<(), String> {
                         raw_name
                     ));
                 }
-                let _resolved_target = validate_symlink_target(&comps, &raw_link)?;
+                let _resolved_target =
+                    validate_symlink_target_with_root(&comps, &raw_link, allowed_abs_gemini_root)?;
                 for k in 1..comps.len() {
                     seen_parents.insert(comps[..k].to_vec());
                 }
@@ -797,7 +913,12 @@ fn validate_tar_stream<R: Read>(mut reader: R) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_tar_gz(archive: &Path) -> Result<(), String> {
+    validate_tar_gz_for_home(archive, None)
+}
+
+fn validate_tar_gz_for_home(archive: &Path, home: Option<&Path>) -> Result<(), String> {
     let mut child = Command::new("gzip")
         .args(["-dc", "--"])
         .arg(archive)
@@ -810,7 +931,8 @@ fn validate_tar_gz(archive: &Path) -> Result<(), String> {
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture gzip stdout".to_string())?;
-    let validation = validate_tar_stream(BufReader::new(stdout));
+    let gemini_root = home.map(|h| h.join(".gemini"));
+    let validation = validate_tar_stream_with_root(BufReader::new(stdout), gemini_root.as_deref());
     if let Err(err) = validation {
         let _ = child.kill();
         let _ = child.wait();
@@ -1039,7 +1161,7 @@ fn cmd_restore(src_arg: Option<&str>) -> i32 {
     println!("[*] Restoring to: {}", home.display());
 
     // Validate archive headers, entry types, symlink targets, and paths before extraction
-    if let Err(reason) = validate_tar_gz(&src) {
+    if let Err(reason) = validate_tar_gz_for_home(&src, Some(&home)) {
         eprintln!("[SECURITY ERROR] Unsafe or invalid backup archive: {}", reason);
         return 1;
     }
@@ -1722,5 +1844,80 @@ mod tests {
         assert_eq!(missing, Err(1));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_file_change_tar_stderr_accepts_only_benign_warnings() {
+        assert!(is_live_file_change_tar_stderr(
+            "tar: .gemini: file changed as we read it\n"
+        ));
+        assert!(is_live_file_change_tar_stderr(
+            "tar: .gemini/antigravity-app/logs/a.log: file changed as we read it\n\
+             tar: .gemini/tmp/x: File removed before we read it\n\
+             tar: .gemini/wal: File shrank by 128 bytes; padding with zeros\n\
+             tar: Exiting with failure status due to previous errors\n"
+        ));
+        assert!(!is_live_file_change_tar_stderr(""));
+        assert!(!is_live_file_change_tar_stderr(
+            "tar: Exiting with failure status due to previous errors\n"
+        ));
+        assert!(!is_live_file_change_tar_stderr(
+            "tar: .gemini: file changed as we read it\n\
+             tar: .gemini/secret: Cannot open: Permission denied\n"
+        ));
+        assert!(!is_live_file_change_tar_stderr(
+            "tar: missing: Cannot stat: No such file or directory\n"
+        ));
+    }
+
+    #[test]
+    fn tar_validator_allows_absolute_symlink_inside_home_gemini_only() {
+        let home = Path::new("/data/user/0/com.agy/files");
+        let gemini_root = home.join(".gemini");
+
+        // Official plugin symlink inside ~/.gemini -> strictly inside <home>/.gemini/
+        let mut good_buf = Vec::new();
+        append_tar_entry(
+            &mut good_buf,
+            ".gemini/antigravity-app/bin/gdrive",
+            b'2',
+            "/data/user/0/com.agy/files/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive",
+            b"",
+        );
+        let good = finalize_tar(good_buf);
+        assert!(validate_tar_stream_with_root(good.as_slice(), Some(gemini_root.as_path())).is_ok());
+        // Without home context, absolute symlinks remain rejected
+        assert!(validate_tar_stream(good.as_slice()).is_err());
+
+        // Escapes outside <home>/.gemini/ MUST remain rejected
+        for (entry, target) in [
+            (".gemini/antigravity-app/bin/evil", "/etc/passwd"),
+            (
+                ".gemini/antigravity-app/bin/usr_escape",
+                "/data/user/0/com.agy/files/usr/bin/bash",
+            ),
+            (
+                ".gemini/antigravity-app/bin/prefs_escape",
+                "/data/user/0/com.agy/shared_prefs/agy_ai_models_prefs.xml",
+            ),
+            (
+                ".gemini/antigravity-app/bin/dotdot_escape",
+                "/data/user/0/com.agy/files/.gemini/../../shared_prefs/x.xml",
+            ),
+            (
+                "outside_gemini_link",
+                "/data/user/0/com.agy/files/.gemini/config/ok.txt",
+            ),
+        ] {
+            let mut bad_buf = Vec::new();
+            append_tar_entry(&mut bad_buf, entry, b'2', target, b"");
+            let bad = finalize_tar(bad_buf);
+            assert!(
+                validate_tar_stream_with_root(bad.as_slice(), Some(gemini_root.as_path())).is_err(),
+                "expected rejection for {} -> {}",
+                entry,
+                target
+            );
+        }
     }
 }

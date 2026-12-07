@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.png" alt="Antigravity for Android" width="80" />
   <h1>Antigravity for Android</h1>
   <p>
-    <strong>Native ARM64 Android port of Antigravity v2.38.3</strong><br />
+    <strong>Native ARM64 Android port of Antigravity v2.38.4</strong><br />
     Runs the Linux AArch64 <code>language_server</code> (v2.38.0) directly on Android Bionic — no PRoot, chroot, or root required.
   </p>
   <p>
@@ -36,7 +36,7 @@
 </p>
 
 > [!NOTE]
-> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.3** (App `v2.38.3` / `versionCode 41`, upstream `language_server` `v2.38.0`).
+> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.4** (App `v2.38.4` / `versionCode 42`, upstream `language_server` `v2.38.0`).
 
 ---
 

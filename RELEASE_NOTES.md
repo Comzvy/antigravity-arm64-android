@@ -1,5 +1,18 @@
 # Release Notes — Antigravity for Android (ARM64)
 
+## v2.38.4
+
+App release `v2.38.4` (`versionCode 42`), targeting upstream Antigravity `language_server` `v2.38.0`.
+
+> [!NOTE]
+> Signed with the same RSA-4096 production release keystore introduced in `v2.38.3` (`SHA-256: BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04`). Upgrades seamlessly in place over `v2.38.3`; users migrating from `<= v2.38.2` should jump directly to `v2.38.4` (one-time clean install using `agy-upgrade backup` -> uninstall -> install -> `agy-upgrade restore`).
+
+### `agy-upgrade` Live Backup & Plugin Restore Hotfix
+- **Live `~/.gemini` Backup Reliability (`create_tar_gz`):** Tolerates GNU `tar` exit code `1` strictly when `gzip` succeeds and every non-empty `tar` stderr line is a benign live-file-change warning (`file changed as we read it`, `File removed before we read it`, `file shrank by` — normal while `language_server` is writing SQLite WAL/SHM files inside `~/.gemini`), immediately verifying archive integrity via `validate_tar_gz_for_home()` while remaining fail-closed on real I/O or permission errors.
+- **Plugin Symlink Restore Compatibility (`validate_symlink_target_with_root`):** Allows absolute symlinks inside `.gemini/` created by official plugins (such as `gdrive`) strictly when their normalized target stays inside `<home>/.gemini/` with zero `..` segments, while continuing to reject any symlink pointing outside `<home>/.gemini/` (`/etc`, `<home>/usr`, `shared_prefs`, etc.).
+
+---
+
 ## v2.38.3
 
 App release `v2.38.3` (`versionCode 41`), targeting upstream Antigravity `language_server` `v2.38.0`.

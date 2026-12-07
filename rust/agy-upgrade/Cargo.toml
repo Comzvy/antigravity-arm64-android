@@ -1,6 +1,6 @@
 [package]
 name = "agy-upgrade"
-version = "2.38.3"
+version = "2.38.4"
 edition = "2021"
 
 [[bin]]
