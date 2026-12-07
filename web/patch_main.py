@@ -1491,6 +1491,79 @@ def patch_settings_menu_swipe(content):
     return content, True
 
 
+def patch_terminal_mobile(content):
+    """Guard xterm/PTY resize against hidden/zero-width collapses (cols=2 wrap bug) and hook mobile terminal bridge."""
+    if "__agTerminalMobilePatch" in content:
+        print("[web-patch] Terminal mobile patch already present in main.js")
+        return content, False
+
+    modified = False
+
+    # 1. Guard DCc.useAutoResize against collapsed/hidden containers (e.g. side-panel-popover width:0 -> cols=2)
+    #    and register live xterm instances with window.__agTerminalMobile.
+    resize_target = (
+        'useAutoResize(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new uxc;a.loadAddon(d);'
+        'var f=new ResizeObserver(g=>{if(g&&g.length!==0&&(g=txc(d))&&g.cols>0&&g.rows>0){'
+        'let h=txc(d);h&&d._terminal&&!isNaN(h.cols)&&!isNaN(h.rows)&&'
+        '(g=d._terminal._core,d._terminal.rows!==h.rows||d._terminal.cols!==h.cols)&&'
+        '(g._renderService.clear(),d._terminal.resize(h.cols,h.rows));\n'
+        'a.cols>0&&a.rows>0&&c(a.cols,a.rows)}});f.observe(b);return()=>{f.disconnect();d.dispose()}}},[a,b,c])}'
+    )
+    resize_repl = (
+        'useAutoResize(a,b,c){(0,F.useEffect)(()=>{if(a&&b){/*__agTerminalMobilePatch*/var d=new uxc;a.loadAddon(d);'
+        'var _fit=()=>{try{if(!b.isConnected)return;var _r=b.getBoundingClientRect();'
+        'if(!_r||_r.width<80||_r.height<32)return;'
+        'var _cs=window.getComputedStyle?window.getComputedStyle(b):null;'
+        'if(_cs&&(_cs.display==="none"||_cs.visibility==="hidden"))return;'
+        'var _h=txc(d);if(!_h||!d._terminal||isNaN(_h.cols)||isNaN(_h.rows)||_h.cols<10||_h.rows<2)return;'
+        '(d._terminal.rows!==_h.rows||d._terminal.cols!==_h.cols)&&'
+        '(d._terminal._core._renderService.clear(),d._terminal.resize(_h.cols,_h.rows));'
+        'a.cols>=10&&a.rows>=2&&c(a.cols,a.rows)}catch(_){}},'
+        '_raf=0,_sched=()=>{_raf||(typeof requestAnimationFrame==="function"?_raf=requestAnimationFrame(()=>{_raf=0;_fit()}):_fit())};'
+        'var f=new ResizeObserver(g=>{g&&g.length!==0&&_fit()});f.observe(b);_sched();'
+        'try{document.fonts&&document.fonts.ready&&document.fonts.ready.then(_sched)}catch(_){}'
+        'try{window.__agTerminalMobile&&typeof window.__agTerminalMobile.registerTerminal==="function"&&window.__agTerminalMobile.registerTerminal(a,b,c,_sched)}catch(_){}'
+        'return()=>{if(_raf&&typeof cancelAnimationFrame==="function")cancelAnimationFrame(_raf);'
+        'try{window.__agTerminalMobile&&typeof window.__agTerminalMobile.unregisterTerminal==="function"&&window.__agTerminalMobile.unregisterTerminal(a)}catch(_){}'
+        'f.disconnect();d.dispose()}}},[a,b,c])}'
+    )
+    if resize_target in content:
+        content = content.replace(resize_target, resize_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: DCc.useAutoResize pattern did not match in main.js", file=sys.stderr)
+
+    # 2. Guard grb.prototype.resize against degenerate PTY resize payloads (cols < 10 or rows < 2).
+    pty_resize_target = 'async resize(a,b){var c=e,d=e;try{if(!this.isDisposed&&(this.pendingResize={cols:a,rows:b},!this.resizeInFlight)){'
+    pty_resize_repl = 'async resize(a,b){var c=e,d=e;try{if(!this.isDisposed&&a>=10&&b>=2&&(this.pendingResize={cols:a,rows:b},!this.resizeInFlight)){'
+    if pty_resize_target in content:
+        content = content.replace(pty_resize_target, pty_resize_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: grb.resize pattern did not match in main.js", file=sys.stderr)
+
+    # 3. Route desktop Ctrl+C terminal copy through __agTerminalMobile.copyText when present (AndroidBridge fallback).
+    copy_target = (
+        'navigator.clipboard.writeText(a.getSelection()).catch(c=>\n'
+        '{console.warn("Failed to copy text to clipboard:",c)})'
+    )
+    copy_repl = (
+        '(window.__agTerminalMobile&&typeof window.__agTerminalMobile.copyText==="function"'
+        '?Promise.resolve(window.__agTerminalMobile.copyText(a.getSelection()))'
+        ':navigator.clipboard.writeText(a.getSelection())).catch(c=>\n'
+        '{console.warn("Failed to copy text to clipboard:",c)})'
+    )
+    if copy_target in content:
+        content = content.replace(copy_target, copy_repl, 1)
+        modified = True
+    else:
+        print("[web-patch] WARNING: DCc.useTerminalCopyPaste pattern did not match in main.js", file=sys.stderr)
+
+    if modified:
+        print("[web-patch] Successfully patched Terminal mobile resize & copy hooks (__agTerminalMobilePatch)")
+    return content, modified
+
+
 def verify_patched_content(content):
     checks = [
         # Appearance
@@ -1645,6 +1718,16 @@ def verify_patched_content(content):
         ("settings_menu_swipe:marker", "__agSettingsMenuSwipePatch" in content),
         ("settings_menu_swipe:backdrop", '"data-testid":"settings-menu-backdrop"' in content),
         ("settings_menu_swipe:drawer", '"data-testid":"settings-menu-drawer"' in content),
+        # Terminal mobile resize guard & hooks
+        ("terminal_mobile:useAutoResize", "__agTerminalMobilePatch" in content),
+        (
+            "terminal_mobile:pty_resize_guard",
+            "async resize(a,b){var c=e,d=e;try{if(!this.isDisposed&&a>=10&&b>=2&&(this.pendingResize={cols:a,rows:b},!this.resizeInFlight)){" in content,
+        ),
+        (
+            "terminal_mobile:copy_hook",
+            'window.__agTerminalMobile&&typeof window.__agTerminalMobile.copyText==="function"' in content,
+        ),
         # Negative / regression guards
         ("guard:no_drag_folders", "__agDragFoldersPatch" not in content),
         ("guard:move_conversation_disabled", "moveConversationToProject:{feature:{enabled:!1}" in content),
@@ -1681,6 +1764,7 @@ def patch_main(file_path):
     content, mod19 = patch_side_question_insert(content)
     content, mod20 = patch_desktop_swipe(content)
     content, mod21 = patch_settings_menu_swipe(content)
+    content, mod22 = patch_terminal_mobile(content)
 
     failed = verify_patched_content(content)
     if failed:
@@ -1690,7 +1774,7 @@ def patch_main(file_path):
         )
         return False
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21, mod22)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 

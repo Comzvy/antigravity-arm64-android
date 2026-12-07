@@ -82,7 +82,7 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.bridge`
 **Classes:** `AndroidBridge`, `UiBridge`, `ThemeBridge`, `EngineBridge`, `EngineConfigJson`
 
-- Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` requiring the native bridge token on all mutating UI and privileged calls (`openDirectoryPicker`, `setTheme`, `setThemeByUser`, `onVisualThemeChanged`, `setDesktopMode`, `performHapticFeedback`, `showToast`, `openLocalFile` with `AppFileProvider.isSensitivePath` filtering, Downloads, AI settings, Catalogue, Remote, and Voice APIs).
+- Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` requiring the native bridge token on all mutating UI and privileged calls (`openDirectoryPicker`, `setTheme`, `setThemeByUser`, `onVisualThemeChanged`, `setDesktopMode`, `performHapticFeedback`, `showToast`, `copyToClipboard`, `readClipboard`, `openLocalFile` with `AppFileProvider.isSensitivePath` filtering, Downloads, AI settings, Catalogue, Remote, and Voice APIs).
 - Zero-arg read-only getters: `getTheme`, `getSystemTheme`, `isDesktopMode`, `isVoiceRecognitionAvailable`.
 
 ### `com.agy.theme`

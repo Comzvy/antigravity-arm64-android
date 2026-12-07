@@ -1,0 +1,100 @@
+#!/bin/sh
+# termux-clipboard-get - Read Android clipboard text via the AGY System Gateway.
+set -eu
+
+AGY_HOME="${HOME:-}"
+if [ -z "$AGY_HOME" ] && [ -n "${PREFIX:-}" ]; then
+    AGY_HOME="$(cd "$PREFIX/.." 2>/dev/null && pwd || true)"
+fi
+LOGS_DIR="$AGY_HOME/logs"
+PORT_FILE="$LOGS_DIR/gateway.port"
+TOKEN_FILE="$LOGS_DIR/gateway.token"
+
+PORT="45160"
+if [ -r "$PORT_FILE" ]; then
+    RAW_PORT="$(tr -dc '0-9' < "$PORT_FILE" | head -c 5)"
+    if [ -n "$RAW_PORT" ] && [ "$RAW_PORT" -ge 1 ] 2>/dev/null && [ "$RAW_PORT" -le 65535 ] 2>/dev/null; then
+        PORT="$RAW_PORT"
+    fi
+fi
+
+if [ ! -r "$TOKEN_FILE" ]; then
+    echo "termux-clipboard-get: AGY gateway token not available" >&2
+    exit 1
+fi
+
+PY_BIN=""
+if [ "${AGY_CLIPBOARD_NO_PYTHON:-0}" != "1" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        PY_BIN="python3"
+    elif command -v python >/dev/null 2>&1; then
+        PY_BIN="python"
+    fi
+fi
+
+if [ -n "$PY_BIN" ]; then
+    exec "$PY_BIN" -B -c '
+import json, sys, urllib.request
+port, token_file = sys.argv[1], sys.argv[2]
+with open(token_file, "r", encoding="utf-8") as f:
+    token = f.read().strip()
+body = json.dumps({"command": "clipboard", "payload": {"action": "get"}}).encode("utf-8")
+req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/gateway",
+    data=body,
+    method="POST",
+    headers={"Content-Type": "application/json", "X-Agy-Gateway-Token": token},
+)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(req, timeout=3) as resp:
+    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not data.get("ok"):
+        sys.exit(1)
+    sys.stdout.write(data.get("text", "") or "")
+' "$PORT" "$TOKEN_FILE"
+fi
+
+TOKEN="$(tr -dc 'A-Za-z0-9._-' < "$TOKEN_FILE")"
+RESP="$(
+    {
+        printf 'url = "http://127.0.0.1:%s/gateway"\n' "$PORT"
+        printf 'header = "Content-Type: application/json"\n'
+        printf 'header = "X-Agy-Gateway-Token: %s"\n' "$TOKEN"
+    } | curl --noproxy '*' -fsS --max-time 3 -X POST -K - --data-binary '{"command":"clipboard","payload":{"action":"get"}}'
+)"
+
+case "$RESP" in
+    *'"ok":true'*|*'"ok": true'*)
+        printf '%s' "$RESP" | awk '
+        {
+            s = $0
+            if (match(s, /"text"[ \t]*:[ \t]*"/)) {
+                s = substr(s, RSTART + RLENGTH)
+            } else {
+                exit 0
+            }
+            out = ""
+            esc = 0
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (esc) {
+                    if (c == "n") out = out "\n"
+                    else if (c == "r") out = out "\r"
+                    else if (c == "t") out = out "\t"
+                    else out = out c
+                    esc = 0
+                } else if (c == "\\") {
+                    esc = 1
+                } else if (c == "\"") {
+                    break
+                } else {
+                    out = out c
+                }
+            }
+            printf "%s", out
+        }'
+        exit 0
+        ;;
+    *) exit 1 ;;
+esac

@@ -1,0 +1,91 @@
+#!/bin/sh
+# termux-clipboard-set - Copy stdin or arguments to the Android clipboard via the AGY System Gateway.
+set -eu
+
+AGY_HOME="${HOME:-}"
+if [ -z "$AGY_HOME" ] && [ -n "${PREFIX:-}" ]; then
+    AGY_HOME="$(cd "$PREFIX/.." 2>/dev/null && pwd || true)"
+fi
+LOGS_DIR="$AGY_HOME/logs"
+PORT_FILE="$LOGS_DIR/gateway.port"
+TOKEN_FILE="$LOGS_DIR/gateway.token"
+
+PORT="45160"
+if [ -r "$PORT_FILE" ]; then
+    RAW_PORT="$(tr -dc '0-9' < "$PORT_FILE" | head -c 5)"
+    if [ -n "$RAW_PORT" ] && [ "$RAW_PORT" -ge 1 ] 2>/dev/null && [ "$RAW_PORT" -le 65535 ] 2>/dev/null; then
+        PORT="$RAW_PORT"
+    fi
+fi
+
+if [ ! -r "$TOKEN_FILE" ]; then
+    echo "termux-clipboard-set: AGY gateway token not available" >&2
+    exit 1
+fi
+
+PY_BIN=""
+if [ "${AGY_CLIPBOARD_NO_PYTHON:-0}" != "1" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        PY_BIN="python3"
+    elif command -v python >/dev/null 2>&1; then
+        PY_BIN="python"
+    fi
+fi
+
+if [ -n "$PY_BIN" ]; then
+    exec "$PY_BIN" -B -c '
+import json, sys, urllib.request
+port, token_file = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+text = " ".join(args) if args else sys.stdin.read()
+with open(token_file, "r", encoding="utf-8") as f:
+    token = f.read().strip()
+body = json.dumps({"command": "clipboard", "payload": {"action": "set", "text": text}}).encode("utf-8")
+req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/gateway",
+    data=body,
+    method="POST",
+    headers={"Content-Type": "application/json", "X-Agy-Gateway-Token": token},
+)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(req, timeout=3) as resp:
+    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    sys.exit(0 if data.get("ok") else 1)
+' "$PORT" "$TOKEN_FILE" "$@"
+fi
+
+TOKEN="$(tr -dc 'A-Za-z0-9._-' < "$TOKEN_FILE")"
+TMP_BASE="${TMPDIR:-${AGY_HOME:-/tmp}/.tmp}"
+mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="/tmp"
+BODY_FILE="$(mktemp "$TMP_BASE/agy-clip-set.XXXXXX")"
+trap 'rm -f "$BODY_FILE"' EXIT
+
+if [ "$#" -gt 0 ]; then
+    printf '%s' "$*"
+else
+    cat
+fi | awk '
+BEGIN { ORS=""; printf "{\"command\":\"clipboard\",\"payload\":{\"action\":\"set\",\"text\":\"" }
+{
+    if (NR > 1) printf "\\n"
+    line = $0
+    gsub(/\\/, "\\\\", line)
+    gsub(/"/, "\\\"", line)
+    gsub(/\r/, "\\r", line)
+    gsub(/\t/, "\\t", line)
+    printf "%s", line
+}
+END { printf "\"}}" }
+' > "$BODY_FILE"
+
+RESP="$(
+    {
+        printf 'url = "http://127.0.0.1:%s/gateway"\n' "$PORT"
+        printf 'header = "Content-Type: application/json"\n'
+        printf 'header = "X-Agy-Gateway-Token: %s"\n' "$TOKEN"
+    } | curl --noproxy '*' -fsS --max-time 3 -X POST -K - --data-binary "@$BODY_FILE"
+)"
+case "$RESP" in
+    *'"ok":true'*|*'"ok": true'*) exit 0 ;;
+    *) exit 1 ;;
+esac

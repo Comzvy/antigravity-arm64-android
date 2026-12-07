@@ -55,6 +55,8 @@ public final class AndroidBridgeSecurityTest {
         assertMethodContract("setDesktopMode", void.class, String.class, boolean.class);
         assertMethodContract("performHapticFeedback", void.class, String.class, String.class);
         assertMethodContract("showToast", void.class, String.class, String.class);
+        assertMethodContract("copyToClipboard", boolean.class, String.class, String.class);
+        assertMethodContract("readClipboard", String.class, String.class);
 
         // Old ungated signatures must no longer exist
         assertMethodAbsent("openDirectoryPicker");
@@ -64,6 +66,8 @@ public final class AndroidBridgeSecurityTest {
         assertMethodAbsent("setDesktopMode", boolean.class);
         assertMethodAbsent("performHapticFeedback", String.class);
         assertMethodAbsent("showToast", String.class);
+        assertMethodAbsent("copyToClipboard", String.class);
+        assertMethodAbsent("readClipboard");
 
         // Read-only getters must remain 0-arg @JavascriptInterface
         assertMethodContract("getTheme", String.class);
@@ -103,6 +107,8 @@ public final class AndroidBridgeSecurityTest {
             bridge.setDesktopMode(bad, true);
             bridge.performHapticFeedback(bad, "tap");
             bridge.showToast(bad, "hi");
+            assertFalse("copyToClipboard rejected for bad token", bridge.copyToClipboard(bad, "secret"));
+            assertTrue("readClipboard rejected for bad token", "".equals(bridge.readClipboard(bad)));
             passed += 5;
         }
 

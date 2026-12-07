@@ -1953,6 +1953,488 @@ function createFakeClock(startMs = 10000) {
 EOF
 fi
 
+# Terminal mobile UX: resize collapse guard, extra-keys VT100 toolbar, touch scroll, Select & Copy, and clipboard bridge.
+grep -Fq 'src="./generated/patches/terminal_mobile.js"' "$TMP/web/index.html" || {
+    echo "terminal_mobile.js script tag missing in web/index.html" >&2; exit 1; }
+grep -Fq '__agTerminalMobilePatch' "$TMP/web/generated/main.js" || {
+    echo "Terminal mobile resize patch missing (__agTerminalMobilePatch)" >&2; exit 1; }
+grep -Fq 'async resize(a,b){var c=e,d=e;try{if(!this.isDisposed&&a>=10&&b>=2&&' "$TMP/web/generated/main.js" || {
+    echo "PTY resize degenerate-dimension guard missing in generated/main.js" >&2; exit 1; }
+
+if command -v node >/dev/null 2>&1; then
+    node - "$TMP/web/generated/main.js" "$TMP/web/generated/patches/terminal_mobile.js" <<'EOF'
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const mainCode = fs.readFileSync(process.argv[2], 'utf8');
+const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
+
+// 1. Verify patched DCc.useAutoResize refuses hidden / zero-width / cols<10 collapses and allows real visible resizes.
+{
+  const start = mainCode.indexOf('useAutoResize(a,b,c){');
+  assert.ok(start !== -1, 'patched useAutoResize not found');
+  const end = mainCode.indexOf(',async loadTerminal(){', start);
+  assert.ok(end !== -1, 'end of useAutoResize not found');
+  const methodSrc = '({' + mainCode.slice(start, end) + '})';
+
+  let observerCb = null;
+  let proposedDims = { cols: 2, rows: 35 };
+  let rect = { width: 0, height: 600 };
+  let compStyle = { display: 'block', visibility: 'visible' };
+  const termResizes = [];
+  const ptyResizes = [];
+  const registered = [];
+
+  const term = {
+    cols: 45,
+    rows: 34,
+    _core: { _renderService: { clear: () => {} } },
+    loadAddon(addon) { addon._terminal = this; },
+    resize(cols, rows) { this.cols = cols; this.rows = rows; termResizes.push([cols, rows]); },
+  };
+  const containerEl = {
+    isConnected: true,
+    getBoundingClientRect: () => rect,
+  };
+
+  let cleanupFn = null;
+  const ctx = {
+    F: { useEffect: (fn) => { cleanupFn = fn(); } },
+    uxc: function () { this.dispose = () => {}; },
+    txc: () => proposedDims,
+    ResizeObserver: function (cb) {
+      observerCb = cb;
+      this.observe = () => {};
+      this.disconnect = () => {};
+    },
+    window: {
+      getComputedStyle: () => compStyle,
+      __agTerminalMobile: {
+        registerTerminal: (...args) => registered.push(args),
+        unregisterTerminal: () => {},
+      },
+    },
+    document: {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame: () => {},
+  };
+  vm.createContext(ctx);
+  const obj = vm.runInContext(methodSrc, ctx);
+  obj.useAutoResize(term, containerEl, (cols, rows) => ptyResizes.push([cols, rows]));
+  assert.strictEqual(registered.length, 1, 'useAutoResize must register live terminal');
+
+  // Case A: Collapsed side-panel-popover (width: 0 -> txc returns cols=2) MUST NOT resize xterm or PTY!
+  observerCb([{ contentRect: rect }]);
+  assert.strictEqual(termResizes.length, 0, 'width=0 collapse must not resize xterm to cols=2');
+  assert.strictEqual(ptyResizes.length, 0, 'width=0 collapse must not send PTY resize cols=2');
+
+  // Case B: Hidden visibility even with normal width MUST NOT resize!
+  rect = { width: 360, height: 580 };
+  compStyle = { display: 'block', visibility: 'hidden' };
+  proposedDims = { cols: 45, rows: 34 };
+  observerCb([{ contentRect: rect }]);
+  assert.strictEqual(termResizes.length, 0, 'visibility=hidden must not resize xterm');
+  assert.strictEqual(ptyResizes.length, 0, 'visibility=hidden must not send PTY resize');
+
+  // Case C: Degenerate cols=2 with visible rect MUST NOT resize!
+  compStyle = { display: 'block', visibility: 'visible' };
+  proposedDims = { cols: 2, rows: 34 };
+  observerCb([{ contentRect: rect }]);
+  assert.strictEqual(termResizes.length, 0, 'cols<10 must not resize xterm');
+  assert.strictEqual(ptyResizes.length, 0, 'cols<10 must not send PTY resize');
+
+  // Case D: Real visible viewport MUST resize cleanly!
+  proposedDims = { cols: 48, rows: 32 };
+  observerCb([{ contentRect: rect }]);
+  assert.deepStrictEqual(termResizes, [[48, 32]], 'visible container must resize xterm');
+  assert.deepStrictEqual(ptyResizes, [[48, 32]], 'visible container must notify PTY resize');
+
+  if (typeof cleanupFn === 'function') cleanupFn();
+}
+
+// 1b. Verify patched grb.prototype.resize ignores degenerate PTY dims (cols<10 / rows<2) and forwards valid dims.
+{
+  const rStart = mainCode.indexOf('async resize(a,b){var c=e,d=e;try{if(!this.isDisposed&&a>=10&&b>=2&&');
+  assert.ok(rStart !== -1, 'patched grb.resize not found');
+  const rEnd = mainCode.indexOf('dispose(){this.isDisposed||', rStart);
+  assert.ok(rEnd !== -1, 'end of grb.resize not found');
+  const resizeClassSrc = '(class {' + mainCode.slice(rStart, rEnd) + '})';
+
+  const sent = [];
+  const ctx = {
+    e: (x) => x,
+    gh: { TERMINAL_RESIZE_FAILED: 'TERMINAL_RESIZE_FAILED' },
+  };
+  vm.createContext(ctx);
+  const Cls = vm.runInContext(resizeClassSrc, ctx);
+  const inst = new Cls();
+  inst.isDisposed = false;
+  inst.resizeInFlight = false;
+  inst.terminalId = 'term-1';
+  inst.ctx = {
+    sendTerminalInput: async (req) => { sent.push(req); return {}; },
+  };
+
+  Promise.resolve()
+    .then(() => inst.resize(2, 35))
+    .then(() => inst.resize(45, 1))
+    .then(() => {
+      assert.strictEqual(sent.length, 0, 'grb.resize must drop cols<10 or rows<2');
+      return inst.resize(45, 34);
+    })
+    .then(() => {
+      assert.strictEqual(sent.length, 1, 'grb.resize must send valid 45x34 resize');
+      assert.strictEqual(sent[0].action.value.cols, 45);
+      assert.strictEqual(sent[0].action.value.rows, 34);
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+}
+
+// 2. Verify terminal_mobile.js bundle behaviour: VT100/DECCKM keys, sticky Ctrl (keydown + Android IME),
+//    vertical touch scrolling (normal + alt-screen), buffer text extraction, quick chips, Select & Copy modal,
+//    AndroidBridge clipboard, Back button dismiss, and desktop-mode non-intrusion.
+{
+  function makeMockEl(tag) {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      style: {},
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      isConnected: true,
+      textContent: '',
+      value: '',
+      title: '',
+      scrollTop: 0,
+      scrollHeight: 200,
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      appendChild(child) {
+        child.parentNode = el;
+        child.parentElement = el;
+        el.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const i = el.children.indexOf(child);
+        if (i >= 0) el.children.splice(i, 1);
+        child.parentNode = null;
+        child.parentElement = null;
+        return child;
+      },
+      remove() {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      },
+      contains(node) {
+        if (node === el) return true;
+        return el.children.some((c) => c === node || (c.contains && c.contains(node)));
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (sel.includes('[data-testid="terminal-active"]') && cur.getAttribute('data-testid') === 'terminal-active') return cur;
+          if (sel.includes('.agy-term-toolbar') && cur.classList.contains('agy-term-toolbar')) return cur;
+          if (sel.includes('.agy-term-scroll-bottom-btn') && cur.classList.contains('agy-term-scroll-bottom-btn')) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      getBoundingClientRect: () => ({ width: 360, height: 580 }),
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners.has(type)) return;
+        const arr = listeners.get(type);
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      dispatch(type, ev) {
+        const arr = listeners.get(type) || [];
+        for (const fn of [...arr]) fn(ev);
+      },
+      focus() { doc.activeElement = el; },
+      select() {},
+      querySelector(sel) {
+        for (const c of el.children) {
+          if (sel.startsWith('.') && c.classList.contains(sel.slice(1))) return c;
+          if (sel.startsWith('[data-testid="') && c.getAttribute('data-testid') === sel.slice(14, -2)) return c;
+          if (sel.startsWith('[data-term-key="') && c.getAttribute('data-term-key') === sel.slice(16, -2)) return c;
+          const nested = c.querySelector(sel);
+          if (nested) return nested;
+        }
+        return null;
+      },
+    };
+    Object.defineProperty(el, 'className', {
+      get: () => Array.from(classes).join(' '),
+      set: (v) => { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+    });
+    return el;
+  }
+
+  const copiedCalls = [];
+  const toastCalls = [];
+  let nativeClipboardValue = 'pasted-token-xyz';
+  const androidMock = {
+    copyToClipboard: (tok, txt) => {
+      assert.strictEqual(tok, 'tok-term');
+      copiedCalls.push(txt);
+      return true;
+    },
+    readClipboard: (tok) => {
+      assert.strictEqual(tok, 'tok-term');
+      return nativeClipboardValue;
+    },
+    performHapticFeedback: () => {},
+    showToast: (tok, msg) => {
+      assert.strictEqual(tok, 'tok-term');
+      toastCalls.push(msg);
+    },
+  };
+
+  const docListeners = new Map();
+  const body = makeMockEl('body');
+  const head = makeMockEl('head');
+  const doc = {
+    readyState: 'complete',
+    body,
+    head,
+    documentElement: makeMockEl('html'),
+    activeElement: null,
+    createElement: (tag) => makeMockEl(tag),
+    getElementById: (id) => head.children.find((c) => c.id === id) || null,
+    querySelector: (sel) => body.querySelector(sel),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatch(type, ev) {
+      const arr = docListeners.get(type) || [];
+      for (const fn of [...arr]) fn(ev);
+    },
+  };
+
+  const storage = new Map();
+  const win = {
+    __AG_NATIVE_BRIDGE_TOKEN__: 'tok-term',
+    Android: androidMock,
+    innerWidth: 390,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const ctx = {
+    window: win,
+    document: doc,
+    navigator: { maxTouchPoints: 5 },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(termBundleCode, ctx);
+
+  const api = win.__agTerminalMobile;
+  assert.ok(api && api.__installed === true, '__agTerminalMobile must be installed');
+  assert.strictEqual(Object.isFrozen(api), true, '__agTerminalMobile must be frozen');
+
+  // A. VT100 normal + DECCKM applicationCursorKeysMode + Ctrl arrows
+  assert.strictEqual(api.getKeySequence('esc'), '\x1b');
+  assert.strictEqual(api.getKeySequence('tab'), '\t');
+  assert.strictEqual(api.getKeySequence('ctrl_c'), '\x03');
+  assert.strictEqual(api.getKeySequence('up', { appCursorKeys: false }), '\x1b[A');
+  assert.strictEqual(api.getKeySequence('down', { appCursorKeys: false }), '\x1b[B');
+  assert.strictEqual(api.getKeySequence('right', { appCursorKeys: false }), '\x1b[C');
+  assert.strictEqual(api.getKeySequence('left', { appCursorKeys: false }), '\x1b[D');
+  assert.strictEqual(api.getKeySequence('up', { appCursorKeys: true }), '\x1bOA');
+  assert.strictEqual(api.getKeySequence('down', { appCursorKeys: true }), '\x1bOB');
+  assert.strictEqual(api.getKeySequence('right', { appCursorKeys: true }), '\x1bOC');
+  assert.strictEqual(api.getKeySequence('left', { appCursorKeys: true }), '\x1bOD');
+  assert.strictEqual(api.getKeySequence('left', { ctrlActive: true }), '\x1b[1;5D');
+  assert.strictEqual(api.getKeySequence('pgup'), '\x1b[5~');
+  assert.strictEqual(api.getKeySequence('pgdn'), '\x1b[6~');
+  assert.strictEqual(api.mapCtrlChar('c'), '\x03');
+  assert.strictEqual(api.mapCtrlChar('L'), '\x0c');
+  assert.strictEqual(api.mapCtrlChar('['), '\x1b');
+
+  // B. Register mock terminal & test toolbar, sticky Ctrl (keydown + Android IME), touch scroll, copy, paste, Back
+  const hostEl = makeMockEl('div');
+  hostEl.setAttribute('data-testid', 'terminal-active');
+  const containerEl = makeMockEl('div');
+  hostEl.appendChild(containerEl);
+  body.appendChild(hostEl);
+
+  const inputsSent = [];
+  const pastedTexts = [];
+  const scrollDeltas = [];
+  const lines = [
+    { isWrapped: false, translateToString: () => '! First copy your one-time code: 3E78-1CD1' },
+    { isWrapped: false, translateToString: (trim) => (trim ? 'Press Enter to open https://github.com/login/' : 'Press Enter to open https://github.com/login/') },
+    { isWrapped: true, translateToString: () => 'device in your browser...' },
+    { isWrapped: false, translateToString: () => '   ' },
+  ];
+  const textarea = makeMockEl('textarea');
+  const mockTerm = {
+    rows: 24,
+    cols: 45,
+    textarea,
+    modes: { applicationCursorKeysMode: false },
+    _core: { _renderService: { dimensions: { css: { cell: { height: 20 } } } } },
+    buffer: {
+      active: {
+        type: 'normal',
+        baseY: 20,
+        viewportY: 20,
+        length: lines.length,
+        getLine: (i) => lines[i],
+      },
+    },
+    input: (seq) => inputsSent.push(seq),
+    paste: (txt) => pastedTexts.push(txt),
+    focus: () => textarea.focus(),
+    hasSelection: () => false,
+    getSelection: () => '',
+    clearSelection: () => {},
+    scrollLines: (n) => {
+      scrollDeltas.push(n);
+      mockTerm.buffer.active.viewportY = Math.max(0, Math.min(20, mockTerm.buffer.active.viewportY + n));
+    },
+    scrollToBottom: () => { mockTerm.buffer.active.viewportY = mockTerm.buffer.active.baseY; },
+    onScroll: () => ({ dispose: () => {} }),
+  };
+
+  api.registerTerminal(mockTerm, containerEl, () => {}, () => {});
+  const toolbar = hostEl.querySelector('[data-testid="terminal-mobile-toolbar"]');
+  assert.ok(toolbar, 'mobile terminal toolbar must mount inside active terminal host');
+  assert.ok(toolbar.querySelector('[data-term-key="up"]'), 'Up arrow key must exist');
+  assert.ok(toolbar.querySelector('[data-term-key="down"]'), 'Down arrow key must exist');
+  assert.ok(toolbar.querySelector('[data-term-key="left"]'), 'Left arrow key must exist');
+  assert.ok(toolbar.querySelector('[data-term-key="right"]'), 'Right arrow key must exist');
+  assert.ok(toolbar.querySelector('[data-term-key="ctrl_c"]'), 'Ctrl+C key must exist');
+
+  // Tap Down arrow in DECCKM mode
+  mockTerm.modes.applicationCursorKeysMode = true;
+  api.sendKey('down');
+  assert.strictEqual(inputsSent.pop(), '\x1bOB', 'sendKey(down) must respect applicationCursorKeysMode');
+
+  // Sticky Ctrl + hardware keydown 'l' -> \x0c
+  api.sendKey('ctrl');
+  assert.strictEqual(api.isStickyCtrlArmed(), true);
+  let prevented = false;
+  doc.dispatch('keydown', {
+    target: textarea,
+    key: 'l',
+    cancelable: true,
+    preventDefault: () => { prevented = true; },
+    stopImmediatePropagation: () => {},
+    stopPropagation: () => {},
+  });
+  assert.strictEqual(prevented, true);
+  assert.strictEqual(api.isStickyCtrlArmed(), false);
+  assert.strictEqual(inputsSent.pop(), '\x0c', 'sticky Ctrl + keydown(l) must send \\x0c');
+
+  // Sticky Ctrl + Android Gboard IME input 'c' -> \x03
+  api.sendKey('ctrl');
+  setTimeout(() => {}, 0); // advance beyond dedupe only via distinct call below
+  // Verify IME input event directly
+  let imStopped = false;
+  // Wait 40ms synchronously for dedupe window
+  const t0 = Date.now();
+  while (Date.now() - t0 < 40) {}
+  doc.dispatch('input', {
+    target: textarea,
+    data: 'c',
+    cancelable: false,
+    stopImmediatePropagation: () => { imStopped = true; },
+    stopPropagation: () => {},
+  });
+  assert.strictEqual(imStopped, true, 'Android IME sticky Ctrl must stop propagation before xterm reads raw char');
+  assert.strictEqual(inputsSent.pop(), '\x03', 'sticky Ctrl + Android IME input(c) must send \\x03');
+
+  // Vertical touch drag DOWN on terminal scrolls UP into scrollback (negative lines)
+  containerEl.dispatch('touchstart', { touches: [{ clientX: 180, clientY: 200 }], target: containerEl });
+  containerEl.dispatch('touchmove', { touches: [{ clientX: 181, clientY: 260 }], target: containerEl, cancelable: true, preventDefault: () => {}, stopPropagation: () => {} });
+  containerEl.dispatch('touchend', { touches: [], changedTouches: [{ clientX: 181, clientY: 260 }], cancelable: true, preventDefault: () => {} });
+  assert.ok(scrollDeltas.some((d) => d < 0), `vertical drag down must scroll history up, got ${JSON.stringify(scrollDeltas)}`);
+  const bottomBtn = containerEl.querySelector('[data-testid="terminal-scroll-bottom-btn"]');
+  assert.ok(bottomBtn && bottomBtn.classList.contains('visible'), 'Jump-to-bottom pill must show when scrolled up');
+
+  // Alternate screen vertical drag sends Up/Down arrow sequences
+  mockTerm.buffer.active.type = 'alternate';
+  mockTerm.modes.applicationCursorKeysMode = false;
+  const beforeAltInputs = inputsSent.length;
+  containerEl.dispatch('touchstart', { touches: [{ clientX: 180, clientY: 300 }], target: containerEl });
+  containerEl.dispatch('touchmove', { touches: [{ clientX: 180, clientY: 240 }], target: containerEl, cancelable: true, preventDefault: () => {}, stopPropagation: () => {} });
+  containerEl.dispatch('touchend', { touches: [], changedTouches: [{ clientX: 180, clientY: 240 }], cancelable: true, preventDefault: () => {} });
+  assert.ok(inputsSent.length > beforeAltInputs && inputsSent[inputsSent.length - 1].includes('\x1b[B'),
+    'alternate screen touch drag up must translate to Down arrow sequences');
+  mockTerm.buffer.active.type = 'normal';
+
+  // Buffer extraction joins wrapped lines cleanly without breaking URLs
+  const extracted = api.extractBufferText(mockTerm);
+  assert.ok(extracted.includes('https://github.com/login/device in your browser...'),
+    `extractBufferText must rejoin wrapped URLs, got: ${extracted}`);
+  assert.ok(extracted.includes('3E78-1CD1'), 'extractBufferText must preserve one-time code');
+
+  // Quick-copy chip extraction detects device code + URL without false positives
+  const chips = api.extractQuickChips(extracted + '\nAUTO-EXEC HTTP-POST');
+  const chipVals = chips.map((c) => c.value);
+  assert.ok(chipVals.includes('3E78-1CD1'), `quick chips must include 3E78-1CD1, got ${JSON.stringify(chipVals)}`);
+  assert.ok(chipVals.includes('https://github.com/login/device'), `quick chips must include URL, got ${JSON.stringify(chipVals)}`);
+  assert.ok(!chipVals.includes('AUTO-EXEC'), 'quick chips must not false-positive on plain uppercase hyphenated words');
+
+  // Select & Copy modal opens, copies via AndroidBridge, and closes cleanly on Android Back
+  assert.strictEqual(api.openSelectModal(mockTerm), true);
+  const sheet = body.querySelector('[data-testid="terminal-select-copy-sheet"]');
+  assert.ok(sheet, 'Select & Copy modal must mount');
+  assert.strictEqual(win.__agHandleAndroidBack(), true, 'Android Back must close Select & Copy modal');
+  assert.strictEqual(body.querySelector('[data-testid="terminal-select-copy-sheet"]'), null, 'Select & Copy modal must unmount on Back');
+
+  // Copy & Paste via AndroidBridge
+  Promise.all([
+    api.copyText('3E78-1CD1'),
+    api.pasteFromClipboard(mockTerm),
+  ]).then(() => {
+    assert.ok(copiedCalls.includes('3E78-1CD1'), 'copyText must call token-gated Android.copyToClipboard');
+    assert.deepStrictEqual(pastedTexts, ['pasted-token-xyz'], 'pasteFromClipboard must read Android.readClipboard and call term.paste');
+
+    // Desktop browser (wide, no Android bridge, maxTouchPoints=0) must NOT auto-show mobile toolbar
+    win.Android = null;
+    win.innerWidth = 1440;
+    ctx.navigator.maxTouchPoints = 0;
+    assert.strictEqual(api.shouldShowMobileToolbar(), false, 'pure desktop browser must not auto-show mobile toolbar');
+    api.unregisterTerminal(mockTerm);
+  }).catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+EOF
+fi
+
 # patch_main.py determinism, idempotency, and fail-closed verification (on disposable copies).
 if command -v python3 >/dev/null 2>&1; then
     cp -f "$TMP/web/main.js" "$TMP/parity_py.js"
@@ -1983,6 +2465,7 @@ cases = [
     ("hybrid_locked", "function ZCd(a){var b=[];", "function ZCd_BROKEN(a){var b=[];"),
     ("portrait_aux", 'auxPaneComponent:{feature:{location:"sidebar",', 'auxPaneComponent_BROKEN:{feature:{location:"sidebar",'),
     ("appearance", '{label:"Theme"', '{label:"Theme_BROKEN"'),
+    ("terminal_resize", 'useAutoResize(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new uxc;', 'useAutoResize_BROKEN(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new uxc;'),
 ]
 for name, old, new in cases:
     assert old in raw, f"selftest setup failed: {old!r} not in main.js"
@@ -1992,7 +2475,7 @@ for name, old, new in cases:
         wf.write(mutated)
 EOF
 
-    for name in onboarding_sandbox vpd_c1 hybrid_locked portrait_aux appearance; do
+    for name in onboarding_sandbox vpd_c1 hybrid_locked portrait_aux appearance terminal_resize; do
         f_py="$TMP/fail_${name}_py.js"
         pre_py="$(sha256sum "$f_py" | cut -d' ' -f1)"
         if PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$f_py" >/dev/null 2>&1; then

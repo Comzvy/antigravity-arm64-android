@@ -937,6 +937,112 @@ public final class AndroidBridge {
         });
     }
 
+    /** Writes plain text to the native Android clipboard on the main thread (token-gated). */
+    @JavascriptInterface
+    public boolean copyToClipboard(String token, final String text) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return false;
+        }
+        final String safeText = text != null ? text : "";
+        final java.util.concurrent.atomic.AtomicBoolean ok =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        android.content.ClipData clip =
+                                android.content.ClipData.newPlainText("Antigravity", safeText);
+                        cm.setPrimaryClip(clip);
+                        ok.set(true);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        try {
+            android.os.Looper mainLooper = android.os.Looper.getMainLooper();
+            if (mainLooper != null && android.os.Looper.myLooper() == mainLooper) {
+                task.run();
+                return ok.get();
+            }
+            if (mainLooper == null) {
+                return false;
+            }
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            new android.os.Handler(mainLooper).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        task.run();
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            return ok.get();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Reads plain text from the native Android clipboard on the main thread (token-gated). */
+    @JavascriptInterface
+    public String readClipboard(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return "";
+        }
+        final java.util.concurrent.atomic.AtomicReference<String> result =
+                new java.util.concurrent.atomic.AtomicReference<String>("");
+        final Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip()) {
+                        android.content.ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence cs = clip.getItemAt(0).coerceToText(appContext);
+                            if (cs != null) {
+                                result.set(cs.toString());
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        try {
+            android.os.Looper mainLooper = android.os.Looper.getMainLooper();
+            if (mainLooper != null && android.os.Looper.myLooper() == mainLooper) {
+                task.run();
+                return result.get();
+            }
+            if (mainLooper == null) {
+                return "";
+            }
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            new android.os.Handler(mainLooper).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        task.run();
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            return result.get();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     // Native-only helpers used while preparing the trusted app document.
     public boolean isEngineReady() {
         return engine.isReady();
