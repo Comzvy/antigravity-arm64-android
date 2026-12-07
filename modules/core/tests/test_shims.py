@@ -61,7 +61,12 @@ class TestShims(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         try:
             xdg_dest = os.path.join(tmp, "xdg-open")
-            shutil.copyfile(self.system_xdg, xdg_dest)
+            with open(self.system_xdg, "r", encoding="utf-8") as src:
+                content = src.read()
+            if not os.path.exists("/system/bin/sh") and content.startswith("#!/system/bin/sh\n"):
+                content = "#!/bin/sh\n" + content[len("#!/system/bin/sh\n"):]
+            with open(xdg_dest, "w", encoding="utf-8") as dst:
+                dst.write(content)
             os.chmod(xdg_dest, 0o755)
 
             chrome_dest = os.path.join(tmp, "chrome")
