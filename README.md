@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.png" alt="Antigravity for Android" width="80" />
   <h1>Antigravity for Android</h1>
   <p>
-    <strong>Native ARM64 Android port of Antigravity v2.38.2</strong><br />
+    <strong>Native ARM64 Android port of Antigravity v2.38.3</strong><br />
     Runs the Linux AArch64 <code>language_server</code> (v2.38.0) directly on Android Bionic — no PRoot, chroot, or root required.
   </p>
   <p>
@@ -36,7 +36,7 @@
 </p>
 
 > [!NOTE]
-> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.2** (App `v2.38.2` / `versionCode 40`, upstream `language_server` `v2.38.0`).
+> **Latest Release:** The latest packaged APK on GitHub Releases is **v2.38.3** (App `v2.38.3` / `versionCode 41`, upstream `language_server` `v2.38.0`).
 
 ---
 
@@ -74,8 +74,10 @@ Verify checksum integrity before installing:
 sha256sum -c SHA256SUMS.txt
 ```
 
-> [!NOTE]
-> **Seamless In-Place Upgrades:** All official release APKs are signed with the same repository keystore. Newer `v2.x` builds install directly over older versions while preserving your workspace, `$PREFIX` packages, and local settings.
+> [!IMPORTANT]
+> **Production Signing Key (`v2.38.3+`):** Official release APKs are signed with the dedicated RSA-4096 production release keystore (`CN=Antigravity Android Release, O=Comzvy, C=ID`, certificate SHA-256 `BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04`) and include GitHub SLSA build provenance attestations. Verify with `apksigner verify --print-certs antigravity-vX.Y.Z-arm64.apk`.
+>
+> Upgrading from `v2.38.2` or earlier requires a **one-time clean install** (`agy-upgrade backup` -> uninstall old app -> install `v2.38.3` -> `agy-upgrade restore`). All `v2.38.3+` releases upgrade seamlessly in place while preserving your workspace, `$PREFIX` packages, and local settings.
 
 ### Requirements
 
@@ -272,7 +274,7 @@ agy-daemon task list
 <details>
 <summary><strong>Troubleshooting & Upgrades</strong></summary>
 
-- **Upgrading without losing data:** Simply install the newer signed `antigravity-vX.Y.Z-arm64.apk` over your existing `v2.x` install. Do not uninstall first unless you want a clean reset.
+- **Upgrading without losing data:** Releases `v2.38.3+` install directly over earlier `v2.38.3+` installs while preserving data. If upgrading from `<= v2.38.2` (legacy debug keystore), run `agy-upgrade backup`, uninstall the old app once, install `v2.38.3+`, and run `agy-upgrade restore`.
 - **`Permission denied` running a script in `/storage/emulated/0/`:** Caused by Android's `noexec` mount flag on shared storage. Run `bash your_script.sh` or `python your_script.py` instead of `./your_script.sh`.
 - **`rish: Server is not running`:** Open the Shizuku app and ensure its service is running and authorized for Antigravity (`com.agy`).
 - **Remote Desktop shows offline recovery:** Verify the desktop Antigravity host is awake and connected to the internet, then tap retry on the recovery overlay.

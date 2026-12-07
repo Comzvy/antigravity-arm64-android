@@ -28,6 +28,17 @@ Reports are acknowledged as soon as possible, and validated issues are fixed pri
 - **Integrity & Extraction Guards:** Runtime assets are verified against streaming SHA-256 `manifest.json` digests at install time, and asset/tar/catalogue extractors enforce canonical path-traversal checks.
 - **Certificate & Supply-Chain Controls:** CI and local test suites monitor the bundled loopback TLS certificate (`app/src/main/res/raw/agy_core_cert.pem`) for upcoming expiry, verify downloaded build dependencies against pinned checksums, and pin all GitHub Actions to 40-character commit SHAs.
 
+## APK Signing & Provenance (`v2.38.3+`)
+
+Official release APKs published via GitHub Actions are signed (APK Signature Scheme v2 + v3 only; v1 JAR signing disabled) using a dedicated RSA-4096 production release keystore stored exclusively in GitHub Actions Secrets (`tools/debug.keystore` is restricted to local development and automated tests only):
+
+- **Signer DN:** `CN=Antigravity Android Release, O=Comzvy, C=ID`
+- **Certificate SHA-256:** `BF:13:2F:22:4D:F8:4F:3A:F6:DA:BB:CA:E5:FF:A8:73:0E:AC:FE:55:37:95:4F:41:F6:FC:A1:41:13:7E:A0:04` (`bf132f224df84f3af6dabbcae5ffa8730eacfe5537954f41f6fca141137ea004`)
+- **Verify Signature:** `apksigner verify --verbose --print-certs antigravity-vX.Y.Z-arm64.apk`
+- **Verify SLSA Provenance:** `gh attestation verify antigravity-vX.Y.Z-arm64.apk --repo Comzvy/antigravity-arm64-android`
+
+> **Bundled Core Loopback TLS Certificate (`agy_core_cert.pem`):** `app/src/main/res/raw/agy_core_cert.pem` (`notAfter: 2027-03-26`) is the public certificate matching the TLS certificate embedded inside Google's upstream `language_server` binary. No private key exists in this repository; it must be updated in sync when upstream Google rotates the certificate in a newer `language_server` release (monitored automatically by CI: warning at `<60` days, failure at `<30` days).
+
 ## Out of Scope
 
 - **Upstream Proprietary Components:** Vulnerabilities inside Google's upstream `language_server` binary or upstream workbench web bundle (`web/main.js`) should be reported directly to Google.
