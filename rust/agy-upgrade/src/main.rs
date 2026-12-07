@@ -1699,9 +1699,18 @@ mod tests {
         } else {
             "/bin/sh"
         };
-        fs::write(&fake_rish, format!("#!{}\nexit 7\n", sh)).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_rish, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_rish_str = fake_rish.to_string_lossy().into_owned();
+        let created = Command::new(sh)
+            .args([
+                "-c",
+                "printf '#!%s\\nexit 7\\n' \"$1\" > \"$2\" && chmod 0755 \"$2\"",
+                "--",
+                sh,
+                &fake_rish_str,
+            ])
+            .status()
+            .unwrap();
+        assert!(created.success());
 
         let res = run_rish_pm_install(&fake_rish.to_string_lossy(), Path::new("/tmp/test.apk"));
         assert_eq!(res, Err(7));
