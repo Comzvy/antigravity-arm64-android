@@ -5,9 +5,9 @@ import android.webkit.JavascriptInterface;
 import java.lang.reflect.Method;
 
 /**
- * Pure-JVM unit tests verifying that all 7 mutating UI methods on {@link AndroidBridge}
+ * Pure-JVM unit tests verifying that all mutating UI methods on {@link AndroidBridge}
  * require the native bridge token with the exact canonical signature contract (#32),
- * while read-only getters remain 0-arg.
+ * while read-only getters remain 0-arg and native-only helpers are not exposed to JS.
  */
 public final class AndroidBridgeSecurityTest {
 
@@ -57,6 +57,7 @@ public final class AndroidBridgeSecurityTest {
         assertMethodContract("showToast", void.class, String.class, String.class);
         assertMethodContract("copyToClipboard", boolean.class, String.class, String.class);
         assertMethodContract("readClipboard", String.class, String.class);
+        assertMethodContract("setTerminalContextActive", void.class, String.class, boolean.class);
 
         // Old ungated signatures must no longer exist
         assertMethodAbsent("openDirectoryPicker");
@@ -68,6 +69,17 @@ public final class AndroidBridgeSecurityTest {
         assertMethodAbsent("showToast", String.class);
         assertMethodAbsent("copyToClipboard", String.class);
         assertMethodAbsent("readClipboard");
+        assertMethodAbsent("setTerminalContextActive", boolean.class);
+
+        // Native-only helpers must NOT expose @JavascriptInterface
+        Method isTermCtx = AndroidBridge.class.getMethod("isTerminalContextActive");
+        assertFalse("isTerminalContextActive is not @JavascriptInterface",
+                isTermCtx.isAnnotationPresent(JavascriptInterface.class));
+        assertTrue("isTerminalContextActive returns boolean",
+                boolean.class.equals(isTermCtx.getReturnType()));
+        Method resetTermCtx = AndroidBridge.class.getMethod("resetTerminalContext");
+        assertFalse("resetTerminalContext is not @JavascriptInterface",
+                resetTermCtx.isAnnotationPresent(JavascriptInterface.class));
 
         // Read-only getters must remain 0-arg @JavascriptInterface
         assertMethodContract("getTheme", String.class);
@@ -109,8 +121,22 @@ public final class AndroidBridgeSecurityTest {
             bridge.showToast(bad, "hi");
             assertFalse("copyToClipboard rejected for bad token", bridge.copyToClipboard(bad, "secret"));
             assertTrue("readClipboard rejected for bad token", "".equals(bridge.readClipboard(bad)));
+            bridge.setTerminalContextActive(bad, true);
+            assertFalse("setTerminalContextActive rejected for bad token", bridge.isTerminalContextActive());
             passed += 5;
         }
+
+        // Confirm valid token toggles terminalContextActive and native reset clears it
+        assertFalse("terminalContextActive defaults false", bridge.isTerminalContextActive());
+        bridge.setTerminalContextActive(validToken, true);
+        assertTrue("valid token enables terminalContextActive", bridge.isTerminalContextActive());
+        bridge.setTerminalContextActive("wrong-token", false);
+        assertTrue("bad token cannot clear terminalContextActive", bridge.isTerminalContextActive());
+        bridge.setTerminalContextActive(validToken, false);
+        assertFalse("valid token disables terminalContextActive", bridge.isTerminalContextActive());
+        bridge.setTerminalContextActive(validToken, true);
+        bridge.resetTerminalContext();
+        assertFalse("resetTerminalContext clears flag", bridge.isTerminalContextActive());
 
         // Confirm valid token actually passes the gate into themeBridge (null -> NPE)
         boolean reachedTheme = false;

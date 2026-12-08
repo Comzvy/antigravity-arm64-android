@@ -552,6 +552,7 @@ public class MainActivity extends Activity
         }
         AppLifecycle.destroy(handler);
         if (androidBridge != null) {
+            androidBridge.resetTerminalContext();
             androidBridge.setActivity(null);
         }
         if (splash != null) {

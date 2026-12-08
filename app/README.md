@@ -74,16 +74,17 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 - SAF/DownloadManager/blob downloads with Android 11+ All Files Access checks (`Environment.isExternalStorageManager()`), synchronized FIFO pending-task queue, guaranteed `HttpURLConnection.disconnect()` cleanup, and non-auto-opening policy for downloaded `.apk`/`.apks`/`.xapk` / `application/vnd.android.package-archive` files (saved & notified without auto-firing package installer).
 
 ### `com.agy.ui.webview`
-**Classes:** `WebViewHost`, `AgyWebViewClient`, `AgyWebChromeClient`, `SidecarAuthProxy`, `LocalAssetServer`, `AppHtmlInjector`, `AppLoader`, `WebSettingsFactory`, `PopupWindowHandler`
+**Classes:** `WebViewHost`, `AgyWebView`, `TerminalActionMode`, `WebViewFactory`, `AgyWebViewClient`, `AgyWebChromeClient`, `SidecarAuthProxy`, `LocalAssetServer`, `AppHtmlInjector`, `AppLoader`, `WebSettingsFactory`, `PopupWindowHandler`
 
 - Loopback origin loading (`https://127.0.0.1:<port>/?wsTransport=3`), local asset serving from `files/web/` via `shouldInterceptRequest` with deterministic `?v=<versionCode>-<hash>` URL versioning (`AppHtmlInjector` + `LocalAssetServer`) emitting `Cache-Control: public, max-age=31536000, immutable`, `ETag`, and loopback-scoped `Access-Control-Allow-Origin` (`https://127.0.0.1:<port>`) headers on versioned static `.js`/`.css`/font/image assets (note: Android WebView `shouldInterceptRequest` responses bypass Chromium's `net::HttpCache`/V8 disk bytecode cache) while keeping HTML and unversioned/dynamic paths strictly `no-cache, no-store`, CSP & runtime config injection (passing `__AG_NATIVE_BRIDGE_TOKEN__` to `openDirectoryPicker`), Desktop Mode switching, and permission/file chooser delegation.
+- `AgyWebView` + `TerminalActionMode`: wraps `startActionMode` (preserving `ActionMode.Callback2.onGetContentRect`) ONLY while `AndroidBridge.isTerminalContextActive()` is `true` so long-pressing terminal output exposes a native localized `Paste` button (`android.R.string.paste`) immediately after `Copy` without triggering Android 12+ clipboard-read toasts (`hasPrimaryClip` + `getPrimaryClipDescription` metadata check only) and with zero impact on Conversation's native ActionMode.
 - `SidecarAuthProxy`: token/cookie/SSE authentication, 300s streaming read timeout for SSE streams (5s connect timeout), 16 MiB cap on buffered responses returning clean HTTP `502`, plus same-origin `/__ag_sidecar_swipe.js` HTML injection so cross-origin Swarm/sidecar iframes support swipe-right-to-close.
 - Hardened `PopupWindowHandler`: locked-down `WebSettings`, strict `http(s)`-only external handoff blocking `file://`/`javascript:`/`data:`/`content:`/`intent:`, fail-closed TLS, and `onCloseWindow` + 15s idle teardown.
 
 ### `com.agy.bridge`
 **Classes:** `AndroidBridge`, `UiBridge`, `ThemeBridge`, `EngineBridge`, `EngineConfigJson`
 
-- Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` requiring the native bridge token on all mutating UI and privileged calls (`openDirectoryPicker`, `setTheme`, `setThemeByUser`, `onVisualThemeChanged`, `setDesktopMode`, `performHapticFeedback`, `showToast`, `copyToClipboard`, `readClipboard`, `openLocalFile` with `AppFileProvider.isSensitivePath` filtering, Downloads, AI settings, Catalogue, Remote, and Voice APIs).
+- Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` requiring the native bridge token on all mutating UI and privileged calls (`openDirectoryPicker`, `setTheme`, `setThemeByUser`, `onVisualThemeChanged`, `setDesktopMode`, `performHapticFeedback`, `showToast`, `copyToClipboard`, `readClipboard`, `setTerminalContextActive`, `openLocalFile` with `AppFileProvider.isSensitivePath` filtering, Downloads, AI settings, Catalogue, Remote, and Voice APIs).
 - Zero-arg read-only getters: `getTheme`, `getSystemTheme`, `isDesktopMode`, `isVoiceRecognitionAvailable`.
 
 ### `com.agy.theme`
