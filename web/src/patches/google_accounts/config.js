@@ -58,6 +58,7 @@ installCacheInvalidationListeners();
 
 var lastMetaKey = '';
 var latestAgentService = null;
+var latestQuotaFetcher = null;
 var latestRefreshUserStatus = null;
 var latestHelpers = null;
 var quotaGeneration = 0;
@@ -487,6 +488,12 @@ function applyQuotaSummary(resp, reqGen) {
   }, 0);
 }
 
+function setQuotaFetcher(fn) {
+  if (typeof fn === 'function') {
+    latestQuotaFetcher = fn;
+  }
+}
+
 function onQuotaSummary(resp) {
   if (Date.now() < suppressPassiveQuotaUntilMs) return;
   applyQuotaSummary(resp, quotaGeneration);
@@ -494,7 +501,9 @@ function onQuotaSummary(resp) {
 
 function refreshLiveQuota(forceRefresh, expectedGen) {
   var reqGen = (typeof expectedGen === 'number') ? expectedGen : quotaGeneration;
-  if (!latestAgentService || typeof latestAgentService.retrieveUserQuotaSummary !== 'function') {
+  var hasQuotaFetcher = typeof latestQuotaFetcher === 'function';
+  var hasLegacyAgentRpc = !!(latestAgentService && typeof latestAgentService.retrieveUserQuotaSummary === 'function');
+  if (!hasQuotaFetcher && !hasLegacyAgentRpc) {
     return;
   }
   if (liveQuotaInFlight && liveQuotaInFlightGen === reqGen) {
@@ -510,7 +519,10 @@ function refreshLiveQuota(forceRefresh, expectedGen) {
   liveQuotaInFlightGen = reqGen;
   lastLiveQuotaFetchAt = now;
   try {
-    Promise.resolve(latestAgentService.retrieveUserQuotaSummary({ forceRefresh: !!forceRefresh }))
+    var quotaPromise = hasQuotaFetcher
+      ? latestQuotaFetcher(!!forceRefresh)
+      : latestAgentService.retrieveUserQuotaSummary({ forceRefresh: !!forceRefresh });
+    Promise.resolve(quotaPromise)
       .then(function (res) {
         if (liveQuotaInFlightGen === reqGen) {
           liveQuotaInFlight = false;

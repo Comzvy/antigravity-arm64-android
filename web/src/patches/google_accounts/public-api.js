@@ -12,5 +12,6 @@ window.__agGoogleAccounts = {
   refreshCatalog: refreshCatalog,
   patchUserStatus: patchUserStatus,
   onUserStatus: onUserStatus,
+  setQuotaFetcher: setQuotaFetcher,
   onQuotaSummary: onQuotaSummary
 };

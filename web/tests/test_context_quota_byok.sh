@@ -52,12 +52,12 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("ctx_jyd", "function Jyd(a){a=PJ(a);return dm(a,{selector:Eyd,equalityFn:Fyd})};",
-                "function Jyd_BROKEN(a){a=PJ(a);return dm(a,{selector:Eyd,equalityFn:Fyd})};"),
-    ("ctx_ehd", "contextUsageIndicator:Sc&&d?F.createElement(Lyd,{conversationId:d}):void 0,",
-                "contextUsageIndicator:Sc&&d?F.createElement(Lyd_BROKEN,{conversationId:d}):void 0,"),
-    ("cloud_mdd", "function mDd({placement:a,conversationId:b,fallbackConversationId:c,",
-                  "function mDd_BROKEN({placement:a,conversationId:b,fallbackConversationId:c,"),
+    ("ctx_jyd", "function XKd(a){a=ZH(a);return mm(a,{selector:SKd,equalityFn:TKd})};",
+                "function XKd_BROKEN(a){a=ZH(a);return mm(a,{selector:SKd,equalityFn:TKd})};"),
+    ("ctx_ehd", "contextUsageIndicator:Ahe&&d?F.createElement(ZKd,{conversationId:d}):void 0,",
+                "contextUsageIndicator:Ahe&&d?F.createElement(ZKd_BROKEN,{conversationId:d}):void 0,"),
+    ("cloud_mdd", "function DPd({placement:a,conversationId:b,fallbackConversationId:c,",
+                  "function DPd_BROKEN({placement:a,conversationId:b,fallbackConversationId:c,"),
 ]
 for name, old, new in cases:
     assert old in raw, f"Missing anchor {name}"
@@ -248,10 +248,10 @@ async function run() {
     // Verify exact expression exists in generated/main.js
     const expr = '_agIsCloudRemote=q===void 0&&(r==="remote-agent"||(_agCidRes!==void 0?(_agBt===2||_agBt===3):_agDraftCloud))';
     assert.ok(mainJs.includes(expr), 'Exact _agIsCloudRemote predicate must exist in generated/main.js');
-    assert.ok(mainJs.includes('_agPms=Id()?.core.projectManagementService,'),
-      'mDd must read projectManagementService via null-safe Id()?.core.projectManagementService');
-    assert.ok(!mainJs.includes('_agPms=So(),'),
-      'mDd must not call throwing So() outside CoreProvider');
+    assert.ok(mainJs.includes('_agPms=Fd()?.core.projectManagementService,'),
+      'DPd must read projectManagementService via null-safe Fd()?.core.projectManagementService');
+    assert.ok(!mainJs.includes('_agPms=Po(),'),
+      'DPd must not call throwing Po() outside CoreProvider');
     const byokPredSrc = '_agIsByokOpt=ia=>!!(ia&&((typeof ia.modelId==="string"&&(ia.modelId.indexOf("agy-byok::")===0||ia.modelId==="gemini-pro-orchestrator-hybrid"))||ia.tagTitle==="Hybrid"||(typeof ia.value==="number"&&ia.value>=2500&&ia.value<=2650)))';
     assert.ok(mainJs.includes(byokPredSrc),
       '_agIsByokOpt in mDd must include synthetic Hybrid Orchestrator (modelId, tagTitle, enum 2650)');
