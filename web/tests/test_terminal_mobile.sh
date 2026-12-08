@@ -911,6 +911,93 @@ function makeClosureMinifiedTerm(sb, {
   assert.strictEqual(sb.body.querySelector('[data-testid="terminal-selection-pill"]'), null);
   sb.flushRafs();
 
+  // 4D-2. Regression #59.1: Pill Copy tap survives mid-tap selectionchange collapse (Android WebView)
+  {
+    const rWrap = sb.makeRange();
+    rWrap.setStart(layer.children[0].firstChild, 21);
+    rWrap.setEnd(layer.children[1].firstChild, 25);
+    rWrap._rect = { left: 40, top: 150, right: 280, bottom: 184, width: 240, height: 34 };
+    sb.setRange(rWrap);
+    sb.doc.dispatch('selectionchange');
+    sb.flushRafs();
+
+    const livePill = sb.body.querySelector('[data-testid="terminal-selection-pill"]');
+    const copyBtn = livePill && livePill.querySelector('[data-testid="terminal-pill-copy-btn"]');
+    assert.ok(copyBtn, 'Copy pill button must be mounted');
+
+    const copiedBefore = sb.bridgeState.copied.length;
+    // Touchstart + pointerdown on Copy button, THEN WebView collapses DOM selection before touchend/click!
+    sb.dispatchDomEvent(copyBtn, 'touchstart', { touches: [{ clientX: 80, clientY: 240 }] });
+    const pdEv = sb.dispatchDomEvent(copyBtn, 'pointerdown', { clientX: 80, clientY: 240 });
+    assert.strictEqual(pdEv.defaultPrevented, true, 'pointerdown on pill must preventDefault to protect selection');
+    sb.setRange(null);
+    sb.doc.dispatch('selectionchange');
+    // Pill MUST stay mounted mid-tap so touchend fires Copy with snapshotted wrapped text!
+    assert.ok(sb.body.querySelector('[data-testid="terminal-selection-pill"]'),
+      'Mid-tap selectionchange collapse must NOT unmount pill before touchend');
+    sb.dispatchDomEvent(copyBtn, 'touchend', { touches: [], changedTouches: [{ clientX: 80, clientY: 240 }] });
+    // Follow-up synthetic click must be deduped (copy fires exactly once)
+    sb.dispatchDomEvent(copyBtn, 'click', { clientX: 80, clientY: 240 });
+    assert.strictEqual(sb.bridgeState.copied.length, copiedBefore + 1, 'Pill Copy must fire exactly once (click deduped)');
+    assert.strictEqual(
+      sb.bridgeState.copied[sb.bridgeState.copied.length - 1],
+      'https://example.com/very/long/path/install.sh',
+      'Pill Copy must copy full snapshotted soft-wrapped text even if selection collapsed mid-tap'
+    );
+    assert.strictEqual(sb.body.querySelector('[data-testid="terminal-selection-pill"]'), null, 'Pill must hide after Copy');
+  }
+
+  // 4D-3. Regression #59.2: Re-selecting Word B at dt=420ms while Word A was selected must NOT clear Word B on touchend
+  {
+    const rA = sb.makeRange();
+    rA.setStart(layer.children[0].firstChild, 0);
+    rA.setEnd(layer.children[0].firstChild, 8);
+    sb.setRange(rA);
+    sb.doc.dispatch('selectionchange');
+    sb.flushRafs();
+    assert.strictEqual(sb.api.getTerminalSelectionText(t.term), 'bash-5.3');
+
+    // User long-presses Word B ("3E78-1CD1" on row 2) while Word A is already selected
+    sb.dispatchDomEvent(layer.children[2], 'touchstart', { touches: [{ clientX: 170, clientY: 110 }] });
+    sb.advanceTime(400);
+    const rB = sb.makeRange();
+    rB.setStart(layer.children[2].firstChild, 15);
+    rB.setEnd(layer.children[2].firstChild, 24);
+    sb.setRange(rB);
+    sb.doc.dispatch('selectionchange');
+    sb.flushRafs();
+    sb.advanceTime(20); // dt = 420ms (previously < 450ms cleared the new selection!)
+    sb.dispatchDomEvent(layer.children[2], 'touchend', { touches: [], changedTouches: [{ clientX: 170, clientY: 110 }] });
+    assert.strictEqual(sb.api.isTerminalSelectionActive(), true, 'Re-selecting Word B at dt=420ms must preserve Word B selection');
+    assert.strictEqual(sb.api.getTerminalSelectionText(t.term), '3E78-1CD1');
+    assert.ok(sb.body.querySelector('[data-testid="terminal-selection-pill"]'), 'Pill must stay visible after re-selecting Word B');
+
+    // Fast dismissal tap (dt=60ms, no selectionchange) STILL clears Word B cleanly
+    sb.dispatchDomEvent(layer.children[0], 'touchstart', { touches: [{ clientX: 50, clientY: 75 }] });
+    sb.advanceTime(60);
+    sb.dispatchDomEvent(layer.children[0], 'touchend', { touches: [], changedTouches: [{ clientX: 50, clientY: 75 }] });
+    assert.strictEqual(sb.api.isTerminalSelectionActive(), false, 'Fast tap (<300ms, no selectionchange) must still dismiss selection');
+    assert.strictEqual(sb.body.querySelector('[data-testid="terminal-selection-pill"]'), null);
+  }
+
+  // 4D-4. Regression #59.3: contextmenu before selectionchange (50ms later) must NOT flash empty pill
+  {
+    sb.dispatchDomEvent(layer.children[2], 'contextmenu', { clientX: 170, clientY: 110 });
+    sb.advanceTime(50);
+    assert.strictEqual(sb.body.querySelector('[data-testid="terminal-selection-pill"]'), null,
+      'emptyContextTimer (90ms) must not flash empty pill at 50ms before selectionchange arrives');
+    const rC = sb.makeRange();
+    rC.setStart(layer.children[2].firstChild, 15);
+    rC.setEnd(layer.children[2].firstChild, 24);
+    sb.setRange(rC);
+    sb.doc.dispatch('selectionchange');
+    sb.advanceTime(60);
+    const p = sb.body.querySelector('[data-testid="terminal-selection-pill"]');
+    assert.ok(p && p.getAttribute('data-pill-mode') === 'selection',
+      'Late selectionchange (50ms after contextmenu) must settle cleanly into selection pill');
+    sb.api.clearTerminalSelection();
+  }
+
   // 4E. Long-press on EMPTY terminal space -> compact Paste | Select All | Full Output pill!
   sb.dispatchDomEvent(layer.children[4], 'touchstart', {
     touches: [{ clientX: 160, clientY: 220 }]

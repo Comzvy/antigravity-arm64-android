@@ -9,6 +9,43 @@ var nativeTerminalContextActive = false;
 var globalSelectionListenersInstalled = false;
 var activeSelectionPill = null;
 var selectionPillRepositionRaf = 0;
+var pillTouchInProgress = false;
+var pillTouchResetTimer = null;
+
+function beginPillTouch(entry) {
+  pillTouchInProgress = true;
+  if (entry && entry.selectLayer) {
+    var snap = extractOverlaySelectionText(entry.selectLayer);
+    if (snap) entry.lastSelectedText = snap;
+  }
+  if (pillTouchResetTimer) {
+    clearTimeout(pillTouchResetTimer);
+  }
+  pillTouchResetTimer = setTimeout(function () {
+    pillTouchResetTimer = null;
+    endPillTouch(entry);
+  }, 600);
+}
+
+function endPillTouch(reconcileEntry) {
+  pillTouchInProgress = false;
+  if (pillTouchResetTimer) {
+    clearTimeout(pillTouchResetTimer);
+    pillTouchResetTimer = null;
+  }
+  if (reconcileEntry && !isOverlaySelectionActive(reconcileEntry)) {
+    if (reconcileEntry.selectionFrozen) {
+      reconcileEntry.selectionFrozen = false;
+      reconcileEntry.lastSelectedText = '';
+      if (reconcileEntry.overlayDirty && reconcileEntry.selectionController && typeof reconcileEntry.selectionController.scheduleSync === 'function') {
+        reconcileEntry.selectionController.scheduleSync();
+      }
+    }
+    if (activeSelectionPill && activeSelectionPill.mode === 'selection' && activeSelectionPill.entry === reconcileEntry) {
+      hideSelectionPill();
+    }
+  }
+}
 
 /**
  * Syncs terminal context state to the Android WebView host (`AndroidBridge.setTerminalContextActive`)
@@ -222,6 +259,7 @@ function isAnyTerminalSelectionActive() {
 }
 
 function hideSelectionPill() {
+  endPillTouch();
   if (selectionPillRepositionRaf) {
     try {
       if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(selectionPillRepositionRaf);
@@ -437,15 +475,19 @@ function showFloatingSelectionPill(entry, mode, anchorX, anchorY) {
   pill.setAttribute('data-testid', 'terminal-selection-pill');
   pill.setAttribute('data-pill-mode', mode);
 
-  // Prevent tapping pill buttons from blurring or collapsing the active DOM text selection before click runs
+  // Prevent tapping pill buttons from blurring or collapsing the active DOM text selection
+  // before the action fires (matching Conversation's `.agy-selection-pill` pointerdown + mousedown).
   function keepSelectionOnDown(ev) {
+    beginPillTouch(entry);
     if (ev && ev.cancelable) ev.preventDefault();
     if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
   }
   pill.addEventListener('mousedown', keepSelectionOnDown);
-  pill.addEventListener('pointerdown', function (ev) {
+  pill.addEventListener('pointerdown', keepSelectionOnDown);
+  pill.addEventListener('touchstart', function (ev) {
+    beginPillTouch(entry);
     if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-  });
+  }, { passive: true });
 
   function addActionBtn(id, label, testId, onClick, isPrimary) {
     var btn = document.createElement('button');
@@ -454,10 +496,58 @@ function showFloatingSelectionPill(entry, mode, anchorX, anchorY) {
     btn.textContent = label;
     btn.setAttribute('data-testid', testId);
     btn.setAttribute('data-sel-action', id);
+
+    var btnTouchMoved = false;
+    var btnStartX = 0;
+    var btnStartY = 0;
+    var lastBtnTouchFireMs = 0;
+
     btn.addEventListener('mousedown', keepSelectionOnDown);
+    btn.addEventListener('pointerdown', keepSelectionOnDown);
+
+    btn.addEventListener('touchstart', function (ev) {
+      beginPillTouch(entry);
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      if (!ev || !ev.touches || ev.touches.length !== 1) return;
+      btnTouchMoved = false;
+      btnStartX = ev.touches[0].clientX;
+      btnStartY = ev.touches[0].clientY;
+    }, { passive: true });
+
+    btn.addEventListener('touchmove', function (ev) {
+      if (!ev || !ev.touches || ev.touches.length !== 1) return;
+      if (Math.abs(ev.touches[0].clientX - btnStartX) > 10 || Math.abs(ev.touches[0].clientY - btnStartY) > 10) {
+        btnTouchMoved = true;
+        endPillTouch(entry);
+      }
+    }, { passive: true });
+
+    btn.addEventListener('touchend', function (ev) {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      if (btnTouchMoved) {
+        endPillTouch(entry);
+        return;
+      }
+      lastBtnTouchFireMs = Date.now();
+      if (ev && ev.cancelable) ev.preventDefault();
+      endPillTouch();
+      onClick();
+    }, { passive: false });
+
+    btn.addEventListener('touchcancel', function () {
+      btnTouchMoved = true;
+      endPillTouch(entry);
+    }, { passive: true });
+
     btn.addEventListener('click', function (ev) {
-      ev.preventDefault();
-      ev.stopPropagation();
+      if (Date.now() - lastBtnTouchFireMs < 400) {
+        if (ev && ev.cancelable) ev.preventDefault();
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        return;
+      }
+      if (ev && ev.cancelable) ev.preventDefault();
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      endPillTouch();
       onClick();
     });
     pill.appendChild(btn);
@@ -606,7 +696,8 @@ function installGlobalSelectionListeners() {
     var el = getTargetElement(ev.target);
     if (!el) return;
     if (activeSelectionPill && activeSelectionPill.el && isNodeInsideLayer(activeSelectionPill.el, el)) {
-      // Interacting with our terminal selection pill: keep native terminal context active
+      // Interacting with our terminal selection pill: snapshot selection & keep pill mounted mid-tap
+      beginPillTouch(activeSelectionPill.entry);
       return;
     }
     var entry = findEntryContainingTarget(el);
@@ -639,10 +730,14 @@ function installGlobalSelectionListeners() {
       }
     }
 
-    // Unfreeze any entries whose selection ended
+    // Unfreeze any entries whose selection ended (unless a pill button tap is mid-flight,
+    // which could otherwise wipe `lastSelectedText` and unmount the pill before touchend/click!)
     for (var j = 0; j < entries.length; j++) {
       var other = entries[j];
       if (other === matchedEntry) continue;
+      if (pillTouchInProgress && activeSelectionPill && activeSelectionPill.entry === other) {
+        continue;
+      }
       if (other.selectionFrozen) {
         other.selectionFrozen = false;
         other.lastSelectedText = '';
@@ -657,6 +752,7 @@ function installGlobalSelectionListeners() {
 
     if (matchedEntry) {
       matchedEntry.selectionFrozen = true;
+      matchedEntry.selectionChangedDuringTouch = true;
       matchedEntry.lastSelectedText = extractOverlaySelectionText(matchedEntry.selectLayer, sel);
       if (matchedEntry.selectionController && typeof matchedEntry.selectionController.cancelEmptyLongPress === 'function') {
         matchedEntry.selectionController.cancelEmptyLongPress();
@@ -748,6 +844,7 @@ function attachTerminalNativeSelection(entry) {
   entry.selectLayer = null;
   entry.overlayActive = false;
   entry.selectionFrozen = false;
+  entry.selectionChangedDuringTouch = false;
   entry.overlayDirty = false;
   entry.lastSelectedText = '';
 
@@ -943,6 +1040,7 @@ function attachTerminalNativeSelection(entry) {
     touchTracking = true;
     touchMoved = false;
     emptyLongPressFired = false;
+    entry.selectionChangedDuringTouch = false;
     suppressNextClickFocusUntil = 0;
     pendingTapFocusUntil = 0;
     touchStartX = t.clientX;
@@ -994,7 +1092,7 @@ function attachTerminalNativeSelection(entry) {
     if (!entry.overlayActive || !wasTracking || wasMoved || wasEmptyLP) return;
     if (ev && ev.type === 'touchcancel') return;
 
-    if (dt < 450) {
+    if (dt < 300 && !entry.selectionChangedDuringTouch) {
       if (hadSel) {
         // Short tap while selection or floating pill was active -> dismiss cleanly
         // without popping up the soft keyboard on the dismissal tap.
@@ -1035,9 +1133,8 @@ function attachTerminalNativeSelection(entry) {
       return;
     }
 
-    // On some Chromium WebView versions, `contextmenu` fires slightly before `selectionchange`.
-    // Wait briefly: if selection became active, let native handles + selection pill win;
-    // otherwise user long-pressed empty terminal space -> show compact Paste pill!
+    // Blink dispatches `contextmenu` before word selection / `selectionchange`. Wait ~90ms
+    // (multiple 60Hz frames) so `selectionchange` settles without flashing the empty pill.
     cancelEmptyLongPress();
     emptyContextTimer = setTimeout(function () {
       emptyContextTimer = null;
@@ -1050,7 +1147,7 @@ function attachTerminalNativeSelection(entry) {
         suppressNextClickFocusUntil = Date.now() + 500;
         showFloatingSelectionPill(entry, 'empty', cx, cy);
       }
-    }, 30);
+    }, 90);
   }
 
   function onMouseDownCapture(ev) {
