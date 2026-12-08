@@ -1194,9 +1194,16 @@ fn compute_next_deadline_secs(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 let now_i = now as i64;
-                let after_secs = now_i.max(last_min.saturating_mul(60));
-                if let Some(next_sec) = cron::next_match_unix_secs(expr, after_secs) {
-                    consider(next_sec as f64);
+                let curr_min = now_i.div_euclid(60);
+                if curr_min > last_min && cron::matches_cron(expr, cron::local_now(now_i)) {
+                    // Current minute matches and has not executed yet (e.g. tick crossed
+                    // minute boundary during save_tasks_locked or github_polls): wake now.
+                    consider(now);
+                } else {
+                    let after_secs = now_i.max(last_min.saturating_mul(60));
+                    if let Some(next_sec) = cron::next_match_unix_secs(expr, after_secs) {
+                        consider(next_sec as f64);
+                    }
                 }
             }
             "github_pr" | "github_issue" => {
@@ -1386,7 +1393,7 @@ fn run_daemon_loop(
                                     "cron" => {
                                         let expr = trig.get("cron").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                         let last_min = trig.get("last_cron_min").and_then(|v| v.as_i64()).unwrap_or(0);
-                                        let curr_min = now_i / 60;
+                                        let curr_min = now_i.div_euclid(60);
                                         if curr_min > last_min && cron::matches_cron(&expr, now_lt) {
                                             should_run = true;
                                             trig.insert("last_cron_min".into(), Json::Num(curr_min as f64));
@@ -2847,6 +2854,56 @@ mod tests {
             ),
             Some(now + 42.5)
         );
+
+        // Cron crossing into a matching minute:
+        // - If last_cron_min < curr_min, deadline must be <= now (do NOT skip current minute!)
+        // - If last_cron_min == curr_min, deadline must advance to the next matching minute.
+        let now_i = now as i64;
+        let curr_min = now_i.div_euclid(60);
+        let lt = cron::local_now(now_i);
+        let daily_expr = format!("{} {} * * *", lt.min, lt.hour);
+
+        let mut cron_due = BTreeMap::new();
+        cron_due.insert("id".into(), Json::Str("t_cron_due".into()));
+        cron_due.insert("enabled".into(), Json::Bool(true));
+        let mut cron_due_trig = BTreeMap::new();
+        cron_due_trig.insert("type".into(), Json::Str("cron".into()));
+        cron_due_trig.insert("cron".into(), Json::Str(daily_expr.clone()));
+        cron_due_trig.insert("last_cron_min".into(), Json::Num((curr_min - 1) as f64));
+        cron_due.insert("trigger".into(), Json::Obj(cron_due_trig));
+
+        let due_deadline = compute_next_deadline_secs(
+            &[Json::Obj(cron_due)],
+            now,
+            tasks_file,
+            &reliable,
+            &last_poll,
+        );
+        assert_eq!(
+            due_deadline,
+            Some(now),
+            "cron matching current minute with last_cron_min < curr_min must wake immediately"
+        );
+
+        let mut cron_ran = BTreeMap::new();
+        cron_ran.insert("id".into(), Json::Str("t_cron_ran".into()));
+        cron_ran.insert("enabled".into(), Json::Bool(true));
+        let mut cron_ran_trig = BTreeMap::new();
+        cron_ran_trig.insert("type".into(), Json::Str("cron".into()));
+        cron_ran_trig.insert("cron".into(), Json::Str(daily_expr.clone()));
+        cron_ran_trig.insert("last_cron_min".into(), Json::Num(curr_min as f64));
+        cron_ran.insert("trigger".into(), Json::Obj(cron_ran_trig));
+
+        let expected_next = cron::next_match_unix_secs(&daily_expr, now_i).unwrap() as f64;
+        let next_deadline = compute_next_deadline_secs(
+            &[Json::Obj(cron_ran)],
+            now,
+            tasks_file,
+            &reliable,
+            &last_poll,
+        );
+        assert_eq!(next_deadline, Some(expected_next));
+        assert!(expected_next > now);
     }
 
     #[test]
