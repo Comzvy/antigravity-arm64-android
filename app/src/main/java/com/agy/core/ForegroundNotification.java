@@ -17,7 +17,15 @@ import android.os.Build;
 public final class ForegroundNotification {
 
     public static final int NOTIFICATION_ID = 1001;
-    public static final String CHANNEL_ID = "core_channel";
+    /**
+     * New channel ID (migrated from legacy {@code core_channel}) using
+     * {@link NotificationManager#IMPORTANCE_DEFAULT} with sound/vibration muted
+     * so Android's "Hide silent notifications in status bar" does not suppress
+     * the monochrome Antigravity status bar icon while the app is active.
+     */
+    public static final String CHANNEL_ID = "core_status_channel";
+    static final String LEGACY_CHANNEL_ID = "core_channel";
+    static final int CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_DEFAULT;
     private static final int REQ_OPEN_APP = 1001;
     private static final int REQ_STOP_APP = 1002;
     private static final int REQ_REPOST = 1003;
@@ -35,13 +43,7 @@ public final class ForegroundNotification {
         currentStatus = (status == null || status.isEmpty()) ? "Core running" : status;
         NotificationManager manager =
                 (NotificationManager) service.getSystemService(Service.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Core", NotificationManager.IMPORTANCE_LOW);
-            channel.setShowBadge(false);
-            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-            manager.createNotificationChannel(channel);
-        }
+        ensureChannel(manager);
         Notification notification = build(service, currentStatus);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             service.startForeground(NOTIFICATION_ID, notification,
@@ -56,7 +58,27 @@ public final class ForegroundNotification {
         NotificationManager manager =
                 (NotificationManager) service.getSystemService(Service.NOTIFICATION_SERVICE);
         if (manager != null) {
+            ensureChannel(manager);
             manager.notify(NOTIFICATION_ID, build(service, currentStatus));
+        }
+    }
+
+    private static void ensureChannel(NotificationManager manager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
+            try {
+                if (manager.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
+                    manager.deleteNotificationChannel(LEGACY_CHANNEL_ID);
+                }
+            } catch (Exception ignored) {
+            }
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID, "Core Status", CHANNEL_IMPORTANCE);
+            channel.setSound(null, null);
+            channel.enableVibration(false);
+            channel.enableLights(false);
+            channel.setShowBadge(false);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            manager.createNotificationChannel(channel);
         }
     }
 
