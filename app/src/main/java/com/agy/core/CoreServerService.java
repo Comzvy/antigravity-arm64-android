@@ -18,9 +18,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Foreground host for the patched core (language_server). Holds a wake lock,
- * streams the process log to files/logs/core.log, and publishes serverUrl once
- * ready.
+ * Foreground host for the patched core (language_server). Manages adaptive
+ * lease-based wake/Wi-Fi locks, streams the process log to files/logs/core.log,
+ * and publishes serverUrl once ready.
  */
 public final class CoreServerService extends Service {
 
@@ -130,7 +130,17 @@ public final class CoreServerService extends Service {
 
         ForegroundNotification.start(this, "Core running");
         wakeLock = new WakeLockHolder();
-        wakeLock.acquire(this);
+        wakeLock.bind(this);
+        wakeLock.setBackgroundStreamingListener(new WakeLockHolder.BackgroundStreamingListener() {
+            @Override
+            public void onStreamingBecameIdle() {
+                com.agy.ui.MainActivity.onBackgroundStreamingIdle();
+            }
+        });
+        if (com.agy.ui.MainActivity.isForegroundActive()) {
+            wakeLock.pulseLease(WakeLockHolder.LEASE_FOREGROUND,
+                    WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
+        }
 
         openUrlWatcher = new OpenUrlWatcher(this);
         openUrlWatcher.start();
@@ -260,7 +270,7 @@ public final class CoreServerService extends Service {
                     CoreRuntimeState.lastError = "core supervisor stopped unexpectedly";
                 }
                 if (wakeLock != null) {
-                    wakeLock.release();
+                    wakeLock.releaseAll();
                 }
                 if (runtime != null) {
                     runtime.stopNetworkMonitor();
@@ -293,7 +303,7 @@ public final class CoreServerService extends Service {
             openUrlWatcher.stop();
         }
         if (wakeLock != null) {
-            wakeLock.release();
+            wakeLock.shutdown();
         }
         if (runtime != null) {
             runtime.stopNetworkMonitor();
@@ -356,6 +366,44 @@ public final class CoreServerService extends Service {
     public static com.agy.browser.AgentBrowserCdpRouter getBrowserCdpRouter() {
         CoreServerService svc = activeService;
         return svc != null ? svc.browserCdpRouter : null;
+    }
+
+    /** Acquires a bounded, reference-counted adaptive WakeLock/WifiLock lease. */
+    public static void acquireWakeLease(String tag, long timeoutMs) {
+        CoreServerService svc = activeService;
+        if (svc != null && !svc.destroyed && svc.wakeLock != null) {
+            svc.wakeLock.acquireLease(tag, timeoutMs);
+        }
+    }
+
+    /** Renews a rolling adaptive WakeLock/WifiLock lease without growing refCount. */
+    public static void pulseWakeLease(String tag, long timeoutMs) {
+        CoreServerService svc = activeService;
+        if (svc != null && !svc.destroyed && svc.wakeLock != null) {
+            svc.wakeLock.pulseLease(tag, timeoutMs);
+        }
+    }
+
+    /** Releases a previously acquired adaptive WakeLock/WifiLock lease. */
+    public static void releaseWakeLease(String tag) {
+        CoreServerService svc = activeService;
+        if (svc != null && svc.wakeLock != null) {
+            svc.wakeLock.releaseLease(tag);
+        }
+    }
+
+    /** True while any active non-foreground background lease (streaming, voice, daemon, etc.) is held. */
+    public static boolean hasActiveBackgroundWork() {
+        CoreServerService svc = activeService;
+        return svc != null && !svc.destroyed && svc.wakeLock != null
+                && svc.wakeLock.hasActiveBackgroundWork();
+    }
+
+    /** True while an active AI/proxy/sidecar stream lease is currently held. */
+    public static boolean hasActiveStreamingWork() {
+        CoreServerService svc = activeService;
+        return svc != null && !svc.destroyed && svc.wakeLock != null
+                && svc.wakeLock.hasActiveStreamingWork();
     }
 
     @Override

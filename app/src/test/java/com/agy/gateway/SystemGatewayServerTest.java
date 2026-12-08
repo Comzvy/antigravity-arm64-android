@@ -1,5 +1,6 @@
 package com.agy.gateway;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -290,9 +291,78 @@ public final class SystemGatewayServerTest {
         f.delete();
     }
 
+    private static void testBufferedInputStreamHygiene() throws Exception {
+        String body = "{\"command\":\"system_info\",\"payload\":{}}";
+        String trailing = "TRAILING_TUNNEL_BYTES_0123456789";
+        String rawHttp = "POST /gateway HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:45160\r\n"
+                + "User-Agent: AgyTestClient/1.0\r\n"
+                + "Content-Type: application/json\r\n"
+                + "Content-Length: " + body.length() + "\r\n"
+                + "X-Agy-Gateway-Token: 0123456789abcdef\r\n"
+                + "\r\n"
+                + body
+                + trailing;
+        final byte[] wireBytes = rawHttp.getBytes(StandardCharsets.UTF_8);
+        final int[] singleByteReads = new int[]{0};
+        final int[] bulkReads = new int[]{0};
+
+        InputStream countingRaw = new InputStream() {
+            int pos = 0;
+
+            @Override
+            public int read() {
+                singleByteReads[0]++;
+                return pos < wireBytes.length ? (wireBytes[pos++] & 0xFF) : -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                bulkReads[0]++;
+                if (pos >= wireBytes.length) {
+                    return -1;
+                }
+                int n = Math.min(len, wireBytes.length - pos);
+                System.arraycopy(wireBytes, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+        };
+
+        BufferedInputStream buffered = SystemGatewayServer.wrapClientInput(countingRaw);
+        assertTrue("wrapClientInput avoids double-wrapping",
+                SystemGatewayServer.wrapClientInput(buffered) == buffered);
+
+        String reqLine = SystemGatewayServer.readHeaderLine(buffered);
+        assertEq("buffered reqLine", "POST /gateway HTTP/1.1", reqLine);
+        int headerCount = 0;
+        String line;
+        while ((line = SystemGatewayServer.readHeaderLine(buffered)) != null && !line.isEmpty()) {
+            headerCount++;
+        }
+        assertEq("parsed all 5 headers", 5, headerCount);
+
+        byte[] decodedBody = SystemGatewayServer.readRequestBodyBytes(buffered, body.length(), false);
+        assertEq("exact body via buffered stream", body, new String(decodedBody, StandardCharsets.UTF_8));
+
+        // Verify trailing bytes buffered after headers/body remain intact on the same stream
+        byte[] restBuf = new byte[trailing.length()];
+        int got = 0;
+        while (got < restBuf.length) {
+            int r = buffered.read(restBuf, got, restBuf.length - got);
+            if (r == -1) break;
+            got += r;
+        }
+        assertEq("trailing bytes preserved on same buffered stream",
+                trailing, new String(restBuf, 0, got, StandardCharsets.UTF_8));
+        assertEq("zero single-byte syscalls on underlying socket stream", 0, singleByteReads[0]);
+        assertTrue("bulk reads bounded (<=2, got " + bulkReads[0] + ")", bulkReads[0] >= 1 && bulkReads[0] <= 2);
+    }
+
     public static void main(String[] args) throws Exception {
         testChunkedDecoderBounds();
         testOriginAndAuthHelpers();
+        testBufferedInputStreamHygiene();
         testFallbackPortCandidatesAvoidRemoteRelay();
         testLiveGatewayAuthAndOriginBlocking();
         System.out.println("SystemGatewayServerTest: ALL " + passed + " ASSERTIONS PASSED");

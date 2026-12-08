@@ -100,15 +100,24 @@ public final class CoreProcessSupervisor {
                 CoreRuntimeState.lastError = null;
                 com.agy.ai.CloudCodeHybridProxy.clearSwitchedAccountOverride();
                 com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(appContext);
-                Process proc = CoreLauncher.launch(runtime, appContext.getFilesDir());
-                process = proc;
+                Process proc;
+                boolean ready;
+                CoreServerService.acquireWakeLease(
+                        WakeLockHolder.LEASE_CORE_STARTUP, WakeLockHolder.STARTUP_LEASE_TIMEOUT_MS);
+                try {
+                    proc = CoreLauncher.launch(runtime, appContext.getFilesDir());
+                    process = proc;
 
-                final Writer streamWriter = log;
-                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");
-                streamer.setDaemon(true);
-                streamer.start();
+                    final Writer streamWriter = log;
+                    Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");
+                    streamer.setDaemon(true);
+                    streamer.start();
 
-                if (!waitForReady(proc, log)) {
+                    ready = waitForReady(proc, log);
+                } finally {
+                    CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_CORE_STARTUP);
+                }
+                if (!ready) {
                     if (stopping) {
                         break;
                     }

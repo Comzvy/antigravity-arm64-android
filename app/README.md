@@ -16,9 +16,10 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.core`
 **Classes:** `CoreServerService`, `CoreLauncher`, `CoreEnvironment`, `CoreProcessSupervisor`, `CoreReadyProbe`, `OpenUrlWatcher`, `ForegroundNotification`, `WakeLockHolder`, `BatteryOptimization`
 
-- Foreground service lifecycle (`ACTION_STOP_APP`), orphan cleanup, wake/Wi-Fi locks, certificate-pinned readiness probing, and OAuth URL interception.
+- Foreground service lifecycle (`ACTION_STOP_APP`), monochrome status bar VectorDrawable icon (`ic_stat_antigravity`, auto-tinted black/white by SystemUI), orphan cleanup, certificate-pinned readiness probing, and OAuth URL interception.
+- Adaptive lease-based `WakeLockHolder` (`acquireLease`/`pulseLease`/`releaseLease` with bounded kernel + timer safety timeouts): holds `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_HIGH_PERF` only during active startup, foreground, AI/proxy/tunnel streaming, Voice Mode, Remote Desktop, or bounded daemon tasks, releasing immediately when idle in background.
 - Deadlock-safe `/dev/null`-redirected/drained `agy-daemon` start/stop with upgrade restart.
-- Launches glibc `libloader.so` + `liblse_compat.so` with `CoreEnvironment` child env (`HTTP_PROXY`/`http_proxy`, `HTTPS_PROXY`/`https_proxy` -> `127.0.0.1:<gwPort>`, `NO_PROXY`/`no_proxy` -> `127.0.0.1,localhost,::1`).
+- Launches glibc `libloader.so` + `liblse_compat.so` with `CoreEnvironment` child env (`HTTP_PROXY`/`http_proxy`, `HTTPS_PROXY`/`https_proxy` -> `127.0.0.1:<gwPort>`, `NO_PROXY`/`no_proxy` -> `127.0.0.1,localhost,::1`) and RAM-adaptive `GOMEMLIMIT` (`768MiB` <=4 GiB, `1024MiB` <=6 GiB, `1536MiB` <=8 GiB, `2048MiB` >8 GiB, via `ActivityManager.getMemoryInfo` + `/proc/meminfo` fallback, respecting explicit overrides).
 
 ### `com.agy.runtime`
 **Classes:** `RuntimeManager`, `CoreInstaller`, `OverlaySync`, `EnvInstallScheduler`, `ShellBridgeInstaller`, `NetworkConfigWriter`, `ManifestVerifier`
@@ -47,7 +48,7 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.gateway`
 **Classes:** `SystemGatewayServer`, `LoopbackHttpProxy`, `GatewayDispatcher`, `handlers/*`
 
-- Loopback HTTP gateway (`127.0.0.1:45160`, fallback `45166`/`45168`/ephemeral avoiding `RemoteRelayServer`'s `45162`/`45164`) with bounded synchronous bind and atomic `logs/gateway.token`/`logs/gateway.port` publish before core launch.
+- Loopback HTTP gateway (`127.0.0.1:45160`, fallback `45166`/`45168`/ephemeral avoiding `RemoteRelayServer`'s `45162`/`45164`) with bounded synchronous bind, single 8 KiB `BufferedInputStream` per client socket across headers/body/`CONNECT` tunneling, and atomic `logs/gateway.token`/`logs/gateway.port` publish before core launch.
 - Per-boot `0600` 256-bit hex `logs/gateway.token` authentication (`X-Agy-Gateway-Token`, constant-time, `401` on `/gateway*`), universal non-empty browser `Origin` rejection (`403`), and overflow-safe chunked request body decoding.
 - `LoopbackHttpProxy`: `CONNECT` tunnel (with `TcpKeepAlive` `30s/10s/3` + `60s` `TCP_USER_TIMEOUT` on upstream sockets for end-to-end Go HTTP/2 CGNAT resilience) & plain `http://` forward proxy via Android native DNS with `400` validation, interleaved dual-stack IPv6/IPv4 fallback in `connectUpstream`, and `403` loopback/private/link-local/RFC1918/ULA SSRF + DNS-rebinding protection enforced on every resolved address.
 - Handlers & AI routes: `notify`, `open_url`, `open_agent_browser`, `browser_status`, `wakelock`, `clipboard`, `system_info`, `vibrate`, `toast`, `exec` (including `rish`), plus `/v1/chat/completions`, `/v1/messages`, and `/v1beta/...` with bounded chunked request body support.
@@ -69,13 +70,13 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.ui`
 **Classes:** `MainActivity`, `LauncherDarkActivity`, `LauncherLightActivity`, `SplashController`, `AppLifecycle`, `BackNavigator`, `FileDownloader`
 
-- Window splash choreography, keep-screen-on, and smart hardware-back handling (`__agHandleAndroidBack`).
+- Native zero-WebView splash choreography (`SplashController` + `NativeSplashDotsView` + native themed retry/log-export views with full `destroy()` cleanup), adaptive `FLAG_KEEP_SCREEN_ON` (only during active foreground Voice Mode, never unconditionally while idle), idle background WebView timer suspension (`WebViewLifecycle.suspendIdle` / `shouldPauseTimers`), and smart hardware-back handling (`__agHandleAndroidBack`).
 - SAF/DownloadManager/blob downloads with Android 11+ All Files Access checks (`Environment.isExternalStorageManager()`), synchronized FIFO pending-task queue, guaranteed `HttpURLConnection.disconnect()` cleanup, and non-auto-opening policy for downloaded `.apk`/`.apks`/`.xapk` / `application/vnd.android.package-archive` files (saved & notified without auto-firing package installer).
 
 ### `com.agy.ui.webview`
 **Classes:** `WebViewHost`, `AgyWebViewClient`, `AgyWebChromeClient`, `SidecarAuthProxy`, `LocalAssetServer`, `AppHtmlInjector`, `AppLoader`, `WebSettingsFactory`, `PopupWindowHandler`
 
-- Loopback origin loading (`https://127.0.0.1:<port>/?wsTransport=3`), local asset serving from `files/web/`, CSP & runtime config injection (passing `__AG_NATIVE_BRIDGE_TOKEN__` to `openDirectoryPicker`), Desktop Mode switching, and permission/file chooser delegation.
+- Loopback origin loading (`https://127.0.0.1:<port>/?wsTransport=3`), local asset serving from `files/web/` with deterministic `?v=<versionCode>-<hash>` URL versioning (`AppHtmlInjector` + `LocalAssetServer`) serving versioned static `.js`/`.css`/font/image assets as `public, max-age=31536000, immutable` for V8 bytecode disk caching (under `WebSettings.LOAD_DEFAULT`) while keeping HTML and unversioned/dynamic paths strictly `no-cache, no-store`, CSP & runtime config injection (passing `__AG_NATIVE_BRIDGE_TOKEN__` to `openDirectoryPicker`), Desktop Mode switching, and permission/file chooser delegation.
 - `SidecarAuthProxy`: token/cookie/SSE authentication, 300s streaming read timeout for SSE streams (5s connect timeout), 16 MiB cap on buffered responses returning clean HTTP `502`, plus same-origin `/__ag_sidecar_swipe.js` HTML injection so cross-origin Swarm/sidecar iframes support swipe-right-to-close.
 - Hardened `PopupWindowHandler`: locked-down `WebSettings`, strict `http(s)`-only external handoff blocking `file://`/`javascript:`/`data:`/`content:`/`intent:`, fail-closed TLS, and `onCloseWindow` + 15s idle teardown.
 
@@ -88,7 +89,7 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.theme`
 **Classes:** `ThemeManager`, `ThemeController`, `ThemePrefs`, `ThemeResolver`, `ActivityPainter`, `WebViewPainter`, `LauncherIconSwitcher`
 
-- Synchronized Light/Dark/System palette updates across WebView, system bars, and launcher activity aliases.
+- Synchronized Light/Dark/System palette updates across WebView, system bars (API 30+ `WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS`/`APPEARANCE_LIGHT_NAVIGATION_BARS` + API 24-29 `SYSTEM_UI_FLAG_LIGHT_*` polarity synced on startup, window focus, and runtime configuration changes), and launcher activity aliases.
 
 ## Browser, Plugins & Platform Support
 

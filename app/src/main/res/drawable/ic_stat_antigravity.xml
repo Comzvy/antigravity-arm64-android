@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Monochrome alpha-mask notification status bar icon for Antigravity.
+  Pure white (#FFFFFFFF) on transparent background (24dp x 24dp) so Android
+  SystemUI automatically tints it black on light status bars and white on
+  dark status bars across API 24+.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2.75C14.4,2.75 15.5,4.7 16.5,7.5C17.5,10.5 18.2,13.8 19.6,17.0C20.4,18.7 21.5,19.6 21.95,20.35C22.15,20.95 21.55,21.35 20.9,21.15C19.4,20.6 17.8,18.5 16.3,16.2C14.9,14.0 13.9,12.6 12,12.6C10.1,12.6 9.1,14.0 7.7,16.2C6.2,18.5 4.6,20.6 3.1,21.15C2.45,21.35 1.85,20.95 2.05,20.35C2.5,19.6 3.6,18.7 4.4,17.0C5.8,13.8 6.5,10.5 7.5,7.5C8.5,4.7 9.6,2.75 12,2.75Z" />
+</vector>

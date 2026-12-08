@@ -80,8 +80,15 @@ public final class ForegroundNotification {
     }
 
     private static Notification build(Service service, String status) {
+        // Resolve monochrome status bar VectorDrawable (ic_stat_antigravity) via
+        // getIdentifier so both release (com.agy) and dev (com.agy.dev) builds
+        // as well as pure-JVM unit tests (compiled without R.java) work cleanly.
         int icon = service.getResources().getIdentifier(
-                "ic_notification", "drawable", service.getPackageName());
+                "ic_stat_antigravity", "drawable", service.getPackageName());
+        if (icon == 0) {
+            icon = service.getResources().getIdentifier(
+                    "ic_notification", "drawable", service.getPackageName());
+        }
         if (icon == 0) {
             icon = android.R.drawable.stat_notify_sync;
         }

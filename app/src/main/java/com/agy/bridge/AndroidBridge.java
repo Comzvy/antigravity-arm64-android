@@ -473,6 +473,10 @@ public final class AndroidBridge {
         if (act == null) {
             return false;
         }
+        act.setVoiceModeActive(true);
+        com.agy.core.CoreServerService.pulseWakeLease(
+                com.agy.core.WakeLockHolder.LEASE_VOICE,
+                com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
         com.agy.voice.VoiceBridge.startListening(act, sessionId, continuous, lang);
         return true;
     }
@@ -484,6 +488,10 @@ public final class AndroidBridge {
             return;
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.setVoiceModeActive(false);
+        }
+        com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
         com.agy.voice.VoiceBridge.stopListening(act, sessionId);
     }
 
@@ -494,6 +502,10 @@ public final class AndroidBridge {
             return;
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.setVoiceModeActive(false);
+        }
+        com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
         com.agy.voice.VoiceBridge.cancelListening(act, sessionId);
     }
 
@@ -503,7 +515,14 @@ public final class AndroidBridge {
         if (!matchesNativeBridgeToken(token)) {
             return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
-        return com.agy.ai.AiModelManager.transcribeAudio(appContext, base64Audio, mimeType);
+        com.agy.core.CoreServerService.acquireWakeLease(
+                com.agy.core.WakeLockHolder.LEASE_VOICE,
+                com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        try {
+            return com.agy.ai.AiModelManager.transcribeAudio(appContext, base64Audio, mimeType);
+        } finally {
+            com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
+        }
     }
 
     /** Speaks text aloud using Android native TextToSpeech. */
@@ -512,6 +531,13 @@ public final class AndroidBridge {
         if (!matchesNativeBridgeToken(token)) {
             return;
         }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.setVoiceModeActive(true);
+        }
+        com.agy.core.CoreServerService.pulseWakeLease(
+                com.agy.core.WakeLockHolder.LEASE_VOICE,
+                com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
         com.agy.voice.VoiceBridge.speakText(appContext, text, lang);
     }
 
@@ -521,6 +547,11 @@ public final class AndroidBridge {
         if (!matchesNativeBridgeToken(token)) {
             return;
         }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.setVoiceModeActive(false);
+        }
+        com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
         com.agy.voice.VoiceBridge.stopSpeaking();
     }
 

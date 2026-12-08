@@ -4,11 +4,14 @@ import android.content.Context;
 import android.system.Os;
 import android.util.Log;
 
+import com.agy.core.CoreServerService;
+import com.agy.core.WakeLockHolder;
 import com.agy.log.CrashRecorder;
 import com.agy.log.LogRingBuffer;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -43,7 +46,17 @@ public final class SystemGatewayServer {
     private static final int RESERVED_REMOTE_RELAY_PRIMARY = 45162;
     private static final int RESERVED_REMOTE_RELAY_FALLBACK = 45164;
     private static final long START_READY_TIMEOUT_MS = 2000L;
+    static final int CLIENT_INPUT_BUFFER_BYTES = 8192;
     public static final String HEADER_GATEWAY_TOKEN = "X-Agy-Gateway-Token";
+
+    private static final Runnable TUNNEL_ACTIVITY_CALLBACK = new Runnable() {
+        @Override
+        public void run() {
+            CoreServerService.pulseWakeLease(
+                    WakeLockHolder.LEASE_TUNNEL_ACTIVITY,
+                    WakeLockHolder.TUNNEL_ACTIVITY_LEASE_TIMEOUT_MS);
+        }
+    };
 
     private final Context context;
     private final File filesDir;
@@ -252,12 +265,19 @@ public final class SystemGatewayServer {
         logInfo("System Gateway stopped.");
     }
 
+    static BufferedInputStream wrapClientInput(InputStream raw) {
+        if (raw instanceof BufferedInputStream) {
+            return (BufferedInputStream) raw;
+        }
+        return new BufferedInputStream(raw, CLIENT_INPUT_BUFFER_BYTES);
+    }
+
     private void handleClient(Socket client) {
         try (Socket sock = client;
-             java.io.InputStream in = sock.getInputStream();
+             BufferedInputStream in = wrapClientInput(sock.getInputStream());
              OutputStream out = sock.getOutputStream()) {
 
-            // Read HTTP headers line by line from the raw stream
+            // Read HTTP headers line by line from the single buffered stream
             String reqLine = readHeaderLine(in);
             if (reqLine == null) return;
 
@@ -306,21 +326,36 @@ public final class SystemGatewayServer {
             }
 
             if ("CONNECT".equals(method)) {
-                LoopbackHttpProxy.handleConnect(path, headersMap, sock, in, out, port, executor);
+                LoopbackHttpProxy.handleConnect(
+                        path, headersMap, sock, in, out, port, executor, TUNNEL_ACTIVITY_CALLBACK);
                 return;
             }
 
             if (path.startsWith("http://")) {
                 sock.setSoTimeout(30000);
                 byte[] bodyBytes = readRequestBodyBytes(in, contentLength, isChunked);
-                LoopbackHttpProxy.handleHttpForward(method, path, headersMap, bodyBytes, out, port);
+                CoreServerService.acquireWakeLease(
+                        WakeLockHolder.LEASE_GATEWAY_REQUEST,
+                        WakeLockHolder.GATEWAY_REQUEST_LEASE_TIMEOUT_MS);
+                try {
+                    LoopbackHttpProxy.handleHttpForward(method, path, headersMap, bodyBytes, out, port);
+                } finally {
+                    CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_GATEWAY_REQUEST);
+                }
                 return;
             }
 
             if ("/cloudcode".equals(path) || path.startsWith("/cloudcode/")) {
                 sock.setSoTimeout(180000);
                 byte[] bodyBytes = readRequestBodyBytes(in, contentLength, isChunked);
-                com.agy.ai.CloudCodeHybridProxy.handle(context, method, path, headersMap, bodyBytes, sock, out);
+                CoreServerService.acquireWakeLease(
+                        WakeLockHolder.LEASE_AI_STREAM,
+                        WakeLockHolder.STREAM_LEASE_TIMEOUT_MS);
+                try {
+                    com.agy.ai.CloudCodeHybridProxy.handle(context, method, path, headersMap, bodyBytes, sock, out);
+                } finally {
+                    CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_AI_STREAM);
+                }
                 return;
             }
 
@@ -360,12 +395,19 @@ public final class SystemGatewayServer {
                     sock.setKeepAlive(true);
                 } catch (Exception ignored) {
                 }
-                if (path.startsWith("/v1beta/")) {
-                    com.agy.ai.AiModelManager.proxyNativeGenAi(context, path, bodyStr, out);
-                } else if (path.startsWith("/v1/messages") || path.startsWith("/messages")) {
-                    com.agy.ai.AiModelManager.proxyNativeAnthropicMessages(context, bodyStr, out);
-                } else {
-                    com.agy.ai.AiModelManager.proxyChatCompletions(context, bodyStr, out);
+                CoreServerService.acquireWakeLease(
+                        WakeLockHolder.LEASE_AI_STREAM,
+                        WakeLockHolder.STREAM_LEASE_TIMEOUT_MS);
+                try {
+                    if (path.startsWith("/v1beta/")) {
+                        com.agy.ai.AiModelManager.proxyNativeGenAi(context, path, bodyStr, out);
+                    } else if (path.startsWith("/v1/messages") || path.startsWith("/messages")) {
+                        com.agy.ai.AiModelManager.proxyNativeAnthropicMessages(context, bodyStr, out);
+                    } else {
+                        com.agy.ai.AiModelManager.proxyChatCompletions(context, bodyStr, out);
+                    }
+                } finally {
+                    CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_AI_STREAM);
                 }
                 return;
             }
@@ -618,7 +660,7 @@ public final class SystemGatewayServer {
         }
     }
 
-    private static String readHeaderLine(java.io.InputStream in) throws IOException {
+    static String readHeaderLine(java.io.InputStream in) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         int b;
         while ((b = in.read()) != -1) {

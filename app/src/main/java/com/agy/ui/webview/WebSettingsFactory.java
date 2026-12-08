@@ -27,6 +27,9 @@ public final class WebSettingsFactory {
         if (defaultUserAgent == null) {
             defaultUserAgent = settings.getUserAgentString();
         }
+        // LOAD_DEFAULT allows Chromium HTTP disk cache and V8 bytecode caching for
+        // versioned immutable assets served by LocalAssetServer while respecting
+        // no-store on HTML and dynamic paths.
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);

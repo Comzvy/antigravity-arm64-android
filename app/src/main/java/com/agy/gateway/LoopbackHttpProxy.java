@@ -35,6 +35,7 @@ public final class LoopbackHttpProxy {
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int HTTP_READ_TIMEOUT_MS = 30_000;
     private static final int RELAY_BUFFER_SIZE = 16_384;
+    private static final long ACTIVITY_NOTIFY_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
 
     private static final byte[] RESP_200_ESTABLISHED =
             "HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
@@ -118,7 +119,23 @@ public final class LoopbackHttpProxy {
                                      OutputStream clientOut,
                                      int selfGatewayPort,
                                      ExecutorService executor) {
-        handleConnect(target, headers, clientSocket, clientIn, clientOut, selfGatewayPort, executor, false);
+        handleConnect(target, headers, clientSocket, clientIn, clientOut, selfGatewayPort, executor, false, null);
+    }
+
+    /**
+     * Handles an HTTP {@code CONNECT host:port} tunnel request with an optional
+     * throttled callback invoked whenever tunnel payload bytes actively flow.
+     */
+    public static void handleConnect(String target,
+                                     Map<String, String> headers,
+                                     Socket clientSocket,
+                                     InputStream clientIn,
+                                     OutputStream clientOut,
+                                     int selfGatewayPort,
+                                     ExecutorService executor,
+                                     Runnable onTrafficActivity) {
+        handleConnect(target, headers, clientSocket, clientIn, clientOut, selfGatewayPort, executor, false,
+                onTrafficActivity);
     }
 
     /** Package-private overload allowing loopback targets strictly in unit tests. */
@@ -130,6 +147,19 @@ public final class LoopbackHttpProxy {
                               int selfGatewayPort,
                               ExecutorService executor,
                               boolean allowPrivateTargetsForTest) {
+        handleConnect(target, headers, clientSocket, clientIn, clientOut, selfGatewayPort, executor,
+                allowPrivateTargetsForTest, null);
+    }
+
+    static void handleConnect(String target,
+                              Map<String, String> headers,
+                              Socket clientSocket,
+                              InputStream clientIn,
+                              OutputStream clientOut,
+                              int selfGatewayPort,
+                              ExecutorService executor,
+                              boolean allowPrivateTargetsForTest,
+                              final Runnable onTrafficActivity) {
         ParsedTarget parsed = parseConnectTarget(target);
         if (parsed == null) {
             writeBytesQuietly(clientOut, RESP_400_BAD_REQUEST);
@@ -203,7 +233,7 @@ public final class LoopbackHttpProxy {
                     if (startAborted.get()) {
                         return;
                     }
-                    pumpStream(clientIn, upstreamOut, finalUpstream, clientSocket);
+                    pumpStream(clientIn, upstreamOut, finalUpstream, clientSocket, onTrafficActivity);
                 }
             };
 
@@ -236,7 +266,7 @@ public final class LoopbackHttpProxy {
             startGate.countDown();
 
             // Pump upstream -> client on current thread.
-            pumpStream(upstreamIn, clientOut, clientSocket, finalUpstream);
+            pumpStream(upstreamIn, clientOut, clientSocket, finalUpstream, onTrafficActivity);
 
             // Wait for client -> upstream direction before closing sockets in finally.
             if (clientToUpstreamFuture != null) {
@@ -499,11 +529,24 @@ public final class LoopbackHttpProxy {
     private static void pumpStream(InputStream in,
                                    OutputStream out,
                                    Socket dstSocket,
-                                   Socket srcSocket) {
+                                   Socket srcSocket,
+                                   Runnable onTrafficActivity) {
         byte[] buf = new byte[RELAY_BUFFER_SIZE];
+        long lastActivityNotifyNanos = 0L;
         try {
             int n;
             while ((n = in.read(buf)) != -1) {
+                if (n > 0 && onTrafficActivity != null) {
+                    long now = System.nanoTime();
+                    if (lastActivityNotifyNanos == 0L
+                            || now - lastActivityNotifyNanos >= ACTIVITY_NOTIFY_INTERVAL_NANOS) {
+                        lastActivityNotifyNanos = now;
+                        try {
+                            onTrafficActivity.run();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
                 out.write(buf, 0, n);
                 out.flush();
             }

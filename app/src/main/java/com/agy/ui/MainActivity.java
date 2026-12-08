@@ -25,7 +25,9 @@ import java.util.List;
 
 import com.agy.bridge.AndroidBridge;
 import com.agy.core.CoreRuntimeState;
+import com.agy.core.CoreServerService;
 import com.agy.core.CoreServiceLauncher;
+import com.agy.core.WakeLockHolder;
 import com.agy.oauth.OAuthManager;
 import com.agy.oauth.OAuthTokenStore;
 import com.agy.runtime.RuntimeManager;
@@ -38,6 +40,7 @@ import com.agy.ui.splash.SplashController;
 import com.agy.ui.webview.AgyWebChromeClient;
 import com.agy.ui.webview.DesktopModePrefs;
 import com.agy.ui.webview.WebViewHost;
+import com.agy.ui.webview.WebViewLifecycle;
 import com.agy.util.SensitiveDataRedactor;
 import com.agy.util.ViewParams;
 
@@ -60,6 +63,7 @@ public class MainActivity extends Activity
     private static final long POLL_READY_INTERVAL_MS = 1000;
 
     public static volatile MainActivity activeActivity;
+    private static volatile boolean foregroundActive = false;
 
     private ValueCallback<Uri[]> filePathCallback;
     private android.webkit.PermissionRequest pendingWebPermissionRequest;
@@ -77,7 +81,11 @@ public class MainActivity extends Activity
     private com.agy.remote.RemoteSessionHost remoteSessionHost;
 
     private boolean appLoaded = false;
+    private boolean activityStarted = false;
     private boolean activityResumed = false;
+    private boolean webViewTimersSuspended = false;
+    private volatile boolean voiceModeActive = false;
+    private volatile long voiceModeExpiresAtMs = 0L;
     private int loadedGeneration = -1;
     private long splashDeadline;
 
@@ -193,9 +201,6 @@ public class MainActivity extends Activity
         activeActivity = this;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        // Keep the display on while the app is in front. Window-scoped: the
-        // system drops it as soon as the activity is no longer visible.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         themeManager = new ThemeManager(this);
         themeManager.applyToActivity(this);
@@ -303,6 +308,9 @@ public class MainActivity extends Activity
 
     public void openRemoteDesktopSession(final String urlOrUuid, final String name) {
         if (remoteSessionHost != null) {
+            CoreServerService.pulseWakeLease(
+                    WakeLockHolder.LEASE_REMOTE_DESKTOP,
+                    WakeLockHolder.REMOTE_DESKTOP_LEASE_TIMEOUT_MS);
             remoteSessionHost.connectDesktop(urlOrUuid, name);
         }
     }
@@ -314,8 +322,67 @@ public class MainActivity extends Activity
     }
 
     public void closeRemoteDesktopSession() {
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
         if (remoteSessionHost != null) {
             remoteSessionHost.disconnectDesktop();
+        }
+    }
+
+    /** Tracks active Voice Mode so background timer suspension and screen-on flags stay accurate. */
+    public void setVoiceModeActive(final boolean active) {
+        this.voiceModeActive = active;
+        this.voiceModeExpiresAtMs = active
+                ? System.currentTimeMillis() + WakeLockHolder.VOICE_LEASE_TIMEOUT_MS
+                : 0L;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (active && activityResumed) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+                if (!active && !activityStarted) {
+                    maybeSuspendIdleWebView();
+                }
+            }
+        });
+    }
+
+    private boolean isVoiceModeActive() {
+        return voiceModeActive && System.currentTimeMillis() < voiceModeExpiresAtMs;
+    }
+
+    /** True while MainActivity is started in the foreground (used by CoreServerService on cold bind). */
+    public static boolean isForegroundActive() {
+        return foregroundActive;
+    }
+
+    /** Called by CoreServerService when background AI/proxy streams finish so idle WebView timers pause. */
+    public static void onBackgroundStreamingIdle() {
+        final MainActivity act = activeActivity;
+        if (act != null) {
+            act.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    act.maybeSuspendIdleWebView();
+                }
+            });
+        }
+    }
+
+    private void maybeSuspendIdleWebView() {
+        if (activityStarted || webViewTimersSuspended || webViewHost == null) {
+            return;
+        }
+        boolean hasVoice = isVoiceModeActive();
+        boolean hasStream = CoreServerService.hasActiveStreamingWork();
+        boolean hasRemote = remoteSessionHost != null && remoteSessionHost.isDesktopConnected();
+        boolean hasPendingPerm = pendingWebPermissionRequest != null
+                || pendingAudioGrantedCallback != null;
+        if (WebViewLifecycle.shouldPauseTimers(hasVoice, hasStream, hasRemote, hasPendingPerm)) {
+            webViewTimersSuspended = true;
+            AppLifecycle.suspendIdle(webViewHost.getWebView());
         }
     }
 
@@ -348,7 +415,14 @@ public class MainActivity extends Activity
 
     @Override
     protected void onDestroy() {
+        activityStarted = false;
         activityResumed = false;
+        foregroundActive = false;
+        voiceModeActive = false;
+        voiceModeExpiresAtMs = 0L;
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_FOREGROUND);
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE);
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
         com.agy.voice.VoiceBridge.shutdown();
         if (activeActivity == this) {
             activeActivity = null;
@@ -356,6 +430,10 @@ public class MainActivity extends Activity
         AppLifecycle.destroy(handler);
         if (androidBridge != null) {
             androidBridge.setActivity(null);
+        }
+        if (splash != null) {
+            splash.destroy();
+            splash = null;
         }
         if (remoteSessionHost != null) {
             remoteSessionHost.destroy();
@@ -403,8 +481,31 @@ public class MainActivity extends Activity
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && themeManager != null) {
+            themeManager.applyToActivity(this);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        activityStarted = true;
+        foregroundActive = true;
+        CoreServerService.pulseWakeLease(
+                WakeLockHolder.LEASE_FOREGROUND,
+                WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
+        if (webViewTimersSuspended && webViewHost != null) {
+            webViewTimersSuspended = false;
+            AppLifecycle.resumeTimersOnly(webViewHost.getWebView());
+        }
+    }
+
+    @Override
     protected void onPause() {
         activityResumed = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         handler.removeCallbacks(pollServer);
         if (webViewHost != null) {
             AppLifecycle.pause(webViewHost.getWebView());
@@ -418,17 +519,34 @@ public class MainActivity extends Activity
     @Override
     protected void onStop() {
         super.onStop();
+        activityStarted = false;
+        foregroundActive = false;
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_FOREGROUND);
+        maybeSuspendIdleWebView();
         com.agy.theme.LauncherIconSwitcher.onAppBackgrounded(this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        activityStarted = true;
         activityResumed = true;
+        foregroundActive = true;
+        webViewTimersSuspended = false;
         activeActivity = this;
+        CoreServerService.pulseWakeLease(
+                WakeLockHolder.LEASE_FOREGROUND,
+                WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
+        if (isVoiceModeActive()) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
         com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(this);
-        if (webViewHost != null && (remoteSessionHost == null || !remoteSessionHost.isShowing())) {
-            AppLifecycle.resume(webViewHost.getWebView());
+        if (webViewHost != null) {
+            if (remoteSessionHost == null || !remoteSessionHost.isShowing()) {
+                AppLifecycle.resume(webViewHost.getWebView());
+            } else {
+                AppLifecycle.resumeTimersOnly(webViewHost.getWebView());
+            }
         }
         if (remoteSessionHost != null) {
             remoteSessionHost.onResume();
@@ -785,6 +903,8 @@ public class MainActivity extends Activity
             if (granted) {
                 if (ok != null) ok.run();
             } else {
+                setVoiceModeActive(false);
+                CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE);
                 if (fail != null) fail.run();
             }
             return;

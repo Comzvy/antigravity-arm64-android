@@ -4,6 +4,9 @@ import android.content.Context;
 import android.os.PowerManager;
 import android.util.Log;
 
+import com.agy.core.CoreServerService;
+import com.agy.core.WakeLockHolder;
+
 import org.json.JSONObject;
 
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,6 +47,7 @@ public final class PowerHandler {
                     lock.release();
                     Log.d(TAG, "Released wakelock: " + tag);
                 }
+                CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag);
                 resp.put("ok", true);
                 resp.put("held", false);
                 return resp;
@@ -61,22 +65,25 @@ public final class PowerHandler {
                 return resp;
             }
 
-            // Acquire
+            long effectiveTimeoutMs = timeoutMs > 0
+                    ? Math.min(timeoutMs, WakeLockHolder.MAX_LEASE_TIMEOUT_MS)
+                    : WakeLockHolder.DEFAULT_LEASE_TIMEOUT_MS;
+
+            // Acquire (always bounded with a safety timeout so a leaked daemon tag never drains forever)
             PowerManager.WakeLock lock = locks.compute(tag, (k, existing) -> {
                 if (existing != null && existing.isHeld()) {
                     return existing;
                 }
-                return powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "com.agy:wakelock:" + k);
+                PowerManager.WakeLock wl = powerManager.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK, "com.agy:wakelock:" + k);
+                wl.setReferenceCounted(false);
+                return wl;
             });
 
-            if (!lock.isHeld()) {
-                if (timeoutMs > 0) {
-                    lock.acquire(timeoutMs);
-                } else {
-                    lock.acquire();
-                }
-                Log.d(TAG, "Acquired wakelock: " + tag + (timeoutMs > 0 ? " timeout=" + timeoutMs + "ms" : ""));
-            }
+            lock.acquire(effectiveTimeoutMs);
+            CoreServerService.pulseWakeLease(
+                    WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag, effectiveTimeoutMs);
+            Log.d(TAG, "Acquired wakelock: " + tag + " timeout=" + effectiveTimeoutMs + "ms");
 
             boolean isHeld = lock.isHeld();
             if (!isHeld) {
@@ -114,6 +121,7 @@ public final class PowerHandler {
                     lock.release();
                 } catch (Exception ignored) {}
             }
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag);
         }
         locks.clear();
     }

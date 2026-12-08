@@ -276,7 +276,38 @@ public final class SidecarAuthProxy {
                     && "text/event-stream".equalsIgnoreCase(mime)) {
                 applySseResponseTimeoutIfNeeded(conn, mime);
                 final HttpURLConnection streamConn = conn;
-                InputStream sseStream = new FilterInputStream(streamConn.getInputStream()) {
+                InputStream rawSse = streamConn.getInputStream();
+                InputStream sseStream = new FilterInputStream(rawSse) {
+                    private long lastLeasePulseNanos = 0L;
+
+                    private void pulseIfActive() {
+                        long now = System.nanoTime();
+                        if (lastLeasePulseNanos == 0L || now - lastLeasePulseNanos >= 5_000_000_000L) {
+                            lastLeasePulseNanos = now;
+                            com.agy.core.CoreServerService.pulseWakeLease(
+                                    com.agy.core.WakeLockHolder.LEASE_SIDECAR_SSE,
+                                    com.agy.core.WakeLockHolder.TUNNEL_ACTIVITY_LEASE_TIMEOUT_MS);
+                        }
+                    }
+
+                    @Override
+                    public int read() throws IOException {
+                        int b = super.read();
+                        if (b != -1) {
+                            pulseIfActive();
+                        }
+                        return b;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        int n = super.read(b, off, len);
+                        if (n > 0) {
+                            pulseIfActive();
+                        }
+                        return n;
+                    }
+
                     @Override
                     public void close() throws IOException {
                         try {

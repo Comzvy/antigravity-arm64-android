@@ -13,23 +13,26 @@ import android.util.AttributeSet;
 import android.view.View;
 import android.view.animation.AccelerateDecelerateInterpolator;
 
-import com.agy.R;
-
 /**
- * Clean, lightweight native splash loading view.
- * Displays a smooth pulsing gray Antigravity logo with seamless entrance fade.
+ * Clean, lightweight native splash loading view (zero WebView RAM overhead).
+ * Displays a smooth pulsing tinted Antigravity logo with seamless entrance fade,
+ * falling back to three subtle pulsing dots if the bitmap resource is absent.
  */
 public class NativeSplashDotsView extends View {
 
     private final Paint logoPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint fallbackDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF destRect = new RectF();
     private ValueAnimator pulseAnimator;
     private ValueAnimator entranceAnimator;
 
+    private float density = 1.0f;
     private float logoSizePx;
     private Bitmap logoBitmap;
     private float entranceAlpha = 0f;
     private float pulseAlpha = 1f;
     private boolean isDark = true;
+    private boolean released = false;
 
     public NativeSplashDotsView(Context context) {
         super(context);
@@ -47,13 +50,18 @@ public class NativeSplashDotsView extends View {
     }
 
     private void init() {
-        float density = getResources().getDisplayMetrics().density;
+        density = getResources().getDisplayMetrics().density;
         logoSizePx = 56.0f * density;
+        fallbackDotPaint.setStyle(Paint.Style.FILL);
 
         updateTint();
 
         try {
-            logoBitmap = BitmapFactory.decodeResource(getResources(), R.drawable.splash_logo);
+            int logoResId = getResources().getIdentifier(
+                    "splash_logo", "drawable", getContext().getPackageName());
+            if (logoResId != 0) {
+                logoBitmap = BitmapFactory.decodeResource(getResources(), logoResId);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -75,9 +83,13 @@ public class NativeSplashDotsView extends View {
         // Material neutral gray: #9AA0A6 for dark mode, #5F6368 for light mode
         int gray = isDark ? 0xFF9AA0A6 : 0xFF5F6368;
         logoPaint.setColorFilter(new PorterDuffColorFilter(gray, PorterDuff.Mode.SRC_IN));
+        fallbackDotPaint.setColor(gray);
     }
 
     public void startAnimation() {
+        if (released) {
+            return;
+        }
         stopAnimation();
 
         // 1. Smooth entrance fade-in
@@ -87,7 +99,7 @@ public class NativeSplashDotsView extends View {
         entranceAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
-                entranceAlpha = (float) animation.getAnimatedValue();
+                entranceAlpha = ((Float) animation.getAnimatedValue()).floatValue();
                 invalidate();
             }
         });
@@ -101,7 +113,7 @@ public class NativeSplashDotsView extends View {
         pulseAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
-                pulseAlpha = (float) animation.getAnimatedValue();
+                pulseAlpha = ((Float) animation.getAnimatedValue()).floatValue();
                 invalidate();
             }
         });
@@ -121,10 +133,25 @@ public class NativeSplashDotsView extends View {
         }
     }
 
+    /** Permanently stops animations and releases decoded bitmap memory on Activity destroy. */
+    public void release() {
+        released = true;
+        stopAnimation();
+        if (logoBitmap != null) {
+            try {
+                if (!logoBitmap.isRecycled()) {
+                    logoBitmap.recycle();
+                }
+            } catch (Throwable ignored) {
+            }
+            logoBitmap = null;
+        }
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (getVisibility() == VISIBLE) {
+        if (!released && getVisibility() == VISIBLE) {
             startAnimation();
         }
     }
@@ -138,7 +165,7 @@ public class NativeSplashDotsView extends View {
     @Override
     protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (visibility == VISIBLE) {
+        if (!released && visibility == VISIBLE && isAttachedToWindow()) {
             startAnimation();
         } else {
             stopAnimation();
@@ -157,20 +184,26 @@ public class NativeSplashDotsView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (logoBitmap == null || logoBitmap.isRecycled()) {
+        float centerX = getWidth() / 2f;
+        float centerY = getHeight() / 2f;
+        float currentAlpha = Math.max(0f, Math.min(1f, entranceAlpha * pulseAlpha));
+        int alphaByte = Math.round(255 * currentAlpha);
+
+        if (logoBitmap != null && !logoBitmap.isRecycled()) {
+            float logoLeft = centerX - (logoSizePx / 2f);
+            float logoTop = centerY - (logoSizePx / 2f);
+            destRect.set(logoLeft, logoTop, logoLeft + logoSizePx, logoTop + logoSizePx);
+            logoPaint.setAlpha(alphaByte);
+            canvas.drawBitmap(logoBitmap, null, destRect, logoPaint);
             return;
         }
 
-        float centerX = getWidth() / 2f;
-        float centerY = getHeight() / 2f;
-
-        float logoLeft = centerX - (logoSizePx / 2f);
-        float logoTop = centerY - (logoSizePx / 2f);
-        RectF destRect = new RectF(logoLeft, logoTop, logoLeft + logoSizePx, logoTop + logoSizePx);
-
-        float currentAlpha = Math.max(0f, Math.min(1f, entranceAlpha * pulseAlpha));
-        logoPaint.setAlpha(Math.round(255 * currentAlpha));
-
-        canvas.drawBitmap(logoBitmap, null, destRect, logoPaint);
+        // Lightweight native fallback dots if splash_logo bitmap could not be decoded.
+        float radius = 3.0f * density;
+        float spacing = 10.0f * density;
+        fallbackDotPaint.setAlpha(alphaByte);
+        canvas.drawCircle(centerX - spacing, centerY, radius, fallbackDotPaint);
+        canvas.drawCircle(centerX, centerY, radius, fallbackDotPaint);
+        canvas.drawCircle(centerX + spacing, centerY, radius, fallbackDotPaint);
     }
 }

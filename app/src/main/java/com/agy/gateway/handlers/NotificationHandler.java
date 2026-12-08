@@ -69,7 +69,12 @@ public final class NotificationHandler {
                 return resp;
             }
 
-            int icon = context.getResources().getIdentifier("ic_notification", "drawable", context.getPackageName());
+            int icon = context.getResources().getIdentifier(
+                    "ic_stat_antigravity", "drawable", context.getPackageName());
+            if (icon == 0) {
+                icon = context.getResources().getIdentifier(
+                        "ic_notification", "drawable", context.getPackageName());
+            }
             if (icon == 0) {
                 icon = android.R.drawable.ic_dialog_info;
             }

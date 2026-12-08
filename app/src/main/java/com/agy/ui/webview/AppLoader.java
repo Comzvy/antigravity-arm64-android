@@ -45,8 +45,9 @@ public final class AppLoader {
         }
         String origin = "https://127.0.0.1:" + port + "/";
         String appUrl = origin + "?hostTheme=" + hostTheme + "&wsTransport=3";
+        String assetVersion = LocalAssetServer.computeAssetVersion(context);
         webView.stopLoading();
-        webView.loadDataWithBaseURL(appUrl, AppHtmlInjector.inject(html, bridge, theme),
+        webView.loadDataWithBaseURL(appUrl, AppHtmlInjector.inject(html, bridge, theme, assetVersion),
                 "text/html", "UTF-8", appUrl);
     }
 }

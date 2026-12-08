@@ -7,7 +7,7 @@ import android.webkit.WebView;
 import com.agy.ui.webview.WebViewHost;
 import com.agy.ui.webview.WebViewLifecycle;
 
-/** Activity lifecycle glue: WebView resume, trim-memory and handler teardown. */
+/** Activity lifecycle glue: WebView resume/suspend, trim-memory and handler teardown. */
 public final class AppLifecycle {
 
     private AppLifecycle() {
@@ -17,8 +17,20 @@ public final class AppLifecycle {
         WebViewLifecycle.resume(webView);
     }
 
+    public static void resumeTimersOnly(WebView webView) {
+        WebViewLifecycle.resumeTimersOnly(webView);
+    }
+
     public static void pause(WebView webView) {
         WebViewLifecycle.pause(webView);
+    }
+
+    public static void pause(WebView webView, boolean pauseTimersAndView) {
+        WebViewLifecycle.pause(webView, pauseTimersAndView);
+    }
+
+    public static void suspendIdle(WebView webView) {
+        WebViewLifecycle.suspendIdle(webView);
     }
 
     public static void trimMemory(int level, Handler handler, WebViewHost host) {
