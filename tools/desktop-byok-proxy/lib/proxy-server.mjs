@@ -456,14 +456,38 @@ function readStreamToBuffer(stream) {
   });
 }
 
-function isGzipEncoding(contentEncoding) {
-  return typeof contentEncoding === 'string' && contentEncoding.toLowerCase().includes('gzip');
+function normalizeContentEncoding(contentEncoding) {
+  if (typeof contentEncoding !== 'string') return '';
+  return contentEncoding.split(',')[0].trim().toLowerCase();
 }
 
-function maybeGunzipBuffer(buf, contentEncoding) {
+function decodeEncodedBuffer(buf, contentEncoding) {
   if (!buf || buf.length === 0) return buf;
-  if (!isGzipEncoding(contentEncoding)) return buf;
-  return zlib.gunzipSync(buf);
+  const enc = normalizeContentEncoding(contentEncoding);
+  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
+  if (enc === 'br') return zlib.brotliDecompressSync(buf);
+  if (enc === 'deflate') return zlib.inflateSync(buf);
+  return buf;
+}
+
+function createDecodedResponseStream(upstreamRes, contentEncoding) {
+  const enc = normalizeContentEncoding(contentEncoding);
+  let decoder = null;
+  if (enc === 'gzip' || enc === 'x-gzip') {
+    decoder = zlib.createGunzip();
+  } else if (enc === 'br') {
+    decoder = zlib.createBrotliDecompress();
+  } else if (enc === 'deflate') {
+    decoder = zlib.createInflate();
+  }
+  if (!decoder) return upstreamRes;
+  upstreamRes.on('error', (err) => {
+    if (!decoder.destroyed) decoder.destroy(err);
+  });
+  upstreamRes.on('aborted', () => {
+    if (!decoder.destroyed) decoder.destroy(new Error('Upstream response aborted mid-stream'));
+  });
+  return upstreamRes.pipe(decoder);
 }
 
 function writeJsonResponse(res, status, obj) {
@@ -546,16 +570,30 @@ function openHttpRequest({ urlString, method, headers, bodyBuf, timeoutMs, signa
   });
 }
 
-function buildForwardHeaders(incomingHeaders, method) {
+function buildForwardHeaders(incomingHeaders, method, headerOverrides = null) {
   const out = {};
+  const overrideLower = new Set();
+  if (headerOverrides) {
+    for (const k of Object.keys(headerOverrides)) {
+      overrideLower.add(k.toLowerCase());
+    }
+  }
   let hasContentType = false;
   for (const [rawKey, rawVal] of Object.entries(incomingHeaders || {})) {
     if (rawVal === undefined) continue;
     const kl = rawKey.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(kl)) continue;
+    if (HOP_BY_HOP_HEADERS.has(kl) || overrideLower.has(kl)) continue;
     if (kl === 'content-type') hasContentType = true;
     // Preserve Authorization and all other application headers verbatim!
     out[rawKey] = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal);
+  }
+  if (headerOverrides) {
+    for (const [k, v] of Object.entries(headerOverrides)) {
+      if (v !== undefined && v !== null) {
+        out[k] = String(v);
+        if (k.toLowerCase() === 'content-type') hasContentType = true;
+      }
+    }
   }
   if (!hasContentType && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
     out['Content-Type'] = 'application/json; charset=utf-8';
@@ -639,8 +677,16 @@ export function createHybridProxyServer(options = {}) {
     reloadStateIfNeeded();
   }
 
-  async function openGoogleUpstreamWithFallback(method, subPath, incomingHeaders, bodyBuf, timeoutMs, signal) {
-    const fwdHeaders = buildForwardHeaders(incomingHeaders, method);
+  async function openGoogleUpstreamWithFallback(
+    method,
+    subPath,
+    incomingHeaders,
+    bodyBuf,
+    timeoutMs,
+    signal,
+    headerOverrides = null,
+  ) {
+    const fwdHeaders = buildForwardHeaders(incomingHeaders, method, headerOverrides);
     const normalizedSubPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
     let lastErr = null;
     for (let i = 0; i < cloudCodeHosts.length; i++) {
@@ -733,6 +779,7 @@ export function createHybridProxyServer(options = {}) {
       plainBodyBuf,
       NON_STREAM_READ_TIMEOUT_MS,
       signal,
+      { 'Accept-Encoding': 'gzip' },
     );
     const status = upstreamRes.statusCode || 200;
     const ct = upstreamRes.headers['content-type'] || 'application/json; charset=utf-8';
@@ -747,7 +794,7 @@ export function createHybridProxyServer(options = {}) {
       return;
     }
 
-    const plainResp = maybeGunzipBuffer(rawBuf, ce);
+    const plainResp = decodeEncodedBuffer(rawBuf, ce);
     let root;
     try {
       const txt = plainResp.toString('utf8');
@@ -850,7 +897,7 @@ export function createHybridProxyServer(options = {}) {
       const ce = upstreamRes.headers['content-encoding'];
       if (status < 200 || status >= 300) {
         const rawErr = await readStreamToBuffer(upstreamRes);
-        const errBody = maybeGunzipBuffer(rawErr, ce).toString('utf8');
+        const errBody = decodeEncodedBuffer(rawErr, ce).toString('utf8');
         const retryAfter = upstreamRes.headers['retry-after'] || '';
         const decision = classifyHttpFailure(status, errBody, String(retryAfter), cooldownMs, Date.now());
         if (decision.shouldFailover) {
@@ -871,7 +918,7 @@ export function createHybridProxyServer(options = {}) {
         };
       }
 
-      const decodedStream = isGzipEncoding(ce) ? upstreamRes.pipe(zlib.createGunzip()) : upstreamRes;
+      const decodedStream = createDecodedResponseStream(upstreamRes, ce);
 
       if (isStream) {
         res.writeHead(200, {
@@ -1141,7 +1188,7 @@ export function createHybridProxyServer(options = {}) {
       if (!subPath) subPath = '/';
 
       const rawBody = await readIncomingBody(req);
-      const plainBody = maybeGunzipBuffer(rawBody, req.headers['content-encoding']);
+      const plainBody = decodeEncodedBuffer(rawBody, req.headers['content-encoding']);
 
       if (subPath.startsWith('/v1internal:fetchAvailableModels')) {
         await handleFetchAvailableModels(req, res, subPath, plainBody, abortController.signal);
@@ -1200,6 +1247,11 @@ export function createHybridProxyServer(options = {}) {
     },
     stop() {
       return new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.closeIdleConnections?.();
         server.close(() => resolve());
       });
     },

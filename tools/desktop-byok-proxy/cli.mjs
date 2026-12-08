@@ -41,6 +41,9 @@ function checkNodeVersion() {
   }
 }
 
+const BOOLEAN_FLAGS = new Set(['plain', 'enable', 'json', 'help', 'version']);
+const VALUE_FLAGS = new Set(['passphrase', 'config', 'port', 'host', 'upstream']);
+
 function parseCliArgs(argv) {
   const positionals = [];
   const flags = {};
@@ -56,19 +59,24 @@ function parseCliArgs(argv) {
         flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
       } else {
         const key = arg.slice(2);
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('-')) {
-          flags[key] = next;
-          i++;
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+        } else if (VALUE_FLAGS.has(key)) {
+          if (i + 1 >= argv.length) {
+            throw new Error(`Option --${key} requires a value`);
+          }
+          flags[key] = argv[++i];
         } else {
           flags[key] = true;
         }
       }
     } else if (arg === '-h') {
       flags.help = true;
-    } else if (arg === '-p' && argv[i + 1] !== undefined) {
+    } else if (arg === '-p') {
+      if (i + 1 >= argv.length) throw new Error('Option -p requires a value');
       flags.port = argv[++i];
-    } else if (arg === '-c' && argv[i + 1] !== undefined) {
+    } else if (arg === '-c') {
+      if (i + 1 >= argv.length) throw new Error('Option -c requires a value');
       flags.config = argv[++i];
     } else if (arg === '-v') {
       flags.version = true;

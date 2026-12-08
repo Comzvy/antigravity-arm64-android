@@ -184,9 +184,9 @@ detect_desktop_app() {
 if DETECTED="$(detect_desktop_app)"; then
   echo "[agy-byok-proxy] Launching Antigravity Desktop: ${DETECTED}"
   if [[ "${DETECTED}" == *.app ]] && [[ "$(uname -s)" == "Darwin" ]]; then
-    CLOUD_CODE_URL="${CLOUD_CODE_URL}" open -W -a "${DETECTED}" --args "${EXTRA_APP_ARGS[@]}"
+    CLOUD_CODE_URL="${CLOUD_CODE_URL}" open -W -a "${DETECTED}" --args ${EXTRA_APP_ARGS[@]+"${EXTRA_APP_ARGS[@]}"}
   else
-    CLOUD_CODE_URL="${CLOUD_CODE_URL}" "${DETECTED}" "${EXTRA_APP_ARGS[@]}"
+    CLOUD_CODE_URL="${CLOUD_CODE_URL}" "${DETECTED}" ${EXTRA_APP_ARGS[@]+"${EXTRA_APP_ARGS[@]}"}
   fi
 else
   echo ""

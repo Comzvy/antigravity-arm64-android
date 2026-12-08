@@ -104,7 +104,11 @@ function startMockServer(handler) {
       resolve({
         server: srv,
         url: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((r) => srv.close(() => r())),
+        close: () =>
+          new Promise((r) => {
+            srv.closeAllConnections?.();
+            srv.close(() => r());
+          }),
       });
     });
   });
@@ -128,15 +132,31 @@ function httpRequest(urlString, { method = 'GET', headers = {}, body = null } = 
       },
       (res) => {
         const chunks = [];
+        let settled = false;
         res.on('data', (c) => chunks.push(c));
+        res.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
         res.on('end', () => {
-          const buf = Buffer.concat(chunks);
-          resolve({
-            status: res.statusCode,
-            headers: res.headers,
-            bodyBuf: buf,
-            text: buf.toString('utf8'),
-          });
+          if (!settled) {
+            settled = true;
+            const buf = Buffer.concat(chunks);
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              bodyBuf: buf,
+              text: buf.toString('utf8'),
+            });
+          }
+        });
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            settled = true;
+            reject(new Error('Response aborted before completion'));
+          }
         });
       },
     );
@@ -737,6 +757,7 @@ async function run() {
         method: req.method,
         url: req.url,
         auth: req.headers.authorization || '',
+        acceptEncoding: req.headers['accept-encoding'] || '',
         body: bodyStr,
       });
       if (primaryGoogleDown) {
@@ -965,15 +986,20 @@ async function run() {
       assert.equal(healthJson.usableProfiles, 4);
       assert.equal(healthJson.injectedSlotCount, 5); // o3 low + o3 high + o3 backup + claude + gemini
 
-      // 2. fetchAvailableModels with epoch prefix + OAuth passthrough + M1500..M1649 injection + M1650 orchestrator
+      // 2. fetchAvailableModels with epoch prefix + OAuth passthrough + Accept-Encoding normalization + M1500..M1649 injection + M1650 orchestrator
       const oauthHeader = 'Bearer ya29.test-google-oauth-secret-token';
       const catRes = await httpRequest(`${info.cloudCodeUrl}/s4/v1internal:fetchAvailableModels`, {
         method: 'POST',
-        headers: { Authorization: oauthHeader, 'Content-Type': 'application/json' },
+        headers: {
+          Authorization: oauthHeader,
+          'Accept-Encoding': 'br, zstd',
+          'Content-Type': 'application/json',
+        },
         body: '{}',
       });
       assert.equal(catRes.status, 200);
       assert.equal(capturedGoogleRequests[0].auth, oauthHeader);
+      assert.equal(capturedGoogleRequests[0].acceptEncoding, 'gzip');
       assert.equal(capturedGoogleRequests[0].url, '/v1internal:fetchAvailableModels');
       const catalog = JSON.parse(catRes.text);
       assert.ok(catalog.models['gemini-2.5-pro-high'], 'Google model preserved');
@@ -1151,15 +1177,107 @@ async function run() {
     }
   });
 
+  await test('Proxy hardening: gzipped mid-stream drop without crash, brotli catalog decode, and fast stop() with idle keep-alive socket', async () => {
+    const mockGoogleBr = await startMockServer(async (req, res) => {
+      const catalog = {
+        models: { 'gemini-2.5-pro': { displayName: 'Gemini 2.5 Pro', model: 'MODEL_PLACEHOLDER_M26' } },
+        agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: ['gemini-2.5-pro'] }] }],
+      };
+      const br = zlib.brotliCompressSync(Buffer.from(JSON.stringify(catalog)));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'br' });
+      res.end(br);
+    });
+
+    const mockDropGzip = await startMockServer(async (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Encoding': 'gzip' });
+      // Write partial valid gzip prefix then abruptly destroy socket mid-stream!
+      const partial = zlib.gzipSync(Buffer.from('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')).subarray(0, 12);
+      res.write(partial);
+      setTimeout(() => req.socket.destroy(), 20);
+    });
+
+    const proxy = createHybridProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      cloudCodeHosts: [mockGoogleBr.url],
+      logger: { info: () => {}, warn: () => {} },
+      initialConfig: {
+        schemaVersion: 2,
+        enabled: true,
+        activeProfileId: 'p_drop',
+        profiles: [
+          {
+            id: 'p_drop',
+            name: 'Drop Gzip',
+            providerId: 'openai',
+            apiKey: 'sk-drop-test',
+            baseUrl: `${mockDropGzip.url}/v1`,
+            wireProtocol: 'openai',
+            enabled: true,
+            models: [{ modelId: 'gpt-4.1', displayName: 'GPT-4.1', enabled: true }],
+          },
+        ],
+      },
+    });
+    const info = await proxy.start();
+    const keepAliveAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 60_000 });
+    try {
+      // 1. Brotli upstream catalog response still decompresses & injects BYOK cleanly
+      const catRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:fetchAvailableModels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(catRes.status, 200);
+      const catJson = JSON.parse(catRes.text);
+      assert.ok(catJson.models['agy-byok::auto::gpt-4.1'], 'BYOK model injected into brotli upstream catalog');
+
+      // 2. Gzipped BYOK stream abrupt socket drop must NOT crash process with unhandled error
+      let streamFailed = false;
+      try {
+        await httpRequest(`${info.cloudCodeUrl}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'agy-byok::auto::gpt-4.1', request: { contents: [] } }),
+        });
+      } catch {
+        streamFailed = true;
+      }
+      assert.equal(streamFailed, true, 'Aborted gzipped stream should surface as client stream abort, not clean 200');
+
+      // 3. Open an idle keep-alive connection to /health and verify proxy.stop() closes promptly (< 2s)
+      await new Promise((resolve, reject) => {
+        const u = new URL(info.healthUrl);
+        const req = http.get({ hostname: u.hostname, port: u.port, path: u.pathname, agent: keepAliveAgent }, (res) => {
+          res.resume();
+          res.on('end', resolve);
+        });
+        req.on('error', reject);
+      });
+      const t0 = Date.now();
+      await proxy.stop();
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 2000, `Expected stop() with idle keep-alive socket < 2000ms, took ${elapsed}ms`);
+    } finally {
+      keepAliveAgent.destroy();
+      await proxy.stop();
+      await Promise.all([mockGoogleBr.close(), mockDropGzip.close()]);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // 5. CLI End-to-End Smoke Tests (import, models, export)
   // -------------------------------------------------------------------------
-  await test('CLI import (encrypted), models (--json), and export round-trip', async () => {
+  await test('CLI import (encrypted + --enable + dash passphrase), models (--json), and export (--plain + encrypted) round-trip', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-byok-cli-'));
     try {
       const cfgDest = path.join(tmpDir, 'desktop-config.json');
+      const cfgEnableDest = path.join(tmpDir, 'desktop-enabled.json');
+      const cfgDashDest = path.join(tmpDir, 'desktop-dash.json');
       const inBundlePath = path.join(tmpDir, 'android-export.json');
+      const dashBundlePath = path.join(tmpDir, 'dash-pass.json');
       const reExportPath = path.join(tmpDir, 're-export.json');
+      const plainExportPath = path.join(tmpDir, 'plain-export.json');
 
       const bundle = encryptBundle({
         config: {
@@ -1219,6 +1337,43 @@ async function run() {
       const dec = decryptBundle(reExportedObj, 're-export-pass');
       assert.equal(dec.config.profiles[0].apiKey, 'sk-cli-secret-do-not-print');
       assert.equal(dec.slotMap['agy-byok::auto::gpt-4.1'], 1542);
+
+      // Regression: boolean flag `--plain` BEFORE positional output path must NOT swallow path!
+      execFileSync(
+        process.execPath,
+        [CLI_PATH, 'export', '--plain', plainExportPath, '--config', cfgDest],
+        { encoding: 'utf8' },
+      );
+      const plainObj = JSON.parse(fs.readFileSync(plainExportPath, 'utf8'));
+      assert.equal(plainObj.format, BUNDLE_FORMAT);
+      assert.equal(plainObj.encrypted, false);
+      assert.equal(plainObj.config.profiles[0].apiKey, 'sk-cli-secret-do-not-print');
+
+      // Regression: boolean flag `--enable` BEFORE positional input path must NOT swallow file & must enable BYOK!
+      plainObj.config.enabled = false;
+      fs.writeFileSync(plainExportPath, JSON.stringify(plainObj), 'utf8');
+      execFileSync(
+        process.execPath,
+        [CLI_PATH, 'import', '--enable', plainExportPath, '--config', cfgEnableDest],
+        { encoding: 'utf8' },
+      );
+      const enabledState = loadStoredState(cfgEnableDest);
+      assert.equal(enabledState.config.enabled, true);
+      assert.equal(enabledState.slotMap['agy-byok::auto::gpt-4.1'], 1542);
+
+      // Regression: `--passphrase` starting with `-` must be accepted as value!
+      const dashBundle = encryptBundle({
+        config: plainObj.config,
+        slotMap: plainObj.slotMap,
+        passphrase: '-dash-pass-2026',
+      });
+      fs.writeFileSync(dashBundlePath, JSON.stringify(dashBundle), 'utf8');
+      execFileSync(
+        process.execPath,
+        [CLI_PATH, 'import', dashBundlePath, '--passphrase', '-dash-pass-2026', '--config', cfgDashDest],
+        { encoding: 'utf8' },
+      );
+      assert.equal(loadStoredState(cfgDashDest).config.profiles[0].apiKey, 'sk-cli-secret-do-not-print');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
