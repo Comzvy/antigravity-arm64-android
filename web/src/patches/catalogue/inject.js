@@ -219,6 +219,100 @@ function findMaxW4xlAncestor(el) {
   return null;
 }
 
+var CATALOGUE_HOST_SELECTOR = '[class*="space-y-6"], [class*="flex-col"][class*="gap-8"], [class*="flex-col"][class*="max-w-"]';
+
+function getCatalogueDirectText(el) {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.getDirectText === 'function') {
+    return scheduler.getDirectText(el);
+  }
+  if (!el) return '';
+  var hasChildEls = (typeof el.childElementCount === 'number' && el.childElementCount > 0) ||
+    (el.children && el.children.length > 0);
+  if (!hasChildEls) {
+    return (el.textContent || '').trim();
+  }
+  var childNodes = el.childNodes;
+  if (!childNodes || !childNodes.length) return '';
+  var out = '';
+  for (var i = 0; i < childNodes.length; i++) {
+    var n = childNodes[i];
+    if (n && n.nodeType === 3 && n.nodeValue) out += n.nodeValue;
+  }
+  return out.trim();
+}
+
+function isCatalogueChatNode(el) {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.isChatStreamNode === 'function') {
+    return scheduler.isChatStreamNode(el);
+  }
+  var cur = el;
+  while (cur && cur !== document.body) {
+    var tid = typeof cur.getAttribute === 'function' ? cur.getAttribute('data-testid') : null;
+    if (tid === 'agent-response' || tid === 'agent-message-bubble' || tid === 'conversation-view' ||
+        tid === 'chat-container' || tid === 'user-message') {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isCatalogueDescriptionText(text) {
+  return text === 'Browse and enable plugins from the Build With Google catalog.' ||
+    text === 'When enabled, the agent will include default customizations, including default skills.' ||
+    text.indexOf('Plugins are packaged collections of skills and MCPs') === 0 ||
+    text.indexOf('Configure default behaviors, skills, and MCP servers.') === 0;
+}
+
+function findCatalogueDescriptionElements() {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.findMatchingTextElements === 'function') {
+    return scheduler.findMatchingTextElements(
+      CATALOGUE_HOST_SELECTOR,
+      isCatalogueDescriptionText,
+      { minLength: 45 }
+    );
+  }
+
+  // Standalone fallback (no shared scheduler): still scoped to host columns and leaf/direct-text only,
+  // never flattening non-leaf chat containers via .textContent.
+  var matches = [];
+  var hosts = document.querySelectorAll(CATALOGUE_HOST_SELECTOR);
+  var useWalker = typeof document.createTreeWalker === 'function';
+  for (var i = 0; i < hosts.length; i++) {
+    var host = hosts[i];
+    if (isCatalogueChatNode(host)) continue;
+    if (useWalker) {
+      var walker = null;
+      try { walker = document.createTreeWalker(host, 4, null, false); } catch (_) { walker = null; }
+      if (walker) {
+        var tn;
+        while ((tn = walker.nextNode())) {
+          var raw = tn.nodeValue;
+          if (!raw || raw.length < 45) continue;
+          if (!isCatalogueDescriptionText(raw.trim())) continue;
+          var pe = tn.parentElement;
+          if (pe && (pe.tagName === 'DIV' || pe.tagName === 'P' || pe.tagName === 'SPAN')) {
+            if (matches.indexOf(pe) === -1) matches.push(pe);
+          }
+        }
+        continue;
+      }
+    }
+    var nodes = typeof host.querySelectorAll === 'function' ? host.querySelectorAll('p, span, div') : [];
+    for (var j = 0; j < nodes.length; j++) {
+      var el = nodes[j];
+      var text = getCatalogueDirectText(el);
+      if (text.length >= 45 && isCatalogueDescriptionText(text) && matches.indexOf(el) === -1) {
+        matches.push(el);
+      }
+    }
+  }
+  return matches;
+}
+
 function injectPluginsPageCard() {
   var triggers = [];
   var tabs = document.querySelectorAll('[data-testid="plugins-tabs"]');
@@ -227,7 +321,8 @@ function injectPluginsPageCard() {
   }
   var headings = document.querySelectorAll('h1');
   for (var h = 0; h < headings.length; h++) {
-    if ((headings[h].textContent || '').trim() === 'Customizations') {
+    if (isCatalogueChatNode(headings[h])) continue;
+    if (getCatalogueDirectText(headings[h]) === 'Customizations') {
       triggers.push(headings[h]);
     }
   }
@@ -254,22 +349,15 @@ function scanAndInjectCatalogueCard() {
     injectSettingsNavItems();
     injectPluginsPageCard();
 
-    var nodes = document.querySelectorAll('div, p, span');
-    for (var i = 0; i < nodes.length; i++) {
-      var el = nodes[i];
-      var text = (el.textContent || '').trim();
-      if (text === 'Browse and enable plugins from the Build With Google catalog.' ||
-          text === 'When enabled, the agent will include default customizations, including default skills.' ||
-          text.indexOf('Plugins are packaged collections of skills and MCPs') === 0 ||
-          text.indexOf('Configure default behaviors, skills, and MCP servers.') === 0) {
-        var hostCol = findCatalogueHostColumn(el);
-        if (hostCol && !hostCol.querySelector('[' + CATALOGUE_CARD_MARKER + ']')) {
-          var card = createCatalogueInlineCard();
-          if (hostCol.firstChild) {
-            hostCol.insertBefore(card, hostCol.firstChild);
-          } else {
-            hostCol.appendChild(card);
-          }
+    var matched = findCatalogueDescriptionElements();
+    for (var i = 0; i < matched.length; i++) {
+      var hostCol = findCatalogueHostColumn(matched[i]);
+      if (hostCol && !hostCol.querySelector('[' + CATALOGUE_CARD_MARKER + ']')) {
+        var card = createCatalogueInlineCard();
+        if (hostCol.firstChild) {
+          hostCol.insertBefore(card, hostCol.firstChild);
+        } else {
+          hostCol.appendChild(card);
         }
       }
     }
@@ -277,29 +365,41 @@ function scanAndInjectCatalogueCard() {
 }
 
 function installCatalogueInjector() {
-  var DEBOUNCE_MS = 100;
-  var MAX_WAIT_MS = 500;
-  var debounceTimer = 0;
-  var burstStartedAt = 0;
-  var observer = new MutationObserver(function () {
-    var now = Date.now();
-    if (!burstStartedAt) burstStartedAt = now;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = 0;
-    }
-    var elapsed = now - burstStartedAt;
-    var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
-    debounceTimer = setTimeout(function () {
-      debounceTimer = 0;
-      burstStartedAt = 0;
-      scanAndInjectCatalogueCard();
-    }, delay);
-  });
-
   function start() {
     if (!document.body) return;
     ensureCatalogueInlineCardSync();
+
+    var scheduler = window.__agDomScheduler;
+    if (scheduler && typeof scheduler.subscribe === 'function') {
+      scheduler.subscribe('catalogue', scanAndInjectCatalogueCard, {
+        debounceMs: 100,
+        maxWaitMs: 500,
+        contexts: ['settings', 'customizations'],
+        runOnStart: true
+      });
+      return;
+    }
+
+    // Standalone fallback when loaded without web_optimizations/dom-scheduler.js
+    var DEBOUNCE_MS = 100;
+    var MAX_WAIT_MS = 500;
+    var debounceTimer = 0;
+    var burstStartedAt = 0;
+    var observer = new MutationObserver(function () {
+      var now = Date.now();
+      if (!burstStartedAt) burstStartedAt = now;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = 0;
+      }
+      var elapsed = now - burstStartedAt;
+      var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
+      debounceTimer = setTimeout(function () {
+        debounceTimer = 0;
+        burstStartedAt = 0;
+        scanAndInjectCatalogueCard();
+      }, delay);
+    });
     scanAndInjectCatalogueCard();
     observer.observe(document.body, { childList: true, subtree: true });
   }

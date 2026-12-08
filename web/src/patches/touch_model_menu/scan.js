@@ -2,9 +2,10 @@
  * patches/touch_model_menu/scan.js - debounced DOM scan for effort groups.
  */
 
-// Trailing debounce: DOM mutates constantly while a reply streams. A rAF scan
-// would run at screen refresh (60-120 Hz); coalesce to one pass.
-var SCAN_DEBOUNCE_MS = 180;
+// Trailing debounce for Model Picker open/update bursts (only scheduled for
+// model-picker context when running under window.__agDomScheduler).
+var SCAN_DEBOUNCE_MS = 60;
+var STANDALONE_SCAN_DEBOUNCE_MS = 180;
 
 function scan() {
   var groups = [];
@@ -26,5 +27,5 @@ function scheduleScan() {
   state.scanTimer = setTimeout(function () {
     state.scanTimer = 0;
     scan();
-  }, SCAN_DEBOUNCE_MS);
+  }, STANDALONE_SCAN_DEBOUNCE_MS);
 }

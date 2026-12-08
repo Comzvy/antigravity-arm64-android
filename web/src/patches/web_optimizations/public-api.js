@@ -12,6 +12,7 @@ if (!doc) return;
 installTaps(doc);
 installViewport(global, doc);
 installGpu(doc);
+installDomScheduler(global, doc);
 installMobileUx(global, doc);
 
 global.__agWebOptimizations = { installed: true };

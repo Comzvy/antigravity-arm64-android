@@ -84,27 +84,117 @@ function findSettingsContentColumn(el) {
   return null;
 }
 
+var AI_SETTINGS_HOST_SELECTOR = '[class*="flex-col"][class*="max-w-2xl"], [class*="flex-col"][class*="gap-8"]';
+
+function getAiDirectText(el) {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.getDirectText === 'function') {
+    return scheduler.getDirectText(el);
+  }
+  if (!el) return '';
+  var hasChildEls = (typeof el.childElementCount === 'number' && el.childElementCount > 0) ||
+    (el.children && el.children.length > 0);
+  if (!hasChildEls) return (el.textContent || '').trim();
+  var childNodes = el.childNodes;
+  if (!childNodes || !childNodes.length) return '';
+  var out = '';
+  for (var i = 0; i < childNodes.length; i++) {
+    var n = childNodes[i];
+    if (n && n.nodeType === 3 && n.nodeValue) out += n.nodeValue;
+  }
+  return out.trim();
+}
+
+function getAiButtonText(btn) {
+  if (!btn) return '';
+  var childCount = typeof btn.childElementCount === 'number'
+    ? btn.childElementCount
+    : (btn.children ? btn.children.length : 0);
+  if (childCount <= 2) return (btn.textContent || '').trim();
+  return getAiDirectText(btn);
+}
+
+function isAiChatNode(el) {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.isChatStreamNode === 'function') {
+    return scheduler.isChatStreamNode(el);
+  }
+  var cur = el;
+  while (cur && cur !== document.body) {
+    var tid = typeof cur.getAttribute === 'function' ? cur.getAttribute('data-testid') : null;
+    if (tid === 'feature-banner' || tid === 'composer-connector-sign-in') return false;
+    if (tid === 'agent-response' || tid === 'agent-message-bubble' || tid === 'chat-container' || tid === 'user-message') {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isAiSettingsDescriptionText(text) {
+  return text === 'Manage your model quota and credits.' ||
+    text === 'Manage your plan, credentials, and general preferences.';
+}
+
+function findAiSettingsDescriptions() {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.findMatchingTextElements === 'function') {
+    return scheduler.findMatchingTextElements(
+      AI_SETTINGS_HOST_SELECTOR,
+      isAiSettingsDescriptionText,
+      { minLength: 30 }
+    );
+  }
+  var matches = [];
+  var hosts = document.querySelectorAll(AI_SETTINGS_HOST_SELECTOR);
+  var useWalker = typeof document.createTreeWalker === 'function';
+  for (var i = 0; i < hosts.length; i++) {
+    var host = hosts[i];
+    if (isAiChatNode(host)) continue;
+    if (useWalker) {
+      var walker = null;
+      try { walker = document.createTreeWalker(host, 4, null, false); } catch (_) { walker = null; }
+      if (walker) {
+        var tn;
+        while ((tn = walker.nextNode())) {
+          var raw = tn.nodeValue;
+          if (!raw || raw.length < 30) continue;
+          if (!isAiSettingsDescriptionText(raw.trim())) continue;
+          var pe = tn.parentElement;
+          if (pe && (pe.tagName === 'DIV' || pe.tagName === 'P' || pe.tagName === 'SPAN')) {
+            if (matches.indexOf(pe) === -1) matches.push(pe);
+          }
+        }
+        continue;
+      }
+    }
+    var nodes = typeof host.querySelectorAll === 'function' ? host.querySelectorAll('p, span, div') : [];
+    for (var j = 0; j < nodes.length; j++) {
+      var el = nodes[j];
+      var text = getAiDirectText(el);
+      if (text.length >= 30 && isAiSettingsDescriptionText(text) && matches.indexOf(el) === -1) {
+        matches.push(el);
+      }
+    }
+  }
+  return matches;
+}
+
 function scanAndInjectAiMenu() {
   try {
     // 1. Inject inline card cleanly into the Settings page vertical stack ("Models & Usage" or "Account")
-    var descriptions = document.querySelectorAll('div, p, span');
+    var descriptions = findAiSettingsDescriptions();
     for (var i = 0; i < descriptions.length; i++) {
-      var el = descriptions[i];
-      if (el.children.length > 0) continue;
-      var text = (el.textContent || '').trim();
-      if (text === 'Manage your model quota and credits.' ||
-          text === 'Manage your plan, credentials, and general preferences.') {
-        var pageCol = findSettingsContentColumn(el);
-        if (pageCol) {
-          // Look for the inner sections container (.flex.flex-col.gap-8.w-full) or use pageCol
-          var sectionsStack = pageCol.querySelector('.gap-8') || pageCol;
-          if (!pageCol.querySelector('[' + CARD_MARKER + ']')) {
-            var card = createInlineSettingsCard();
-            if (sectionsStack.firstChild) {
-              sectionsStack.insertBefore(card, sectionsStack.firstChild);
-            } else {
-              sectionsStack.appendChild(card);
-            }
+      var pageCol = findSettingsContentColumn(descriptions[i]);
+      if (pageCol) {
+        // Look for the inner sections container (.flex.flex-col.gap-8.w-full) or use pageCol
+        var sectionsStack = pageCol.querySelector('.gap-8') || pageCol;
+        if (!pageCol.querySelector('[' + CARD_MARKER + ']')) {
+          var card = createInlineSettingsCard();
+          if (sectionsStack.firstChild) {
+            sectionsStack.insertBefore(card, sectionsStack.firstChild);
+          } else {
+            sectionsStack.appendChild(card);
           }
         }
       }
@@ -114,73 +204,91 @@ function scanAndInjectAiMenu() {
     var buttons = document.querySelectorAll('button, a');
     for (var j = 0; j < buttons.length; j++) {
       var btn = buttons[j];
-      var txt = (btn.textContent || '').trim();
+      if (!btn || !btn.parentElement) continue;
+      if (typeof btn.getAttribute === 'function' && (
+        btn.getAttribute(LOGIN_BTN_MARKER) ||
+        btn.getAttribute('data-agy-google-accounts-login-btn')
+      )) continue;
+      if (btn.parentElement.querySelector('[' + LOGIN_BTN_MARKER + ']')) continue;
+      if (isAiChatNode(btn)) continue;
+
+      var txt = getAiButtonText(btn);
       var isWelcomeGoogle = txt === 'Continue with Google';
       var isInlineSignIn = txt === 'Sign In' || txt === 'here' || txt === 'Sign in with Google';
-      if ((isWelcomeGoogle || isInlineSignIn) && btn.parentElement) {
-        if (!btn.parentElement.querySelector('[' + LOGIN_BTN_MARKER + ']')) {
-          ensureStyles();
-          var apiBtn = document.createElement('button');
-          apiBtn.type = 'button';
-          apiBtn.setAttribute(LOGIN_BTN_MARKER, '1');
-          if (isWelcomeGoogle) {
-            apiBtn.className = 'agy-ai-btn';
-            apiBtn.style.width = '100%';
-            apiBtn.style.marginTop = '8px';
-            apiBtn.style.padding = '10px 14px';
-            apiBtn.style.justifyContent = 'center';
-            apiBtn.textContent = 'Without Account';
-            apiBtn.addEventListener('click', function (ev) {
-              ev.preventDefault();
-              ev.stopPropagation();
-              var b = ev.currentTarget;
-              b.disabled = true;
-              b.textContent = 'Starting without account...';
-              enterLocalByokModeViaBridge();
-              waitForCoreRestart(12000).then(function () {
-                window.location.reload();
-              });
+      if (isWelcomeGoogle || isInlineSignIn) {
+        ensureStyles();
+        var apiBtn = document.createElement('button');
+        apiBtn.type = 'button';
+        apiBtn.setAttribute(LOGIN_BTN_MARKER, '1');
+        if (isWelcomeGoogle) {
+          apiBtn.className = 'agy-ai-btn';
+          apiBtn.style.width = '100%';
+          apiBtn.style.marginTop = '8px';
+          apiBtn.style.padding = '10px 14px';
+          apiBtn.style.justifyContent = 'center';
+          apiBtn.textContent = 'Without Account';
+          apiBtn.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            var b = ev.currentTarget;
+            b.disabled = true;
+            b.textContent = 'Starting without account...';
+            enterLocalByokModeViaBridge();
+            waitForCoreRestart(12000).then(function () {
+              window.location.reload();
             });
-          } else {
-            apiBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-            apiBtn.style.marginLeft = '8px';
-            apiBtn.textContent = 'Use API Key';
-            apiBtn.addEventListener('click', function (ev) {
-              ev.preventDefault();
-              ev.stopPropagation();
-              openAiModelsModal();
-            });
-          }
-          btn.parentElement.appendChild(apiBtn);
+          });
+        } else {
+          apiBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+          apiBtn.style.marginLeft = '8px';
+          apiBtn.textContent = 'Use API Key';
+          apiBtn.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openAiModelsModal();
+          });
         }
+        btn.parentElement.appendChild(apiBtn);
       }
     }
   } catch (_) {}
 }
 
 function installAiModelsMenu() {
-  var DEBOUNCE_MS = 100;
-  var MAX_WAIT_MS = 500;
-  var debounceTimer = 0;
-  var burstStartedAt = 0;
-  var observer = new MutationObserver(function () {
-    var now = Date.now();
-    if (!burstStartedAt) burstStartedAt = now;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = 0;
-    }
-    var elapsed = now - burstStartedAt;
-    var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
-    debounceTimer = setTimeout(function () {
-      debounceTimer = 0;
-      burstStartedAt = 0;
-      scanAndInjectAiMenu();
-    }, delay);
-  });
-
   function start() {
     if (!document.body) return;
+
+    var scheduler = window.__agDomScheduler;
+    if (scheduler && typeof scheduler.subscribe === 'function') {
+      scheduler.subscribe('ai_models_menu', scanAndInjectAiMenu, {
+        debounceMs: 100,
+        maxWaitMs: 500,
+        contexts: ['settings', 'auth'],
+        runOnStart: true
+      });
+      return;
+    }
+
+    // Standalone fallback when loaded without web_optimizations/dom-scheduler.js
+    var DEBOUNCE_MS = 100;
+    var MAX_WAIT_MS = 500;
+    var debounceTimer = 0;
+    var burstStartedAt = 0;
+    var observer = new MutationObserver(function () {
+      var now = Date.now();
+      if (!burstStartedAt) burstStartedAt = now;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = 0;
+      }
+      var elapsed = now - burstStartedAt;
+      var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
+      debounceTimer = setTimeout(function () {
+        debounceTimer = 0;
+        burstStartedAt = 0;
+        scanAndInjectAiMenu();
+      }, delay);
+    });
     scanAndInjectAiMenu();
     observer.observe(document.body, { childList: true, subtree: true });
   }

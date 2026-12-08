@@ -1,5 +1,5 @@
 /**
- * patches/touch_model_menu/install.js - arm the observer on touch devices.
+ * patches/touch_model_menu/install.js - subscribe to shared DOM scheduler on touch devices.
  */
 function install() {
   if (state.installed) return;
@@ -11,12 +11,22 @@ function install() {
     return;
   }
 
-  scan();
-
-  var root = document.querySelector(CONFIG.root) || document.body || document.documentElement;
-  if (window.MutationObserver && root) {
-    state.observer = new MutationObserver(scheduleScan);
-    state.observer.observe(root, { childList: true, subtree: true });
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.subscribe === 'function') {
+    state.unsubscribe = scheduler.subscribe('touch_model_menu', scan, {
+      debounceMs: SCAN_DEBOUNCE_MS,
+      maxWaitMs: 0,
+      contexts: ['model-picker'],
+      predicate: function () { return !!state.hasTouch; },
+      runOnStart: true
+    });
+  } else {
+    scan();
+    var root = document.querySelector(CONFIG.root) || document.body || document.documentElement;
+    if (window.MutationObserver && root) {
+      state.observer = new MutationObserver(scheduleScan);
+      state.observer.observe(root, { childList: true, subtree: true });
+    }
   }
   console.log('[agTouchModelMenu] active (rows=' + state.rows + ').');
 }

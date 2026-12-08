@@ -1185,6 +1185,7 @@ EOF
 
     bash "$TMP/web/tests/test_plugin_layout.sh" "$TMP/web"
     bash "$TMP/web/tests/test_media_zoom.sh" "$TMP/web"
+    bash "$TMP/web/tests/test_dom_observer_perf.sh" "$TMP/web"
 
     node - \
         "$TMP/web/generated/boot/theme-bootstrap.js" \

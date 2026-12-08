@@ -158,31 +158,43 @@ function installBackDismissHook() {
 }
 
 function installRemoteDesktopInjector() {
-  var DEBOUNCE_MS = 100;
-  var MAX_WAIT_MS = 500;
-  var debounceTimer = 0;
-  var burstStartedAt = 0;
-  var observer = new MutationObserver(function () {
-    var now = Date.now();
-    if (!burstStartedAt) burstStartedAt = now;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = 0;
-    }
-    var elapsed = now - burstStartedAt;
-    var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
-    debounceTimer = setTimeout(function () {
-      debounceTimer = 0;
-      burstStartedAt = 0;
-      scanAndInjectRemote();
-    }, delay);
-  });
-
   function start() {
     if (!document.body) return;
     installBackDismissHook();
     currentWorkspaceState = getWorkspaceState();
     initRemoteBootOverlay();
+
+    var scheduler = window.__agDomScheduler;
+    if (scheduler && typeof scheduler.subscribe === 'function') {
+      scheduler.subscribe('remote_desktop', scanAndInjectRemote, {
+        debounceMs: 100,
+        maxWaitMs: 500,
+        contexts: ['settings', 'remote'],
+        runOnStart: true
+      });
+      return;
+    }
+
+    // Standalone fallback when loaded without web_optimizations/dom-scheduler.js
+    var DEBOUNCE_MS = 100;
+    var MAX_WAIT_MS = 500;
+    var debounceTimer = 0;
+    var burstStartedAt = 0;
+    var observer = new MutationObserver(function () {
+      var now = Date.now();
+      if (!burstStartedAt) burstStartedAt = now;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = 0;
+      }
+      var elapsed = now - burstStartedAt;
+      var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
+      debounceTimer = setTimeout(function () {
+        debounceTimer = 0;
+        burstStartedAt = 0;
+        scanAndInjectRemote();
+      }, delay);
+    });
     scanAndInjectRemote();
     observer.observe(document.body, { childList: true, subtree: true });
   }

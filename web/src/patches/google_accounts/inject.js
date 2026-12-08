@@ -147,27 +147,117 @@ function refreshGoogleAccountsUi(forceRefresh) {
   } catch (_) {}
 }
 
+var GA_SETTINGS_HOST_SELECTOR = '[class*="flex-col"][class*="max-w-2xl"], [class*="flex-col"][class*="gap-8"]';
+
+function getGaDirectText(el) {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.getDirectText === 'function') {
+    return scheduler.getDirectText(el);
+  }
+  if (!el) return '';
+  var hasChildEls = (typeof el.childElementCount === 'number' && el.childElementCount > 0) ||
+    (el.children && el.children.length > 0);
+  if (!hasChildEls) return (el.textContent || '').trim();
+  var childNodes = el.childNodes;
+  if (!childNodes || !childNodes.length) return '';
+  var out = '';
+  for (var i = 0; i < childNodes.length; i++) {
+    var n = childNodes[i];
+    if (n && n.nodeType === 3 && n.nodeValue) out += n.nodeValue;
+  }
+  return out.trim();
+}
+
+function getGaButtonText(btn) {
+  if (!btn) return '';
+  var childCount = typeof btn.childElementCount === 'number'
+    ? btn.childElementCount
+    : (btn.children ? btn.children.length : 0);
+  if (childCount <= 2) return (btn.textContent || '').trim();
+  return getGaDirectText(btn);
+}
+
+function isGaChatNode(el) {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.isChatStreamNode === 'function') {
+    return scheduler.isChatStreamNode(el);
+  }
+  var cur = el;
+  while (cur && cur !== document.body) {
+    var tid = typeof cur.getAttribute === 'function' ? cur.getAttribute('data-testid') : null;
+    if (tid === 'feature-banner' || tid === 'composer-connector-sign-in') return false;
+    if (tid === 'agent-response' || tid === 'agent-message-bubble' || tid === 'chat-container' || tid === 'user-message') {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isGaAccountDescriptionText(text) {
+  return text === 'Manage your plan, credentials, and general preferences.';
+}
+
+function findGaAccountDescriptions() {
+  var scheduler = window.__agDomScheduler;
+  if (scheduler && typeof scheduler.findMatchingTextElements === 'function') {
+    return scheduler.findMatchingTextElements(
+      GA_SETTINGS_HOST_SELECTOR,
+      isGaAccountDescriptionText,
+      { minLength: 45 }
+    );
+  }
+  var matches = [];
+  var hosts = document.querySelectorAll(GA_SETTINGS_HOST_SELECTOR);
+  var useWalker = typeof document.createTreeWalker === 'function';
+  for (var i = 0; i < hosts.length; i++) {
+    var host = hosts[i];
+    if (isGaChatNode(host)) continue;
+    if (useWalker) {
+      var walker = null;
+      try { walker = document.createTreeWalker(host, 4, null, false); } catch (_) { walker = null; }
+      if (walker) {
+        var tn;
+        while ((tn = walker.nextNode())) {
+          var raw = tn.nodeValue;
+          if (!raw || raw.length < 45) continue;
+          if (!isGaAccountDescriptionText(raw.trim())) continue;
+          var pe = tn.parentElement;
+          if (pe && (pe.tagName === 'DIV' || pe.tagName === 'P' || pe.tagName === 'SPAN')) {
+            if (matches.indexOf(pe) === -1) matches.push(pe);
+          }
+        }
+        continue;
+      }
+    }
+    var nodes = typeof host.querySelectorAll === 'function' ? host.querySelectorAll('p, span, div') : [];
+    for (var j = 0; j < nodes.length; j++) {
+      var el = nodes[j];
+      var text = getGaDirectText(el);
+      if (text.length >= 45 && isGaAccountDescriptionText(text) && matches.indexOf(el) === -1) {
+        matches.push(el);
+      }
+    }
+  }
+  return matches;
+}
+
 function scanAndInjectGoogleAccounts() {
   try {
     var data = fetchAccountsState();
     updateFloatingBanner(data);
 
     // 1. Inject inline card into Settings -> Account
-    var descriptions = document.querySelectorAll('div, p, span');
+    var descriptions = findGaAccountDescriptions();
     for (var i = 0; i < descriptions.length; i++) {
-      var el = descriptions[i];
-      if (el.children.length > 0) continue;
-      var text = (el.textContent || '').trim();
-      if (text === 'Manage your plan, credentials, and general preferences.') {
-        var pageCol = findSettingsStack(el);
-        if (pageCol && !pageCol.querySelector('[' + GA_CARD_MARKER + ']')) {
-          var sectionsStack = pageCol.querySelector('.gap-8') || pageCol;
-          var card = createInlineGoogleAccountsCard();
-          if (sectionsStack.firstChild) {
-            sectionsStack.insertBefore(card, sectionsStack.firstChild);
-          } else {
-            sectionsStack.appendChild(card);
-          }
+      var pageCol = findSettingsStack(descriptions[i]);
+      if (pageCol && !pageCol.querySelector('[' + GA_CARD_MARKER + ']')) {
+        var sectionsStack = pageCol.querySelector('.gap-8') || pageCol;
+        var card = createInlineGoogleAccountsCard();
+        if (sectionsStack.firstChild) {
+          sectionsStack.insertBefore(card, sectionsStack.firstChild);
+        } else {
+          sectionsStack.appendChild(card);
         }
       }
     }
@@ -178,29 +268,35 @@ function scanAndInjectGoogleAccounts() {
       var buttons = document.querySelectorAll('button, a');
       for (var j = 0; j < buttons.length; j++) {
         var btn = buttons[j];
-        var txt = (btn.textContent || '').trim();
+        if (!btn || !btn.parentElement) continue;
+        if (typeof btn.getAttribute === 'function' && (
+          btn.getAttribute(GA_LOGIN_BTN_MARKER) ||
+          btn.getAttribute('data-agy-ai-login-btn')
+        )) continue;
+        if (btn.parentElement.querySelector('[' + GA_LOGIN_BTN_MARKER + ']')) continue;
+        if (isGaChatNode(btn)) continue;
+
+        var txt = getGaButtonText(btn);
         var isWelcomeGoogle = txt === 'Continue with Google';
         var isInlineSignIn = txt === 'Sign In' || txt === 'Sign in with Google';
-        if ((isWelcomeGoogle || isInlineSignIn) && btn.parentElement) {
-          if (!btn.parentElement.querySelector('[' + GA_LOGIN_BTN_MARKER + ']')) {
-            ensureGaStyles();
-            var acctBtn = document.createElement('button');
-            acctBtn.type = 'button';
-            acctBtn.setAttribute(GA_LOGIN_BTN_MARKER, '1');
-            if (isWelcomeGoogle) {
-              acctBtn.className = 'agy-ga-btn agy-ga-login-btn-full';
-            } else {
-              acctBtn.className = 'agy-ga-btn agy-ga-btn-sm';
-              acctBtn.style.marginLeft = '8px';
-            }
-            acctBtn.textContent = 'Saved Accounts (' + savedCount + ')';
-            acctBtn.addEventListener('click', function (ev) {
-              ev.preventDefault();
-              ev.stopPropagation();
-              openGoogleAccountsModal();
-            });
-            btn.parentElement.appendChild(acctBtn);
+        if (isWelcomeGoogle || isInlineSignIn) {
+          ensureGaStyles();
+          var acctBtn = document.createElement('button');
+          acctBtn.type = 'button';
+          acctBtn.setAttribute(GA_LOGIN_BTN_MARKER, '1');
+          if (isWelcomeGoogle) {
+            acctBtn.className = 'agy-ga-btn agy-ga-login-btn-full';
+          } else {
+            acctBtn.className = 'agy-ga-btn agy-ga-btn-sm';
+            acctBtn.style.marginLeft = '8px';
           }
+          acctBtn.textContent = 'Saved Accounts (' + savedCount + ')';
+          acctBtn.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openGoogleAccountsModal();
+          });
+          btn.parentElement.appendChild(acctBtn);
         }
       }
     }
@@ -208,28 +304,40 @@ function scanAndInjectGoogleAccounts() {
 }
 
 function installGoogleAccountsMenu() {
-  var DEBOUNCE_MS = 100;
-  var MAX_WAIT_MS = 500;
-  var debounceTimer = 0;
-  var burstStartedAt = 0;
-  var observer = new MutationObserver(function () {
-    var now = Date.now();
-    if (!burstStartedAt) burstStartedAt = now;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = 0;
-    }
-    var elapsed = now - burstStartedAt;
-    var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
-    debounceTimer = setTimeout(function () {
-      debounceTimer = 0;
-      burstStartedAt = 0;
-      scanAndInjectGoogleAccounts();
-    }, delay);
-  });
-
   function start() {
     if (!document.body) return;
+
+    var scheduler = window.__agDomScheduler;
+    if (scheduler && typeof scheduler.subscribe === 'function') {
+      scheduler.subscribe('google_accounts', scanAndInjectGoogleAccounts, {
+        debounceMs: 100,
+        maxWaitMs: 500,
+        contexts: ['settings', 'auth'],
+        runOnStart: true
+      });
+      return;
+    }
+
+    // Standalone fallback when loaded without web_optimizations/dom-scheduler.js
+    var DEBOUNCE_MS = 100;
+    var MAX_WAIT_MS = 500;
+    var debounceTimer = 0;
+    var burstStartedAt = 0;
+    var observer = new MutationObserver(function () {
+      var now = Date.now();
+      if (!burstStartedAt) burstStartedAt = now;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = 0;
+      }
+      var elapsed = now - burstStartedAt;
+      var delay = elapsed >= MAX_WAIT_MS ? 0 : Math.min(DEBOUNCE_MS, MAX_WAIT_MS - elapsed);
+      debounceTimer = setTimeout(function () {
+        debounceTimer = 0;
+        burstStartedAt = 0;
+        scanAndInjectGoogleAccounts();
+      }, delay);
+    });
     scanAndInjectGoogleAccounts();
     observer.observe(document.body, { childList: true, subtree: true });
   }
