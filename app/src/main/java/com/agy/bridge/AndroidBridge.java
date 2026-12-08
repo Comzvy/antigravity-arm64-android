@@ -37,6 +37,7 @@ public final class AndroidBridge {
     private final ClipboardOps clipboardOps;
     private volatile android.os.Handler mainHandler;
     private volatile WeakReference<MainActivity> activityRef;
+    private volatile boolean terminalContextActive = false;
 
     public AndroidBridge(Context context, RuntimeManager runtime,
                          ShizukuBridge shizuku, ThemeManager theme) {
@@ -1049,8 +1050,7 @@ public final class AndroidBridge {
                     return;
                 }
                 try {
-                    android.content.ClipboardManager cm =
-                            (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
+                    android.content.ClipboardManager cm = resolveClipboardManager();
                     if (cm != null && !cancelled.get()) {
                         android.content.ClipData clip =
                                 android.content.ClipData.newPlainText("Antigravity", safeText);
@@ -1130,14 +1130,14 @@ public final class AndroidBridge {
                     return;
                 }
                 try {
-                    android.content.ClipboardManager cm =
-                            (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
+                    android.content.ClipboardManager cm = resolveClipboardManager();
                     if (cm != null && cm.hasPrimaryClip()) {
                         android.content.ClipData clip = cm.getPrimaryClip();
                         if (clip != null && clip.getItemCount() > 0) {
                             // Plain text only: avoid coerceToText(appContext) which can open
                             // content:// URIs synchronously on the Android main thread.
-                            CharSequence cs = clip.getItemAt(0).getText();
+                            android.content.ClipData.Item item = clip.getItemAt(0);
+                            CharSequence cs = item != null ? item.getText() : null;
                             if (cs != null) {
                                 result.set(clampClipboardText(cs));
                             }
@@ -1190,6 +1190,45 @@ public final class AndroidBridge {
         } catch (Throwable ignored) {
             return "";
         }
+    }
+
+    /**
+     * Tracks whether the user is currently interacting with a terminal view so the
+     * host WebView can add a native Paste action to the floating selection ActionMode
+     * without blocking the UI thread or affecting Conversation selection.
+     */
+    @JavascriptInterface
+    public void setTerminalContextActive(String token, boolean active) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        this.terminalContextActive = active;
+    }
+
+    /** Native-only state read synchronously by {@code AgyWebView.startActionMode}. */
+    public boolean isTerminalContextActive() {
+        return terminalContextActive;
+    }
+
+    /** Native-only reset called on page load / activity teardown to prevent stale terminal state. */
+    public void resetTerminalContext() {
+        this.terminalContextActive = false;
+    }
+
+    /**
+     * Resolves {@link android.content.ClipboardManager}, preferring the live Activity
+     * context on Android 14+ multi-display / virtual-device setups with appContext fallback.
+     */
+    private android.content.ClipboardManager resolveClipboardManager() {
+        MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        Context preferred = (act != null && !act.isFinishing() && !act.isDestroyed()) ? act : appContext;
+        android.content.ClipboardManager cm = preferred != null
+                ? (android.content.ClipboardManager) preferred.getSystemService(Context.CLIPBOARD_SERVICE)
+                : null;
+        if (cm == null && preferred != appContext && appContext != null) {
+            cm = (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
+        }
+        return cm;
     }
 
     // Native-only helpers used while preparing the trusted app document.

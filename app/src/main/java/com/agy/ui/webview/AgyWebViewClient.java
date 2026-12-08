@@ -122,6 +122,9 @@ public final class AgyWebViewClient extends WebViewClient {
      */
     @Override
     public void onPageStarted(WebView v, String url, Bitmap favicon) {
+        if (bridge != null) {
+            bridge.resetTerminalContext();
+        }
         if (url == null || url.isEmpty() || url.equals("about:blank")) {
             return;
         }
