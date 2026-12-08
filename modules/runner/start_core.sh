@@ -132,7 +132,7 @@ CMD+=(
     --standalone
     --override_ide_name "antigravity"
     --subclient_type "hub"
-    --override_ide_version "2.38.0"
+    --override_ide_version "2.39.0"
     --override_user_agent_name "antigravity"
     --https_server_port "$PORT"
     --app_data_dir "antigravity-app-standalone"

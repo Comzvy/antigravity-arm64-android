@@ -30,7 +30,7 @@ import manifest_verifier
 
 def run_pipeline():
     print("=" * 60)
-    print("  ANTIGRAVITY NEW CORE VERIFICATION PIPELINE (v2.38.0)")
+    print("  ANTIGRAVITY NEW CORE VERIFICATION PIPELINE (v2.39.0)")
     print("=" * 60)
 
     # 1. Check specs
@@ -52,7 +52,7 @@ def run_pipeline():
         size_bytes = os.path.getsize(staged_bin)
         print(f"  [OK] Extracted core binary: {size_bytes:,} bytes")
 
-        expected_binary_sha = "d54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec"
+        expected_binary_sha = "12752824b47ad5ea9eb6e02b02b340805a0f8da017d500bd67e7fc591b58d527"
         checksum_checker.verify_checksum(staged_bin, expected_binary_sha)
         print("  [OK] Extracted core binary SHA-256 match confirmed.")
 

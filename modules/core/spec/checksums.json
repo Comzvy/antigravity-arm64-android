@@ -1,11 +1,11 @@
 {
   "archive": {
     "filename": "language_server.tar.gz",
-    "sha256": "5d1343aef1e938257af30a3d6944f43fa1e5be10fdd1a2ee18f5da739870cc63"
+    "sha256": "a3cd20fc0e0447e38bb53bfbc2309e374f751846d73d3d7ca47a371444ebc61d"
   },
   "binary": {
     "filename": "language_server",
-    "sha256": "d54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec",
-    "size": 227562472
+    "sha256": "12752824b47ad5ea9eb6e02b02b340805a0f8da017d500bd67e7fc591b58d527",
+    "size": 230577128
   }
 }

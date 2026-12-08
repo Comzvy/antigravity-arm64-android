@@ -17,7 +17,7 @@ from typing import Tuple, Dict, Any, List, Union
 #    bl validateHostLoopbackPorts; cbnz x0, ...; ldr x0, [sp, #88]
 # -> str x1, [sp, #128]; mov x1, #1; strb w1, [sp, #39];
 #    ldr x2, [x0]; strb w1, [x2]; b <bl exebox.(*Box).init>
-# v2.38.0 (0x69134d4..0x69134ec -> b +0x70 to 0x6913558)
+# v2.38.0-v2.39.0 (v2.38.0: 0x69134d4..0x69134ec -> b +0x70; v2.39.0: 0x6a9ac34..0x6a9ac4c -> b +0x70 to 0x6a9acb8)
 EXEBOX_CLEAN_V238 = bytes.fromhex("e14300f9e10340b2e19f0039ac030094e00e00b5e02f40f9")
 EXEBOX_PATCHED_V238 = bytes.fromhex("e14300f9e10340b2e19f0039020040f9410000391c000014")
 # v2.34.0 (0x646c5c4..0x646c5dc -> b +0x70 to 0x646c648)
