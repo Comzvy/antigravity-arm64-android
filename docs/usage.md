@@ -38,6 +38,7 @@ agy-fix-paths
 2. In **Edit Profile**, choose a provider preset (e.g., Gemini API, OpenRouter, Anthropic, Custom Anthropic, or Local Ollama), enter your API key/Base URL, and tap **Test Connection** to verify reachability and discover supported models.
 3. In **Profiles**, enable multiple profiles and drag/order them by priority. When a profile hits quota limits or errors, Antigravity automatically fails over to the next healthy profile.
 4. Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
+5. *(Optional — Desktop & Paired Remote Desktop)* Tap **Export** in **Profiles** to save a passphrase-encrypted `agy-byok-bundle-v1` file (`PBKDF2-SHA256` + `AES-256-GCM`), then import it into the zero-dependency Node.js Desktop Companion BYOK Proxy — see [`tools/desktop-byok-proxy/README.md`](../tools/desktop-byok-proxy/README.md).
 
 ## 4. Managing Multiple Google Accounts
 
@@ -86,7 +87,7 @@ agy-upgrade restore
 ## 8. Voice Mode, Mobile Controls & Optional Shizuku
 
 - **Voice Input & TTS:** Tap the microphone button in the composer to dictate via Android `SpeechRecognizer` or cloud transcription.
-- **Touch & Layout Shortcuts:** Long-press any project folder to open **Project Settings**. Toggle **Desktop Mode** under **Settings ➔ Appearance**. Use swipe-down gestures or the Android hardware **Back** button to dismiss sheets cleanly.
+- **Touch, Media Zoom & Terminal Shortcuts:** Pinch/wheel zoom, drag-pan, or double-tap any chat image or Mermaid diagram (with fullscreen lightbox). Use the built-in mobile terminal toolbar, touch scroll, and `termux-clipboard-get` / `termux-clipboard-set` for quick copy/paste. Long-press any project folder to open **Project Settings**, toggle **Desktop Mode** under **Settings ➔ Appearance**, and use swipe-down gestures or Android hardware **Back** to dismiss sheets cleanly.
 - **Clean Shutdown:** Tap **Stop** on the persistent Android notification to stop the core server, gateway, wake locks, and `agy-daemon` cleanly.
 - **Shizuku (`rish`):** Start the [Shizuku](https://shizuku.rikka.app/) app on your device, then run `rish -c "pm list packages -3"` or `rish -c "logcat -d -t 100"` from the built-in terminal.
 

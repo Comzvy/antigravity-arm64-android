@@ -2,6 +2,41 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.39.0
+
+App release `v2.39.0` (`versionCode 43`, upstream `language_server` `v2.39.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.39.0` directly.
+
+- **Upstream Antigravity v2.39.0 Sync:** Synced Linux ARM64 `language_server` (`230,577,128` bytes, Go `go1.28-20261102-RC01`, build `2.39.0-6460267027103744`) and updated web workbench assets (`main.js`, `compiled_tailwind.css`, `audio_processor.js` multi-channel downmix); verified all 11 fail-closed ELF patches and re-anchored all 23 web patches (including migrating Google account quota lookup to `cloudCodeService.retrieveUserQuotaSummary`).
+- **Android Host Performance, Battery & Polish:** Added a monochrome SystemUI status bar icon (`ic_stat_antigravity`), native zero-WebView splash (`SplashController` + `NativeSplashDotsView`), deterministic `?v=<versionCode>-<hash>` immutable V8 bytecode asset caching, RAM-adaptive `GOMEMLIMIT`, lease-based `WakeLockHolder` + idle WebView timer suspension, and dynamic `RuntimeConfig.CORE_VERSION` user-agent fallback in `RemoteRelayClient`.
+- **Context/Quota Indicator, Cloud Remote Guard & Desktop Companion BYOK Proxy:** Fixed the Context & Quota indicator across pre-turn/new conversations and BYOK streams (with fallback `usageMetadata` synthesis), added Cloud Remote BYOK/Hybrid Orchestrator guards (`Local / Desktop only` badge + auto-fallback), added encrypted `agy-byok-bundle-v1` export/import (`PBKDF2-SHA256` + `AES-256-GCM`), and shipped the zero-dependency Node.js **Desktop Companion Hybrid BYOK Proxy** (`tools/desktop-byok-proxy/`).
+- **Mobile Terminal, Image/Mermaid Zoom & Web Performance:** Fixed 2-column terminal resize wrap and added a mobile toolbar, touch scroll, and `termux-clipboard-{get,set}` copy integration; added touch & desktop zoom/pan + lightbox for images and Mermaid diagrams (`media_zoom`); consolidated 5 patch `MutationObserver`s into a shared streaming-aware scheduler (`dom-scheduler.js`); and fixed Plugin/Customizations mobile layout wrapping + Chromium `<105` `:has()` compatibility.
+- **Event-Driven `agy-daemon`:** Replaced the 10 Hz busy-polling loop with a zero-dependency Linux `poll(2)` + `inotify` + `pipe2` self-pipe scheduler (`0` idle wakeups, `<10 ms` stop/reload latency, exact cron/interval deadline wakeup).
+
+<details>
+<summary>Full v2.39.0 changelog</summary>
+
+#### Core Runtime & Web Sync
+- **Upstream Antigravity v2.39.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`230,577,128` bytes, Go `go1.28-20261102-RC01`, build `2.39.0-6460267027103744`, pristine SHA-256 `12752824b47ad5ea9eb6e02b02b340805a0f8da017d500bd67e7fc591b58d527`) and synced the updated upstream web assets (`main.js`, `compiled_tailwind.css`, `audio_processor.js`). Embedded loopback TLS certificate (`app/src/main/res/raw/agy_core_cert.pem`, `notAfter: 2027-03-26`) verified byte-identical.
+- **Fail-Closed ELF & Web Patchers:** Disassembly-verified all 11 binary patch modules (`modules/patches/groups/`, `allow_missing=False`, including `exebox.newBox` and `isSandboxEnabled`), updated `modules/core`, `modules/runner`, `config/app.env`, `rust/agy-upgrade`, and CI metadata to `v2.39.0` (`versionCode 43`), and re-anchored all 23 fail-closed `web/patch_main.py` patches (adapting Google account quota fetching from removed `lsClient.retrieveUserQuotaSummary` to `cloudCodeService.retrieveUserQuotaSummary(bool)`).
+
+#### Android Host, Performance & Rust Daemon
+- **Startup, Caching & Status Bar (`AppHtmlInjector`, `LocalAssetServer`, `SplashController`, `ActivityPainter`):** Added monochrome status bar icon (`ic_stat_antigravity`) with light/dark system bar polarity sync, replaced splash HTML with native `SplashController` + `NativeSplashDotsView`, and added deterministic `?v=<versionCode>-<hash>` URL versioning serving static `.js`/`.css`/font/image assets with `public, max-age=31536000, immutable` for persistent V8 bytecode caching while keeping HTML and dynamic paths `no-cache, no-store`.
+- **Memory, WakeLock & Gateway Tuning (`CoreEnvironment`, `WakeLockHolder`, `WebViewLifecycle`, `SystemGatewayServer`, `RemoteRelayClient`):** Added RAM-adaptive `GOMEMLIMIT` (`768MiB`–`2048MiB` via `ActivityManager` + `/proc/meminfo` fallback), converted `WakeLockHolder` to bounded lease-based acquisition (`acquireLease`/`pulseLease`/`releaseLease`, releasing when idle in background), added idle background WebView timer suspension and adaptive `FLAG_KEEP_SCREEN_ON`, standardized single-buffered client sockets on `SystemGatewayServer`/`LoopbackHttpProxy`, and switched `RemoteRelayClient`'s fallback `User-Agent` to `"antigravity/" + RuntimeConfig.CORE_VERSION`.
+- **Event-Driven `agy-daemon` (`rust/agy-daemon`):** Replaced the 10 Hz busy-polling loop with Linux `poll(2)` + `inotify` + `pipe2` self-pipe scheduling (`src/watcher.rs`) sleeping indefinitely when idle or until exact cron/interval deadlines (`cron::next_match_unix_secs`, including immediate wakeup if cron crosses into a matching minute before deadline calculation).
+
+#### BYOK, Context/Quota & Desktop Companion Proxy
+- **Context & Quota Indicator + Cloud Remote BYOK Guard (`context_indicator`, `ai_models_menu`, `CloudCodeHybridProxy`, `GeminiWireTranslator`):** Fixed the Context & Quota indicator across new/pre-turn conversations, narrow Desktop Mode portrait popovers, and BYOK streams (synthesizing fallback `usageMetadata` when OpenAI/Anthropic upstreams omit usage); disabled BYOK (`M1500..M1649`) and synthetic Hybrid Orchestrator rows with a `Local / Desktop only` badge + auto-fallback on Cloud Remote (`remote-agent`) while keeping Local and Paired Remote Desktop enabled; fixed Chromium `<105` `:has()` CSS and null-safe `projectManagementService`.
+- **Encrypted BYOK Bundles & Desktop Companion Proxy (`tools/desktop-byok-proxy/`):** Added passphrase-encrypted `agy-byok-bundle-v1` (`PBKDF2-SHA256` 200k + `AES-256-GCM`) export/import in **AI Models & API Keys**, paired with a zero-dependency Node.js (`>= 18`) Desktop Companion Hybrid BYOK Proxy (`cli.mjs`, `start-desktop.sh`, `start-desktop.ps1`) so Antigravity Desktop and Paired Remote Desktop can run Android BYOK profiles alongside Google OAuth without binary patching.
+
+#### Mobile Terminal, Media Zoom & Web UI
+- **Mobile Terminal Ergonomics (`terminal_mobile`, `AndroidBridge`, `termux-clipboard-{get,set}`):** Prevented 2-column FitAddon resize wrap (switching the viewport wrapper to margin spacing), added a mobile shortcut toolbar, touch scroll momentum, easy copy controls, and `$PREFIX/bin/termux-clipboard-{get,set}` bridged to Android clipboard.
+- **Image & Mermaid Zoom/Pan (`media_zoom`):** Added effortless pinch-to-zoom, wheel zoom, drag pan, double-tap reset, and fullscreen lightbox for chat/viewer images and Mermaid diagrams without conflicting with upstream wheel/mousedown transforms.
+- **Shared DOM Scheduler & Plugin Mobile Layout (`dom-scheduler.js`, `plugin_layout`):** Consolidated 5 independent patch `MutationObserver`s (`ai_models_menu`, `catalogue`, `google_accounts`, `remote_desktop`, `touch_model_menu`) into one shared streaming-aware scheduler (including waking `remote_desktop` when `conversation-list-sidebar` mounts alone), and fixed Plugin & Customizations mobile layout wrapping and catalogue copy.
+
+</details>
+
+---
+
 ## v2.38.4
 
 App release `v2.38.4` (`versionCode 42`, upstream `language_server` `v2.38.0`). Upgrades seamlessly in place over `v2.38.3`; users migrating from `<= v2.38.2` should clean-install `v2.38.4+` directly.

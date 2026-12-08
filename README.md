@@ -38,12 +38,12 @@ Signer: `CN=Antigravity Android Release, O=Comzvy, C=ID` · RSA-4096 SHA-256: `B
 
 ## Highlights
 
-- **No-Account BYOK & Hybrid Orchestrator:** Boots straight into local Gateway mode (10 provider types, auto-failover) without Google login; pairs **Google Account ⇄ Custom API Key** as Planner & Executor on any plan.
+- **No-Account BYOK, Hybrid Orchestrator & Desktop Proxy:** Boots straight into local Gateway mode (10 provider types, auto-failover) without Google login, pairs **Google Account ⇄ Custom API Key** as Planner & Executor on any plan, and exports encrypted `agy-byok-bundle-v1` profiles for the zero-dependency **Desktop Companion BYOK Proxy** ([`tools/desktop-byok-proxy/`](tools/desktop-byok-proxy/README.md)).
 - **Multi-Account Google OAuth:** Non-destructive `0600` vault with Weekly & 5-Hour quota bars and instant switching without restarting the core server.
-- **Native Bionic Linux & `pkg`:** Official ARM64 `language_server` via bundled glibc + ARMv8.0-A emulation (`liblse_compat.so`) alongside a Termux-compatible Bionic Bash PTY shell and `pkg` manager.
-- **Remote Desktop & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
-- **Background Daemons, Catalogue & Shizuku:** Zero-dependency Rust tools (`agy-daemon`, `agy-notify`, `agy-fix-paths`, `agy-upgrade`), 1-tap Catalogue (10 plugins, 23 skills), and optional Shizuku `uid=2000` shell (`rish`).
-- **Offline-First Loopback Security:** Strict `127.0.0.1` services, `0600` gateway token & SSRF-guarded loopback DNS proxy, env-only CSRF, RSA-4096 v2/v3 signing, and GitHub SLSA attestations.
+- **Native Bionic Linux, Mobile Terminal & `pkg`:** Official ARM64 `language_server` via bundled glibc + ARMv8.0-A emulation (`liblse_compat.so`) alongside a Termux-compatible Bionic Bash PTY shell, mobile terminal toolbar/touch scroll, `termux-clipboard`, and `pkg` manager.
+- **Remote Desktop, Media Zoom & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, pinch/wheel zoom & pan for images and Mermaid diagrams, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
+- **Event-Driven Rust Tools, Catalogue & Shizuku:** Zero-dependency Rust binaries (event-driven `agy-daemon` with `0` idle wakeups, `agy-notify`, `agy-fix-paths`, `agy-upgrade`), 1-tap Catalogue (10 plugins, 23 skills), and optional Shizuku `uid=2000` shell (`rish`).
+- **Offline-First Loopback Security & Battery Tuning:** Strict `127.0.0.1` services, `0600` gateway token & SSRF-guarded loopback DNS proxy, env-only CSRF, lease-based WakeLock + adaptive `GOMEMLIMIT` + V8 asset caching, RSA-4096 v2/v3 signing, and GitHub SLSA attestations.
 
 <a id="usage-guide"></a>
 ## Quick Start

@@ -1,6 +1,6 @@
 # Antigravity Android Host (`app/`)
 
-Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for running Antigravity **v2.38.0** on device without PRoot or root access.
+Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for running Antigravity **v2.39.0** on device without PRoot or root access.
 
 ## Loopback Services
 
@@ -43,7 +43,7 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 - Stable slot mapping (`byok_slot_map_v1`, `1500..1649`) + synthetic Orchestrator `1650` (`gemini-pro-orchestrator-hybrid`) with automatic Google/BYOK fallback routing for plans without native Orchestrator; BYOK-only Hybrid Orchestrator advertisement gated by `shouldAdvertiseByokOrchestrator(byokEnabled, usableProfileCount)`; priority-ordered automatic failover with cooldown & sticky promotion.
 - Direct Google HTTP/2 bypass gated by `shouldUseLocalCloudCodeProxy(hybridMode, byokEnabled, usableProfiles, hasSwitchedAccountOverride)` with zero-restart `SetCloudCodeURL` switching (`resolveRuntimeCloudCodeUrl`, pinning `res/raw/agy_core_cert` X.509/SHA-256 with default strict SAN verification) into `CloudCodeHybridProxy` (`/cloudcode/*`) only when BYOK coexistence or seamless Google account override is active.
 - Streaming & transport resilience: separate streaming (`300s`) / inference (`300s`) / metadata (`60s`) timeouts; `KeepAliveSSLSocketFactory` delegating kernel `TCP_KEEPIDLE=30s` / `TCP_KEEPINTVL=10s` / `TCP_KEEPCNT=3` / `TCP_USER_TIMEOUT=60s` tuning to `com.agy.net.TcpKeepAlive`; RFC 9112 chunked SSE framing across Pure and Hybrid BYOK streams (`0\r\n\r\n` emitted strictly on clean EOF); BYOK `StreamMetrics` abort logging; `CommitTrackingOutputStream` (preventing post-header 502 injection and post-header failover); single pre-header retry on transient socket resets (`openWithPreHeaderRetry`); and `ClientDisconnectWatcher` to abort upstream calls on cancel.
-- Wire translation: Gemini ↔ OpenAI/Anthropic `/v1/messages` (`functionResponse` arriving on a `model` turn is emitted as `role:"tool"` right after the assistant `tool_calls`).
+- Wire translation: Gemini ↔ OpenAI/Anthropic `/v1/messages` (`functionResponse` arriving on a `model` turn is emitted as `role:"tool"` right after the assistant `tool_calls`), with approximate fallback `usageMetadata` synthesis when OpenAI/Anthropic upstreams omit token usage.
 
 ### `com.agy.gateway`
 **Classes:** `SystemGatewayServer`, `LoopbackHttpProxy`, `GatewayDispatcher`, `handlers/*`
