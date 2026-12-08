@@ -1,7 +1,8 @@
 /**
  * patches/terminal_mobile/scroll.js - Smooth vertical touch scrolling with
- * momentum inertia, alternate-screen scroll translation, jump-to-bottom tracking,
- * and long-press-to-select support for xterm.js on Android WebView.
+ * momentum inertia, alternate-screen scroll translation, and jump-to-bottom
+ * tracking for xterm.js on Android WebView (yielding hold-still gestures to
+ * Chromium's native GestureLongPress text selection).
  */
 
 function getTermCellHeight(term) {
@@ -18,9 +19,22 @@ function getTermCellHeight(term) {
   return 17;
 }
 
+function getScrollBuffer(term) {
+  if (typeof resolveActiveBuffer === 'function') {
+    var resolved = resolveActiveBuffer(term);
+    if (resolved) return resolved;
+  }
+  try {
+    return (term && term.buffer && term.buffer.active) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function isTermAlternateBuffer(term) {
   try {
-    return Boolean(term && term.buffer && term.buffer.active && term.buffer.active.type === 'alternate');
+    var buf = getScrollBuffer(term);
+    return Boolean(buf && buf.type === 'alternate');
   } catch (_) {
     return false;
   }
@@ -28,7 +42,7 @@ function isTermAlternateBuffer(term) {
 
 function isTermScrolledUp(term) {
   try {
-    var buf = term && term.buffer && term.buffer.active;
+    var buf = getScrollBuffer(term);
     if (!buf || buf.type === 'alternate') return false;
     return buf.baseY > 0 && buf.viewportY < buf.baseY;
   } catch (_) {
@@ -77,8 +91,6 @@ function attachTerminalTouchScroll(entry) {
   var accumPx = 0;
   var velocityPxPerMs = 0;
   var inertiaRaf = 0;
-  var longPressTimer = null;
-  var longPressTriggered = false;
   var lastScrollEndMs = 0;
 
   function cancelInertia() {
@@ -90,16 +102,12 @@ function attachTerminalTouchScroll(entry) {
     }
   }
 
-  function clearLongPress() {
-    if (longPressTimer) {
-      clearTimeout(longPressTimer);
-      longPressTimer = null;
-    }
-  }
-
   function notifyScrollState() {
     if (typeof entry.updateScrollBottomPill === 'function') {
       entry.updateScrollBottomPill();
+    }
+    if (entry.selectionController && typeof entry.selectionController.scheduleSync === 'function') {
+      entry.selectionController.scheduleSync();
     }
   }
 
@@ -122,11 +130,12 @@ function attachTerminalTouchScroll(entry) {
       var lines = Math.trunc(carryPx / cellH);
       if (lines !== 0) {
         carryPx -= lines * cellH;
-        var buf = term.buffer && term.buffer.active;
-        var beforeY = buf ? buf.viewportY : -1;
+        var bufBefore = getScrollBuffer(term);
+        var beforeY = bufBefore ? bufBefore.viewportY : -1;
         scrollTerminalByLines(term, lines);
         notifyScrollState();
-        var afterY = buf ? buf.viewportY : -1;
+        var bufAfter = getScrollBuffer(term);
+        var afterY = bufAfter ? bufAfter.viewportY : -1;
         if (beforeY !== -1 && afterY === beforeY) {
           return;
         }
@@ -147,19 +156,19 @@ function attachTerminalTouchScroll(entry) {
     if (!ev.touches || ev.touches.length !== 1) {
       tracking = false;
       scrolling = false;
-      clearLongPress();
       return;
     }
     var touchEl = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
-    if (touchEl && typeof touchEl.closest === 'function' && touchEl.closest('.agy-term-toolbar, .agy-term-scroll-bottom-btn, [data-testid="terminal-password-prompt-blocked"], .selection-popup')) {
+    if (touchEl && typeof touchEl.closest === 'function' && touchEl.closest(
+      '.agy-term-toolbar, .agy-term-scroll-bottom-btn, .agy-term-selection-pill, ' +
+      '[data-testid="terminal-password-prompt-blocked"], .selection-popup'
+    )) {
       return;
     }
     cancelInertia();
-    clearLongPress();
     var t = ev.touches[0];
     tracking = true;
     scrolling = false;
-    longPressTriggered = false;
     startX = t.clientX;
     startY = t.clientY;
     lastY = t.clientY;
@@ -170,18 +179,6 @@ function attachTerminalTouchScroll(entry) {
     if (typeof entry.onActive === 'function') {
       entry.onActive();
     }
-
-    longPressTimer = setTimeout(function () {
-      longPressTimer = null;
-      if (tracking && !scrolling) {
-        longPressTriggered = true;
-        tracking = false;
-        triggerTermHaptic('long_press');
-        if (typeof openSelectCopyModal === 'function') {
-          openSelectCopyModal(term);
-        }
-      }
-    }, 560);
   }
 
   function onTouchMove(ev) {
@@ -191,9 +188,6 @@ function attachTerminalTouchScroll(entry) {
     var dy = t.clientY - startY;
 
     if (!scrolling) {
-      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-        clearLongPress();
-      }
       if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.15) {
         tracking = false;
         return;
@@ -201,6 +195,9 @@ function attachTerminalTouchScroll(entry) {
       if (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx) * 1.1) {
         scrolling = true;
         accumPx = 0;
+        if (entry.selectionController && typeof entry.selectionController.onScrollStart === 'function') {
+          entry.selectionController.onScrollStart();
+        }
       } else {
         return;
       }
@@ -233,21 +230,13 @@ function attachTerminalTouchScroll(entry) {
   }
 
   function onTouchEnd(ev) {
-    clearLongPress();
-    if (!tracking && !longPressTriggered) return;
+    if (!tracking) return;
     var wasScrolling = scrolling;
-    var wasLongPress = longPressTriggered;
     var vel = velocityPxPerMs;
     var dtSinceLast = Date.now() - lastTime;
 
     tracking = false;
     scrolling = false;
-    longPressTriggered = false;
-
-    if (wasLongPress) {
-      if (ev && ev.cancelable) ev.preventDefault();
-      return;
-    }
 
     if (wasScrolling) {
       lastScrollEndMs = Date.now();
@@ -281,7 +270,6 @@ function attachTerminalTouchScroll(entry) {
 
   return function cleanup() {
     cancelInertia();
-    clearLongPress();
     targetEl.removeEventListener('touchstart', onTouchStart, { capture: true });
     targetEl.removeEventListener('touchmove', onTouchMove, { capture: true });
     targetEl.removeEventListener('touchend', onTouchEnd, { capture: true });

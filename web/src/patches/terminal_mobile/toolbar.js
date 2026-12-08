@@ -70,8 +70,8 @@ function sendKeyToTerminal(keyId, term) {
 
 function keepTerminalFocus(term) {
   try {
-    if (term && term.textarea && document.activeElement !== term.textarea) {
-      if (typeof term.focus === 'function') term.focus();
+    if (term && typeof term.focus === 'function' && (!term.textarea || document.activeElement !== term.textarea)) {
+      term.focus();
     }
   } catch (_) {}
 }
@@ -79,6 +79,9 @@ function keepTerminalFocus(term) {
 function pasteClipboardToTerminal(term) {
   var target = term || (typeof getActiveTerminal === 'function' ? getActiveTerminal() : null);
   if (!target) return Promise.resolve(false);
+  if (typeof clearActiveTerminalSelection === 'function') {
+    try { clearActiveTerminalSelection(); } catch (_) {}
+  }
   return readClipboardText().then(function (text) {
     if (!text) {
       showTermToast('Clipboard is empty');
