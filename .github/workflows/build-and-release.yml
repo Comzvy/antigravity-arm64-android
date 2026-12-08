@@ -91,7 +91,16 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml
 
       - name: Run Web Bundle & Patch Selftests
-        run: PYTHONDONTWRITEBYTECODE=1 bash web/tests/selftest.sh
+        run: |
+          set -euo pipefail
+          command -v node >/dev/null 2>&1 || { echo "::error::node is required on the test runner" >&2; exit 1; }
+          PYTHONDONTWRITEBYTECODE=1 bash web/tests/selftest.sh
+
+      - name: Run Desktop BYOK Proxy Tests
+        run: |
+          set -euo pipefail
+          command -v node >/dev/null 2>&1 || { echo "::error::node is required on the test runner" >&2; exit 1; }
+          node tools/desktop-byok-proxy/test.mjs
 
       - name: Run Python & Shell Unit Tests (modules/)
         run: |
@@ -109,15 +118,18 @@ jobs:
           print(f"[OK] Python AST syntax check passed ({count} files)")
           '
 
-          # Bash syntax check on CI, build, web, env, and module shell scripts
+          # Bash syntax check on CI, build, web, desktop proxy, env, and module shell scripts
           for shfile in \
             .github/scripts/release_notes.sh \
             build.sh \
             test_all_modules.sh \
             web/build.sh \
             web/tests/selftest.sh \
+            web/tests/test_*.sh \
+            tools/desktop-byok-proxy/start-desktop.sh \
             env/build.sh \
-            env/tests/invariant; do
+            env/tests/invariant \
+            env/tests/selftest; do
             bash -n "$shfile"
           done
           while IFS= read -r -d '' shfile; do
@@ -136,7 +148,9 @@ jobs:
             modules/patches/tests/test_pclntab_scanner.py \
             modules/patches/tests/test_pidfd.py \
             modules/patches/tests/test_plugin_cli.py \
-            modules/patches/tests/test_pty_shell.py; do
+            modules/patches/tests/test_prepare_runtime.py \
+            modules/patches/tests/test_pty_shell.py \
+            modules/patches/tests/test_syscalls_fail_closed.py; do
             echo "--> Running $test_file"
             PYTHONDONTWRITEBYTECODE=1 python3 -B "$test_file"
           done
@@ -155,7 +169,7 @@ jobs:
           sys.exit(0 if res.wasSuccessful() else 1)
           '
 
-      - name: Hydrate Pinned Env Bootstrap & Run Env Invariant Tests
+      - name: Hydrate Pinned Env Bootstrap & Run Env Tests
         run: |
           set -euo pipefail
           mkdir -p env/bootstrap
@@ -167,6 +181,7 @@ jobs:
           bash env/build.sh bootstrap
           bash env/build.sh assets
           bash env/tests/invariant
+          bash env/tests/selftest
 
       - name: Run Pure-JVM Java Unit Tests (app/src/test/java/)
         run: |
@@ -206,7 +221,7 @@ jobs:
             java -cp "$TMP_JTEST/classes:$TMP_JTEST/android-json.jar:tools/android.jar" "$cls"
             ran=$((ran + 1))
           done < <(find app/src/test/java -name "*Test.java" | sort)
-          [ "$ran" -ge 9 ] || { echo "::error::Expected at least 9 Java test suites, ran $ran" >&2; exit 1; }
+          [ "$ran" -ge 25 ] || { echo "::error::Expected at least 25 Java test suites, ran $ran" >&2; exit 1; }
           echo "[OK] Ran $ran Java test suites"
 
   build:

@@ -1168,5 +1168,146 @@ function bootAllPatches({ enableTreeWalker = true, savedAccounts = [], readyStat
   assert.ok(defCol.querySelector('[data-agy-catalogue-card="1"]'), 'Default Customizations description must get Catalogue card');
 }
 
+// =========================================================================
+// TEST 13: dom-scheduler regression fixes (late sidebar trigger, conv-view
+//          Settings descendant, agy-mz-/agy-term-/agy-ctx- ignore, media-viewer)
+// =========================================================================
+{
+  const { clock, dom, win } = bootAllPatches({
+    remoteWorkspace: { uuid: 'desk-13', name: 'Work Mac' },
+  });
+  const sched = win.__agDomScheduler;
+
+  // 13a. Late/async instance-selector-trigger mount INSIDE already-mounted conversation-list-sidebar
+  const sidebar = dom.doc.createElement('div');
+  sidebar.setAttribute('data-testid', 'conversation-list-sidebar');
+  dom.root.appendChild(sidebar);
+  dom.flushMutations();
+  clock.advance(150);
+
+  const lateWrap = dom.doc.createElement('div');
+  const lateTrigger = dom.doc.createElement('button');
+  lateTrigger.setAttribute('data-testid', 'instance-selector-trigger');
+  lateTrigger.textContent = 'Local';
+  lateWrap.appendChild(lateTrigger);
+
+  const dispatchesBeforeLate = sched.getStats().dispatches;
+  sidebar.appendChild(lateWrap);
+  dom.flushMutations();
+  clock.advance(150);
+  assert.ok(sched.getStats().dispatches > dispatchesBeforeLate,
+    'Late instance-selector-trigger inside conversation-list-sidebar must wake remote_desktop');
+  assert.strictEqual(lateTrigger.getAttribute('data-agy-instance-trigger-patched'), '1',
+    'Late instance-selector-trigger inside conversation-list-sidebar must be patched');
+
+  // 13b. Wrapper containing descendant SEL_SETTINGS_EXPLICIT inside conversation-view must wake settings/remote
+  const convView = dom.doc.createElement('div');
+  convView.setAttribute('data-testid', 'conversation-view');
+  dom.root.appendChild(convView);
+  dom.flushMutations();
+  clock.advance(150);
+
+  let settingsDrawerWoke = 0;
+  sched.subscribe('test-settings-desc', () => { settingsDrawerWoke++; }, {
+    contexts: ['settings'],
+    debounceMs: 20,
+    runOnStart: false,
+  });
+
+  const drawerOverlayWrap = dom.doc.createElement('div');
+  const drawerEl = dom.doc.createElement('div');
+  drawerEl.setAttribute('data-testid', 'settings-menu-drawer');
+  drawerOverlayWrap.appendChild(drawerEl);
+  convView.appendChild(drawerOverlayWrap);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(settingsDrawerWoke, 1,
+    'Mounting wrapper with descendant settings-menu-drawer inside conversation-view must wake settings');
+  sched.unsubscribe('test-settings-desc');
+
+  // 13c. Patch-owned agy-mz-*, agy-term-*, agy-ctx-* buttons/overlays outside conversation-view
+  //      must be ignored by isOwnSingleElement and trigger 0 dispatches (must NOT wake auth!)
+  const dispatchesBeforeOwn = sched.getStats().dispatches;
+  const mzBtn = dom.doc.createElement('button');
+  mzBtn.className = 'agy-mz-btn';
+  const termBtn = dom.doc.createElement('button');
+  termBtn.className = 'agy-term-scroll-bottom-btn';
+  const ctxOverlay = dom.doc.createElement('div');
+  ctxOverlay.className = 'agy-ctx-popover';
+  const ctxInnerBtn = dom.doc.createElement('button');
+  ctxOverlay.appendChild(ctxInnerBtn);
+  dom.body.appendChild(mzBtn);
+  dom.body.appendChild(termBtn);
+  dom.body.appendChild(ctxOverlay);
+  dom.flushMutations();
+  clock.advance(200);
+  assert.strictEqual(sched.getStats().dispatches, dispatchesBeforeOwn,
+    'Mounting agy-mz-*, agy-term-*, agy-ctx-* elements on body must trigger 0 injector dispatches');
+
+  // 13d. Dedicated media-viewer context wakes ONLY media-viewer subscriber on mount & removal
+  //      (even when decorated with agy-mz-enhanced / agy-mz-viewport-enhanced!)
+  let mediaViewerWakes = 0;
+  sched.subscribe('test-media-viewer', () => { mediaViewerWakes++; }, {
+    contexts: ['media-viewer'],
+    debounceMs: 32,
+    maxWaitMs: 150,
+    runOnStart: false,
+  });
+
+  const modalEl = dom.doc.createElement('div');
+  modalEl.setAttribute('data-testid', 'media-modal');
+  const modalCloseBtn = dom.doc.createElement('button');
+  modalCloseBtn.setAttribute('data-testid', 'media-modal-close');
+  modalEl.appendChild(modalCloseBtn);
+
+  const dispatchesBeforeModal = sched.getStats().dispatches;
+  dom.body.appendChild(modalEl);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(mediaViewerWakes, 1, 'Mounting media-modal must wake media-viewer subscriber');
+  assert.strictEqual(sched.getStats().dispatches - dispatchesBeforeModal, 1,
+    'Mounting media-modal must wake ONLY media-viewer (not auth/settings/remote)');
+
+  // Decorate modal with agy-mz-enhanced and inject own .agy-mz-toolbar -> 0 re-dispatch!
+  modalEl.classList.add('agy-mz-enhanced');
+  const ownMzToolbar = dom.doc.createElement('div');
+  ownMzToolbar.className = 'agy-mz-toolbar';
+  modalEl.appendChild(ownMzToolbar);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(mediaViewerWakes, 1, 'Injecting .agy-mz-toolbar inside media-modal must not re-wake media-viewer');
+
+  // Removing decorated media-modal from body must wake media-viewer to prune
+  dom.body.removeChild(modalEl);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(mediaViewerWakes, 2, 'Removing .agy-mz-enhanced media-modal must wake media-viewer to prune');
+
+  // Mounting & removing image-file-viewer inside .agy-mz-viewport-enhanced zoomable-media-viewport
+  const vpEl = dom.doc.createElement('div');
+  vpEl.setAttribute('data-testid', 'zoomable-media-viewport');
+  const vpLayer = dom.doc.createElement('div');
+  vpLayer.setAttribute('data-testid', 'media-transform-layer');
+  vpEl.appendChild(vpLayer);
+  dom.root.appendChild(vpEl);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(mediaViewerWakes, 3, 'Mounting zoomable-media-viewport must wake media-viewer');
+
+  vpEl.classList.add('agy-mz-viewport-enhanced');
+  const imgViewer = dom.doc.createElement('div');
+  imgViewer.setAttribute('data-testid', 'image-file-viewer');
+  vpLayer.appendChild(imgViewer);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(mediaViewerWakes, 4, 'Late mount of image-file-viewer inside decorated viewport must wake media-viewer');
+
+  vpLayer.removeChild(imgViewer);
+  dom.flushMutations();
+  clock.advance(100);
+  assert.strictEqual(mediaViewerWakes, 5, 'Unmounting image-file-viewer inside decorated viewport must wake media-viewer');
+  sched.unsubscribe('test-media-viewer');
+}
+
 console.log('dom observer perf & consolidation tests: OK');
 EOF

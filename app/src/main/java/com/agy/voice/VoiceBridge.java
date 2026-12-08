@@ -9,6 +9,7 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 import android.util.Log;
 import android.webkit.WebView;
@@ -19,6 +20,7 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Native Android Voice-to-Text (SpeechRecognizer + RecognizerIntent fallback)
@@ -47,6 +49,55 @@ public final class VoiceBridge {
     private static int ttsGeneration = 0;
     private static String pendingTtsText = null;
     private static String pendingTtsLang = null;
+    private static final AtomicLong ttsUtteranceSeq = new AtomicLong(0L);
+    private static volatile String activeTtsUtteranceId = null;
+
+    interface VoiceLeaseCallbacks {
+        void onSttEnded(MainActivity activity);
+        void onTtsEnded();
+    }
+
+    private static volatile VoiceLeaseCallbacks leaseCallbacks = new VoiceLeaseCallbacks() {
+        @Override
+        public void onSttEnded(MainActivity activity) {
+            try {
+                if (activity != null) {
+                    activity.setVoiceSttActive(false);
+                } else {
+                    MainActivity.onVoiceSttEnded();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void onTtsEnded() {
+            try {
+                MainActivity.onVoiceTtsEnded();
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private static void notifySttEnded(MainActivity activity) {
+        VoiceLeaseCallbacks cb = leaseCallbacks;
+        if (cb != null) {
+            try {
+                cb.onSttEnded(activity);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void notifyTtsEnded() {
+        VoiceLeaseCallbacks cb = leaseCallbacks;
+        if (cb != null) {
+            try {
+                cb.onTtsEnded();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
 
     private VoiceBridge() {
     }
@@ -101,6 +152,7 @@ public final class VoiceBridge {
                 }, new Runnable() {
                     @Override
                     public void run() {
+                        notifySttEnded(activity);
                         emitEvent(activity, sessionId, "error", null,
                                 "Microphone permission (RECORD_AUDIO) denied. Please enable microphone access in App Settings.");
                     }
@@ -137,6 +189,8 @@ public final class VoiceBridge {
             if (launchRecognizerActivity(activity, sessionId, lang)) {
                 return;
             }
+            resetSessionState();
+            notifySttEnded(activity);
             emitEvent(activity, sessionId, "fallback_webaudio", null,
                     "Native SpeechRecognizer service unavailable");
             return;
@@ -197,6 +251,8 @@ public final class VoiceBridge {
                     if (!usingActivityDialog && launchRecognizerActivity(activity, sessionId, activeLang)) {
                         return;
                     }
+                    resetSessionState();
+                    notifySttEnded(activity);
                     emitEvent(activity, sessionId, "fallback_webaudio", null,
                             mapErrorMessage(error));
                 }
@@ -257,6 +313,8 @@ public final class VoiceBridge {
             if (launchRecognizerActivity(activity, sessionId, lang)) {
                 return;
             }
+            resetSessionState();
+            notifySttEnded(activity);
             emitEvent(activity, sessionId, "fallback_webaudio", null, t.getMessage());
         }
     }
@@ -292,6 +350,7 @@ public final class VoiceBridge {
             @Override
             public void run() {
                 if (activeSessionId == null) {
+                    notifySttEnded(activity);
                     return;
                 }
                 final String targetSession = !TextUtils.isEmpty(sessionId) ? sessionId : activeSessionId;
@@ -335,6 +394,7 @@ public final class VoiceBridge {
                 clearPendingCallbacks();
                 resetSessionState();
                 destroyRecognizerInternal();
+                notifySttEnded(activity);
             }
         });
     }
@@ -392,6 +452,7 @@ public final class VoiceBridge {
         clearPendingCallbacks();
         resetSessionState();
         destroyRecognizerInternal();
+        notifySttEnded(activity);
     }
 
     private static void clearPendingRestartCallback() {
@@ -578,6 +639,7 @@ public final class VoiceBridge {
     /** Speaks text aloud using Android's native TextToSpeech engine. */
     public static void speakText(final Context context, final String text, final String lang) {
         if (context == null || TextUtils.isEmpty(text)) {
+            notifyTtsEnded();
             return;
         }
         mainHandler().post(new Runnable() {
@@ -599,6 +661,7 @@ public final class VoiceBridge {
                             });
                         }
                     });
+                    installUtteranceProgressListener(created[0]);
                     ttsEngine = created[0];
                 } else if (ttsReady) {
                     speakTextInternal(text, lang);
@@ -608,6 +671,52 @@ public final class VoiceBridge {
                 }
             }
         });
+    }
+
+    private static void installUtteranceProgressListener(TextToSpeech engine) {
+        if (engine == null) {
+            return;
+        }
+        try {
+            engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String utteranceId) {
+                }
+
+                @Override
+                public void onDone(String utteranceId) {
+                    onTtsUtteranceFinished(utteranceId);
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public void onError(String utteranceId) {
+                    onTtsUtteranceFinished(utteranceId);
+                }
+
+                @Override
+                public void onError(String utteranceId, int errorCode) {
+                    onTtsUtteranceFinished(utteranceId);
+                }
+
+                @Override
+                public void onStop(String utteranceId, boolean interrupted) {
+                    onTtsUtteranceFinished(utteranceId);
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "installUtteranceProgressListener failed: " + t.getMessage());
+        }
+    }
+
+    static boolean onTtsUtteranceFinished(String utteranceId) {
+        String current = activeTtsUtteranceId;
+        if (current == null || !current.equals(utteranceId)) {
+            return false;
+        }
+        activeTtsUtteranceId = null;
+        notifyTtsEnded();
+        return true;
     }
 
     static boolean onTtsInitResult(int gen, int status, TextToSpeech createdEngine) {
@@ -634,8 +743,12 @@ public final class VoiceBridge {
 
     private static void speakTextInternal(String text, String lang) {
         if (ttsEngine == null || !ttsReady) {
+            activeTtsUtteranceId = null;
+            notifyTtsEnded();
             return;
         }
+        String utteranceId = "agy-tts-" + ttsUtteranceSeq.incrementAndGet();
+        activeTtsUtteranceId = utteranceId;
         try {
             if (!TextUtils.isEmpty(lang)) {
                 Locale loc = Locale.forLanguageTag(lang);
@@ -643,13 +756,19 @@ public final class VoiceBridge {
             } else {
                 ttsEngine.setLanguage(Locale.getDefault());
             }
-            ttsEngine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "agy-tts-" + System.currentTimeMillis());
+            int res = ttsEngine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
+            if (res != TextToSpeech.SUCCESS) {
+                onTtsUtteranceFinished(utteranceId);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "speakTextInternal failed: " + t.getMessage());
+            onTtsUtteranceFinished(utteranceId);
         }
     }
 
     public static void stopSpeaking() {
+        activeTtsUtteranceId = null;
+        notifyTtsEnded();
         mainHandler().post(new Runnable() {
             @Override
             public void run() {
@@ -688,6 +807,7 @@ public final class VoiceBridge {
         resetSessionState();
         destroyRecognizerInternal();
         shutdownTtsInternal();
+        notifySttEnded(null);
     }
 
     private static void shutdownTtsInternal() {
@@ -695,11 +815,13 @@ public final class VoiceBridge {
         ttsReady = false;
         pendingTtsText = null;
         pendingTtsLang = null;
+        activeTtsUtteranceId = null;
         TextToSpeech engine = ttsEngine;
         ttsEngine = null;
         if (engine != null) {
             shutdownTtsEngine(engine);
         }
+        notifyTtsEnded();
     }
 
     private static void shutdownTtsEngine(final TextToSpeech engine) {
@@ -729,5 +851,15 @@ public final class VoiceBridge {
         ttsReady = false;
         pendingTtsText = text;
         pendingTtsLang = lang;
+    }
+
+    static void seedActiveUtteranceForTest(String utteranceId) {
+        activeTtsUtteranceId = utteranceId;
+    }
+
+    static VoiceLeaseCallbacks setLeaseCallbacksForTest(VoiceLeaseCallbacks cb) {
+        VoiceLeaseCallbacks prev = leaseCallbacks;
+        leaseCallbacks = cb;
+        return prev;
     }
 }

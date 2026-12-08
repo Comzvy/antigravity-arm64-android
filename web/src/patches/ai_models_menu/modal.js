@@ -572,7 +572,11 @@ function openAiModelsModal(initialProvider, initialTab) {
           var clean = {};
           Object.keys(parsed).forEach(function (k) {
             if (k && parsed[k] !== undefined && parsed[k] !== null) {
-              clean[String(k).trim()] = String(parsed[k]).trim();
+              var ck = String(k).trim();
+              var cv = String(parsed[k]).trim();
+              if (isValidCustomHeaderEntry(ck, cv)) {
+                clean[ck] = cv;
+              }
             }
           });
           return clean;
@@ -585,7 +589,7 @@ function openAiModelsModal(initialProvider, initialTab) {
       if (idx > 0) {
         var k = line.slice(0, idx).trim();
         var v = line.slice(idx + 1).trim();
-        if (k && v) out[k] = v;
+        if (k && v && isValidCustomHeaderEntry(k, v)) out[k] = v;
       }
     });
     return out;
@@ -1005,7 +1009,8 @@ function openAiModelsModal(initialProvider, initialTab) {
         isExporting = true;
         render();
         var passCopy = exportPassphrase;
-        exportByokBundle(cfg, { passphrase: passCopy }).then(function (bundleObj) {
+        var currentSlotMap = loadAiSlotMapFromBridge();
+        exportByokBundle(cfg, { passphrase: passCopy, slotMap: currentSlotMap }).then(function (bundleObj) {
           isExporting = false;
           var jsonStr = JSON.stringify(bundleObj, null, 2);
           onReady(bundleObj, jsonStr);
@@ -1026,6 +1031,8 @@ function openAiModelsModal(initialProvider, initialTab) {
           var fname = makeBundleFilename(Boolean(bundleObj.encrypted));
           var res = downloadJsonBundleFile(jsonStr, fname);
           if (res && res.ok) {
+            exportPassphrase = '';
+            showExportPass = false;
             setStatus('ok', (bundleObj.encrypted ? 'Encrypted' : 'Plaintext') + ' bundle saved as ' + fname + ' (' + cfg.profiles.length + ' profile(s)).');
           } else {
             setStatus('err', 'Download failed: ' + (res && res.error ? res.error : 'Unknown error'));
@@ -1043,6 +1050,8 @@ function openAiModelsModal(initialProvider, initialTab) {
         buildExportBundle(function (bundleObj, jsonStr) {
           copyBundleTextToClipboard(jsonStr).then(function (copied) {
             if (copied) {
+              exportPassphrase = '';
+              showExportPass = false;
               setStatus('ok', (bundleObj.encrypted ? 'Encrypted' : 'Plaintext') + ' bundle JSON copied to clipboard (' + cfg.profiles.length + ' profile(s)).');
             } else {
               setStatus('err', 'Clipboard access unavailable — use Download .json instead.');
@@ -1262,6 +1271,9 @@ function openAiModelsModal(initialProvider, initialTab) {
           setStatus('err', 'Validated bundle, but failed to save to Android Bridge.');
           return;
         }
+        if (res.slotMap && Object.keys(res.slotMap).length > 0) {
+          saveAiSlotMapToBridge(res.slotMap);
+        }
         cfg = nextCfg;
         editingProfileId = cfg.activeProfileId || (cfg.profiles[0] ? cfg.profiles[0].id : '');
         profilesDirty = false;
@@ -1328,7 +1340,9 @@ function openAiModelsModal(initialProvider, initialTab) {
         offExpBtn.setAttribute('data-testid', 'byok-export-btn');
         offExpBtn.textContent = 'Export';
         offExpBtn.addEventListener('click', function () {
-          transferMode = (transferMode === 'export') ? '' : 'export';
+          var nextMode = (transferMode === 'export') ? '' : 'export';
+          resetTransferState();
+          transferMode = nextMode;
           statusMsg = '';
           render();
         });
@@ -1340,7 +1354,9 @@ function openAiModelsModal(initialProvider, initialTab) {
       offImpBtn.setAttribute('data-testid', 'byok-import-btn');
       offImpBtn.textContent = 'Import';
       offImpBtn.addEventListener('click', function () {
-        transferMode = (transferMode === 'import') ? '' : 'import';
+        var nextMode = (transferMode === 'import') ? '' : 'import';
+        resetTransferState();
+        transferMode = nextMode;
         statusMsg = '';
         render();
       });
@@ -1458,12 +1474,9 @@ function openAiModelsModal(initialProvider, initialTab) {
     exportBtn.title = 'Export BYOK profiles bundle (agy-byok-bundle-v1) for Desktop Companion Proxy or backup';
     exportBtn.textContent = 'Export';
     exportBtn.addEventListener('click', function () {
-      if (transferMode === 'export') {
-        resetTransferState();
-      } else {
-        exportPassphrase = '';
-        transferMode = 'export';
-      }
+      var nextMode = (transferMode === 'export') ? '' : 'export';
+      resetTransferState();
+      transferMode = nextMode;
       statusMsg = '';
       render();
     });
@@ -1476,12 +1489,9 @@ function openAiModelsModal(initialProvider, initialTab) {
     importBtn.title = 'Import BYOK profiles bundle (agy-byok-bundle-v1)';
     importBtn.textContent = 'Import';
     importBtn.addEventListener('click', function () {
-      if (transferMode === 'import') {
-        resetTransferState();
-      } else {
-        importPassphrase = '';
-        transferMode = 'import';
-      }
+      var nextMode = (transferMode === 'import') ? '' : 'import';
+      resetTransferState();
+      transferMode = nextMode;
       statusMsg = '';
       render();
     });

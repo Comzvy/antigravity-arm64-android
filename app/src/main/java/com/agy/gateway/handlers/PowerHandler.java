@@ -1,7 +1,6 @@
 package com.agy.gateway.handlers;
 
 import android.content.Context;
-import android.os.PowerManager;
 import android.util.Log;
 
 import com.agy.core.CoreServerService;
@@ -9,55 +8,88 @@ import com.agy.core.WakeLockHolder;
 
 import org.json.JSONObject;
 
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
- * Manages tagged Android Partial WakeLocks for long-running autonomous tasks.
+ * Manages tagged adaptive WakeLock/WifiLock leases for long-running autonomous tasks.
+ *
+ * <p>All lease state is delegated cleanly to {@link WakeLockHolder} under a single monitor
+ * lock so concurrent acquire/release/status/cleanup calls cannot race or leak orphaned
+ * hardware locks.
  */
 public final class PowerHandler {
 
     private static final String TAG = "PowerHandler";
-    private final Context context;
-    private final PowerManager powerManager;
-    private final ConcurrentHashMap<String, PowerManager.WakeLock> locks = new ConcurrentHashMap<>();
+    public static final int MAX_ACTIVE_TAGS = 64;
+    public static final int MAX_TAG_LENGTH = 64;
+
+    private final Context appContext;
+    private final WakeLockHolder explicitHolder;
+    private WakeLockHolder fallbackHolder;
+    private final Set<String> activeTags = new LinkedHashSet<>();
 
     public PowerHandler(Context context) {
-        this.context = context.getApplicationContext();
-        this.powerManager = (PowerManager) this.context.getSystemService(Context.POWER_SERVICE);
+        this.appContext = context != null ? context.getApplicationContext() : null;
+        this.explicitHolder = null;
     }
 
-    public JSONObject handle(JSONObject payload) {
+    /** Constructor for deterministic pure-JVM unit tests without an Android Context. */
+    public PowerHandler(WakeLockHolder wakeLockHolder) {
+        this.appContext = null;
+        this.explicitHolder = wakeLockHolder;
+    }
+
+    public synchronized JSONObject handle(JSONObject payload) {
         JSONObject resp = new JSONObject();
         try {
-            String action = payload.optString("action", "acquire");
-            String tag = payload.optString("tag", "agy_task");
-            long timeoutMs = payload.optLong("timeout_ms", 0);
-
-            if (powerManager == null) {
-                resp.put("ok", false);
-                resp.put("error", "PowerManager unavailable");
-                return resp;
+            if (payload == null) {
+                payload = new JSONObject();
+            }
+            String action = payload.isNull("action")
+                    ? "acquire"
+                    : payload.optString("action", "acquire").trim();
+            if (!"acquire".equalsIgnoreCase(action)
+                    && !"release".equalsIgnoreCase(action)
+                    && !"status".equalsIgnoreCase(action)) {
+                return errorResponse(400, "invalid action: " + action);
             }
 
-            cleanupUnheld();
+            String rawTag = payload.isNull("tag")
+                    ? "agy_task"
+                    : payload.optString("tag", "agy_task");
+            String tag = rawTag.trim();
+            if (tag.isEmpty()) {
+                tag = "agy_task";
+            }
+            if (tag.length() > MAX_TAG_LENGTH) {
+                return errorResponse(400, "tag exceeds max length of " + MAX_TAG_LENGTH);
+            }
 
+            WakeLockHolder holder = resolveHolderLocked();
+            if (holder == null) {
+                return errorResponse(503, "WakeLockHolder unavailable");
+            }
+
+            cleanupUnheldLocked(holder);
+
+            String leaseTag = leaseKey(tag);
             if ("release".equalsIgnoreCase(action)) {
-                PowerManager.WakeLock lock = locks.remove(tag);
-                if (lock != null && lock.isHeld()) {
-                    lock.release();
-                    Log.d(TAG, "Released wakelock: " + tag);
-                }
-                CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag);
+                activeTags.remove(tag);
+                holder.releaseLease(leaseTag);
+                logDebug("Released wakelock lease: " + tag);
                 resp.put("ok", true);
                 resp.put("held", false);
+                resp.put("tag", tag);
                 return resp;
             }
 
             if ("status".equalsIgnoreCase(action)) {
-                PowerManager.WakeLock lock = locks.get(tag);
-                boolean held = lock != null && lock.isHeld();
-                if (lock != null && !held) {
-                    locks.remove(tag, lock);
+                boolean held = holder.hasLease(leaseTag);
+                if (!held) {
+                    activeTags.remove(tag);
                 }
                 resp.put("ok", true);
                 resp.put("held", held);
@@ -65,64 +97,123 @@ public final class PowerHandler {
                 return resp;
             }
 
-            long effectiveTimeoutMs = timeoutMs > 0
-                    ? Math.min(timeoutMs, WakeLockHolder.MAX_LEASE_TIMEOUT_MS)
-                    : WakeLockHolder.DEFAULT_LEASE_TIMEOUT_MS;
-
-            // Acquire (always bounded with a safety timeout so a leaked daemon tag never drains forever)
-            PowerManager.WakeLock lock = locks.compute(tag, (k, existing) -> {
-                if (existing != null && existing.isHeld()) {
-                    return existing;
-                }
-                PowerManager.WakeLock wl = powerManager.newWakeLock(
-                        PowerManager.PARTIAL_WAKE_LOCK, "com.agy:wakelock:" + k);
-                wl.setReferenceCounted(false);
-                return wl;
-            });
-
-            lock.acquire(effectiveTimeoutMs);
-            CoreServerService.pulseWakeLease(
-                    WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag, effectiveTimeoutMs);
-            Log.d(TAG, "Acquired wakelock: " + tag + " timeout=" + effectiveTimeoutMs + "ms");
-
-            boolean isHeld = lock.isHeld();
-            if (!isHeld) {
-                locks.remove(tag, lock);
+            if (!activeTags.contains(tag) && activeTags.size() >= MAX_ACTIVE_TAGS) {
+                return errorResponse(400, "max active wakelock tags (" + MAX_ACTIVE_TAGS + ") reached");
             }
 
+            long rawTimeoutMs = payload.optLong("timeout_ms", 0L);
+            long effectiveTimeoutMs = WakeLockHolder.clampTimeout(rawTimeoutMs);
+
+            holder.pulseLease(leaseTag, effectiveTimeoutMs);
+            boolean held = holder.hasLease(leaseTag);
+            if (held) {
+                activeTags.add(tag);
+            } else {
+                activeTags.remove(tag);
+            }
+            logDebug("Acquired wakelock lease: " + tag + " timeout=" + effectiveTimeoutMs + "ms");
+
             resp.put("ok", true);
-            resp.put("held", isHeld);
+            resp.put("held", held);
             resp.put("tag", tag);
+            resp.put("timeout_ms", effectiveTimeoutMs);
         } catch (Exception e) {
-            Log.w(TAG, "wakelock error: " + e.getMessage());
+            logWarn("wakelock error: " + e.getMessage());
             try {
                 resp.put("ok", false);
                 resp.put("error", e.getMessage());
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
         return resp;
     }
 
-    private void cleanupUnheld() {
-        for (java.util.Iterator<java.util.Map.Entry<String, PowerManager.WakeLock>> it = locks.entrySet().iterator(); it.hasNext(); ) {
-            java.util.Map.Entry<String, PowerManager.WakeLock> entry = it.next();
-            PowerManager.WakeLock lock = entry.getValue();
-            if (lock == null || !lock.isHeld()) {
+    public synchronized void cleanupUnheld() {
+        WakeLockHolder holder = resolveHolderLocked();
+        if (holder != null) {
+            cleanupUnheldLocked(holder);
+        } else {
+            activeTags.clear();
+        }
+    }
+
+    private void cleanupUnheldLocked(WakeLockHolder holder) {
+        Iterator<String> it = activeTags.iterator();
+        while (it.hasNext()) {
+            String tag = it.next();
+            if (!holder.hasLease(leaseKey(tag))) {
                 it.remove();
             }
         }
     }
 
-    public void releaseAll() {
-        for (String tag : locks.keySet()) {
-            PowerManager.WakeLock lock = locks.remove(tag);
-            if (lock != null && lock.isHeld()) {
+    public synchronized void releaseAll() {
+        WakeLockHolder holder = resolveHolderLocked();
+        if (holder != null) {
+            for (String tag : new ArrayList<>(activeTags)) {
                 try {
-                    lock.release();
-                } catch (Exception ignored) {}
+                    holder.releaseLease(leaseKey(tag));
+                } catch (Exception ignored) {
+                }
             }
-            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag);
         }
-        locks.clear();
+        activeTags.clear();
+        if (fallbackHolder != null) {
+            fallbackHolder.releaseAll();
+        }
+    }
+
+    public synchronized int getActiveTagCount() {
+        WakeLockHolder holder = resolveHolderLocked();
+        if (holder != null) {
+            cleanupUnheldLocked(holder);
+        }
+        return activeTags.size();
+    }
+
+    private WakeLockHolder resolveHolderLocked() {
+        if (explicitHolder != null) {
+            return explicitHolder;
+        }
+        WakeLockHolder serviceHolder = CoreServerService.getWakeLockHolder();
+        if (serviceHolder != null) {
+            return serviceHolder;
+        }
+        if (fallbackHolder == null) {
+            fallbackHolder = new WakeLockHolder();
+            if (appContext != null) {
+                fallbackHolder.bind(appContext);
+            }
+        }
+        return fallbackHolder;
+    }
+
+    private static String leaseKey(String tag) {
+        return WakeLockHolder.LEASE_DAEMON_TASK + ":" + tag;
+    }
+
+    private static JSONObject errorResponse(int status, String error) {
+        JSONObject resp = new JSONObject();
+        try {
+            resp.put("ok", false);
+            resp.put("status", status);
+            resp.put("error", error);
+        } catch (Exception ignored) {
+        }
+        return resp;
+    }
+
+    private static void logDebug(String msg) {
+        try {
+            Log.d(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logWarn(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+        }
     }
 }

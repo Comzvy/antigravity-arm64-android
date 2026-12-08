@@ -6,8 +6,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.Toast;
 
+import com.agy.bridge.AndroidBridge;
 import com.agy.core.CoreRuntimeState;
 import com.agy.runtime.RuntimeConfig;
 import com.agy.util.SensitiveDataRedactor;
@@ -29,8 +32,23 @@ public final class LogExporter {
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final int MAX_LOG_BYTES = 300_000;
+    private static volatile Handler mainHandler;
 
     private LogExporter() {
+    }
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            synchronized (LogExporter.class) {
+                h = mainHandler;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    mainHandler = h;
+                }
+            }
+        }
+        return h;
     }
 
     public static String collectDiagnostics(Context context) {
@@ -91,80 +109,128 @@ public final class LogExporter {
         return sb.toString();
     }
 
-    public static void copyToClipboard(Context context) {
+    public static void copyToClipboard(final Context context) {
         if (context == null) {
             return;
         }
-        try {
-            String report = collectDiagnostics(context);
-            ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                ClipData clip = ClipData.newPlainText("Antigravity Logs", report);
-                cm.setPrimaryClip(clip);
-                Toast.makeText(context, "Logs copied to clipboard", Toast.LENGTH_SHORT).show();
+        final Context appCtx = context.getApplicationContext();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String report = collectDiagnostics(appCtx);
+                    final String bounded = report.length() > AndroidBridge.MAX_CLIPBOARD_CHARS
+                            ? report.substring(0, AndroidBridge.MAX_CLIPBOARD_CHARS)
+                            : report;
+                    mainHandler().post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    ClipData clip = ClipData.newPlainText("Antigravity Logs", bounded);
+                                    cm.setPrimaryClip(clip);
+                                    Toast.makeText(appCtx, "Logs copied to clipboard", Toast.LENGTH_SHORT).show();
+                                }
+                            } catch (Exception e) {
+                                Toast.makeText(appCtx, "Failed to copy logs: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    mainHandler().post(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(appCtx, "Failed to copy logs: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
             }
-        } catch (Exception e) {
-            Toast.makeText(context, "Failed to copy logs: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-        }
+        }, "AgyLogCopy");
+        worker.setDaemon(true);
+        worker.start();
     }
 
-    public static void saveAndShare(Context context) {
+    public static void saveAndShare(final Context context) {
         if (context == null) {
             return;
         }
-        try {
-            String report = collectDiagnostics(context);
-            File savedFile = null;
+        final Context appCtx = context.getApplicationContext();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final String report = collectDiagnostics(appCtx);
+                    File savedFile = null;
 
-            File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            if (downloadsDir != null && (downloadsDir.exists() || downloadsDir.mkdirs())) {
-                File target = new File(downloadsDir, "antigravity-core.log");
-                try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(target), UTF8)) {
-                    writer.write(report);
-                    savedFile = target;
-                } catch (Exception ignored) {
-                }
-            }
-
-            if (savedFile == null) {
-                File direct = new File(Environment.getExternalStorageDirectory(), "Download/antigravity-core.log");
-                try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(direct), UTF8)) {
-                    writer.write(report);
-                    savedFile = direct;
-                } catch (Exception ignored) {
-                }
-            }
-
-            if (savedFile == null) {
-                File appExternal = context.getExternalFilesDir(null);
-                if (appExternal != null && (appExternal.exists() || appExternal.mkdirs())) {
-                    File target = new File(appExternal, "antigravity-core.log");
-                    try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(target), UTF8)) {
-                        writer.write(report);
-                        savedFile = target;
-                    } catch (Exception ignored) {
+                    File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (downloadsDir != null && (downloadsDir.exists() || downloadsDir.mkdirs())) {
+                        File target = new File(downloadsDir, "antigravity-core.log");
+                        try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(target), UTF8)) {
+                            writer.write(report);
+                            savedFile = target;
+                        } catch (Exception ignored) {
+                        }
                     }
+
+                    if (savedFile == null) {
+                        File direct = new File(Environment.getExternalStorageDirectory(), "Download/antigravity-core.log");
+                        try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(direct), UTF8)) {
+                            writer.write(report);
+                            savedFile = direct;
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    if (savedFile == null) {
+                        File appExternal = appCtx.getExternalFilesDir(null);
+                        if (appExternal != null && (appExternal.exists() || appExternal.mkdirs())) {
+                            File target = new File(appExternal, "antigravity-core.log");
+                            try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(target), UTF8)) {
+                                writer.write(report);
+                                savedFile = target;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+
+                    final File finalSavedFile = savedFile;
+                    mainHandler().post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (finalSavedFile != null) {
+                                    Toast.makeText(appCtx, "Logs saved to " + finalSavedFile.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                                } else {
+                                    Toast.makeText(appCtx, "Could not write logs to Downloads", Toast.LENGTH_SHORT).show();
+                                }
+
+                                Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                                sendIntent.setType("text/plain");
+                                sendIntent.putExtra(Intent.EXTRA_SUBJECT, "Antigravity Logs");
+                                if (report.length() < MAX_LOG_BYTES) {
+                                    sendIntent.putExtra(Intent.EXTRA_TEXT, report);
+                                }
+                                sendIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                Intent chooser = Intent.createChooser(sendIntent, "Share logs");
+                                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                appCtx.startActivity(chooser);
+                            } catch (Exception e) {
+                                Toast.makeText(appCtx, "Failed to export logs: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    mainHandler().post(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(appCtx, "Failed to export logs: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    });
                 }
             }
-
-            if (savedFile != null) {
-                Toast.makeText(context, "Logs saved to " + savedFile.getAbsolutePath(), Toast.LENGTH_LONG).show();
-            } else {
-                Toast.makeText(context, "Could not write logs to Downloads", Toast.LENGTH_SHORT).show();
-            }
-
-            Intent sendIntent = new Intent(Intent.ACTION_SEND);
-            sendIntent.setType("text/plain");
-            sendIntent.putExtra(Intent.EXTRA_SUBJECT, "Antigravity Logs");
-            if (report.length() < MAX_LOG_BYTES) {
-                sendIntent.putExtra(Intent.EXTRA_TEXT, report);
-            }
-            sendIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            Intent chooser = Intent.createChooser(sendIntent, "Share logs");
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(chooser);
-        } catch (Exception e) {
-            Toast.makeText(context, "Failed to export logs: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-        }
+        }, "AgyLogExport");
+        worker.setDaemon(true);
+        worker.start();
     }
 }

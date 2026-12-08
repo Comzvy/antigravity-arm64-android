@@ -38,7 +38,24 @@ var OWN_INJECTED_IDS = {
   'agy-google-accounts-modal': 1,
   'agy-catalogue-modal': 1,
   'agy-remote-modal': 1,
-  'agy-plugin-layout-styles': 1
+  'agy-plugin-layout-styles': 1,
+  'agy-media-zoom-styles': 1,
+  'agy-media-zoom-overlay': 1,
+  'agy-terminal-mobile-styles': 1,
+  'agy-context-indicator-styles': 1
+};
+
+var UPSTREAM_DECORATOR_CLASSES = {
+  'agy-mz-enhanced': 1,
+  'agy-mz-viewport-enhanced': 1,
+  'agy-mz-footer-slot': 1,
+  'agy-mz-upstream-zoom-hidden': 1,
+  'agy-mz-can-pan': 1,
+  'agy-mz-dragging': 1,
+  'agy-mz-interacting': 1,
+  'agy-mz-animating': 1,
+  'agy-term-host': 1,
+  'agy-term-viewport-wrap': 1
 };
 
 var OWN_INJECTED_ATTRS = [
@@ -101,9 +118,10 @@ var STREAMING_CHUNK_TAGS = {
 };
 
 var SEL_MODEL_PICKER = '[data-testid="model-selector-panel"], [data-testid="model-selector-effort-group"]';
+var SEL_MEDIA_VIEWER = '[data-testid="media-modal"], [data-testid="zoomable-media-viewport"], [data-testid="image-file-viewer"]';
 var SEL_SETTINGS_EXPLICIT = '[data-testid="settings-sidebar"], [data-testid="settings-menu-drawer"], [data-testid="settings-nav-item-Models"], [data-testid="settings-nav-item-Appearance"], [data-testid="settings-nav-item-General"], [data-testid="settings-nav-item-App"], [data-testid="settings-nav-item-Remote"], #remote-control, #includeJetskiDefaultCustomizations';
 var SEL_SETTINGS_COLS = '[class*="flex-col"][class*="max-w-2xl"], [class*="flex-col"][class*="gap-8"]';
-var SEL_CUSTOMIZATIONS_EXPLICIT = '[data-testid="plugins-tabs"], [data-testid="customizations-installed"], [data-testid="customizations-marketplace"], [data-testid="workspace-customizations-view"], #includeJetskiDefaultCustomizations';
+var SEL_CUSTOMIZATIONS_EXPLICIT = '[data-testid="plugins-tabs"], [data-testid="customizations-installed"], [data-testid="customizations-marketplace"], [data-testid="workspace-customizations-view"], #includeJetskiDefaultCustomizations, #plugin-detail-tabpanel, section[aria-label="Accounts"], section[aria-label="Connections"], [data-testid="plugin-connection-cloud"]';
 var SEL_CUSTOMIZATIONS_COLS = '[class*="space-y-6"], [class*="max-w-4xl"], h1';
 var SEL_AUTH_EXPLICIT = '.entrance-auth-panel, [data-testid="feature-banner"], [data-testid="composer-connector-sign-in"]';
 var SEL_REMOTE_EXPLICIT = '[data-testid="instance-selector-trigger"], [data-testid="conversation-list-sidebar"], #remote-control, [data-testid="settings-nav-item-App"], [data-testid="settings-nav-item-Appearance"], [data-testid="settings-nav-item-General"], [data-testid="settings-nav-item-Remote"]';
@@ -152,23 +170,51 @@ function hasElementChildren(el) {
   return Boolean(el.children && el.children.length > 0);
 }
 
+function isMediaViewerElement(el) {
+  if (!el || el.nodeType !== 1) return false;
+  var tid = getElemAttr(el, 'data-testid');
+  return tid === 'media-modal' ||
+         tid === 'zoomable-media-viewport' ||
+         tid === 'image-file-viewer' ||
+         tid === 'media-modal-stage' ||
+         tid === 'media-viewport-stage';
+}
+
 function isOwnSingleElement(el) {
   if (!el || el.nodeType !== 1) return false;
   if (el.id && OWN_INJECTED_IDS[el.id]) return true;
   for (var i = 0; i < OWN_INJECTED_ATTRS.length; i++) {
     if (hasElemAttr(el, OWN_INJECTED_ATTRS[i])) return true;
   }
+  if (isMediaViewerElement(el)) return false;
   var cls = getElemClassStr(el);
-  if (cls && (
-    cls.indexOf('agy-ai-') !== -1 ||
-    cls.indexOf('agy-ga-') !== -1 ||
-    cls.indexOf('agy-cat-') !== -1 ||
-    cls.indexOf('agy-remote-') !== -1 ||
-    cls.indexOf('agy-picker-') !== -1
-  )) {
-    return true;
+  if (cls && cls.indexOf('agy-') !== -1) {
+    var tokens = cls.split(/\s+/);
+    for (var t = 0; t < tokens.length; t++) {
+      var tok = tokens[t];
+      if (!tok || UPSTREAM_DECORATOR_CLASSES[tok]) continue;
+      if (
+        tok.indexOf('agy-ai-') === 0 ||
+        tok.indexOf('agy-ga-') === 0 ||
+        tok.indexOf('agy-cat-') === 0 ||
+        tok.indexOf('agy-remote-') === 0 ||
+        tok.indexOf('agy-picker-') === 0 ||
+        tok.indexOf('agy-mz-') === 0 ||
+        tok.indexOf('agy-term-') === 0 ||
+        tok.indexOf('agy-ctx-') === 0
+      ) {
+        return true;
+      }
+    }
   }
   return false;
+}
+
+function isOrContainsMediaViewer(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (isOwnSingleElement(el)) return false;
+  if (isMediaViewerElement(el)) return true;
+  return hasElementChildren(el) && Boolean(safeQuerySelector(el, SEL_MEDIA_VIEWER));
 }
 
 function isOwnInjectedNode(node) {
@@ -214,8 +260,10 @@ function isAuthExplicitElement(el) {
 function isChatStreamNode(node) {
   var cur = (node && node.nodeType === 1) ? node : getParentElem(node);
   while (cur) {
-    // Explicit auth banners inside conversation-view composer are NOT chat message streams.
+    // Explicit auth banners, instance selector trigger, and media viewers are NOT chat streams.
     if (isAuthExplicitElement(cur)) return false;
+    if (getElemAttr(cur, 'data-testid') === 'instance-selector-trigger') return false;
+    if (isMediaViewerElement(cur)) return false;
     if (isStrictStreamingElement(cur)) return true;
     cur = getParentElem(cur);
   }
@@ -380,13 +428,26 @@ function classifyAncestorContext(target, doc) {
       result.kind = 'own';
       return result;
     }
+    var tid = getElemAttr(cur, 'data-testid');
+    if (isMediaViewerElement(cur)) {
+      mark('media-viewer');
+      if (tid === 'media-modal' || tid === 'zoomable-media-viewport' || tid === 'image-file-viewer') {
+        result.kind = 'context';
+        result.contexts = explicitContexts;
+        return result;
+      }
+    }
     if (isAuthExplicitElement(cur)) {
       mark('auth');
     } else if (isStrictStreamingElement(cur)) {
-      result.kind = 'streaming';
+      if (explicitContexts) {
+        result.kind = 'context';
+        result.contexts = explicitContexts;
+        return result;
+      }
+      result.kind = (tid === 'conversation-list-sidebar') ? 'sidebar' : 'streaming';
       return result;
     }
-    var tid = getElemAttr(cur, 'data-testid');
     if (tid === 'conversation-view') {
       // If an auth banner inside conversation-view was mutated, keep 'auth';
       // otherwise mutations in conversation-view require explicit overlay checks on addedNodes.
@@ -414,7 +475,10 @@ function classifyAncestorContext(target, doc) {
       mark('customizations');
     }
     if (tid === 'plugins-tabs' || tid === 'customizations-installed' ||
-        tid === 'customizations-marketplace' || tid === 'workspace-customizations-view') {
+        tid === 'customizations-marketplace' || tid === 'workspace-customizations-view' ||
+        tid === 'plugin-connection-cloud' || cur.id === 'plugin-detail-tabpanel' ||
+        ((cur.tagName || '').toUpperCase() === 'SECTION' &&
+          (getElemAttr(cur, 'aria-label') === 'Accounts' || getElemAttr(cur, 'aria-label') === 'Connections'))) {
       mark('customizations');
     }
     var cls = getElemClassStr(cur);
@@ -487,6 +551,23 @@ function classifyAddedElement(el, insideConvView, outContexts) {
     }
   }
 
+  // 1b. Media viewer modal / standalone image viewport (exclusive when standalone overlay/tab)
+  if (isMediaViewerElement(el)) {
+    outContexts['media-viewer'] = true;
+    return true;
+  }
+  if (hasChildren && safeQuerySelector(el, SEL_MEDIA_VIEWER)) {
+    outContexts['media-viewer'] = true;
+    foundAny = true;
+    if (!safeQuerySelector(el, SEL_SETTINGS_EXPLICIT) &&
+        !safeQuerySelector(el, SEL_AUTH_EXPLICIT) &&
+        !safeQuerySelector(el, SEL_CUSTOMIZATIONS_EXPLICIT) &&
+        !safeQuerySelector(el, SEL_REMOTE_EXPLICIT) &&
+        !safeQuerySelector(el, SEL_MODEL_PICKER)) {
+      return true;
+    }
+  }
+
   // 2. Inside conversation-view (or adding conversation-view itself):
   //    ignore plain chat turns / text chunks; only wake for explicit overlays/banners.
   if (insideConvView || tid === 'conversation-view') {
@@ -500,9 +581,14 @@ function classifyAddedElement(el, insideConvView, outContexts) {
       foundAny = true;
     }
     if (tid === 'settings-sidebar' || tid === 'settings-menu-drawer' ||
-        tid.indexOf('settings-nav-item-') === 0 || id === 'remote-control') {
+        tid.indexOf('settings-nav-item-') === 0 || id === 'remote-control' ||
+        id === 'includeJetskiDefaultCustomizations' ||
+        (hasChildren && safeQuerySelector(el, SEL_SETTINGS_EXPLICIT))) {
       outContexts.settings = true;
       outContexts.remote = true;
+      if (id === 'includeJetskiDefaultCustomizations' || (hasChildren && safeQuerySelector(el, '#includeJetskiDefaultCustomizations'))) {
+        outContexts.customizations = true;
+      }
       foundAny = true;
     }
     return foundAny;
@@ -522,6 +608,8 @@ function classifyAddedElement(el, insideConvView, outContexts) {
   }
   if (tid === 'plugins-tabs' || tid === 'customizations-installed' ||
       tid === 'customizations-marketplace' || tid === 'workspace-customizations-view' ||
+      tid === 'plugin-connection-cloud' || id === 'plugin-detail-tabpanel' ||
+      (tag === 'SECTION' && (getElemAttr(el, 'aria-label') === 'Accounts' || getElemAttr(el, 'aria-label') === 'Connections')) ||
       tag === 'H1') {
     outContexts.customizations = true;
     foundAny = true;
@@ -611,6 +699,7 @@ function detectActiveContexts(doc) {
   var contexts = {};
   if (!doc || typeof doc.querySelector !== 'function') return contexts;
   if (safeQuerySelector(doc, SEL_MODEL_PICKER)) contexts['model-picker'] = true;
+  if (safeQuerySelector(doc, SEL_MEDIA_VIEWER)) contexts['media-viewer'] = true;
   if (safeQuerySelector(doc, SEL_SETTINGS_EXPLICIT)) {
     contexts.settings = true;
     contexts.remote = true;
@@ -795,9 +884,37 @@ function installDomScheduler(global, doc) {
 
       var added = rec.addedNodes;
       var addedLen = added ? added.length : 0;
+      var removed = rec.removedNodes;
+      var remLen = removed ? removed.length : 0;
+
+      if (anc.kind === 'sidebar') {
+        // Stay dormant for ordinary conversation-list-sidebar row/spinner churn,
+        // but wake remote_desktop if instance-selector-trigger mounts late inside the sidebar.
+        for (var sa = 0; sa < addedLen; sa++) {
+          var san = added[sa];
+          if (!san || san.nodeType !== 1 || isOwnSingleElement(san)) continue;
+          var sTid = getElemAttr(san, 'data-testid') || '';
+          if (sTid === 'instance-selector-trigger' ||
+              (hasElementChildren(san) && safeQuerySelector(san, '[data-testid="instance-selector-trigger"]'))) {
+            contexts.remote = true;
+          }
+          if (!contexts['media-viewer'] && isOrContainsMediaViewer(san)) {
+            contexts['media-viewer'] = true;
+          }
+        }
+        if (remLen > 0 && !contexts['media-viewer']) {
+          for (var sr = 0; sr < remLen; sr++) {
+            if (isOrContainsMediaViewer(removed[sr])) {
+              contexts['media-viewer'] = true;
+              break;
+            }
+          }
+        }
+        continue;
+      }
 
       if (anc.kind === 'context') {
-        // Ignore mutations inside a Settings/Customizations container that ONLY added/removed our own nodes.
+        // Ignore mutations inside a Settings/Customizations/Media container that ONLY added/removed our own nodes.
         var hasForeignNode = false;
         if (addedLen > 0) {
           for (var a = 0; a < addedLen; a++) {
@@ -808,8 +925,6 @@ function installDomScheduler(global, doc) {
             }
           }
         } else {
-          var removed = rec.removedNodes;
-          var remLen = removed ? removed.length : 0;
           for (var r = 0; r < remLen; r++) {
             var rn = removed[r];
             if (rn && (rn.nodeType !== 1 || !isOwnSingleElement(rn))) {
@@ -828,9 +943,26 @@ function installDomScheduler(global, doc) {
         continue;
       }
 
+      var insideConv = anc.kind === 'conversation-view';
+
+      // Track media-modal / zoomable-media-viewport / image-file-viewer removals so media_zoom
+      // prunes detached controllers immediately without needing its own body MutationObserver.
+      if (remLen > 0 && !contexts['media-viewer']) {
+        for (var r2 = 0; r2 < remLen; r2++) {
+          var rn2 = removed[r2];
+          if (!rn2 || rn2.nodeType !== 1) continue;
+          var rTag = (rn2.tagName || '').toUpperCase();
+          if (IGNORED_TAGS[rTag]) continue;
+          if (insideConv && STREAMING_CHUNK_TAGS[rTag] && !getElemAttr(rn2, 'data-testid')) continue;
+          if (isOrContainsMediaViewer(rn2)) {
+            contexts['media-viewer'] = true;
+            break;
+          }
+        }
+      }
+
       if (addedLen === 0) continue;
 
-      var insideConv = anc.kind === 'conversation-view';
       for (var j = 0; j < addedLen; j++) {
         classifyAddedElement(added[j], insideConv, contexts);
       }

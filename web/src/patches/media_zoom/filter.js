@@ -76,6 +76,111 @@ var MZ_DECORATIVE_TOKEN_RE = /\b(avatar|icon|icons|lucide|material-symbols|spinn
 var MZ_LOGO_TOKEN_RE = /\b(logo|brand|app-icon|plugin-icon)\b/i;
 var MZ_ICON_SRC_RE = /(?:symbols-icons|favicon|\/icons?\/|emoji|avatar)/i;
 var MZ_CLICKABLE_CLASS_RE = /\b(cursor-pointer|cursor-zoom-in)\b/;
+var MZ_SAFE_MEDIA_SRC_RE = /^(https?:|blob:|data:image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml)[;,]|\/|\.\.?\/)/i;
+var MZ_SVG_DANGEROUS_TAGS = {
+  script: 1,
+  foreignobject: 1,
+  iframe: 1,
+  object: 1,
+  embed: 1
+};
+var MZ_SVG_UNSAFE_URI_RE = /^(?:javascript:|vbscript:|data:text\/html|data:application\/xhtml\+xml)/i;
+
+function isSafeMediaSrc(rawSrc) {
+  if (typeof rawSrc !== 'string') return false;
+  var s = rawSrc.trim();
+  if (!s) return false;
+  if (/[\x00-\x1f\x7f]/.test(s)) return false;
+  if (s.indexOf('//') === 0) return false;
+  return MZ_SAFE_MEDIA_SRC_RE.test(s);
+}
+
+function mzNormalizeSvgTagName(el) {
+  if (!el) return '';
+  var raw = String(el.localName || el.tagName || '').toLowerCase();
+  var colon = raw.lastIndexOf(':');
+  return colon >= 0 ? raw.slice(colon + 1) : raw;
+}
+
+function mzSanitizeSvgElementAttrs(el) {
+  if (!el || typeof el.removeAttribute !== 'function') return;
+  var attrPairs = [];
+  if (el.attributes && typeof el.attributes.length === 'number') {
+    for (var i = 0; i < el.attributes.length; i++) {
+      var item = el.attributes[i];
+      if (item && item.name) {
+        attrPairs.push([item.name, item.value]);
+      }
+    }
+  } else if (typeof el.getAttributeNames === 'function') {
+    var names = el.getAttributeNames();
+    for (var j = 0; j < names.length; j++) {
+      attrPairs.push([names[j], typeof el.getAttribute === 'function' ? el.getAttribute(names[j]) : '']);
+    }
+  } else if (el.attributes && typeof el.attributes === 'object') {
+    var keys = Object.keys(el.attributes);
+    for (var k = 0; k < keys.length; k++) {
+      attrPairs.push([keys[k], el.attributes[keys[k]]]);
+    }
+  }
+
+  for (var a = 0; a < attrPairs.length; a++) {
+    var attrName = String(attrPairs[a][0] || '');
+    var lowerName = attrName.toLowerCase();
+    var attrVal = String(attrPairs[a][1] == null ? '' : attrPairs[a][1]);
+    if (lowerName.indexOf('on') === 0 && lowerName.length > 2) {
+      try { el.removeAttribute(attrName); } catch (_) {}
+      continue;
+    }
+    if (lowerName === 'href' || lowerName === 'xlink:href' || lowerName === 'src' ||
+        lowerName === 'action' || lowerName === 'formaction') {
+      var compactVal = attrVal.replace(/[\x00-\x20\x7f]+/g, '');
+      if (MZ_SVG_UNSAFE_URI_RE.test(compactVal)) {
+        try { el.removeAttribute(attrName); } catch (_) {}
+      }
+    }
+  }
+}
+
+function sanitizeSvgSubtree(node) {
+  if (!node || node.nodeType !== 1) return;
+  mzSanitizeSvgElementAttrs(node);
+  var kids = node.childNodes && typeof node.childNodes.length === 'number'
+    ? node.childNodes
+    : (node.children || []);
+  for (var i = kids.length - 1; i >= 0; i--) {
+    var child = kids[i];
+    if (!child || child.nodeType !== 1) continue;
+    var tag = mzNormalizeSvgTagName(child);
+    if (MZ_SVG_DANGEROUS_TAGS[tag]) {
+      try {
+        if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+          child.parentNode.removeChild(child);
+        } else if (typeof node.removeChild === 'function') {
+          node.removeChild(child);
+        }
+      } catch (_) {}
+      continue;
+    }
+    // Strip declarative animation elements targeting event handlers or href URIs
+    if (tag === 'set' || tag === 'animate' || tag === 'animatetransform') {
+      var targetAttr = typeof child.getAttribute === 'function'
+        ? String(child.getAttribute('attributeName') || '').trim().toLowerCase()
+        : '';
+      if (targetAttr.indexOf('on') === 0 || targetAttr === 'href' || targetAttr === 'xlink:href') {
+        try {
+          if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+            child.parentNode.removeChild(child);
+          } else if (typeof node.removeChild === 'function') {
+            node.removeChild(child);
+          }
+        } catch (_) {}
+        continue;
+      }
+    }
+    sanitizeSvgSubtree(child);
+  }
+}
 
 function mzHasReactOnClick(node) {
   if (!node || typeof node !== 'object') return false;
@@ -176,7 +281,7 @@ function mzIsDecorativeElement(el, rect) {
   var tag = (el.tagName || '').toLowerCase();
   if (tag === 'img') {
     var src = el.currentSrc || el.src || (typeof el.getAttribute === 'function' ? (el.getAttribute('src') || '') : '');
-    if (!src || MZ_ICON_SRC_RE.test(src)) return true;
+    if (!src || !isSafeMediaSrc(src) || MZ_ICON_SRC_RE.test(src)) return true;
     // Broken or unloaded raster images
     if (el.complete === true && typeof el.naturalWidth === 'number' && el.naturalWidth === 0) {
       return true;
@@ -258,9 +363,11 @@ function findInspectableInlineTarget(eventTarget) {
 }
 
 function serializeSvgToDataUrl(svgEl) {
-  if (!svgEl) return null;
+  if (!svgEl || typeof svgEl.cloneNode !== 'function') return null;
   try {
-    var clone = typeof svgEl.cloneNode === 'function' ? svgEl.cloneNode(true) : svgEl;
+    var clone = svgEl.cloneNode(true);
+    if (!clone) return null;
+    sanitizeSvgSubtree(clone);
     var rect = mzGetElementRect(svgEl);
     var w = Math.max(1, Math.round(rect.width || 400));
     var h = Math.max(1, Math.round(rect.height || 300));
@@ -308,8 +415,9 @@ function extractInlineMediaInfo(el) {
   if (!el || !el.tagName) return null;
   var tag = el.tagName.toLowerCase();
   if (tag === 'img') {
-    var src = el.currentSrc || el.src || (typeof el.getAttribute === 'function' ? el.getAttribute('src') : '') || '';
-    if (!src) return null;
+    var rawSrc = el.currentSrc || el.src || (typeof el.getAttribute === 'function' ? el.getAttribute('src') : '') || '';
+    var src = typeof rawSrc === 'string' ? rawSrc.trim() : '';
+    if (!isSafeMediaSrc(src)) return null;
     var alt = (typeof el.getAttribute === 'function' ? el.getAttribute('alt') : el.alt) || '';
     var isSvg = /^data:image\/svg\+xml[;,]/i.test(src) || /\.svg(?:$|[?#])/i.test(src);
     var bg = '';

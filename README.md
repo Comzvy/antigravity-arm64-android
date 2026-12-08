@@ -15,7 +15,7 @@
 ## Download & Install
 
 **[Download Latest APK (`antigravity-vX.Y.Z-arm64.apk`)](https://github.com/Comzvy/antigravity-arm64-android/releases/latest)** (`com.agy`, port `45157`, `SHA256SUMS.txt` included).  
-**Requirements:** Android 7.0+ (ARM64 / ARMv8.0-A+) · ~126.5 MB APK · All Files Access *(Microphone, Camera & [Shizuku](https://shizuku.rikka.app/) optional)*.
+**Requirements:** Android 7.0+ (ARM64 / ARMv8.0-A+) · ~128 MB APK · All Files Access *(Microphone, Camera & [Shizuku](https://shizuku.rikka.app/) optional)*.
 
 > [!IMPORTANT]
 > **Upgrading from `<= v2.38.2`?** Official `v2.38.3+` APKs use a dedicated RSA-4096 signing key. Run `agy-upgrade backup`, uninstall the old app, clean-install directly to **`v2.38.4+`**, then run `agy-upgrade restore`. Releases `v2.38.3+` upgrade in place.
@@ -43,7 +43,7 @@ Signer: `CN=Antigravity Android Release, O=Comzvy, C=ID` · RSA-4096 SHA-256: `B
 - **Native Bionic Linux, Mobile Terminal & `pkg`:** Official ARM64 `language_server` via bundled glibc + ARMv8.0-A emulation (`liblse_compat.so`) alongside a Termux-compatible Bionic Bash PTY shell, mobile terminal toolbar/touch scroll, `termux-clipboard`, and `pkg` manager.
 - **Remote Desktop, Media Zoom & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, pinch/wheel zoom & pan for images and Mermaid diagrams, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
 - **Event-Driven Rust Tools, Catalogue & Shizuku:** Zero-dependency Rust binaries (event-driven `agy-daemon` with `0` idle wakeups, `agy-notify`, `agy-fix-paths`, `agy-upgrade`), 1-tap Catalogue (10 plugins, 23 skills), and optional Shizuku `uid=2000` shell (`rish`).
-- **Offline-First Loopback Security & Battery Tuning:** Strict `127.0.0.1` services, `0600` gateway token & SSRF-guarded loopback DNS proxy, env-only CSRF, lease-based WakeLock + adaptive `GOMEMLIMIT` + V8 asset caching, RSA-4096 v2/v3 signing, and GitHub SLSA attestations.
+- **Offline-First Loopback Security & Battery Tuning:** Strict `127.0.0.1` services, `0600` gateway token & SSRF-guarded loopback DNS proxy, env-only CSRF, lease-based WakeLock + adaptive `GOMEMLIMIT` + versioned local asset serving, RSA-4096 v2/v3 signing, and GitHub SLSA attestations.
 
 <a id="usage-guide"></a>
 ## Quick Start

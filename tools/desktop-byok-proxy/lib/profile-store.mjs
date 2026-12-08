@@ -207,7 +207,7 @@ export function isKeylessAllowed(providerId) {
 
 export function normalizeWireProtocol(rawProtocol, providerId) {
   const p = typeof rawProtocol === 'string' ? rawProtocol.trim().toLowerCase() : '';
-  if (p === 'genai' || p === 'gemini') return 'genai';
+  if (p === 'genai' || p === 'gemini' || p === 'google-genai') return 'genai';
   if (p === 'anthropic' || p === 'messages') return 'anthropic';
   if (p === 'openai') return 'openai';
   const pid = typeof providerId === 'string' ? providerId.trim().toLowerCase() : '';
@@ -366,20 +366,221 @@ export function parseByokModelKey(key) {
   return [pid, mid];
 }
 
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
-}
-
 function isPlainObject(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
+export function isDangerousPropKey(key) {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function hasOwn(obj, key) {
+  return Boolean(obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+export function sanitizeJsonTree(val, depth = 0) {
+  if (depth > 16) {
+    throw new Error('Bundle nesting depth exceeded');
+  }
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeJsonTree(item, depth + 1));
+  }
+  const out = Object.create(null);
+  for (const k of Object.keys(val)) {
+    if (isDangerousPropKey(k)) continue;
+    out[k] = sanitizeJsonTree(val[k], depth + 1);
+  }
+  return Object.assign({}, out);
+}
+
+function deepClone(obj) {
+  return sanitizeJsonTree(JSON.parse(JSON.stringify(obj)), 0);
+}
+
+export function isValidModelId(modelId, { allowSlash = true } = {}) {
+  if (typeof modelId !== 'string') return false;
+  const s = modelId.trim();
+  if (!s || s.length > 256) return false;
+  if (s.includes('..') || /[\\?#\s\x00-\x1f\x7f]/.test(s)) return false;
+  if (!allowSlash && /[\/%@:]/.test(s)) return false;
+  return true;
+}
+
+export function validateGenAiModelId(modelId) {
+  const s = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!isValidModelId(s, { allowSlash: false })) {
+    throw new Error(`Invalid GenAI model ID: "${String(modelId ?? '')}"`);
+  }
+  return s;
+}
+
+export function isOfficialAnthropicUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.hostname.toLowerCase() === 'api.anthropic.com';
+  } catch {
+    return false;
+  }
+}
+
+function parseIpv6Groups(rawHost) {
+  let host = rawHost;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+  if (!host.includes(':')) return null;
+
+  // Handle embedded IPv4 suffix (e.g. ::ffff:169.254.169.254)
+  const lastColon = host.lastIndexOf(':');
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+    if (!m) return null;
+    const octs = m.slice(1).map((x) => Number.parseInt(x, 10));
+    if (octs.some((o) => o < 0 || o > 255)) return null;
+    const hi = ((octs[0] << 8) | octs[1]).toString(16);
+    const lo = ((octs[2] << 8) | octs[3]).toString(16);
+    host = `${host.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const parts = host.split('::');
+  if (parts.length > 2) return null;
+  const left = parts[0] ? parts[0].split(':') : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (parts.length === 1 && missing !== 0) return null;
+  if (parts.length === 2 && missing < 1) return null;
+
+  const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = [];
+  for (const seg of full) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null;
+    groups.push(Number.parseInt(seg, 16));
+  }
+  return groups;
+}
+
+export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('Upstream URL is empty');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid upstream URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Refusing unsupported upstream URL scheme "${parsed.protocol}" (only http: and https: allowed)`);
+  }
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost) {
+    throw new Error('Upstream URL is missing hostname');
+  }
+  const bareHost = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const hostNoTrailingDot = bareHost.endsWith('.') ? bareHost.slice(0, -1) : bareHost;
+
+  if (
+    hostNoTrailingDot === 'metadata.google.internal' ||
+    hostNoTrailingDot === 'metadata.goog' ||
+    hostNoTrailingDot === 'metadata' ||
+    hostNoTrailingDot === 'instance-data' ||
+    hostNoTrailingDot.endsWith('.metadata.google.internal')
+  ) {
+    throw new Error(`Refusing blocked cloud metadata upstream host "${rawHost}"`);
+  }
+
+  let isLoopback = hostNoTrailingDot === 'localhost' || hostNoTrailingDot.endsWith('.localhost');
+
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostNoTrailingDot);
+  if (ipv4Match) {
+    const a = Number.parseInt(ipv4Match[1], 10);
+    const b = Number.parseInt(ipv4Match[2], 10);
+    const c = Number.parseInt(ipv4Match[3], 10);
+    const d = Number.parseInt(ipv4Match[4], 10);
+    if (a === 169 && b === 254) {
+      throw new Error(`Refusing blocked link-local/IMDS upstream address "${rawHost}"`);
+    }
+    if (a === 127 || (a === 0 && b === 0 && c === 0 && d === 0)) {
+      isLoopback = true;
+    }
+  } else if (hostNoTrailingDot.includes(':')) {
+    const groups = parseIpv6Groups(hostNoTrailingDot);
+    if (groups) {
+      // Link-local fe80::/10
+      if ((groups[0] & 0xffc0) === 0xfe80) {
+        throw new Error(`Refusing blocked link-local IPv6 upstream address "${rawHost}"`);
+      }
+      // AWS IPv6 IMDS fd00:ec2::254
+      if (
+        groups[0] === 0xfd00 &&
+        groups[1] === 0x0ec2 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0 &&
+        groups[6] === 0 &&
+        groups[7] === 0x0254
+      ) {
+        throw new Error(`Refusing blocked cloud metadata IPv6 upstream address "${rawHost}"`);
+      }
+      // IPv4-mapped IPv6 ::ffff:0:0/96
+      const isIpv4Mapped =
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0xffff;
+      if (isIpv4Mapped) {
+        const a = (groups[6] >> 8) & 0xff;
+        const b = groups[6] & 0xff;
+        const c = (groups[7] >> 8) & 0xff;
+        const d = groups[7] & 0xff;
+        if (a === 169 && b === 254) {
+          throw new Error(`Refusing blocked link-local/IMDS IPv4-mapped upstream address "${rawHost}"`);
+        }
+        if (a === 127 || (a === 0 && b === 0 && c === 0 && d === 0)) {
+          isLoopback = true;
+        }
+      }
+      // IPv6 loopback ::1 or unspecified ::
+      const allZeroPrefix =
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0 &&
+        groups[6] === 0;
+      if (allZeroPrefix && (groups[7] === 1 || groups[7] === 0)) {
+        isLoopback = true;
+      }
+    }
+  }
+
+  if (selfPort > 0 && isLoopback) {
+    const effectivePort = parsed.port ? Number.parseInt(parsed.port, 10) : parsed.protocol === 'https:' ? 443 : 80;
+    if (effectivePort === selfPort) {
+      throw new Error(`Refusing self-proxy loopback upstream target on port ${selfPort}`);
+    }
+  }
+
+  return parsed;
+}
+
 function normalizeProfileJson(src, defProviders, index) {
   let providerId = typeof src.providerId === 'string' ? src.providerId.trim() : 'custom';
-  if (!providerId || providerId === 'multi') providerId = 'custom';
-  const defProv = isPlainObject(defProviders) && isPlainObject(defProviders[providerId])
-    ? defProviders[providerId]
-    : null;
+  if (!providerId || providerId === 'multi' || isDangerousPropKey(providerId)) providerId = 'custom';
+  const defProv =
+    isPlainObject(defProviders) && hasOwn(defProviders, providerId) && isPlainObject(defProviders[providerId])
+      ? defProviders[providerId]
+      : null;
 
   let id = typeof src.id === 'string' ? src.id.trim() : '';
   if (!id) id = `prof_${index}_${providerId}`;
@@ -454,8 +655,11 @@ export function syncLegacyProvidersFromProfiles(cfg) {
 
   for (const p of profiles) {
     if (!isPlainObject(p) || !p.providerId) continue;
-    const pid = String(p.providerId);
-    if (!isPlainObject(cfg.providers[pid])) cfg.providers[pid] = {};
+    const pid = String(p.providerId).trim();
+    if (!pid || isDangerousPropKey(pid)) continue;
+    if (!hasOwn(cfg.providers, pid) || !isPlainObject(cfg.providers[pid])) {
+      cfg.providers[pid] = {};
+    }
     const target = cfg.providers[pid];
     const isActive = p === activeProf;
     if (isActive || !(typeof target.apiKey === 'string' && target.apiKey.trim())) {
@@ -477,10 +681,11 @@ export function migrateAndNormalizeConfig(saved, defaultsInput = null) {
   if (typeof src.enabled === 'boolean') {
     defaults.enabled = src.enabled;
   }
-  const savedActiveProvider =
+  const rawActiveProvider =
     typeof src.activeProvider === 'string' && src.activeProvider.trim()
       ? src.activeProvider.trim()
       : defaults.activeProvider || 'gemini';
+  const savedActiveProvider = isDangerousPropKey(rawActiveProvider) ? 'gemini' : rawActiveProvider;
   defaults.activeProvider = savedActiveProvider;
 
   defaults.multiProviderMode =
@@ -500,9 +705,10 @@ export function migrateAndNormalizeConfig(saved, defaultsInput = null) {
   const defProviders = defaults.providers;
   if (isPlainObject(defProviders) && isPlainObject(src.providers)) {
     for (const k of Object.keys(src.providers)) {
+      if (isDangerousPropKey(k)) continue;
       const sProv = src.providers[k];
       if (!isPlainObject(sProv)) continue;
-      const dProv = defProviders[k];
+      const dProv = hasOwn(defProviders, k) ? defProviders[k] : null;
       if (!isPlainObject(dProv)) {
         defProviders[k] = deepClone(sProv);
         continue;
@@ -513,7 +719,7 @@ export function migrateAndNormalizeConfig(saved, defaultsInput = null) {
       }
       if (typeof sProv.wireProtocol === 'string' && sProv.wireProtocol.trim()) {
         let savedProto = sProv.wireProtocol.trim();
-        if (k === 'anthropic' && savedProto === 'openai' && String(dProv.baseUrl || '').includes('api.anthropic.com')) {
+        if (k === 'anthropic' && savedProto === 'openai' && isOfficialAnthropicUrl(dProv.baseUrl)) {
           savedProto = 'anthropic';
         }
         dProv.wireProtocol = savedProto;
@@ -546,6 +752,7 @@ export function migrateAndNormalizeConfig(saved, defaultsInput = null) {
     }
     let prio = 0;
     for (const pid of orderedPids) {
+      if (isDangerousPropKey(pid) || !hasOwn(defProviders, pid)) continue;
       const prov = defProviders[pid];
       if (!isPlainObject(prov)) continue;
       const key = typeof prov.apiKey === 'string' ? prov.apiKey.trim() : '';
@@ -835,8 +1042,14 @@ export function resolveModelForProfile(target, requestedModelId, originProviderI
     }
   }
 
-  // 3. Same provider family passthrough
-  if (req && originProviderId && originProviderId.toLowerCase() === String(target.providerId || '').toLowerCase()) {
+  // 3. Same provider family passthrough (only for validated model IDs)
+  const allowSlash = target.wireProtocol !== 'genai';
+  if (
+    req &&
+    isValidModelId(req, { allowSlash }) &&
+    originProviderId &&
+    originProviderId.toLowerCase() === String(target.providerId || '').toLowerCase()
+  ) {
     return req;
   }
 
@@ -846,7 +1059,7 @@ export function resolveModelForProfile(target, requestedModelId, originProviderI
   }
   if (target.enabledModelIds.length > 0) return target.enabledModelIds[0];
   if (target.allModelIds.length > 0) return target.allModelIds[0];
-  return req;
+  return isValidModelId(req, { allowSlash }) ? req : '';
 }
 
 export function extractCanonicalEfforts(modelJson) {
@@ -879,7 +1092,7 @@ export function sanitizeSlotMap(rawSlotMap) {
   if (!isPlainObject(rawSlotMap)) return clean;
   const used = new Set();
   for (const [k, v] of Object.entries(rawSlotMap)) {
-    if (!k || typeof k !== 'string') continue;
+    if (!k || typeof k !== 'string' || k.length > 512 || isDangerousPropKey(k)) continue;
     const slot = Number(v);
     if (!Number.isInteger(slot)) continue;
     if (slot < BYOK_PLACEHOLDER_START || slot >= BYOK_PLACEHOLDER_MAX) continue;
@@ -894,10 +1107,10 @@ export function sanitizeSlotMap(rawSlotMap) {
  * Deterministic stable slot allocation in [1500, 1650) matching Android AiModelManager.allocateStableByokSlot.
  */
 export function allocateStableByokSlot(slotMap, modelKey, activeKeys) {
-  if (!slotMap || !modelKey) {
+  if (!slotMap || !modelKey || isDangerousPropKey(modelKey)) {
     return { slot: BYOK_PLACEHOLDER_START, changed: false };
   }
-  const existing = slotMap[modelKey];
+  const existing = hasOwn(slotMap, modelKey) ? slotMap[modelKey] : undefined;
   if (Number.isInteger(existing) && existing >= BYOK_PLACEHOLDER_START && existing < BYOK_PLACEHOLDER_MAX) {
     return { slot: existing, changed: false };
   }
@@ -943,6 +1156,7 @@ export function allocateStableByokSlot(slotMap, modelKey, activeKeys) {
 
 export function resolveOpenAiChatUrl(rawBaseUrl, providerId, wireProtocol) {
   let baseUrl = trimTrailingSlashes(rawBaseUrl);
+  validateUpstreamUrl(baseUrl);
   if (baseUrl.endsWith('/chat/completions')) return baseUrl;
   if (baseUrl.endsWith('/messages')) {
     baseUrl = baseUrl.slice(0, -'/messages'.length);
@@ -959,6 +1173,7 @@ export function resolveOpenAiChatUrl(rawBaseUrl, providerId, wireProtocol) {
 
 export function resolveAnthropicMessagesUrl(rawBaseUrl) {
   let baseUrl = trimTrailingSlashes(rawBaseUrl || 'https://api.anthropic.com/v1');
+  validateUpstreamUrl(baseUrl);
   if (baseUrl.endsWith('/messages')) return baseUrl;
   if (baseUrl.endsWith('/chat/completions')) {
     baseUrl = baseUrl.slice(0, -'/chat/completions'.length);
@@ -971,11 +1186,13 @@ export function resolveAnthropicMessagesUrl(rawBaseUrl) {
 
 export function resolveGenAiUrl(rawBaseUrl, actualModelId, isStream) {
   let baseUrl = trimTrailingSlashes(rawBaseUrl || 'https://generativelanguage.googleapis.com');
+  validateUpstreamUrl(baseUrl);
+  const safeModelId = validateGenAiModelId(actualModelId);
   if (baseUrl.endsWith('/v1beta')) {
     baseUrl = baseUrl.slice(0, -'/v1beta'.length);
   }
   const action = isStream ? 'streamGenerateContent?alt=sse' : 'generateContent';
-  return `${baseUrl}/v1beta/models/${actualModelId}:${action}`;
+  return `${baseUrl}/v1beta/models/${encodeURIComponent(safeModelId)}:${action}`;
 }
 
 export function formatDurationHuman(ms) {

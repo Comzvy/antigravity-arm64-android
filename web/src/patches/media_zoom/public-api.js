@@ -29,7 +29,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     isInspectableInlineMedia: isInspectableInlineMedia,
     findInspectableInlineTarget: findInspectableInlineTarget,
     extractInlineMediaInfo: extractInlineMediaInfo,
+    isSafeMediaSrc: isSafeMediaSrc,
     serializeSvgToDataUrl: serializeSvgToDataUrl,
+    downloadInlineMedia: downloadInlineMedia,
+    copyInlineMediaToClipboard: copyInlineMediaToClipboard,
     math: Object.freeze({
       clamp: mzClamp,
       clampZoom: mzClampZoom,

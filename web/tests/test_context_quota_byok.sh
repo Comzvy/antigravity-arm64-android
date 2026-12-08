@@ -35,7 +35,8 @@ if [ -f "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" ]; t
         echo "Anthropic cache_read_input_tokens handling missing in GeminiWireTranslator.java" >&2; exit 1; }
     grep -Fq 'flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, usage, clientOut, metrics)' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
         echo "OpenAI tool-call usage forwarding missing in GeminiWireTranslator.java" >&2; exit 1; }
-    grep -Fq 'int approxPromptTokens = Math.max(1, outBytes.length / 4);' "$REPO_ROOT/app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java" || {
+    grep -Fq 'int approxPromptTokens = ' "$REPO_ROOT/app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java" && \
+    grep -Fq 'approxPromptTokens);' "$REPO_ROOT/app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java" || {
         echo "approxPromptTokens forwarding missing in CloudCodeHybridProxy.java" >&2; exit 1; }
 fi
 
@@ -553,7 +554,7 @@ async function run() {
     assert.equal(okEncImp.ok, true);
     assert.equal(okEncImp.config.profiles[1].name, 'Anthropic Backup');
 
-    // C6. Strict schema validation rejections
+    // C6. Strict schema validation rejections (incl. PBKDF2 [100k, 2M] bounds & customHeaders RFC 7230/CRLF/hop-by-hop)
     const badInputs = [
       '',
       'not json',
@@ -562,14 +563,229 @@ async function run() {
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 99, encrypted: false, config: sampleCfg }),
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'MD5', iterations: 200000, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'PBKDF2-SHA256', iterations: 5, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'PBKDF2-SHA256', iterations: 10000, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'PBKDF2-SHA256', iterations: 99999, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'PBKDF2-SHA256', iterations: 2000001, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [] } }),
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', baseUrl: 'javascript:alert(1)', apiKey: 'k' }] } }),
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', wireProtocol: 'ftp', apiKey: 'k' }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'Bad Header': 'ok' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'X:Inject': 'ok' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'X-Test': 'val\r\nEvil: 1' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'X-Test': 'val\nEvil: 1' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'X-Test': 'val\x00nul' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'Host': 'evil.example' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'Content-Length': '0' } }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', apiKey: 'k', customHeaders: { 'Transfer-Encoding': 'chunked' } }] } }),
       JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: sampleCfg, slotMap: { 'agy-byok::x': 9999 } }),
     ];
     for (const bad of badInputs) {
       const r = await api.importByokBundle(bad, passphrase);
-      assert.equal(r.ok, false, `Must reject invalid bundle: ${bad.slice(0, 80)}`);
+      assert.equal(r.ok, false, `Must reject invalid bundle: ${bad.slice(0, 110)}`);
+    }
+
+    // C6b. PBKDF2 lower bound 100_000 is accepted (exact boundary check)
+    {
+      const minSalt = nodeCrypto.randomBytes(16);
+      const minIv = nodeCrypto.randomBytes(12);
+      const minKey = nodeCrypto.pbkdf2Sync(Buffer.from('bound-pass', 'utf8'), minSalt, 100000, 32, 'sha256');
+      const cph = nodeCrypto.createCipheriv('aes-256-gcm', minKey, minIv);
+      const ct = Buffer.concat([cph.update(Buffer.from(JSON.stringify({ config: sampleCfg, slotMap: {} }), 'utf8')), cph.final()]);
+      const minBundle = {
+        format: 'agy-byok-bundle-v1',
+        version: 1,
+        encrypted: true,
+        exportedAt: new Date().toISOString(),
+        kdf: 'PBKDF2-SHA256',
+        iterations: 100000,
+        salt: minSalt.toString('base64'),
+        cipher: 'AES-256-GCM',
+        iv: minIv.toString('base64'),
+        ciphertext: Buffer.concat([ct, cph.getAuthTag()]).toString('base64')
+      };
+      const minRes = await api.importByokBundle(JSON.stringify(minBundle), 'bound-pass');
+      assert.equal(minRes.ok, true, `Must accept PBKDF2 iterations=100000: ${minRes.error || ''}`);
+    }
+
+    // C6c. wireProtocol aliases ('gemini', 'google-genai' -> 'genai'; 'messages' -> 'anthropic') normalize cleanly
+    {
+      const aliasBundle = {
+        format: 'agy-byok-bundle-v1',
+        version: 1,
+        encrypted: false,
+        config: {
+          profiles: [
+            { id: 'p_gem', name: 'Gem Alias', providerId: 'gemini', apiKey: 'AIza-test', baseUrl: 'https://generativelanguage.googleapis.com', wireProtocol: 'gemini', customHeaders: { 'X-Custom-Auth_1.0': 'ok-val' } },
+            { id: 'p_ggen', name: 'GoogleGenAI Alias', providerId: 'gemini', apiKey: 'AIza-test2', baseUrl: 'https://generativelanguage.googleapis.com', wireProtocol: 'google-genai' },
+            { id: 'p_msg', name: 'Messages Alias', providerId: 'anthropic', apiKey: 'sk-ant-test', baseUrl: 'https://api.anthropic.com/v1', wireProtocol: 'messages' },
+          ]
+        }
+      };
+      const aliasRes = await api.importByokBundle(JSON.stringify(aliasBundle), '');
+      assert.equal(aliasRes.ok, true, `Must accept wireProtocol aliases: ${aliasRes.error || ''}`);
+      assert.equal(aliasRes.config.profiles[0].wireProtocol, 'genai');
+      assert.equal(aliasRes.config.profiles[1].wireProtocol, 'genai');
+      assert.equal(aliasRes.config.profiles[2].wireProtocol, 'anthropic');
+    }
+
+    // C6d. Modal transfer passphrase reset on disabled-mode toggle & after successful Download/Copy
+    {
+      const aiBundleSrc = fs.readFileSync(path.join(webDir, 'generated/patches/ai_models_menu.js'), 'utf8');
+      function makeModalEl(tag) {
+        const listeners = {};
+        const attrs = {};
+        const el = {
+          tagName: String(tag || 'div').toUpperCase(),
+          id: '',
+          className: '',
+          style: {},
+          children: [],
+          parentNode: null,
+          textContent: '',
+          value: '',
+          type: '',
+          disabled: false,
+          set innerHTML(_v) { this.children = []; },
+          setAttribute(k, v) { attrs[k] = String(v); },
+          getAttribute(k) { return k in attrs ? attrs[k] : null; },
+          appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+          removeChild(c) {
+            const idx = this.children.indexOf(c);
+            if (idx >= 0) this.children.splice(idx, 1);
+            c.parentNode = null;
+            return c;
+          },
+          remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+          addEventListener(t, fn) {
+            listeners[t] = listeners[t] || [];
+            listeners[t].push(fn);
+          },
+          dispatch(t, ev = {}) {
+            for (const fn of (listeners[t] || [])) fn(Object.assign({ target: el, preventDefault() {}, stopPropagation() {} }, ev));
+          },
+          querySelector(sel) {
+            for (const c of this.children) {
+              if (sel.startsWith('[data-testid="') && c.getAttribute('data-testid') === sel.slice(14, -2)) return c;
+              const nested = c.querySelector(sel);
+              if (nested) return nested;
+            }
+            return null;
+          },
+          querySelectorAll(sel) {
+            const out = [];
+            const walk = (n) => {
+              for (const c of n.children) {
+                if (sel.startsWith('[data-testid="') && c.getAttribute('data-testid') === sel.slice(14, -2)) out.push(c);
+                walk(c);
+              }
+            };
+            walk(this);
+            return out;
+          },
+        };
+        return el;
+      }
+      const mBody = makeModalEl('body');
+      const mHead = makeModalEl('head');
+      const mDoc = {
+        readyState: 'complete',
+        body: mBody,
+        head: mHead,
+        documentElement: makeModalEl('html'),
+        createElement: makeModalEl,
+        getElementById: (id) => mHead.children.find((c) => c.id === id) || mBody.children.find((c) => c.id === id) || null,
+        querySelector: (sel) => mBody.querySelector(sel),
+        querySelectorAll: (sel) => mBody.querySelectorAll(sel),
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      const disabledCfg = Object.assign({}, sampleCfg, { enabled: false });
+      const modalBlobs = [];
+      const modalCopied = [];
+      const mWin = {
+        window: null,
+        document: mDoc,
+        crypto: globalThis.crypto,
+        TextEncoder,
+        TextDecoder,
+        btoa: s => Buffer.from(s, 'binary').toString('base64'),
+        atob: s => Buffer.from(s, 'base64').toString('binary'),
+        Uint8Array,
+        Promise,
+        Date,
+        JSON,
+        Math,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        Error,
+        RegExp,
+        isNaN,
+        isFinite,
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 0,
+        clearInterval: () => {},
+        addEventListener() {},
+        removeEventListener() {},
+        console,
+        __APP_CONFIG__: {},
+        __AG_NATIVE_BRIDGE_TOKEN__: 'tok-modal',
+        MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+        Android: {
+          getAiConfig: () => JSON.stringify(disabledCfg),
+          saveAiConfig: () => true,
+          getAiProfileHealth: () => '{"ok":true,"profiles":{},"recentSwitches":[],"activeProfileId":""}',
+          saveBlob: (_t, dataUrl, fname) => { modalBlobs.push({ dataUrl, fname }); },
+          copyToClipboard: (_t, txt) => { modalCopied.push(txt); return true; },
+          readClipboard: () => '',
+        },
+      };
+      mWin.window = mWin;
+      vm.runInNewContext(aiBundleSrc, mWin, { filename: 'ai_models_menu.js' });
+      mWin.__agAiModels.openModal();
+
+      // Disabled-mode Export toggle must reset passphrase on close/reopen
+      mBody.querySelector('[data-testid="byok-export-btn"]').dispatch('click');
+      let passEl = mBody.querySelector('[data-testid="byok-export-passphrase"]');
+      assert.ok(passEl, 'disabled-mode Export must open transfer panel');
+      passEl.value = 'sensitive-secret-1';
+      passEl.dispatch('input');
+      // Toggle Export off, then open again -> passphrase must be cleared
+      mBody.querySelector('[data-testid="byok-export-btn"]').dispatch('click');
+      mBody.querySelector('[data-testid="byok-export-btn"]').dispatch('click');
+      passEl = mBody.querySelector('[data-testid="byok-export-passphrase"]');
+      assert.equal(passEl.value, '', 'disabled-mode Export toggle must call resetTransferState() and clear exportPassphrase');
+
+      async function waitUntil(pred, timeoutMs = 10000) {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred() && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        // Flush any queued Promise.then() continuation (e.g. copyBundleTextToClipboard().then(...))
+        await new Promise((r) => setTimeout(r, 0));
+      }
+
+      // Successful Download must clear exportPassphrase
+      passEl.value = 'sensitive-secret-2';
+      passEl.dispatch('input');
+      mBody.querySelector('[data-testid="byok-export-download"]').dispatch('click');
+      await waitUntil(() => modalBlobs.length >= 1);
+      assert.equal(modalBlobs.length, 1, 'Download must save bundle blob');
+      passEl = mBody.querySelector('[data-testid="byok-export-passphrase"]');
+      assert.equal(passEl.value, '', 'successful Download must clear exportPassphrase');
+
+      // Successful Copy JSON must clear exportPassphrase
+      passEl.value = 'sensitive-secret-3';
+      passEl.dispatch('input');
+      mBody.querySelector('[data-testid="byok-export-copy"]').dispatch('click');
+      await waitUntil(() => modalCopied.length >= 1);
+      assert.equal(modalCopied.length, 1, 'Copy JSON must copy bundle to clipboard');
+      passEl = mBody.querySelector('[data-testid="byok-export-passphrase"]');
+      assert.equal(passEl.value, '', 'successful Copy JSON must clear exportPassphrase');
+      mWin.__agAiModels.closeModal();
     }
 
     // Prototype pollution guard

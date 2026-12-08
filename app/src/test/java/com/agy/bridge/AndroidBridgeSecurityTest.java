@@ -139,10 +139,84 @@ public final class AndroidBridgeSecurityTest {
         assertTrue("valid token passes guard into onVisualThemeChanged", reachedVisual);
     }
 
+    private static void testClipboardBoundsAndPlainText() {
+        final String[] stored = new String[1];
+        final int[] writeCalls = new int[1];
+        final CharSequence[] readReturn = new CharSequence[1];
+
+        AndroidBridge bridge = new AndroidBridge(null, new AndroidBridge.ClipboardOps() {
+            @Override
+            public boolean writePlainText(String text) {
+                writeCalls[0]++;
+                stored[0] = text;
+                return true;
+            }
+
+            @Override
+            public CharSequence readPlainText() {
+                return readReturn[0];
+            }
+        });
+        String validToken = bridge.getBlobBridgeToken();
+
+        // 1. Valid token writes plain text
+        assertTrue("copyToClipboard writes normal text", bridge.copyToClipboard(validToken, "hello clipboard"));
+        assertTrue("stored text matches", "hello clipboard".equals(stored[0]));
+        assertTrue("writeCalls == 1", writeCalls[0] == 1);
+
+        // 2. Exact MAX_CLIPBOARD_CHARS boundary succeeds
+        StringBuilder maxSb = new StringBuilder(AndroidBridge.MAX_CLIPBOARD_CHARS);
+        for (int i = 0; i < AndroidBridge.MAX_CLIPBOARD_CHARS; i++) {
+            maxSb.append('a');
+        }
+        String exactMax = maxSb.toString();
+        assertTrue("copyToClipboard at exact MAX_CLIPBOARD_CHARS succeeds",
+                bridge.copyToClipboard(validToken, exactMax));
+        assertTrue("stored exact MAX_CLIPBOARD_CHARS",
+                stored[0] != null && stored[0].length() == AndroidBridge.MAX_CLIPBOARD_CHARS);
+
+        // 3. Oversized write (MAX_CLIPBOARD_CHARS + 1) is rejected BEFORE calling backend
+        int beforeOversized = writeCalls[0];
+        String oversizedWrite = exactMax + "x";
+        assertFalse("copyToClipboard rejects oversized payload",
+                bridge.copyToClipboard(validToken, oversizedWrite));
+        assertTrue("oversized write did not invoke backend", writeCalls[0] == beforeOversized);
+
+        // 4. readClipboard returns plain text and returns "" when getText() is null (e.g. content:// URI item)
+        readReturn[0] = "plain text item";
+        assertTrue("readClipboard reads plain text", "plain text item".equals(bridge.readClipboard(validToken)));
+
+        readReturn[0] = null;
+        assertTrue("readClipboard returns empty string for non-text clip item",
+                "".equals(bridge.readClipboard(validToken)));
+
+        // 5. readClipboard enforces MAX_CLIPBOARD_CHARS cap
+        StringBuilder oversizedRead = new StringBuilder(AndroidBridge.MAX_CLIPBOARD_CHARS + 5000);
+        for (int i = 0; i < AndroidBridge.MAX_CLIPBOARD_CHARS + 5000; i++) {
+            oversizedRead.append('z');
+        }
+        readReturn[0] = oversizedRead.toString();
+        String clipped = bridge.readClipboard(validToken);
+        assertTrue("readClipboard caps oversized text to MAX_CLIPBOARD_CHARS",
+                clipped != null && clipped.length() == AndroidBridge.MAX_CLIPBOARD_CHARS);
+
+        // 6. clampClipboardText handles null/empty/over-limit
+        assertTrue("clamp null -> empty", "".equals(AndroidBridge.clampClipboardText(null)));
+        assertTrue("clamp empty -> empty", "".equals(AndroidBridge.clampClipboardText("")));
+        assertTrue("clamp oversized -> exact limit",
+                AndroidBridge.clampClipboardText(oversizedRead).length() == AndroidBridge.MAX_CLIPBOARD_CHARS);
+
+        // 7. Bad token still rejected even when ClipboardOps is present
+        assertFalse("copyToClipboard rejects bad token with backend", bridge.copyToClipboard("bad", "x"));
+        readReturn[0] = "secret";
+        assertTrue("readClipboard rejects bad token with backend", "".equals(bridge.readClipboard("bad")));
+    }
+
     public static void main(String[] args) throws Exception {
         testCanonicalTokenGatedSignatures();
         testConstantTimeTokenComparison();
         testRuntimeTokenRejectionBeforeSideEffects();
+        testClipboardBoundsAndPlainText();
         System.out.println("AndroidBridgeSecurityTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

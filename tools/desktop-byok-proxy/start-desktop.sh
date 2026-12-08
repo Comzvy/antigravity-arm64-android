@@ -29,14 +29,29 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option --port requires a value." >&2
+        usage >&2
+        exit 1
+      fi
       PORT="$2"
       shift 2
       ;;
     --config)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option --config requires a value." >&2
+        usage >&2
+        exit 1
+      fi
       CONFIG_PATH="$2"
       shift 2
       ;;
     --app)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option --app requires a value." >&2
+        usage >&2
+        exit 1
+      fi
       APP_BIN="$2"
       shift 2
       ;;
@@ -60,6 +75,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  echo "Error: Invalid port '${PORT}'. Expected an integer in 1..65535." >&2
+  exit 1
+fi
 
 if ! command -v node >/dev/null 2>&1; then
   echo "Error: Node.js (>= 18) is required on PATH." >&2
@@ -85,7 +105,13 @@ check_health() {
       res.on("end", () => {
         try {
           const j = JSON.parse(body);
-          process.exit(res.statusCode === 200 && j.ok === true && j.service === "agy-desktop-byok-proxy" ? 0 : 1);
+          if (res.statusCode === 200 && j.ok === true && j.service === "agy-desktop-byok-proxy") {
+            if (typeof j.configPath === "string") {
+              process.stdout.write(j.configPath);
+            }
+            process.exit(0);
+          }
+          process.exit(1);
         } catch {
           process.exit(1);
         }
@@ -107,7 +133,12 @@ fi
 
 PROXY_PID=""
 LOG_FILE=""
+CLEANED_UP=0
 cleanup() {
+  if [[ "$CLEANED_UP" -eq 1 ]]; then
+    return
+  fi
+  CLEANED_UP=1
   if [[ -n "$PROXY_PID" ]] && kill -0 "$PROXY_PID" 2>/dev/null; then
     kill "$PROXY_PID" 2>/dev/null || true
     wait "$PROXY_PID" 2>/dev/null || true
@@ -116,12 +147,26 @@ cleanup() {
     rm -f "$LOG_FILE"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if check_health; then
+if RUNNING_CFG="$(check_health)"; then
   echo "[agy-byok-proxy] Reusing already-running healthy proxy at ${HEALTH_URL}"
+  if [[ -n "$CONFIG_PATH" ]]; then
+    RESOLVED_REQ_CFG="$(node -e 'const path = require("node:path"); process.stdout.write(path.resolve(process.argv[1]));' "$CONFIG_PATH")"
+    if [[ "$RUNNING_CFG" != "$RESOLVED_REQ_CFG" ]]; then
+      echo "Warning: Running proxy at ${HEALTH_URL} is using config '${RUNNING_CFG:-<unknown>}', not requested --config '${RESOLVED_REQ_CFG}'." >&2
+      echo "         Stop the existing proxy or pass a different --port to use the requested config." >&2
+    fi
+  fi
 else
-  LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/agy-byok-proxy.XXXXXX.log")"
+  TMP_BASE="${TMPDIR:-/tmp}"
+  TMP_BASE="${TMP_BASE%/}"
+  if [[ -z "$TMP_BASE" ]]; then
+    TMP_BASE="/tmp"
+  fi
+  LOG_FILE="$(mktemp "${TMP_BASE}/agy-byok-proxy.log.XXXXXX")"
   node "${PROXY_ARGS[@]}" >"$LOG_FILE" 2>&1 &
   PROXY_PID=$!
 
@@ -132,7 +177,7 @@ else
       cat "$LOG_FILE" >&2
       exit 1
     fi
-    if check_health; then
+    if check_health >/dev/null; then
       READY=1
       break
     fi

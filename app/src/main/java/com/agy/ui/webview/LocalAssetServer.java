@@ -23,13 +23,19 @@ import java.util.Map;
 
 /**
  * Serves extracted web assets from {@code filesDir/web} for trusted loopback
- * requests, bypassing the core for static files while leaving RPC/streaming
- * endpoints untouched.
+ * requests via {@link android.webkit.WebViewClient#shouldInterceptRequest},
+ * bypassing the core for static files while leaving RPC/streaming endpoints
+ * untouched.
  *
- * <p>Versioned static assets ({@code ?v=<token>}) are served with
- * {@code Cache-Control: public, max-age=31536000, immutable} so Chromium/V8 can
- * persist compiled bytecode across cold starts, while HTML documents and
- * unversioned/dynamic paths remain strictly {@code no-cache, no-store}.
+ * <p>Scope note: responses synthesized by {@code shouldInterceptRequest} bypass
+ * Chromium's {@code net::HttpCache} and V8 {@code CachedMetadataHandler} disk
+ * bytecode cache on Android WebView, so files are streamed directly from local
+ * storage without touching the network stack. Versioned static assets
+ * ({@code ?v=<token>}) still carry {@code Cache-Control: public, max-age=31536000,
+ * immutable} and matching {@code ETag} headers (while HTML/unversioned paths stay
+ * {@code no-cache, no-store}) for deterministic cache busting across bundle/APK
+ * updates, and {@code Access-Control-Allow-Origin} is pinned strictly to the
+ * trusted loopback core origin rather than {@code *}.
  */
 public final class LocalAssetServer {
 
@@ -88,18 +94,8 @@ public final class LocalAssetServer {
             try {
                 String mime = MimeTypes.getMimeType(target.getName());
                 String encoding = MimeTypes.isTextMime(mime) ? "UTF-8" : null;
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Access-Control-Allow-Origin", "*");
-                String query = uri.getQuery();
-                String cacheControl = resolveCacheControl(path, query);
-                headers.put("Cache-Control", cacheControl);
-                if (CACHE_CONTROL_IMMUTABLE.equals(cacheControl)) {
-                    String ver = extractVersionToken(query);
-                    if (ver != null) {
-                        headers.put("ETag", "\"" + ver + "\"");
-                    }
-                }
-                headers.put("Content-Length", String.valueOf(target.length()));
+                Map<String, String> headers = buildResponseHeaders(
+                        path, uri.getQuery(), target.length(), enginePort);
                 InputStream bis = new BufferedInputStream(new FileInputStream(target), 64 * 1024);
                 return new WebResourceResponse(mime, encoding, 200, "OK", headers, bis);
             } catch (Exception e) {
@@ -110,10 +106,41 @@ public final class LocalAssetServer {
     }
 
     /**
+     * Resolves the exact loopback {@code Access-Control-Allow-Origin} header value
+     * for {@code enginePort}, or {@code null} when the port is unset/invalid.
+     */
+    static String resolveAllowedOrigin(int enginePort) {
+        if (enginePort > 0 && enginePort <= 65535) {
+            return "https://127.0.0.1:" + enginePort;
+        }
+        return null;
+    }
+
+    /** Builds HTTP response headers for an intercepted local web asset. */
+    static Map<String, String> buildResponseHeaders(String path, String query, long contentLength, int enginePort) {
+        Map<String, String> headers = new HashMap<>();
+        String allowedOrigin = resolveAllowedOrigin(enginePort);
+        if (allowedOrigin != null) {
+            headers.put("Access-Control-Allow-Origin", allowedOrigin);
+            headers.put("Vary", "Origin");
+        }
+        String cacheControl = resolveCacheControl(path, query);
+        headers.put("Cache-Control", cacheControl);
+        if (CACHE_CONTROL_IMMUTABLE.equals(cacheControl)) {
+            String ver = extractVersionToken(query);
+            if (ver != null) {
+                headers.put("ETag", "\"" + ver + "\"");
+            }
+        }
+        headers.put("Content-Length", String.valueOf(contentLength));
+        return headers;
+    }
+
+    /**
      * Computes a deterministic, URL-safe asset version token from the APK
      * version code, APK install/update timestamp, and extracted {@code files/web}
      * bundle metadata (sizes + mtimes) so any rebuilt web bundle immediately
-     * busts Chromium's HTTP &amp; V8 bytecode caches.
+     * invalidates cached asset URLs.
      */
     public static String computeAssetVersion(Context context) {
         File webDir = null;

@@ -491,6 +491,16 @@ function applyQuotaSummary(resp, reqGen) {
 function setQuotaFetcher(fn) {
   if (typeof fn === 'function') {
     latestQuotaFetcher = fn;
+    ensureLiveQuotaListeners();
+    if (latestQuotaBuckets.length === 0) {
+      setTimeout(function () {
+        try {
+          if (latestQuotaBuckets.length === 0) {
+            refreshLiveQuota(false);
+          }
+        } catch (_) {}
+      }, 0);
+    }
   }
 }
 

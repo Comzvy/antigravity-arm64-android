@@ -20,12 +20,22 @@ import java.security.SecureRandom;
  */
 public final class AndroidBridge {
 
+    public static final int MAX_CLIPBOARD_CHARS = 256_000;
+
+    /** Package-private hook allowing pure-JVM clipboard bounds/plain-text unit tests. */
+    interface ClipboardOps {
+        boolean writePlainText(String text);
+        CharSequence readPlainText();
+    }
+
     private final Context appContext;
     private final UiBridge ui = new UiBridge();
     private final ThemeBridge themeBridge;
     private final EngineBridge engine;
     private final EngineConfigJson config;
     private final String blobBridgeToken = createBlobBridgeToken();
+    private final ClipboardOps clipboardOps;
+    private volatile android.os.Handler mainHandler;
     private volatile WeakReference<MainActivity> activityRef;
 
     public AndroidBridge(Context context, RuntimeManager runtime,
@@ -34,14 +44,43 @@ public final class AndroidBridge {
         this.themeBridge = new ThemeBridge(theme);
         this.engine = new EngineBridge(runtime);
         this.config = new EngineConfigJson(appContext, runtime, engine, shizuku, themeBridge);
+        this.clipboardOps = null;
     }
 
     /** Package-private constructor for pure-JVM token-gate unit tests without Android stubs. */
     AndroidBridge(ThemeBridge themeBridge) {
+        this(themeBridge, null);
+    }
+
+    /** Package-private constructor for pure-JVM clipboard unit tests without Android stubs. */
+    AndroidBridge(ThemeBridge themeBridge, ClipboardOps clipboardOps) {
         this.appContext = null;
         this.themeBridge = themeBridge;
         this.engine = null;
         this.config = null;
+        this.clipboardOps = clipboardOps;
+    }
+
+    private android.os.Handler getMainHandler() {
+        android.os.Handler h = mainHandler;
+        if (h == null) {
+            android.os.Looper mainLooper = android.os.Looper.getMainLooper();
+            if (mainLooper != null) {
+                h = new android.os.Handler(mainLooper);
+                mainHandler = h;
+            }
+        }
+        return h;
+    }
+
+    static String clampClipboardText(CharSequence cs) {
+        if (cs == null || cs.length() == 0) {
+            return "";
+        }
+        if (cs.length() > MAX_CLIPBOARD_CHARS) {
+            return cs.subSequence(0, MAX_CLIPBOARD_CHARS).toString();
+        }
+        return cs.toString();
     }
 
     /** Host activity, used to dismiss the native splash once the UI has painted. */
@@ -473,10 +512,7 @@ public final class AndroidBridge {
         if (act == null) {
             return false;
         }
-        act.setVoiceModeActive(true);
-        com.agy.core.CoreServerService.pulseWakeLease(
-                com.agy.core.WakeLockHolder.LEASE_VOICE,
-                com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        act.setVoiceSttActive(true);
         com.agy.voice.VoiceBridge.startListening(act, sessionId, continuous, lang);
         return true;
     }
@@ -489,9 +525,10 @@ public final class AndroidBridge {
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act != null) {
-            act.setVoiceModeActive(false);
+            act.setVoiceSttActive(false);
+        } else {
+            com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE_STT);
         }
-        com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
         com.agy.voice.VoiceBridge.stopListening(act, sessionId);
     }
 
@@ -503,9 +540,10 @@ public final class AndroidBridge {
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act != null) {
-            act.setVoiceModeActive(false);
+            act.setVoiceSttActive(false);
+        } else {
+            com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE_STT);
         }
-        com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
         com.agy.voice.VoiceBridge.cancelListening(act, sessionId);
     }
 
@@ -515,13 +553,23 @@ public final class AndroidBridge {
         if (!matchesNativeBridgeToken(token)) {
             return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
-        com.agy.core.CoreServerService.acquireWakeLease(
-                com.agy.core.WakeLockHolder.LEASE_VOICE,
-                com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act != null) {
+            act.beginVoiceTranscribe();
+        } else {
+            com.agy.core.CoreServerService.acquireWakeLease(
+                    com.agy.core.WakeLockHolder.LEASE_VOICE_TRANSCRIBE,
+                    com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        }
         try {
             return com.agy.ai.AiModelManager.transcribeAudio(appContext, base64Audio, mimeType);
         } finally {
-            com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
+            if (act != null) {
+                act.endVoiceTranscribe();
+            } else {
+                com.agy.core.CoreServerService.releaseWakeLease(
+                        com.agy.core.WakeLockHolder.LEASE_VOICE_TRANSCRIBE);
+            }
         }
     }
 
@@ -531,13 +579,17 @@ public final class AndroidBridge {
         if (!matchesNativeBridgeToken(token)) {
             return;
         }
+        if (text == null || text.isEmpty()) {
+            return;
+        }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act != null) {
-            act.setVoiceModeActive(true);
+            act.setVoiceTtsActive(true);
+        } else {
+            com.agy.core.CoreServerService.pulseWakeLease(
+                    com.agy.core.WakeLockHolder.LEASE_VOICE_TTS,
+                    com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
         }
-        com.agy.core.CoreServerService.pulseWakeLease(
-                com.agy.core.WakeLockHolder.LEASE_VOICE,
-                com.agy.core.WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
         com.agy.voice.VoiceBridge.speakText(appContext, text, lang);
     }
 
@@ -549,9 +601,10 @@ public final class AndroidBridge {
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
         if (act != null) {
-            act.setVoiceModeActive(false);
+            act.setVoiceTtsActive(false);
+        } else {
+            com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE_TTS);
         }
-        com.agy.core.CoreServerService.releaseWakeLease(com.agy.core.WakeLockHolder.LEASE_VOICE);
         com.agy.voice.VoiceBridge.stopSpeaking();
     }
 
@@ -971,19 +1024,34 @@ public final class AndroidBridge {
     /** Writes plain text to the native Android clipboard on the main thread (token-gated). */
     @JavascriptInterface
     public boolean copyToClipboard(String token, final String text) {
-        if (!matchesNativeBridgeToken(token) || appContext == null) {
+        if (!matchesNativeBridgeToken(token) || (clipboardOps == null && appContext == null)) {
             return false;
         }
         final String safeText = text != null ? text : "";
+        if (safeText.length() > MAX_CLIPBOARD_CHARS) {
+            return false;
+        }
+        if (clipboardOps != null) {
+            try {
+                return clipboardOps.writePlainText(safeText);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
         final java.util.concurrent.atomic.AtomicBoolean ok =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean cancelled =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final Runnable task = new Runnable() {
             @Override
             public void run() {
+                if (cancelled.get()) {
+                    return;
+                }
                 try {
                     android.content.ClipboardManager cm =
                             (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
+                    if (cm != null && !cancelled.get()) {
                         android.content.ClipData clip =
                                 android.content.ClipData.newPlainText("Antigravity", safeText);
                         cm.setPrimaryClip(clip);
@@ -993,17 +1061,20 @@ public final class AndroidBridge {
                 }
             }
         };
+        android.os.Handler handler = null;
+        Runnable posted = null;
         try {
             android.os.Looper mainLooper = android.os.Looper.getMainLooper();
             if (mainLooper != null && android.os.Looper.myLooper() == mainLooper) {
                 task.run();
                 return ok.get();
             }
-            if (mainLooper == null) {
+            handler = getMainHandler();
+            if (handler == null) {
                 return false;
             }
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new android.os.Handler(mainLooper).post(new Runnable() {
+            posted = new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -1012,9 +1083,24 @@ public final class AndroidBridge {
                         latch.countDown();
                     }
                 }
-            });
-            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            };
+            if (!handler.post(posted)) {
+                return false;
+            }
+            boolean completed = latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!completed) {
+                cancelled.set(true);
+                handler.removeCallbacks(posted);
+                return false;
+            }
             return ok.get();
+        } catch (InterruptedException e) {
+            cancelled.set(true);
+            if (handler != null && posted != null) {
+                handler.removeCallbacks(posted);
+            }
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Throwable ignored) {
             return false;
         }
@@ -1023,23 +1109,37 @@ public final class AndroidBridge {
     /** Reads plain text from the native Android clipboard on the main thread (token-gated). */
     @JavascriptInterface
     public String readClipboard(String token) {
-        if (!matchesNativeBridgeToken(token) || appContext == null) {
+        if (!matchesNativeBridgeToken(token) || (clipboardOps == null && appContext == null)) {
             return "";
+        }
+        if (clipboardOps != null) {
+            try {
+                return clampClipboardText(clipboardOps.readPlainText());
+            } catch (Throwable ignored) {
+                return "";
+            }
         }
         final java.util.concurrent.atomic.AtomicReference<String> result =
                 new java.util.concurrent.atomic.AtomicReference<String>("");
+        final java.util.concurrent.atomic.AtomicBoolean cancelled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         final Runnable task = new Runnable() {
             @Override
             public void run() {
+                if (cancelled.get()) {
+                    return;
+                }
                 try {
                     android.content.ClipboardManager cm =
                             (android.content.ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null && cm.hasPrimaryClip()) {
                         android.content.ClipData clip = cm.getPrimaryClip();
                         if (clip != null && clip.getItemCount() > 0) {
-                            CharSequence cs = clip.getItemAt(0).coerceToText(appContext);
+                            // Plain text only: avoid coerceToText(appContext) which can open
+                            // content:// URIs synchronously on the Android main thread.
+                            CharSequence cs = clip.getItemAt(0).getText();
                             if (cs != null) {
-                                result.set(cs.toString());
+                                result.set(clampClipboardText(cs));
                             }
                         }
                     }
@@ -1047,17 +1147,20 @@ public final class AndroidBridge {
                 }
             }
         };
+        android.os.Handler handler = null;
+        Runnable posted = null;
         try {
             android.os.Looper mainLooper = android.os.Looper.getMainLooper();
             if (mainLooper != null && android.os.Looper.myLooper() == mainLooper) {
                 task.run();
                 return result.get();
             }
-            if (mainLooper == null) {
+            handler = getMainHandler();
+            if (handler == null) {
                 return "";
             }
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new android.os.Handler(mainLooper).post(new Runnable() {
+            posted = new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -1066,9 +1169,24 @@ public final class AndroidBridge {
                         latch.countDown();
                     }
                 }
-            });
-            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            };
+            if (!handler.post(posted)) {
+                return "";
+            }
+            boolean completed = latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!completed) {
+                cancelled.set(true);
+                handler.removeCallbacks(posted);
+                return "";
+            }
             return result.get();
+        } catch (InterruptedException e) {
+            cancelled.set(true);
+            if (handler != null && posted != null) {
+                handler.removeCallbacks(posted);
+            }
+            Thread.currentThread().interrupt();
+            return "";
         } catch (Throwable ignored) {
             return "";
         }

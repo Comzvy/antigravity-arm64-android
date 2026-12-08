@@ -38,9 +38,11 @@ function createInlineIconSvg(doc, kind) {
 }
 
 function downloadInlineMedia(doc, src, filename) {
+  if (!doc || !isSafeMediaSrc(src)) return false;
+  var safeSrc = String(src).trim();
   try {
     var a = doc.createElement('a');
-    a.href = src;
+    a.href = safeSrc;
     a.download = filename || 'image';
     a.rel = 'noopener noreferrer';
     a.style.display = 'none';
@@ -56,9 +58,14 @@ function downloadInlineMedia(doc, src, filename) {
 }
 
 function copyInlineMediaToClipboard(src, onDone) {
+  if (!isSafeMediaSrc(src)) {
+    if (onDone) onDone(false);
+    return;
+  }
+  var safeSrc = String(src).trim();
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof ClipboardItem === 'function') {
-      fetch(src).then(function (r) { return r.blob(); }).then(function (blob) {
+      fetch(safeSrc).then(function (r) { return r.blob(); }).then(function (blob) {
         var mime = blob.type && blob.type.indexOf('image/png') === 0 ? 'image/png' : null;
         if (mime) {
           return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(function () {
@@ -66,7 +73,7 @@ function copyInlineMediaToClipboard(src, onDone) {
           });
         }
         if (typeof navigator.clipboard.writeText === 'function') {
-          return navigator.clipboard.writeText(src).then(function () {
+          return navigator.clipboard.writeText(safeSrc).then(function () {
             if (onDone) onDone(true);
           });
         }
@@ -77,7 +84,7 @@ function copyInlineMediaToClipboard(src, onDone) {
       return;
     }
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(src).then(function () {
+      navigator.clipboard.writeText(safeSrc).then(function () {
         if (onDone) onDone(true);
       }).catch(function () {
         if (onDone) onDone(false);
@@ -107,7 +114,8 @@ function isInlineLightboxOpen() {
 
 function openInlineLightbox(mediaInfo, docOverride) {
   var doc = docOverride || (typeof document !== 'undefined' ? document : null);
-  if (!doc || !mediaInfo || !mediaInfo.src) return false;
+  if (!doc || !mediaInfo || !isSafeMediaSrc(mediaInfo.src)) return false;
+  var safeSrc = String(mediaInfo.src).trim();
 
   ensureMediaZoomStyles(doc);
   closeInlineLightbox();
@@ -165,7 +173,7 @@ function openInlineLightbox(mediaInfo, docOverride) {
   transformLayer.className = 'agy-mz-transform-layer';
 
   var img = doc.createElement('img');
-  img.src = mediaInfo.src;
+  img.src = safeSrc;
   img.alt = mediaInfo.alt || 'Image preview';
   img.draggable = false;
   img.className = mediaInfo.isSvg ? 'agy-mz-media-img agy-mz-svg-surface' : 'agy-mz-media-img';
@@ -211,7 +219,7 @@ function openInlineLightbox(mediaInfo, docOverride) {
   var onCopyClick = function (ev) {
     ev.stopPropagation();
     triggerMzHaptic('tap');
-    copyInlineMediaToClipboard(mediaInfo.src, function (ok) {
+    copyInlineMediaToClipboard(safeSrc, function (ok) {
       if (!ok || !copyBtn.isConnected) return;
       copyBtn.textContent = '';
       copyBtn.appendChild(createInlineIconSvg(doc, 'check'));
@@ -227,7 +235,7 @@ function openInlineLightbox(mediaInfo, docOverride) {
   var onDownloadClick = function (ev) {
     ev.stopPropagation();
     triggerMzHaptic('tap');
-    downloadInlineMedia(doc, mediaInfo.src, mediaInfo.filename || 'image');
+    downloadInlineMedia(doc, safeSrc, mediaInfo.filename || 'image');
   };
   var onCloseClick = function (ev) {
     ev.stopPropagation();

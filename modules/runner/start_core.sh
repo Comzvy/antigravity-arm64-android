@@ -127,12 +127,21 @@ if [ -f "$LSE_COMPAT" ]; then
     CMD+=(--preload "$LSE_COMPAT")
 fi
 
+CORE_VERSION="${CORE_VERSION:-}"
+if [ -z "$CORE_VERSION" ] && [ -f "$MODULES_DIR/core/spec/version.env" ]; then
+    CORE_VERSION="$(awk -F= '/^[[:space:]]*CORE_VERSION=/{val=$2; gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/, "", val); print val; exit}' "$MODULES_DIR/core/spec/version.env")"
+fi
+if [ -z "$CORE_VERSION" ]; then
+    echo "[ERROR] Unable to determine CORE_VERSION from $MODULES_DIR/core/spec/version.env" >&2
+    exit 1
+fi
+
 CMD+=(
     "$CORE"
     --standalone
     --override_ide_name "antigravity"
     --subclient_type "hub"
-    --override_ide_version "2.39.0"
+    --override_ide_version "$CORE_VERSION"
     --override_user_agent_name "antigravity"
     --https_server_port "$PORT"
     --app_data_dir "antigravity-app-standalone"

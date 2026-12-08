@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env sh
 # termux-clipboard-set - Copy stdin or arguments to the Android clipboard via the AGY System Gateway.
 set -eu
 
@@ -11,6 +11,13 @@ PORT_FILE="$LOGS_DIR/gateway.port"
 TOKEN_FILE="$LOGS_DIR/gateway.token"
 
 PORT="45160"
+if [ "${DEV_MODE:-0}" = "1" ] || [ "${AGY_APPLICATION_ID:-}" = "com.agy.dev" ]; then
+    PORT="45161"
+else
+    case "${AGY_HOME:-}" in
+        *com.agy.dev*) PORT="45161" ;;
+    esac
+fi
 if [ -r "$PORT_FILE" ]; then
     RAW_PORT="$(tr -dc '0-9' < "$PORT_FILE" | head -c 5)"
     if [ -n "$RAW_PORT" ] && [ "$RAW_PORT" -ge 1 ] 2>/dev/null && [ "$RAW_PORT" -le 65535 ] 2>/dev/null; then
@@ -34,48 +41,129 @@ fi
 
 if [ -n "$PY_BIN" ]; then
     exec "$PY_BIN" -B -c '
-import json, sys, urllib.request
+import json, os, sys, urllib.request
 port, token_file = sys.argv[1], sys.argv[2]
 args = sys.argv[3:]
-text = " ".join(args) if args else sys.stdin.read()
-with open(token_file, "r", encoding="utf-8") as f:
-    token = f.read().strip()
-body = json.dumps({"command": "clipboard", "payload": {"action": "set", "text": text}}).encode("utf-8")
-req = urllib.request.Request(
-    f"http://127.0.0.1:{port}/gateway",
-    data=body,
-    method="POST",
-    headers={"Content-Type": "application/json", "X-Agy-Gateway-Token": token},
-)
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-with opener.open(req, timeout=3) as resp:
-    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    sys.exit(0 if data.get("ok") else 1)
+try:
+    if args:
+        text = " ".join(os.fsencode(a).decode("utf-8", errors="replace") for a in args)
+    else:
+        text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    with open(token_file, "r", encoding="utf-8") as f:
+        token = f.read().strip()
+    body = json.dumps({"command": "clipboard", "payload": {"action": "set", "text": text}}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/gateway",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "X-Agy-Gateway-Token": token},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=3) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+except (OSError, ValueError) as exc:
+    msg = " ".join(str(exc).splitlines())
+    sys.stderr.write(f"termux-clipboard-set: {msg}\n")
+    sys.exit(1)
+sys.exit(0 if isinstance(data, dict) and data.get("ok") else 1)
 ' "$PORT" "$TOKEN_FILE" "$@"
 fi
 
 TOKEN="$(tr -dc 'A-Za-z0-9._-' < "$TOKEN_FILE")"
-TMP_BASE="${TMPDIR:-${AGY_HOME:-/tmp}/.tmp}"
-mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="/tmp"
-BODY_FILE="$(mktemp "$TMP_BASE/agy-clip-set.XXXXXX")"
-trap 'rm -f "$BODY_FILE"' EXIT
+TMP_BASE=""
+for cand in "${TMPDIR:-}" "${PREFIX:+$PREFIX/tmp}" "${AGY_HOME:+$AGY_HOME/tmp}" "${AGY_HOME:+$AGY_HOME/.tmp}"; do
+    [ -n "$cand" ] || continue
+    if mkdir -p "$cand" 2>/dev/null && [ -w "$cand" ]; then
+        TMP_BASE="$cand"
+        break
+    fi
+done
+if [ -z "$TMP_BASE" ]; then
+    echo "termux-clipboard-set: no writable temp directory available" >&2
+    exit 1
+fi
 
-if [ "$#" -gt 0 ]; then
-    printf '%s' "$*"
-else
-    cat
-fi | awk '
-BEGIN { ORS=""; printf "{\"command\":\"clipboard\",\"payload\":{\"action\":\"set\",\"text\":\"" }
+OLD_UMASK="$(umask)"
+umask 077
+BODY_FILE="$(mktemp "$TMP_BASE/agy-clip-set.XXXXXX")"
+umask "$OLD_UMASK"
+trap 'rm -f "$BODY_FILE"' EXIT INT TERM HUP
+
 {
-    if (NR > 1) printf "\\n"
-    line = $0
-    gsub(/\\/, "\\\\", line)
-    gsub(/"/, "\\\"", line)
-    gsub(/\r/, "\\r", line)
-    gsub(/\t/, "\\t", line)
-    printf "%s", line
+    if [ "$#" -gt 0 ]; then
+        (IFS=' '; printf '%s' "$*")
+    else
+        cat
+    fi
+    printf 'X'
+} | LC_ALL=C awk '
+BEGIN {
+    for (i = 0; i < 32; i++) {
+        c = sprintf("%c", i)
+        esc[c] = sprintf("\\u%04x", i)
+    }
+    esc["\""] = "\\\""
+    esc["\\"] = "\\\\"
+    esc["\b"] = "\\b"
+    esc["\f"] = "\\f"
+    esc["\n"] = "\\n"
+    esc["\r"] = "\\r"
+    esc["\t"] = "\\t"
+    nul = sprintf("%c", 0)
+    has_nul = (length(nul) == 1)
+    printf "{\"command\":\"clipboard\",\"payload\":{\"action\":\"set\",\"text\":\""
+    has_prev = 0
 }
-END { printf "\"}}" }
+function emit_nonul(s,    ch) {
+    while (length(s) > 0) {
+        if (match(s, /[\\"\001-\037]/)) {
+            if (RSTART > 1) printf "%s", substr(s, 1, RSTART - 1)
+            ch = substr(s, RSTART, 1)
+            printf "%s", esc[ch]
+            s = substr(s, RSTART + 1)
+        } else {
+            printf "%s", s
+            break
+        }
+    }
+}
+function emit_chunk(s,    p) {
+    if (!has_nul) {
+        emit_nonul(s)
+        return
+    }
+    while (length(s) > 0) {
+        p = index(s, nul)
+        if (p > 0) {
+            if (p > 1) emit_nonul(substr(s, 1, p - 1))
+            printf "\\u0000"
+            s = substr(s, p + 1)
+        } else {
+            emit_nonul(s)
+            break
+        }
+    }
+}
+function emit_line(line,    pos, n) {
+    n = length(line)
+    for (pos = 1; pos <= n; pos += 1024) {
+        emit_chunk(substr(line, pos, 1024))
+    }
+}
+{
+    if (has_prev) {
+        emit_line(prev)
+        printf "\\n"
+    }
+    prev = $0
+    has_prev = 1
+}
+END {
+    if (has_prev && length(prev) > 0) {
+        emit_line(substr(prev, 1, length(prev) - 1))
+    }
+    printf "\"}}"
+}
 ' > "$BODY_FILE"
 
 RESP="$(

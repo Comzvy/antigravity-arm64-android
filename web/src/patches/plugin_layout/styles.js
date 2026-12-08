@@ -84,11 +84,10 @@ function getPluginLayoutCss() {
     '/* === Mobile narrow viewport refinements (<= 640px) === */',
     '@media (max-width: 640px) {',
     '  /* Reclaim excessive double horizontal padding (px-8 + px-4 = 96px) on',
-    '     Plugin Detail pages so cards have comfortable mobile reading width. */',
-    '  div.max-w-4xl.px-8:has(#plugin-detail-tabpanel),',
-    '  div.max-w-4xl.px-8:has(section[aria-label="Accounts"]),',
-    '  div.max-w-4xl.px-8:has(section[aria-label="Connections"]),',
-    '  div.max-w-4xl.px-8:has([data-testid="plugin-connection-cloud"]) {',
+    '     Plugin Detail pages so cards have comfortable mobile reading width.',
+    '     Helper classes (.agy-pl-page-wrap / .agy-pl-detail-wrap / .agy-pl-title-row)',
+    '     are synced via dom-scheduler so Chromium <105 never drops selector blocks. */',
+    '  div.max-w-4xl.px-8.agy-pl-page-wrap {',
     '    padding-inline: 4px !important;',
     '    padding-left: 4px !important;',
     '    padding-right: 4px !important;',
@@ -162,57 +161,47 @@ function getPluginLayoutCss() {
     '  }',
     '',
     '  /* Plugin Detail header (logo, title, badges, action buttons) */',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 {',
     '    flex-wrap: wrap !important;',
     '    row-gap: 10px !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-3.min-w-0,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-3.min-w-0 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-3.min-w-0 {',
     '    flex: 1 1 200px !important;',
     '    min-width: 0 !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) > div.flex.flex-col.gap-3 div.flex.items-center.gap-3.min-w-0:has(> h1),',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) > div.flex.flex-col.gap-3 div.flex.items-center.gap-3.min-w-0:has(> h1) {',
+    '  div.w-full.px-4.agy-pl-detail-wrap > div.flex.flex-col.gap-3 div.flex.items-center.gap-3.min-w-0.agy-pl-title-row {',
     '    flex-wrap: wrap !important;',
     '    gap: 6px !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) > div.flex.flex-col.gap-3 h1.truncate,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) > div.flex.flex-col.gap-3 h1.truncate {',
+    '  div.w-full.px-4.agy-pl-detail-wrap > div.flex.flex-col.gap-3 h1.truncate {',
     '    white-space: normal !important;',
     '    overflow: visible !important;',
     '    text-overflow: clip !important;',
     '    overflow-wrap: break-word !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex-shrink-0,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex-shrink-0 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap > div.flex.flex-col.gap-3 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex-shrink-0 {',
     '    flex-wrap: wrap !important;',
     '    max-width: 100% !important;',
     '  }',
     '',
     '  /* Plugin Detail callouts & remote account rows */',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) div.p-3.rounded-md.border.flex.items-center.justify-between.gap-3,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) div.p-3.rounded-md.border.flex.items-center.justify-between.gap-3 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap div.p-3.rounded-md.border.flex.items-center.justify-between.gap-3 {',
     '    flex-wrap: wrap !important;',
     '    row-gap: 8px !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) div.p-3.rounded-md.border.flex.items-center.justify-between.gap-3 > div.flex.items-center.gap-2,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) div.p-3.rounded-md.border.flex.items-center.justify-between.gap-3 > div.flex.items-center.gap-2 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap div.p-3.rounded-md.border.flex.items-center.justify-between.gap-3 > div.flex.items-center.gap-2 {',
     '    flex: 1 1 200px !important;',
     '    min-width: 0 !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 {',
     '    flex-wrap: wrap !important;',
     '    row-gap: 8px !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-2.min-w-0,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-2.min-w-0 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-2.min-w-0 {',
     '    flex: 1 1 180px !important;',
     '    flex-wrap: wrap !important;',
     '  }',
-    '  div.w-full.px-4:has(#plugin-detail-tabpanel) div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-2.flex-shrink-0,',
-    '  div.w-full.px-4:has(section[aria-label="Connections"]) div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-2.flex-shrink-0 {',
+    '  div.w-full.px-4.agy-pl-detail-wrap div.p-3.rounded-md.border.flex.flex-col.gap-2 > div.flex.items-center.justify-between.gap-3.min-w-0 > div.flex.items-center.gap-2.flex-shrink-0 {',
     '    flex-wrap: wrap !important;',
     '    max-width: 100% !important;',
     '  }',
@@ -247,4 +236,52 @@ function installPluginLayoutStyles(doc) {
   style.textContent = getPluginLayoutCss();
   host.appendChild(style);
   return true;
+}
+
+var PL_PAGE_INNER_SEL = '#plugin-detail-tabpanel, section[aria-label="Accounts"], section[aria-label="Connections"], [data-testid="plugin-connection-cloud"]';
+var PL_DETAIL_INNER_SEL = '#plugin-detail-tabpanel, section[aria-label="Connections"]';
+
+function syncPluginLayoutClasses(doc) {
+  if (!doc || typeof doc.querySelectorAll !== 'function') return 0;
+  var tagged = 0;
+  try {
+    var pages = doc.querySelectorAll('div.max-w-4xl.px-8, .agy-pl-page-wrap');
+    for (var i = 0; i < pages.length; i++) {
+      var p = pages[i];
+      if (!p || !p.classList) continue;
+      var hasInner = typeof p.querySelector === 'function' && Boolean(p.querySelector(PL_PAGE_INNER_SEL));
+      if (hasInner) {
+        p.classList.add('agy-pl-page-wrap');
+        tagged++;
+      } else {
+        p.classList.remove('agy-pl-page-wrap');
+      }
+    }
+    var details = doc.querySelectorAll('div.w-full.px-4, .agy-pl-detail-wrap');
+    for (var j = 0; j < details.length; j++) {
+      var d = details[j];
+      if (!d || !d.classList) continue;
+      var hasDetail = typeof d.querySelector === 'function' && Boolean(d.querySelector(PL_DETAIL_INNER_SEL));
+      if (hasDetail) {
+        d.classList.add('agy-pl-detail-wrap');
+        tagged++;
+        var headings = typeof d.querySelectorAll === 'function' ? d.querySelectorAll('h1') : [];
+        for (var h = 0; h < headings.length; h++) {
+          var h1Parent = headings[h] && headings[h].parentElement;
+          if (h1Parent && h1Parent.classList) {
+            h1Parent.classList.add('agy-pl-title-row');
+          }
+        }
+      } else {
+        d.classList.remove('agy-pl-detail-wrap');
+        if (typeof d.querySelectorAll === 'function') {
+          var staleRows = d.querySelectorAll('.agy-pl-title-row');
+          for (var s = 0; s < staleRows.length; s++) {
+            if (staleRows[s] && staleRows[s].classList) staleRows[s].classList.remove('agy-pl-title-row');
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  return tagged;
 }

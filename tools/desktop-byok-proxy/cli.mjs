@@ -8,9 +8,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   BUNDLE_FORMAT,
+  MAX_BUNDLE_BYTES,
   createPlainBundle,
   encryptBundle,
   getDefaultConfigPath,
@@ -44,7 +46,26 @@ function checkNodeVersion() {
 const BOOLEAN_FLAGS = new Set(['plain', 'enable', 'json', 'help', 'version']);
 const VALUE_FLAGS = new Set(['passphrase', 'config', 'port', 'host', 'upstream']);
 
-function parseCliArgs(argv) {
+function parseBooleanFlagValue(flagName, rawVal) {
+  const norm = String(rawVal).trim().toLowerCase();
+  if (norm === 'true' || norm === '1' || norm === 'yes') return true;
+  if (norm === 'false' || norm === '0' || norm === 'no') return false;
+  throw new Error(`Invalid boolean value for --${flagName}: "${rawVal}" (expected true or false)`);
+}
+
+export function parseStrictPort(rawPort) {
+  const str = String(rawPort ?? '').trim();
+  if (!/^\d+$/.test(str)) {
+    throw new Error(`Invalid port: ${rawPort}`);
+  }
+  const port = Number.parseInt(str, 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port: ${rawPort}`);
+  }
+  return port;
+}
+
+export function parseCliArgs(argv) {
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
@@ -56,7 +77,15 @@ function parseCliArgs(argv) {
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
       if (eqIdx >= 0) {
-        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+        const key = arg.slice(2, eqIdx);
+        const val = arg.slice(eqIdx + 1);
+        if (VALUE_FLAGS.has(key)) {
+          flags[key] = val;
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = parseBooleanFlagValue(key, val);
+        } else {
+          throw new Error(`Unknown option: --${key}`);
+        }
       } else {
         const key = arg.slice(2);
         if (BOOLEAN_FLAGS.has(key)) {
@@ -67,7 +96,7 @@ function parseCliArgs(argv) {
           }
           flags[key] = argv[++i];
         } else {
-          flags[key] = true;
+          throw new Error(`Unknown option: --${key}`);
         }
       }
     } else if (arg === '-h') {
@@ -80,6 +109,8 @@ function parseCliArgs(argv) {
       flags.config = argv[++i];
     } else if (arg === '-v') {
       flags.version = true;
+    } else if (arg.startsWith('-') && arg.length > 1) {
+      throw new Error(`Unknown option: ${arg}`);
     } else {
       positionals.push(arg);
     }
@@ -87,10 +118,56 @@ function parseCliArgs(argv) {
   return { positionals, flags };
 }
 
+/**
+ * Pure state machine for hidden terminal input handling Enter, Backspace,
+ * Ctrl-C (\u0003), Ctrl-D (\u0004), and ANSI escape sequences (ESC [ ... / ESC O ...).
+ */
+export function processHiddenPromptChunk(state, str) {
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    const code = ch.charCodeAt(0);
+
+    if (state.escState === 'esc') {
+      if (ch === '[' || ch === 'O') {
+        state.escState = 'csi';
+      } else {
+        state.escState = 'none';
+      }
+      continue;
+    }
+    if (state.escState === 'csi') {
+      if (code >= 0x40 && code <= 0x7e) {
+        state.escState = 'none';
+      }
+      continue;
+    }
+
+    if (ch === '\u001b') {
+      state.escState = 'esc';
+      continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      return { action: 'submit', value: state.buf };
+    }
+    if (ch === '\u0003' || ch === '\u0004') {
+      return { action: 'cancel', reason: ch === '\u0004' ? 'Prompt cancelled (EOF)' : 'Prompt cancelled' };
+    }
+    if (ch === '\u007f' || ch === '\b') {
+      if (state.buf.length > 0) state.buf = state.buf.slice(0, -1);
+      continue;
+    }
+    if (code < 0x20) {
+      continue;
+    }
+    state.buf += ch;
+  }
+  return { action: 'continue' };
+}
+
 function promptHidden(promptText) {
   return new Promise((resolve, reject) => {
     if (!process.stdin.isTTY) {
-      reject(new Error('Passphrase required. Supply --passphrase or set AGY_BYOK_PASSPHRASE.'));
+      reject(new Error('Passphrase required. Supply AGY_BYOK_PASSPHRASE (or --passphrase) in non-interactive shells.'));
       return;
     }
     const stdin = process.stdin;
@@ -100,27 +177,17 @@ function promptHidden(promptText) {
     if (typeof stdin.setRawMode === 'function') stdin.setRawMode(true);
     stdin.resume();
 
-    let buf = '';
+    const state = { buf: '', escState: 'none' };
     const onData = (chunk) => {
-      const str = chunk.toString('utf8');
-      for (const ch of str) {
-        if (ch === '\r' || ch === '\n') {
-          cleanup();
-          stderr.write('\n');
-          resolve(buf);
-          return;
-        }
-        if (ch === '\u0003') {
-          cleanup();
-          stderr.write('\n');
-          reject(new Error('Prompt cancelled'));
-          return;
-        }
-        if (ch === '\u007f' || ch === '\b') {
-          if (buf.length > 0) buf = buf.slice(0, -1);
-          continue;
-        }
-        buf += ch;
+      const res = processHiddenPromptChunk(state, chunk.toString('utf8'));
+      if (res.action === 'submit') {
+        cleanup();
+        stderr.write('\n');
+        resolve(res.value);
+      } else if (res.action === 'cancel') {
+        cleanup();
+        stderr.write('\n');
+        reject(new Error(res.reason));
       }
     };
     const cleanup = () => {
@@ -132,13 +199,41 @@ function promptHidden(promptText) {
   });
 }
 
-function readAllStdin() {
+function readAllStdin(maxBytes = MAX_BUNDLE_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    process.stdin.on('data', (c) => chunks.push(c));
-    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    process.stdin.on('error', reject);
+    let total = 0;
+    let settled = false;
+    process.stdin.on('data', (c) => {
+      if (settled) return;
+      total += c.length;
+      if (total > maxBytes) {
+        settled = true;
+        process.stdin.destroy();
+        reject(new Error(`Stdin bundle exceeds maximum allowed size (${maxBytes} bytes)`));
+        return;
+      }
+      chunks.push(c);
+    });
+    process.stdin.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
+    });
+    process.stdin.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
+}
+
+function warnCliPassphraseExposure() {
+  console.error(
+    'Warning: --passphrase exposes secrets in process listings (ps) and shell history; prefer the interactive prompt or AGY_BYOK_PASSPHRASE.',
+  );
 }
 
 function printUsage() {
@@ -151,29 +246,30 @@ Commands:
   import <file|->    Import an Android agy-byok-bundle-v1 (encrypted or plaintext)
                      or raw config_json_v1 into local Desktop storage (0600 perms).
                      Options:
-                       --passphrase <str>  Bundle passphrase (or env AGY_BYOK_PASSPHRASE)
-                       --config <path>     Destination config path
+                       --passphrase <str>  Bundle passphrase (prefer prompt or AGY_BYOK_PASSPHRASE;
+                                           CLI args are visible in process listings & shell history)
+                       -c, --config <path> Destination config path
                        --enable            Force BYOK enabled=true on import
 
   start              Start the strict-loopback CloudCode Hybrid Proxy server.
                      Options:
-                       --port <num>        Loopback port (default: ${DEFAULT_PROXY_PORT} or AGY_BYOK_PROXY_PORT)
+                       -p, --port <num>    Loopback port (default: ${DEFAULT_PROXY_PORT} or AGY_BYOK_PROXY_PORT)
                        --host <loopback>   Loopback bind host (default: 127.0.0.1; non-loopback refused)
-                       --config <path>     Path to imported config file
+                       -c, --config <path> Path to imported config file
                        --upstream <urls>   Comma-separated CloudCode upstream base URLs
 
   models             List active BYOK models and their M1500..M1649 placeholder slots.
                      Options:
-                       --config <path>     Path to imported config file
+                       -c, --config <path> Path to imported config file
                        --json              Emit machine-readable JSON output
 
   export [file|-]    Re-export stored BYOK profiles as agy-byok-bundle-v1.
                      Options:
                        --plain             Export unencrypted plaintext bundle
-                       --passphrase <str>  Encryption passphrase (or env AGY_BYOK_PASSPHRASE)
-                       --config <path>     Source config file path
+                       --passphrase <str>  Encryption passphrase (prefer prompt or AGY_BYOK_PASSPHRASE)
+                       -c, --config <path> Source config file path
 
-  help               Show this help message.
+  help               Show this help message (-h, --help, -v, --version).
 
 Default config path:
   ${getDefaultConfigPath()}
@@ -188,11 +284,15 @@ async function cmdImport(positionals, flags) {
 
   let rawText;
   if (inputArg === '-') {
-    rawText = await readAllStdin();
+    rawText = await readAllStdin(MAX_BUNDLE_BYTES);
   } else {
     const absIn = path.resolve(inputArg);
     if (!fs.existsSync(absIn)) {
       throw new Error(`Input file not found: ${absIn}`);
+    }
+    const stat = fs.statSync(absIn);
+    if (stat.size > MAX_BUNDLE_BYTES) {
+      throw new Error(`Input file exceeds maximum allowed bundle size (${MAX_BUNDLE_BYTES} bytes): ${absIn}`);
     }
     rawText = fs.readFileSync(absIn, 'utf8');
   }
@@ -206,6 +306,7 @@ async function cmdImport(positionals, flags) {
 
   let passphrase = '';
   if (typeof flags.passphrase === 'string') {
+    warnCliPassphraseExposure();
     passphrase = flags.passphrase;
   } else if (process.env.AGY_BYOK_PASSPHRASE) {
     passphrase = process.env.AGY_BYOK_PASSPHRASE;
@@ -327,6 +428,7 @@ async function cmdExport(positionals, flags) {
   } else {
     let passphrase = '';
     if (typeof flags.passphrase === 'string') {
+      warnCliPassphraseExposure();
       passphrase = flags.passphrase;
     } else if (process.env.AGY_BYOK_PASSPHRASE) {
       passphrase = process.env.AGY_BYOK_PASSPHRASE;
@@ -360,10 +462,7 @@ async function cmdStart(flags) {
       : process.env.AGY_BYOK_PROXY_PORT !== undefined
         ? process.env.AGY_BYOK_PROXY_PORT
         : DEFAULT_PROXY_PORT;
-  const port = Number.parseInt(String(rawPort), 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error(`Invalid port: ${rawPort}`);
-  }
+  const port = parseStrictPort(rawPort);
 
   const host = normalizeLoopbackHost(typeof flags.host === 'string' ? flags.host : '127.0.0.1');
   const cfgPath = typeof flags.config === 'string' ? path.resolve(flags.config) : getDefaultConfigPath();
@@ -404,13 +503,24 @@ async function cmdStart(flags) {
   console.log(`  CLOUD_CODE_URL=${info.cloudCodeUrl}`);
   console.log(`Press Ctrl+C to stop.`);
 
+  let shuttingDown = false;
   const shutdown = async (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`\nReceived ${sig}; shutting down Desktop BYOK Proxy...`);
-    await proxy.stop();
+    try {
+      await proxy.stop();
+    } catch {
+      // ignore shutdown error
+    }
     process.exit(0);
   };
-  process.once('SIGINT', () => shutdown('SIGINT'));
-  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
 }
 
 async function main() {
@@ -444,7 +554,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`Error: ${err && err.message ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error(`Error: ${err && err.message ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

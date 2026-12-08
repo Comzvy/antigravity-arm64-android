@@ -19,20 +19,22 @@
       OS starting-window themes bound to the launcher alias, so the tapped alias
       encodes the persisted in-app theme (ThemeManager.applyLauncherIcon). Solid
       windowBackground (no centered logo): the logo is the system splash icon on
-      API31+ (values-v31) and the 3-dot WebView overlay on API<31.
+      API31+ (values-v31) and the native SplashController overlay on API<31.
+      API27+ windowLightNavigationBar overrides live in values-v27/themes.xml.
     -->
-    <style name="SplashThemeDark" parent="@style/AppTheme">
+    <style name="BaseSplashThemeDark" parent="@style/AppTheme">
         <item name="android:windowBackground">@color/splash_bg_dark</item>
         <item name="android:statusBarColor">@color/splash_bg_dark</item>
         <item name="android:navigationBarColor">@color/splash_bg_dark</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
     </style>
-    <style name="SplashThemeLight" parent="@style/AppTheme">
+    <style name="SplashThemeDark" parent="@style/BaseSplashThemeDark" />
+
+    <style name="BaseSplashThemeLight" parent="@style/AppTheme">
         <item name="android:windowBackground">@color/splash_bg_light</item>
         <item name="android:statusBarColor">@color/splash_bg_light</item>
         <item name="android:navigationBarColor">@color/splash_bg_light</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
     </style>
+    <style name="SplashThemeLight" parent="@style/BaseSplashThemeLight" />
 </resources>

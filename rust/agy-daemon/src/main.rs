@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOCK_EX: i32 = 2;
 const LOCK_UN: i32 = 8;
@@ -25,6 +26,8 @@ const WEBHOOK_MAX_HEADER_BYTES: usize = 16 * 1024; // 16 KiB
 const WEBHOOK_MAX_BODY_BYTES: usize = 64 * 1024; // 64 KiB
 const WEBHOOK_MAX_CONCURRENT: usize = 8;
 const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCH_HASH_MAX_BYTES: u64 = 64 * 1024; // 64 KiB for same-tick content change detection
+const SHUTDOWN_WORKER_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -266,6 +269,7 @@ impl TasksFileLock {
                 .create(true)
                 .read(true)
                 .write(true)
+                .truncate(false)
                 .open(&paths.tasks_lock_file)
                 .map_err(|err| {
                     format!(
@@ -636,12 +640,87 @@ fn execute_task_sync(
     success
 }
 
+#[derive(Default)]
+struct WorkerTracker {
+    handles: Mutex<Vec<thread::JoinHandle<bool>>>,
+}
+
+impl WorkerTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn push(&self, handle: thread::JoinHandle<bool>) {
+        let mut done = Vec::new();
+        {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].is_finished() {
+                    done.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            guard.push(handle);
+        }
+        for h in done {
+            let _ = h.join();
+        }
+    }
+
+    fn reap_finished(&self) {
+        let mut done = Vec::new();
+        {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].is_finished() {
+                    done.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for h in done {
+            let _ = h.join();
+        }
+    }
+
+    fn join_bounded(&self, timeout: Duration) -> usize {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (done, remaining) = {
+                let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+                let mut finished = Vec::new();
+                let mut i = 0;
+                while i < guard.len() {
+                    if guard[i].is_finished() {
+                        finished.push(guard.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                (finished, guard.len())
+            };
+            for h in done {
+                let _ = h.join();
+            }
+            if remaining == 0 || Instant::now() >= deadline {
+                return remaining;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 fn execute_task_async(
     paths: Paths,
     task: Json,
     running: Arc<Mutex<HashSet<String>>>,
     tasks_lock: Arc<Mutex<()>>,
-) -> Option<thread::JoinHandle<bool>> {
+    workers: &Arc<WorkerTracker>,
+) -> bool {
     let task_id = task
         .get_str("id")
         .unwrap_or("unknown")
@@ -650,17 +729,19 @@ fn execute_task_async(
         let mut guard = running.lock().unwrap();
         if guard.contains(&task_id) {
             log_msg(&paths, &format!("Task [{}] already running. Skipping overlap.", task_id));
-            return None;
+            return false;
         }
         guard.insert(task_id.clone());
     }
 
-    Some(thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let ok = execute_task_sync(&paths, &task, &tasks_lock);
         let mut guard = running.lock().unwrap();
         guard.remove(&task_id);
         ok
-    }))
+    });
+    workers.push(handle);
+    true
 }
 
 struct GithubPollSpec {
@@ -668,6 +749,11 @@ struct GithubPollSpec {
     endpoint: &'static str,
     repo: String,
     token: Option<String>,
+}
+
+struct BatteryCheckSpec {
+    task_id: String,
+    below_level: i64,
 }
 
 fn build_curl_auth_config(token: &str) -> String {
@@ -766,58 +852,160 @@ fn apply_github_poll_result(
     false
 }
 
-fn check_file_watcher(paths: &Paths, trigger: &mut BTreeMap<String, Json>) -> bool {
-    let Some(target_path) = trigger.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
-        return false;
-    };
-    let Ok(meta) = fs::metadata(&target_path) else {
-        return false;
-    };
-    let Ok(mtime) = meta.modified() else {
-        return false;
-    };
-    let secs = mtime
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let last_mtime = trigger
-        .get("last_mtime")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    if last_mtime == 0.0 {
-        trigger.insert("last_mtime".into(), Json::Num(secs));
-        return false;
-    }
-    if secs > last_mtime {
-        trigger.insert("last_mtime".into(), Json::Num(secs));
-        log_msg(paths, &format!("File watch trigger fired for: {}", target_path));
-        return true;
-    }
-    false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileWatchOutcome {
+    Unchanged,
+    Seeded,
+    Fired,
 }
 
-fn check_battery(paths: &Paths, trigger: &BTreeMap<String, Json>) -> bool {
-    let Some(below) = trigger.get("below_level").and_then(|v| v.as_i64()) else {
-        return false;
-    };
-    if !paths.rish_bin.is_file() {
-        return false;
+fn fnv1a_64_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 4096];
+    let mut total: u64 = 0;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return None;
+        }
+        for &b in &buf[..n] {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
-    let Ok(out) = Command::new(&paths.rish_bin)
+    Some(format!("{:016x}", hash))
+}
+
+fn check_file_watcher(paths: &Paths, trigger: &mut BTreeMap<String, Json>) -> FileWatchOutcome {
+    let Some(target_path) = trigger.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        return FileWatchOutcome::Unchanged;
+    };
+    let meta = match fs::metadata(&target_path) {
+        Ok(m) => m,
+        Err(_) => {
+            let was_missing = trigger
+                .get("last_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !was_missing {
+                trigger.insert("last_missing".into(), Json::Bool(true));
+                return FileWatchOutcome::Seeded;
+            }
+            return FileWatchOutcome::Unchanged;
+        }
+    };
+    let mtime_sec = meta.mtime();
+    let mtime_nsec = meta.mtime_nsec();
+    let secs = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(mtime_sec as f64);
+    let size = meta.len();
+    let ino_str = meta.ino().to_string();
+    let content_hash = if meta.is_file() && size <= WATCH_HASH_MAX_BYTES {
+        fnv1a_64_file(Path::new(&target_path), WATCH_HASH_MAX_BYTES)
+    } else {
+        None
+    };
+
+    let was_missing = trigger
+        .get("last_missing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prev_mtime = trigger.get("last_mtime").and_then(|v| v.as_f64());
+    let prev_mtime_sec = trigger.get("last_mtime_sec").and_then(|v| v.as_i64());
+    let prev_mtime_nsec = trigger.get("last_mtime_nsec").and_then(|v| v.as_i64());
+    let prev_size = trigger
+        .get("last_size")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as u64);
+    let prev_ino = trigger
+        .get("last_ino")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let prev_hash = trigger
+        .get("last_hash")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let record_state = |trig: &mut BTreeMap<String, Json>| {
+        trig.insert("last_mtime".into(), Json::Num(secs));
+        trig.insert("last_mtime_sec".into(), Json::Num(mtime_sec as f64));
+        trig.insert("last_mtime_nsec".into(), Json::Num(mtime_nsec as f64));
+        trig.insert("last_size".into(), Json::Num(size as f64));
+        trig.insert("last_ino".into(), Json::Str(ino_str.clone()));
+        trig.remove("last_missing");
+        if let Some(ref h) = content_hash {
+            trig.insert("last_hash".into(), Json::Str(h.clone()));
+        } else {
+            trig.remove("last_hash");
+        }
+    };
+
+    if was_missing {
+        record_state(trigger);
+        log_msg(paths, &format!("File watch trigger fired (created): {}", target_path));
+        return FileWatchOutcome::Fired;
+    }
+
+    let Some(last_mtime) = prev_mtime else {
+        record_state(trigger);
+        return FileWatchOutcome::Seeded;
+    };
+    if last_mtime == 0.0 && prev_ino.is_none() && prev_size.is_none() {
+        record_state(trigger);
+        return FileWatchOutcome::Seeded;
+    }
+
+    let mtime_changed = match (prev_mtime_sec, prev_mtime_nsec) {
+        (Some(ps), Some(pn)) => mtime_sec != ps || mtime_nsec != pn,
+        _ => (secs - last_mtime).abs() > 1e-9,
+    };
+    let size_changed = prev_size.map(|ps| size != ps).unwrap_or(false);
+    let ino_changed = prev_ino.as_deref().map(|pi| ino_str != pi).unwrap_or(false);
+    let hash_changed = match (prev_hash.as_deref(), content_hash.as_deref()) {
+        (Some(ph), Some(ch)) => ph != ch,
+        _ => false,
+    };
+
+    if mtime_changed || size_changed || ino_changed || hash_changed {
+        record_state(trigger);
+        log_msg(paths, &format!("File watch trigger fired for: {}", target_path));
+        return FileWatchOutcome::Fired;
+    }
+
+    if prev_mtime_sec.is_none() || prev_size.is_none() || prev_ino.is_none() {
+        record_state(trigger);
+        return FileWatchOutcome::Seeded;
+    }
+
+    FileWatchOutcome::Unchanged
+}
+
+fn read_battery_level(paths: &Paths) -> Option<i64> {
+    if !paths.rish_bin.is_file() {
+        return None;
+    }
+    let out = Command::new(&paths.rish_bin)
         .args(["-c", "dumpsys battery"])
         .output()
-    else {
-        return false;
-    };
+        .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if let Some((_, val)) = line.split_once("level:") {
             if let Ok(lvl) = val.trim().parse::<i64>() {
-                return lvl <= below;
+                return Some(lvl);
             }
         }
     }
-    false
+    None
 }
 
 fn const_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -895,6 +1083,7 @@ fn handle_webhook_conn(
     paths: &Paths,
     running: &Arc<Mutex<HashSet<String>>>,
     tasks_lock: &Arc<Mutex<()>>,
+    workers: &Arc<WorkerTracker>,
 ) {
     let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
@@ -1038,6 +1227,7 @@ fn handle_webhook_conn(
             task,
             Arc::clone(running),
             Arc::clone(tasks_lock),
+            workers,
         );
     }
     send_webhook_resp(
@@ -1048,12 +1238,14 @@ fn handle_webhook_conn(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_webhook_conn(
     mut stream: TcpStream,
     port: u16,
     paths: &Paths,
     running: &Arc<Mutex<HashSet<String>>>,
     tasks_lock: &Arc<Mutex<()>>,
+    workers: &Arc<WorkerTracker>,
     active: &Arc<AtomicUsize>,
     max_concurrent: usize,
 ) {
@@ -1071,44 +1263,102 @@ fn dispatch_webhook_conn(
     let paths_c = paths.clone();
     let running_c = Arc::clone(running);
     let tasks_lock_c = Arc::clone(tasks_lock);
+    let workers_c = Arc::clone(workers);
     thread::spawn(move || {
         let _guard = guard;
-        handle_webhook_conn(stream, port, &paths_c, &running_c, &tasks_lock_c);
+        handle_webhook_conn(stream, port, &paths_c, &running_c, &tasks_lock_c, &workers_c);
     });
 }
 
-fn spawn_webhook_listener(
-    port: u16,
-    paths: Paths,
-    running: Arc<Mutex<HashSet<String>>>,
-    tasks_lock: Arc<Mutex<()>>,
-) {
-    let active = Arc::new(AtomicUsize::new(0));
-    thread::spawn(move || match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => {
+struct WebhookListenerHandle {
+    stop_pipe: Arc<watcher::StopPipe>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl WebhookListenerHandle {
+    fn spawn(
+        port: u16,
+        paths: Paths,
+        running: Arc<Mutex<HashSet<String>>>,
+        tasks_lock: Arc<Mutex<()>>,
+        workers: Arc<WorkerTracker>,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        listener.set_nonblocking(true)?;
+        let stop_pipe = Arc::new(watcher::StopPipe::new()?);
+        let stop_pipe_c = Arc::clone(&stop_pipe);
+        let active = Arc::new(AtomicUsize::new(0));
+        log_msg(
+            &paths,
+            &format!("Authenticated local webhook receiver listening on 127.0.0.1:{}", port),
+        );
+        let join_handle = thread::spawn(move || {
+            let lfd = listener.as_raw_fd();
+            loop {
+                match stop_pipe_c.poll_fd(lfd) {
+                    watcher::PollFdOutcome::Stopped | watcher::PollFdOutcome::Error => break,
+                    watcher::PollFdOutcome::Ready => {
+                        loop {
+                            if stop_pipe_c.is_stopped()
+                                || watcher::GLOBAL_STOP_REQUESTED.load(Ordering::SeqCst)
+                            {
+                                break;
+                            }
+                            match listener.accept() {
+                                Ok((stream, _)) => {
+                                    let _ = stream.set_nonblocking(false);
+                                    dispatch_webhook_conn(
+                                        stream,
+                                        port,
+                                        &paths,
+                                        &running,
+                                        &tasks_lock,
+                                        &workers,
+                                        &active,
+                                        WEBHOOK_MAX_CONCURRENT,
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    log_msg(
+                                        &paths,
+                                        &format!("Webhook accept error on port {}: {}", port, e),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drop(listener);
             log_msg(
                 &paths,
-                &format!("Authenticated local webhook receiver listening on 127.0.0.1:{}", port),
+                &format!("Stopped local webhook receiver on 127.0.0.1:{}", port),
             );
-            for stream in listener.incoming().flatten() {
-                if watcher::GLOBAL_STOP_REQUESTED.load(Ordering::SeqCst) {
-                    break;
-                }
-                dispatch_webhook_conn(
-                    stream,
-                    port,
-                    &paths,
-                    &running,
-                    &tasks_lock,
-                    &active,
-                    WEBHOOK_MAX_CONCURRENT,
-                );
-            }
+        });
+        Ok(Self {
+            stop_pipe,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    fn stop_and_join(mut self) {
+        self.stop_pipe.signal_stop();
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
         }
-        Err(e) => {
-            log_msg(&paths, &format!("Webhook listener failed on port {}: {}", port, e));
+    }
+}
+
+impl Drop for WebhookListenerHandle {
+    fn drop(&mut self) {
+        self.stop_pipe.signal_stop();
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
         }
-    });
+    }
 }
 
 #[derive(Default)]
@@ -1286,6 +1536,7 @@ fn run_daemon_loop(
         let _ = OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(&paths.tasks_lock_file);
     }
 
@@ -1303,7 +1554,8 @@ fn run_daemon_loop(
 
     let running = Arc::new(Mutex::new(HashSet::<String>::new()));
     let tasks_lock = Arc::new(Mutex::new(()));
-    let mut webhook_ports = HashSet::<u16>::new();
+    let workers = WorkerTracker::new();
+    let mut webhook_listeners = HashMap::<u16, WebhookListenerHandle>::new();
     let mut watch_last_poll = HashMap::<String, f64>::new();
     let mut pending_fs_events = watcher::FsWakeEvents {
         tasks_changed: true,
@@ -1311,12 +1563,15 @@ fn run_daemon_loop(
     };
 
     while !waiter.wake.is_stop_requested() {
+        workers.reap_finished();
         if pending_fs_events.watches_need_resync || !watch_sync.config_dir_watched {
             let _ = fs::create_dir_all(&paths.config_dir);
         }
 
         let mut to_run = Vec::new();
         let mut github_polls: Vec<GithubPollSpec> = Vec::new();
+        let mut battery_checks: Vec<BatteryCheckSpec> = Vec::new();
+        let mut desired_webhook_ports: Option<HashSet<u16>> = None;
         let mut latest_tasks_for_deadline: Option<Vec<Json>> = None;
         let mut load_error_backoff: Option<f64> = None;
 
@@ -1353,6 +1608,7 @@ fn run_daemon_loop(
                     let now_lt = cron::local_now(now_i);
                     let mut changed = false;
                     let mut active_watch_ids = HashSet::<String>::new();
+                    let mut active_webhook_ports = HashSet::<u16>::new();
 
                     for task in &mut tasks {
                         if !task.get_bool("enabled").unwrap_or(true) {
@@ -1447,10 +1703,8 @@ fn run_daemon_loop(
                                             && watch_sync
                                                 .reliably_watched_targets
                                                 .contains(&target_path);
-                                        let prev_mtime = trig
-                                            .get("last_mtime")
-                                            .and_then(|v| v.as_f64())
-                                            .unwrap_or(0.0);
+                                        let has_prev_state = trig.contains_key("last_mtime")
+                                            || trig.contains_key("last_missing");
                                         let disk_last_check = trig
                                             .get("last_check_ts")
                                             .and_then(|v| v.as_f64())
@@ -1460,24 +1714,24 @@ fn run_daemon_loop(
                                         let effective_last_check =
                                             disk_last_check.max(mem_last_check);
                                         let needs_initial_seed =
-                                            prev_mtime == 0.0 && effective_last_check == 0.0;
+                                            !has_prev_state && effective_last_check == 0.0;
                                         let poll_due = !reliably_watched
                                             && (now - effective_last_check) >= interval;
 
                                         if triggered_by_fs || needs_initial_seed || poll_due {
-                                            let fired = check_file_watcher(&paths, trig);
-                                            let new_mtime = trig
-                                                .get("last_mtime")
-                                                .and_then(|v| v.as_f64())
-                                                .unwrap_or(0.0);
+                                            let outcome = check_file_watcher(&paths, trig);
                                             watch_last_poll.insert(task_id.clone(), now);
-                                            if fired {
-                                                should_run = true;
-                                                trig.insert("last_check_ts".into(), Json::Num(now));
-                                                changed = true;
-                                            } else if new_mtime != prev_mtime {
-                                                trig.insert("last_check_ts".into(), Json::Num(now));
-                                                changed = true;
+                                            match outcome {
+                                                FileWatchOutcome::Fired => {
+                                                    should_run = true;
+                                                    trig.insert("last_check_ts".into(), Json::Num(now));
+                                                    changed = true;
+                                                }
+                                                FileWatchOutcome::Seeded => {
+                                                    trig.insert("last_check_ts".into(), Json::Num(now));
+                                                    changed = true;
+                                                }
+                                                FileWatchOutcome::Unchanged => {}
                                             }
                                         }
                                     }
@@ -1488,24 +1742,17 @@ fn run_daemon_loop(
                                         );
                                         let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                         if (now - last_check) >= interval {
-                                            trig.insert("last_check_ts".into(), Json::Num(now));
-                                            if check_battery(&paths, trig) {
-                                                should_run = true;
+                                            if let Some(below_level) = trig.get("below_level").and_then(|v| v.as_i64()) {
+                                                battery_checks.push(BatteryCheckSpec {
+                                                    task_id: task_id.clone(),
+                                                    below_level,
+                                                });
                                             }
-                                            changed = true;
                                         }
                                     }
                                     "webhook" => {
                                         let port = trig.get("port").and_then(|v| v.as_f64()).unwrap_or(45199.0) as u16;
-                                        if !webhook_ports.contains(&port) {
-                                            webhook_ports.insert(port);
-                                            spawn_webhook_listener(
-                                                port,
-                                                paths.clone(),
-                                                Arc::clone(&running),
-                                                Arc::clone(&tasks_lock),
-                                            );
-                                        }
+                                        active_webhook_ports.insert(port);
                                     }
                                     _ => {}
                                 }
@@ -1525,10 +1772,106 @@ fn run_daemon_loop(
                     }
 
                     watch_last_poll.retain(|id, _| active_watch_ids.contains(id));
+                    desired_webhook_ports = Some(active_webhook_ports);
 
                     if changed {
                         if let Err(e) = save_tasks_locked(&paths, &tasks, &flock) {
                             log_msg(&paths, &format!("Daemon loop failed saving tasks: {}", e));
+                        }
+                    }
+                    latest_tasks_for_deadline = Some(tasks);
+                }
+            }
+        }
+
+        // Reconcile pollable webhook listeners outside tasks_lock: stop listeners whose
+        // webhook tasks were removed or disabled, and start newly enabled ports.
+        if let Some(ref want_ports) = desired_webhook_ports {
+            let stale_ports: Vec<u16> = webhook_listeners
+                .keys()
+                .copied()
+                .filter(|p| !want_ports.contains(p))
+                .collect();
+            for port in stale_ports {
+                if let Some(handle) = webhook_listeners.remove(&port) {
+                    handle.stop_and_join();
+                }
+            }
+            for &port in want_ports {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    webhook_listeners.entry(port)
+                {
+                    match WebhookListenerHandle::spawn(
+                        port,
+                        paths.clone(),
+                        Arc::clone(&running),
+                        Arc::clone(&tasks_lock),
+                        Arc::clone(&workers),
+                    ) {
+                        Ok(handle) => {
+                            entry.insert(handle);
+                        }
+                        Err(e) => {
+                            log_msg(
+                                &paths,
+                                &format!("Webhook listener failed on port {}: {}", port, e),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Execute battery level checks outside tasks_lock and TasksFileLock so slow/hung
+        // Shizuku `rish` calls never block CLI commands or webhook handlers.
+        if !battery_checks.is_empty() && !waiter.wake.is_stop_requested() {
+            let current_level = read_battery_level(&paths);
+            let _lock = tasks_lock.lock().unwrap();
+            match TasksFileLock::acquire(&paths)
+                .and_then(|flock| load_tasks_locked(&paths, &flock).map(|t| (flock, t)))
+            {
+                Err(e) => {
+                    log_msg(
+                        &paths,
+                        &format!("Failed updating battery check state: {}", e),
+                    );
+                    load_error_backoff = Some(now_secs_f64() + 5.0);
+                }
+                Ok((flock, mut tasks)) => {
+                    let check_ts = now_secs_f64();
+                    let mut bat_changed = false;
+                    for spec in battery_checks {
+                        for task in &mut tasks {
+                            if task.get_str("id") != Some(spec.task_id.as_str()) {
+                                continue;
+                            }
+                            if !task.get_bool("enabled").unwrap_or(true) {
+                                break;
+                            }
+                            let fired = current_level
+                                .map(|lvl| lvl <= spec.below_level)
+                                .unwrap_or(false);
+                            if let Some(obj) = task.as_obj_mut() {
+                                if let Some(Json::Obj(trig)) = obj.get_mut("trigger") {
+                                    trig.insert("last_check_ts".into(), Json::Num(check_ts));
+                                    bat_changed = true;
+                                }
+                                if fired {
+                                    obj.insert("enabled".into(), Json::Bool(false));
+                                }
+                            }
+                            if fired {
+                                to_run.push(task.clone());
+                            }
+                            break;
+                        }
+                    }
+                    if bat_changed {
+                        if let Err(e) = save_tasks_locked(&paths, &tasks, &flock) {
+                            log_msg(
+                                &paths,
+                                &format!("Daemon loop failed saving battery state: {}", e),
+                            );
                         }
                     }
                     latest_tasks_for_deadline = Some(tasks);
@@ -1611,6 +1954,7 @@ fn run_daemon_loop(
                 task,
                 Arc::clone(&running),
                 Arc::clone(&tasks_lock),
+                &workers,
             );
         }
 
@@ -1649,6 +1993,26 @@ fn run_daemon_loop(
             | watcher::WakeReason::FallbackTick
             | watcher::WakeReason::PollError => watcher::FsWakeEvents::default(),
         };
+    }
+
+    // Stop all pollable webhook listeners cleanly so bound ports are released before exit.
+    for (_, handle) in webhook_listeners.drain() {
+        handle.stop_and_join();
+    }
+
+    // Join in-flight task workers up to a bounded grace timeout so finished workers persist
+    // state cleanly and do not leave orphaned tasks.json.<pid>.tmp files behind.
+    let remaining_workers = workers.join_bounded(SHUTDOWN_WORKER_JOIN_TIMEOUT);
+    if remaining_workers == 0 {
+        let _ = fs::remove_file(save_tasks_atomic_path(&paths.tasks_file, process::id()));
+    } else {
+        log_msg(
+            &paths,
+            &format!(
+                "Daemon exiting with {} worker(s) still running past shutdown grace timeout.",
+                remaining_workers
+            ),
+        );
     }
 
     let _ = fs::remove_file(&paths.pid_file);
@@ -2696,6 +3060,7 @@ mod tests {
         let (root, paths) = make_test_paths("webhook_hardening");
         let running = Arc::new(Mutex::new(HashSet::<String>::new()));
         let tasks_lock = Arc::new(Mutex::new(()));
+        let workers = WorkerTracker::new();
 
         // 1. Oversized headers (> 16 KiB) -> 431
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2703,9 +3068,10 @@ mod tests {
         let p1 = paths.clone();
         let r1 = Arc::clone(&running);
         let l1 = Arc::clone(&tasks_lock);
+        let w1 = Arc::clone(&workers);
         let srv = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_webhook_conn(stream, port, &p1, &r1, &l1);
+            handle_webhook_conn(stream, port, &p1, &r1, &l1, &w1);
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let huge_hdr = format!("POST / HTTP/1.1\r\nX-Junk: {}\r\n\r\n", "A".repeat(20 * 1024));
@@ -2721,9 +3087,10 @@ mod tests {
         let p2 = paths.clone();
         let r2 = Arc::clone(&running);
         let l2 = Arc::clone(&tasks_lock);
+        let w2 = Arc::clone(&workers);
         let srv2 = thread::spawn(move || {
             let (stream, _) = listener2.accept().unwrap();
-            handle_webhook_conn(stream, port2, &p2, &r2, &l2);
+            handle_webhook_conn(stream, port2, &p2, &r2, &l2, &w2);
         });
         let mut client2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
         let _ = client2.write_all(b"POST / HTTP/1.1\r\nContent-Length: 999999\r\n\r\n");
@@ -2740,9 +3107,10 @@ mod tests {
         let p3 = paths.clone();
         let r3 = Arc::clone(&running);
         let l3 = Arc::clone(&tasks_lock);
+        let w3 = Arc::clone(&workers);
         let srv3 = thread::spawn(move || {
             let (stream, _) = listener3.accept().unwrap();
-            dispatch_webhook_conn(stream, port3, &p3, &r3, &l3, &active_c, WEBHOOK_MAX_CONCURRENT);
+            dispatch_webhook_conn(stream, port3, &p3, &r3, &l3, &w3, &active_c, WEBHOOK_MAX_CONCURRENT);
         });
         let mut client3 = TcpStream::connect(("127.0.0.1", port3)).unwrap();
         let mut resp3 = String::new();
@@ -2818,7 +3186,13 @@ mod tests {
         let mut reliable_wf = HashSet::new();
         reliable_wf.insert("/tmp/watched.txt".to_string());
         assert_eq!(
-            compute_next_deadline_secs(&[wf_json.clone()], now, tasks_file, &reliable_wf, &last_poll),
+            compute_next_deadline_secs(
+                std::slice::from_ref(&wf_json),
+                now,
+                tasks_file,
+                &reliable_wf,
+                &last_poll
+            ),
             None
         );
         assert_eq!(
@@ -3100,6 +3474,267 @@ mod tests {
         wake_handle.request_stop();
         t.join().unwrap();
         assert!(stop_start.elapsed() < Duration::from_millis(200));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_file_watcher_triggers_on_same_tick_older_mtime_size_and_inode_changes() {
+        let (root, paths) = make_test_paths("fw_meta");
+        let watched = root.join("target.txt");
+        fs::write(&watched, "abcd").unwrap();
+
+        let mut trig = BTreeMap::new();
+        trig.insert("type".into(), Json::Str("watch_file".into()));
+        trig.insert("path".into(), Json::Str(watched.to_string_lossy().into_owned()));
+
+        // Initial seed does not fire
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Seeded);
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Unchanged);
+
+        // 1. Same-tick, same-inode, same-size in-place content overwrite MUST fire!
+        fs::write(&watched, "wxyz").unwrap();
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Fired);
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Unchanged);
+
+        // 2. Same-tick size change MUST fire!
+        fs::write(&watched, "wxyz_longer").unwrap();
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Fired);
+
+        // 3. Atomic rename replacement with identical content (inode change) MUST fire!
+        let tmp = root.join("target.txt.new");
+        fs::write(&tmp, "wxyz_longer").unwrap();
+        fs::rename(&tmp, &watched).unwrap();
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Fired);
+
+        // 4. Older-mtime replacement (e.g. git checkout / cp -p / tar xf) MUST fire!
+        // Simulate stored future last_mtime_sec > current file mtime_sec
+        let cur_sec = trig.get("last_mtime_sec").and_then(|v| v.as_i64()).unwrap();
+        trig.insert("last_mtime_sec".into(), Json::Num((cur_sec + 3600) as f64));
+        trig.insert("last_mtime".into(), Json::Num((cur_sec + 3600) as f64));
+        assert_eq!(check_file_watcher(&paths, &mut trig), FileWatchOutcome::Fired);
+
+        // 5. Missing file created later MUST fire!
+        let missing = root.join("created_later.txt");
+        let mut trig2 = BTreeMap::new();
+        trig2.insert("type".into(), Json::Str("watch_file".into()));
+        trig2.insert("path".into(), Json::Str(missing.to_string_lossy().into_owned()));
+        assert_eq!(check_file_watcher(&paths, &mut trig2), FileWatchOutcome::Seeded);
+        assert_eq!(check_file_watcher(&paths, &mut trig2), FileWatchOutcome::Unchanged);
+        fs::write(&missing, "appeared").unwrap();
+        assert_eq!(check_file_watcher(&paths, &mut trig2), FileWatchOutcome::Fired);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn webhook_listener_stops_and_releases_port_when_task_removed() {
+        let (root, paths) = make_test_paths("webhook_retire");
+        let (wake_chan, wake_handle) = watcher::WakeChannel::new_isolated().unwrap();
+        let metrics = Arc::new(DaemonLoopMetrics::default());
+        let metrics_c = Arc::clone(&metrics);
+        let paths_c = paths.clone();
+
+        // Reserve an ephemeral port, then drop the probe listener so daemon can bind it
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut wh_trig = BTreeMap::new();
+        wh_trig.insert("type".into(), Json::Str("webhook".into()));
+        wh_trig.insert("port".into(), Json::Num(port as f64));
+        wh_trig.insert("token".into(), Json::Str("secret123".into()));
+        let mut wh_task = BTreeMap::new();
+        wh_task.insert("id".into(), Json::Str("task_wh_retire".into()));
+        wh_task.insert("name".into(), Json::Str("wh_retire".into()));
+        wh_task.insert("command".into(), Json::Str("true".into()));
+        wh_task.insert("enabled".into(), Json::Bool(true));
+        wh_task.insert("trigger".into(), Json::Obj(wh_trig));
+
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(wh_task)], &flock).unwrap();
+        }
+
+        let t = thread::spawn(move || {
+            run_daemon_loop(paths_c, wake_chan, Some(&metrics_c));
+        });
+
+        // Wait until webhook listener accepts connections on `port`
+        let bind_wait = Instant::now();
+        let mut connected = false;
+        while bind_wait.elapsed() < Duration::from_secs(2) {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.write_all(b"GET / HTTP/1.1\r\n\r\n");
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                if resp.starts_with("HTTP/1.1 404") {
+                    connected = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(connected, "webhook listener did not bind port {}", port);
+
+        // Now remove the webhook task from tasks.json; daemon must stop the listener and free `port`!
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[], &flock).unwrap();
+        }
+
+        let release_wait = Instant::now();
+        let mut rebound = false;
+        while release_wait.elapsed() < Duration::from_secs(2) {
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
+                drop(l);
+                rebound = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            rebound,
+            "removed webhook task failed to release TCP port {}",
+            port
+        );
+
+        wake_handle.request_stop();
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn battery_check_runs_outside_tasks_file_lock() {
+        let (root, mut paths) = make_test_paths("battery_unlock");
+        // Create an executable fake `rish` in a writable executable directory
+        let exec_dir = root.join("usr/bin");
+        fs::create_dir_all(&exec_dir).unwrap();
+        let rish_started = root.join("rish_started.txt");
+        let fake_rish = exec_dir.join("rish");
+        fs::write(
+            &fake_rish,
+            format!(
+                "#!/system/bin/sh\nprintf 'started' > {}\nsleep 0.35\nprintf '  level: 10\\n'\n",
+                shell_quote(&rish_started.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_rish, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        paths.rish_bin = fake_rish;
+
+        let marker = root.join("bat_fired.txt");
+        let mut bat_trig = BTreeMap::new();
+        bat_trig.insert("type".into(), Json::Str("battery".into()));
+        bat_trig.insert("below_level".into(), Json::Num(15.0));
+        bat_trig.insert("interval_sec".into(), Json::Num(60.0));
+        let mut bat_task = BTreeMap::new();
+        bat_task.insert("id".into(), Json::Str("task_bat".into()));
+        bat_task.insert("name".into(), Json::Str("bat_alert".into()));
+        bat_task.insert(
+            "command".into(),
+            Json::Str(format!(
+                "printf 'low_bat' > {}",
+                shell_quote(&marker.to_string_lossy())
+            )),
+        );
+        bat_task.insert("enabled".into(), Json::Bool(true));
+        bat_task.insert("trigger".into(), Json::Obj(bat_trig));
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(bat_task)], &flock).unwrap();
+        }
+
+        let (wake_chan, wake_handle) = watcher::WakeChannel::new_isolated().unwrap();
+        let paths_c = paths.clone();
+        let t = thread::spawn(move || {
+            run_daemon_loop(paths_c, wake_chan, None);
+        });
+
+        // Wait until slow fake `rish` has actually started sleeping (350ms)
+        let wait_start = Instant::now();
+        while !rish_started.is_file() && wait_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rish_started.is_file(), "fake rish did not start");
+
+        // While fake `rish` is still running, TasksFileLock MUST be immediately acquirable!
+        let lock_start = Instant::now();
+        {
+            let _flock = TasksFileLock::acquire(&paths).unwrap();
+        }
+        let lock_elapsed = lock_start.elapsed();
+        assert!(
+            lock_elapsed < Duration::from_millis(120),
+            "TasksFileLock was blocked for {:?} while battery check ran rish!",
+            lock_elapsed
+        );
+
+        // Wait for battery trigger to fire its command
+        let fire_wait = Instant::now();
+        while !marker.is_file() && fire_wait.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "low_bat");
+
+        wake_handle.request_stop();
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_joins_active_worker_cleanly() {
+        let (root, paths) = make_test_paths("worker_join");
+        let (wake_chan, wake_handle) = watcher::WakeChannel::new_isolated().unwrap();
+        let started = root.join("w_started.txt");
+        let finished = root.join("w_finished.txt");
+
+        let mut trig = BTreeMap::new();
+        trig.insert("type".into(), Json::Str("delay".into()));
+        trig.insert("run_at".into(), Json::Num(now_secs_f64() - 1.0));
+        let mut task = BTreeMap::new();
+        task.insert("id".into(), Json::Str("task_join".into()));
+        task.insert("name".into(), Json::Str("join_me".into()));
+        task.insert(
+            "command".into(),
+            Json::Str(format!(
+                "printf 's' > {} && sleep 0.25 && printf 'done' > {}",
+                shell_quote(&started.to_string_lossy()),
+                shell_quote(&finished.to_string_lossy())
+            )),
+        );
+        task.insert("enabled".into(), Json::Bool(true));
+        task.insert("trigger".into(), Json::Obj(trig));
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(task)], &flock).unwrap();
+        }
+
+        let paths_c = paths.clone();
+        let t = thread::spawn(move || {
+            run_daemon_loop(paths_c, wake_chan, None);
+        });
+
+        let wait_s = Instant::now();
+        while !started.is_file() && wait_s.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.is_file(), "worker did not start");
+
+        // Request stop while worker is mid-flight (250ms sleep); daemon_loop MUST join it cleanly!
+        wake_handle.request_stop();
+        t.join().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&finished).unwrap(),
+            "done",
+            "daemon exited before joining short in-flight worker"
+        );
+        assert!(!save_tasks_atomic_path(&paths.tasks_file, process::id()).exists());
 
         let _ = fs::remove_dir_all(&root);
     }

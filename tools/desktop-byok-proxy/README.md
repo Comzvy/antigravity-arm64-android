@@ -7,7 +7,7 @@ Zero-dependency **Node.js (>= 18)** loopback hybrid proxy that lets **Antigravit
 Antigravity's `language_server` natively honors `CLOUD_CODE_URL=http://127.0.0.1:<port>/cloudcode`. This companion proxy mirrors Android's `CloudCodeHybridProxy` + `GeminiWireTranslator`:
 
 - **Google Models & OAuth Passthrough:** Every Google model call, `loadCodeAssist`, quota query, and `Authorization: Bearer ...` OAuth header passes straight through to `https://daily-cloudcode-pa.googleapis.com` (with fallback to `https://cloudcode-pa.googleapis.com`). Tokens and keys are never stripped or logged.
-- **BYOK Slot Injection (`M1500..M1649`):** Intercepts `/v1internal:fetchAvailableModels` and injects your enabled Android BYOK models (`agy-byok::*`, including `::effort=` thinking tiers and synthetic `gemini-pro-orchestrator-hybrid` on `M1650`) into deterministic placeholder slots matching your Android `slotMap`.
+- **BYOK Slot Injection (`M1500..M1649`):** Intercepts `/v1internal:fetchAvailableModels` and injects your enabled Android BYOK models (`agy-byok::*`, including `::effort=` thinking tiers and synthetic `gemini-pro-orchestrator-hybrid` on `M1650`) into deterministic placeholder slots (preserving an imported `slotMap` when present, or allocating stable slots locally when omitted).
 - **Multi-Protocol Wire Translation & Auto-Failover:** Translates CloudCode/Gemini inference requests (`generateContent`, `streamGenerateContent`, `countTokens`) to **OpenAI-compatible** (OpenRouter, OpenAI, DeepSeek, Groq, xAI, Mistral, Ollama/Custom), **Anthropic** (`/v1/messages` with `x-api-key` + `anthropic-version`), and **direct Gemini** (`/v1beta`) upstreams — including SSE streaming, tool calling, system instructions, thinking/effort mapping, and health-aware cooldown failover.
 
 ## Prerequisites
@@ -29,7 +29,7 @@ Antigravity's `language_server` natively honors `CLOUD_CODE_URL=http://127.0.0.1
 node tools/desktop-byok-proxy/cli.mjs import ./agy-byok-bundle.json
 ```
 
-You will be prompted securely for the passphrase (or set `AGY_BYOK_PASSPHRASE` / `--passphrase`). The imported config and `slotMap` are stored with **`0600`** permissions on Linux/macOS at:
+You will be prompted securely for the passphrase (or set `AGY_BYOK_PASSPHRASE`; avoid `--passphrase` in shared shells since CLI arguments appear in `ps` and shell history). The imported config and `slotMap` are stored with **`0600`** permissions on Linux/macOS at:
 
 - Linux/macOS: `~/.config/agy-desktop-byok/config.json`
 - Windows: `%APPDATA%\agy-desktop-byok\config.json`
@@ -78,10 +78,13 @@ curl http://127.0.0.1:45169/health
 
 | Command | Description |
 | --- | --- |
-| `node cli.mjs import <file\|-> [--passphrase ...] [--config <dest>] [--enable]` | Import encrypted/plaintext `agy-byok-bundle-v1` or raw `config_json_v1` |
-| `node cli.mjs start [--port 45169] [--config <path>] [--upstream <urls>]` | Start strict-loopback HTTP proxy on `127.0.0.1:<port>` |
-| `node cli.mjs models [--config <path>] [--json]` | List active BYOK models and `M1500..M1649` slot assignments |
-| `node cli.mjs export [file\|-] [--plain] [--passphrase ...] [--config <path>]` | Re-export stored profiles as `agy-byok-bundle-v1` |
+| `node cli.mjs import <file\|-> [--passphrase ...] [-c\|--config <dest>] [--enable]` | Import encrypted/plaintext `agy-byok-bundle-v1` or raw `config_json_v1` (max 2 MB) |
+| `node cli.mjs start [-p\|--port 45169] [--host <loopback>] [-c\|--config <path>] [--upstream <urls>]` | Start strict-loopback HTTP proxy on `127.0.0.1:<port>` (or `::1`) |
+| `node cli.mjs models [-c\|--config <path>] [--json]` | List active BYOK models and `M1500..M1649` slot assignments |
+| `node cli.mjs export [file\|-] [--plain] [--passphrase ...] [-c\|--config <path>]` | Re-export stored profiles as `agy-byok-bundle-v1` |
+| `node cli.mjs help` / `-h` / `--help` / `-v` / `--version` | Show CLI usage or print proxy version |
+
+> **Security note on `--passphrase`:** Passing secrets via `--passphrase` exposes them in process listings (`ps`) and shell history. Prefer the interactive hidden prompt or the `AGY_BYOK_PASSPHRASE` environment variable.
 
 Environment variables: `AGY_BYOK_PROXY_PORT`, `AGY_BYOK_CONFIG_PATH`, `AGY_BYOK_CONFIG_DIR`, `AGY_BYOK_PASSPHRASE`, `AGY_CLOUDCODE_UPSTREAM`, `ANTIGRAVITY_DESKTOP_BIN`.
 
@@ -100,7 +103,7 @@ Plaintext envelope:
 }
 ```
 
-Encrypted envelope (WebCrypto-compatible `PBKDF2-SHA256` + `AES-256-GCM`, no AAD, 16-byte auth tag appended to ciphertext, inner UTF-8 JSON `{"config":...,"slotMap":...}`):
+Encrypted envelope (WebCrypto-compatible `PBKDF2-SHA256` with `100,000`–`2,000,000` iterations, default `200,000` + `AES-256-GCM`, no AAD, 16-byte auth tag appended to ciphertext, inner UTF-8 JSON `{"config":...,"slotMap":...}`, max 2 MB):
 
 ```json
 {
@@ -119,9 +122,10 @@ Encrypted envelope (WebCrypto-compatible `PBKDF2-SHA256` + `AES-256-GCM`, no AAD
 
 ## Security Model
 
-- **Strict Loopback Binding:** Refuses non-loopback hosts (`0.0.0.0`, LAN IPs). Binds strictly to `127.0.0.1` (or `::1`).
-- **Secret Storage:** Imported configs and exported files are written atomically with `0600` POSIX permissions inside a `0700` directory.
-- **No Secret Logging:** `/health` and proxy logs never output OAuth `Authorization` headers, API keys, or custom secret headers.
+- **Strict Loopback Binding & CSRF/DNS-Rebinding Defense:** Refuses non-loopback bind hosts (`0.0.0.0`, LAN IPs) and strictly binds to `127.0.0.1` (or `::1`). Every request must carry a loopback `Host` header (`127.0.0.1`, `localhost`, or `[::1]`), requests carrying browser `Origin` or cross-origin `Sec-Fetch-Site` headers are rejected with `403`, and CORS-safelisted `Content-Type` values (`text/plain`, `application/x-www-form-urlencoded`, `multipart/form-data`) on `/cloudcode/*` POSTs are rejected with `415`.
+- **SSRF & Injection Guards:** Enforces `http:`/`https:` schemes on all upstream URLs, blocks cloud-metadata/link-local addresses (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`) and self-proxy loopback targets, validates GenAI model IDs against path/query traversal, and strips hop-by-hop/framing/CRLF `customHeaders`.
+- **Secret Storage:** Configs and exported bundle files are written atomically using exclusive temp files (`O_EXCL` / `flag: 'wx'`) with `0600` POSIX permissions; newly created parent directories (and the dedicated `agy-desktop-byok` directory) receive `0700` without modifying permissions on pre-existing shared directories like `$HOME` or `/tmp`.
+- **Redacted Diagnostics:** `/health`, proxy logs, and error responses strip URL credentials and redact Bearer tokens, API keys (`x-api-key`, `x-goog-api-key`, `?key=`, active profile keys, and secret custom headers).
 
 ## Running Automated Tests
 

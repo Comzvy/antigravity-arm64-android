@@ -8,7 +8,7 @@ Modular AArch64 ELF binary patcher for Adapting the Linux ARM64 `language_server
 | :--- | :--- |
 | `pipeline.py` | CLI and Python orchestrator running all 11 patch modules (`--verify`, `--dry-run`, `--allow-missing`, `--skip-gates`, `--manifest`). |
 | `engine/` | `elf_scanner.py` (ELF64/.text + section vaddr/offset mapping + `PT_LOAD` fallback), `pclntab_scanner.py` (cached Go `pclntab` lookup, Go PIE `.text` resolution via `pcHeader.textStart`/`.rela.dyn`, and AArch64 `MOVZ` encoder), `byte_replacer.py`, `reporter.py`. |
-| `tests/` | `test_byte_replacer.py`, `test_elf_scanner.py`, `test_pclntab_scanner.py`, `test_pidfd.py`, `test_plugin_cli.py`, `test_pty_shell.py`, `test_full_pipeline.py`, `run_all.sh`. |
+| `tests/` | `test_byte_replacer.py`, `test_elf_scanner.py`, `test_full_pipeline.py`, `test_pclntab_scanner.py`, `test_pidfd.py`, `test_plugin_cli.py`, `test_prepare_runtime.py`, `test_pty_shell.py`, `test_syscalls_fail_closed.py`, `run_all.sh`. |
 
 ## Patch Modules (`groups/`)
 

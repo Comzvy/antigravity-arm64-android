@@ -173,10 +173,131 @@ public final class WakeLockHolderTest {
         assertFalse("acquire ignored after shutdown", holder.isHeld());
     }
 
+    private static void testStreamingIdleCallbackAcrossAllMethods() {
+        // Verify every pruning method fires onStreamingBecameIdle() exactly once when a
+        // streaming lease expires before pendingExpiryTask runs.
+        String[] triggers = {
+                "isHeld",
+                "getActiveLeaseCount",
+                "getActiveTagCount",
+                "hasLease",
+                "hasActiveBackgroundWork",
+                "hasActiveStreamingWork",
+                "acquireLease",
+                "pulseLease"
+        };
+        for (String trigger : triggers) {
+            FakeBackend backend = new FakeBackend();
+            FakeClock clock = new FakeClock();
+            WakeLockHolder holder = new WakeLockHolder(backend, clock, false);
+            final AtomicInteger idleCount = new AtomicInteger(0);
+            holder.setBackgroundStreamingListener(new WakeLockHolder.BackgroundStreamingListener() {
+                @Override
+                public void onStreamingBecameIdle() {
+                    idleCount.incrementAndGet();
+                }
+            });
+
+            holder.pulseLease(WakeLockHolder.LEASE_TUNNEL_ACTIVITY, 10_000L);
+            assertEq(trigger + ": streaming active initially", 0, idleCount.get());
+            clock.advance(10_001L);
+
+            if ("isHeld".equals(trigger)) {
+                assertFalse("isHeld sees expiry", holder.isHeld());
+            } else if ("getActiveLeaseCount".equals(trigger)) {
+                assertEq("getActiveLeaseCount sees expiry", 0, holder.getActiveLeaseCount());
+            } else if ("getActiveTagCount".equals(trigger)) {
+                assertEq("getActiveTagCount sees expiry", 0, holder.getActiveTagCount());
+            } else if ("hasLease".equals(trigger)) {
+                assertFalse("hasLease sees expiry", holder.hasLease(WakeLockHolder.LEASE_TUNNEL_ACTIVITY));
+            } else if ("hasActiveBackgroundWork".equals(trigger)) {
+                assertFalse("hasActiveBackgroundWork sees expiry", holder.hasActiveBackgroundWork());
+            } else if ("hasActiveStreamingWork".equals(trigger)) {
+                assertFalse("hasActiveStreamingWork sees expiry", holder.hasActiveStreamingWork());
+            } else if ("acquireLease".equals(trigger)) {
+                holder.acquireLease(WakeLockHolder.LEASE_FOREGROUND, 30_000L);
+            } else if ("pulseLease".equals(trigger)) {
+                holder.pulseLease(WakeLockHolder.LEASE_FOREGROUND, 30_000L);
+            }
+
+            assertEq(trigger + ": onStreamingBecameIdle fired once", 1, idleCount.get());
+            // Subsequent read calls must NOT double-fire the idle callback
+            holder.isHeld();
+            holder.hasActiveStreamingWork();
+            holder.pruneExpired();
+            assertEq(trigger + ": onStreamingBecameIdle not double-fired", 1, idleCount.get());
+        }
+    }
+
+    private static void testMonotonicClockTunnelTimeoutAndUnconditionalRelease() {
+        assertEq("TUNNEL_ACTIVITY_LEASE_TIMEOUT_MS raised to 90s",
+                90_000L, WakeLockHolder.TUNNEL_ACTIVITY_LEASE_TIMEOUT_MS);
+
+        long t1 = WakeLockHolder.monotonicNowMs();
+        long t2 = WakeLockHolder.monotonicNowMs();
+        assertTrue("monotonicNowMs is non-decreasing", t2 >= t1);
+
+        // Verify unconditional backend.release() even if backend.isHeld() returns false
+        // (e.g. CPU WakeLock timed out while WifiLock is still held).
+        final AtomicInteger rawReleaseCalls = new AtomicInteger(0);
+        WakeLockHolder.LockBackend splitBackend = new WakeLockHolder.LockBackend() {
+            boolean cpuHeld = false;
+            boolean wifiHeld = false;
+
+            @Override
+            public void acquire(long timeoutMs) {
+                cpuHeld = true;
+                wifiHeld = true;
+            }
+
+            @Override
+            public void release() {
+                rawReleaseCalls.incrementAndGet();
+                cpuHeld = false;
+                wifiHeld = false;
+            }
+
+            @Override
+            public boolean isHeld() {
+                // Simulates CPU wakeLock expired while wifiLock stayed held
+                return cpuHeld && wifiHeld;
+            }
+        };
+        FakeClock clock = new FakeClock();
+        WakeLockHolder holder = new WakeLockHolder(splitBackend, clock, false);
+        holder.acquireLease("split-test", 5_000L);
+        // Force releaseAll when backend might report isHeld()==false
+        holder.releaseAll();
+        assertEq("backend.release called unconditionally", 1, rawReleaseCalls.get());
+
+        // Verify expiry scheduler skips redundant rescheduling when earliestExpiry is unchanged
+        FakeBackend schedBackend = new FakeBackend();
+        WakeLockHolder autoHolder = new WakeLockHolder(schedBackend, clock, true);
+        try {
+            autoHolder.acquireLease("sched-a", 60_000L);
+            int afterAcquire = autoHolder.getScheduleCount();
+            assertEq("scheduled once on acquire", 1, afterAcquire);
+            autoHolder.isHeld();
+            autoHolder.getActiveLeaseCount();
+            autoHolder.getActiveTagCount();
+            autoHolder.hasActiveBackgroundWork();
+            autoHolder.hasActiveStreamingWork();
+            assertEq("read queries do not reschedule expiry task", afterAcquire, autoHolder.getScheduleCount());
+
+            // Adding a shorter lease changes earliestExpiry -> reschedules once
+            autoHolder.acquireLease("sched-b", 10_000L);
+            assertEq("shorter lease triggers single reschedule", 2, autoHolder.getScheduleCount());
+        } finally {
+            autoHolder.shutdown();
+        }
+    }
+
     public static void main(String[] args) {
         testIdleByDefaultAndRefCountedLeases();
         testForegroundVsBackgroundAndPulseLease();
         testSafetyTimeoutClampingAndLeakedLeaseExpiry();
+        testStreamingIdleCallbackAcrossAllMethods();
+        testMonotonicClockTunnelTimeoutAndUnconditionalRelease();
         System.out.println("WakeLockHolderTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

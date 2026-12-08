@@ -453,10 +453,14 @@ for (const ch of css) {
 assert.strictEqual(braceDepth, 0, 'unclosed { in media_zoom CSS');
 assert.strictEqual(parenDepth, 0, 'unclosed ( in media_zoom CSS');
 
-// Strict CSS theme neutrality (no hardcoded hex/rgb/hsl colors)
+// Strict CSS theme neutrality (no hardcoded hex/rgb/hsl colors) & Chromium <105/<111 safety
 assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css), 'media_zoom CSS must not hardcode hex colors');
 assert.ok(!/\brgba?\s*\(/i.test(css), 'media_zoom CSS must not hardcode rgb/rgba colors');
 assert.ok(!/\bhsla?\s*\(/i.test(css), 'media_zoom CSS must not hardcode hsl/hsla colors');
+assert.ok(!css.includes(':has('), 'media_zoom CSS must avoid :has() for Chromium <105 compatibility');
+assert.ok(css.includes('.agy-mz-upstream-zoom-hidden'), 'media_zoom CSS must hide upstream viewport zoom controls via explicit helper class');
+assert.ok(css.includes('background: var(--background);\n  background: color-mix(in srgb, var(--background) 82%, transparent);'),
+  'media_zoom lightbox overlay must declare fallback background before color-mix()');
 assert.ok(css.includes('var(--card)') && css.includes('var(--foreground)') && css.includes('var(--border)'),
   'media_zoom CSS must use native Antigravity theme tokens');
 assert.ok(css.includes('touch-action: none !important;'), 'viewer stage must enforce touch-action: none');
@@ -879,6 +883,8 @@ fakeRoot.addEventListener('mousedown', () => { rootMouseDownCaptureCount++; }, t
 
 const vp = makeNodeIn(fdoc, fakeRoot, 'div', { 'data-testid': 'zoomable-media-viewport' }, { width: 360, height: 600 });
 const vpToolbar = makeNodeIn(fdoc, vp, 'div', { 'data-testid': 'media-viewport-toolbar' }, { width: 360, height: 40 });
+const upstreamZoomGroup = makeNodeIn(fdoc, vpToolbar, 'div', {}, { width: 120, height: 28 });
+makeNodeIn(fdoc, upstreamZoomGroup, 'span', { 'data-testid': 'media-zoom-percent' }, { width: 40, height: 20 });
 const panBtn = makeNodeIn(fdoc, vpToolbar, 'button', { 'data-testid': 'media-mode-pan', 'aria-pressed': 'false' }, { width: 40, height: 28 });
 const vpStage = makeNodeIn(fdoc, vp, 'div', { 'data-testid': 'media-viewport-stage' }, { width: 360, height: 560 });
 let vpUpstreamWheelCount = 0;
@@ -901,6 +907,8 @@ commentPinBtn.addEventListener('click', () => { commentPinClicked++; });
 localEnv.api.scan(localEnv.doc);
 assert.strictEqual(localEnv.api.getActiveCount().viewports, 1, 'must enhance once image-file-viewer mounts');
 assert.strictEqual(vp.classList.contains('agy-mz-viewport-enhanced'), true);
+assert.strictEqual(upstreamZoomGroup.classList.contains('agy-mz-upstream-zoom-hidden'), true,
+  'enhancing viewport must toggle .agy-mz-upstream-zoom-hidden on upstream zoom group');
 const vpZoomIn = vpToolbar.querySelector('[data-testid="agy-mz-zoom-in"]');
 const vpReadout = vpToolbar.querySelector('[data-testid="agy-mz-zoom-reset"]');
 assert.ok(vpZoomIn && vpReadout, 'standalone viewport must receive upgraded zoom controls');
@@ -940,6 +948,8 @@ assert.strictEqual(inputWheel.defaultPrevented, false, 'wheel inside comment tex
 vpLayer.removeChild(vpViewer);
 localEnv.api.scan(localEnv.doc);
 assert.strictEqual(localEnv.api.getActiveCount().viewports, 0, 'unmounting image-file-viewer must prune viewport');
+assert.strictEqual(upstreamZoomGroup.classList.contains('agy-mz-upstream-zoom-hidden'), false,
+  'pruning viewport must clean up .agy-mz-upstream-zoom-hidden');
 
 fakeRoot.parentNode.removeChild(fakeRoot);
 localEnv.api.scan(localEnv.doc);
@@ -984,7 +994,275 @@ fdoc.dispatch('touchmove', { touches: [{ clientX: 100, clientY: 240 }] });
 fdoc.dispatch('click', { button: 0, target: goodImg });
 assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'scroll drag must not open inline lightbox');
 
+// ===========================================================================
+// 8. Security: URI scheme allowlist + inline SVG XSS sanitization
+// ===========================================================================
+{
+  const api = localEnv.api;
+  assert.strictEqual(api.isSafeMediaSrc('https://example.com/diagram.png'), true);
+  assert.strictEqual(api.isSafeMediaSrc('http://127.0.0.1:45157/a.webp'), true);
+  assert.strictEqual(api.isSafeMediaSrc('blob:https://127.0.0.1/abc'), true);
+  assert.strictEqual(api.isSafeMediaSrc('data:image/png;base64,AAAA'), true);
+  assert.strictEqual(api.isSafeMediaSrc('data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E'), true);
+  assert.strictEqual(api.isSafeMediaSrc('/assets/pic.jpg'), true);
+  assert.strictEqual(api.isSafeMediaSrc('./rel.gif'), true);
+  assert.strictEqual(api.isSafeMediaSrc('../parent.avif'), true);
+
+  for (const badSrc of [
+    '',
+    'javascript:alert(1)',
+    '  JAVASCRIPT:alert(1)',
+    'vbscript:msgbox(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'data:text/html;base64,PHNjcmlwdD4=',
+    'file:///etc/passwd',
+    '//evil.example/img.png',
+    'https://example.com/a\r\n.png',
+  ]) {
+    assert.strictEqual(api.isSafeMediaSrc(badSrc), false, `must reject unsafe media src: ${JSON.stringify(badSrc)}`);
+  }
+
+  // Unloaded img with javascript: src must be rejected by both filter & extractInlineMediaInfo
+  const xssImg = makeNodeIn(fdoc, prose, 'img', { src: 'javascript:alert(1)' }, { width: 320, height: 180 }, { complete: false, naturalWidth: 0 });
+  assert.strictEqual(api.isInspectableInlineMedia(xssImg), false, 'javascript: img must never be inspectable');
+  assert.strictEqual(api.extractInlineMediaInfo(xssImg), null, 'extractInlineMediaInfo must reject javascript: src');
+
+  // Public API openInlineLightbox, downloadInlineMedia, copyInlineMediaToClipboard must reject unsafe schemes
+  assert.strictEqual(api.openInlineLightbox({ src: 'javascript:alert(1)', alt: 'xss' }, fdoc), false,
+    'openInlineLightbox must reject javascript: src');
+  assert.strictEqual(api.isInlineLightboxOpen(), false);
+  assert.strictEqual(api.downloadInlineMedia(fdoc, 'javascript:alert(1)', 'evil.png'), false,
+    'downloadInlineMedia must reject javascript: src');
+  assert.strictEqual(api.downloadInlineMedia(fdoc, 'data:text/html,<script>alert(1)</script>', 'evil.html'), false,
+    'downloadInlineMedia must reject data:text/html');
+  let copyResult = null;
+  api.copyInlineMediaToClipboard('javascript:alert(1)', (ok) => { copyResult = ok; });
+  assert.strictEqual(copyResult, false, 'copyInlineMediaToClipboard must reject javascript: src');
+
+  // SVG sanitization: strip <script>, <foreignObject>, on* attributes, and javascript:/data:text/html hrefs
+  function makeRealishSvgNode(tag, attrs = {}, children = []) {
+    const attrMap = Object.assign({}, attrs);
+    const node = {
+      nodeType: 1,
+      tagName: tag,
+      localName: tag.toLowerCase(),
+      parentNode: null,
+      childNodes: [],
+      get children() { return this.childNodes; },
+      get attributes() {
+        return Object.keys(attrMap).map((k) => ({ name: k, value: attrMap[k] }));
+      },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrMap, k) ? attrMap[k] : null; },
+      setAttribute(k, v) { attrMap[k] = String(v); },
+      removeAttribute(k) { delete attrMap[k]; },
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      removeChild(c) {
+        const i = this.childNodes.indexOf(c);
+        if (i >= 0) this.childNodes.splice(i, 1);
+        c.parentNode = null;
+        return c;
+      },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 180 }; },
+      cloneNode(deep) {
+        const clonedKids = deep ? this.childNodes.map((c) => c.cloneNode(true)) : [];
+        return makeRealishSvgNode(this.tagName, attrMap, clonedKids);
+      },
+      get outerHTML() {
+        const attrStr = Object.keys(attrMap).map((k) => ` ${k}="${attrMap[k]}"`).join('');
+        const inner = this.childNodes.map((c) => c.outerHTML).join('');
+        return `<${this.tagName}${attrStr}>${inner}</${this.tagName}>`;
+      },
+    };
+    for (const c of children) node.appendChild(c);
+    return node;
+  }
+
+  const maliciousSvg = makeRealishSvgNode('svg', { onload: 'alert(1)', viewBox: '0 0 320 180' }, [
+    makeRealishSvgNode('script', {}, []),
+    makeRealishSvgNode('foreignObject', {}, [makeRealishSvgNode('body', { onclick: 'evil()' }, [])]),
+    makeRealishSvgNode('rect', { width: '100', height: '50', onclick: 'steal()', onerror: 'bad()' }, []),
+    makeRealishSvgNode('a', { href: 'javascript:alert(2)', 'xlink:href': '  java\tscript:alert(3)' }, [
+      makeRealishSvgNode('path', { d: 'M0 0L10 10' }, []),
+    ]),
+    makeRealishSvgNode('image', { 'xlink:href': 'data:text/html;base64,PHNjcmlwdD4=' }, []),
+    makeRealishSvgNode('set', { attributeName: 'href', to: 'javascript:alert(4)' }, []),
+    makeRealishSvgNode('a', { href: '#safe-node' }, []),
+  ]);
+
+  const sanitizedDataUrl = api.serializeSvgToDataUrl(maliciousSvg);
+  assert.ok(sanitizedDataUrl && sanitizedDataUrl.startsWith('data:image/svg+xml;charset=utf-8,'),
+    'serializeSvgToDataUrl must return valid svg data URL');
+  const decodedSvg = decodeURIComponent(sanitizedDataUrl.slice('data:image/svg+xml;charset=utf-8,'.length));
+  assert.ok(!/<script/i.test(decodedSvg), `serialized SVG must strip <script>, got: ${decodedSvg}`);
+  assert.ok(!/<foreignObject/i.test(decodedSvg), `serialized SVG must strip <foreignObject>, got: ${decodedSvg}`);
+  assert.ok(!/\bonload=/i.test(decodedSvg), `serialized SVG must strip onload=, got: ${decodedSvg}`);
+  assert.ok(!/\bonclick=/i.test(decodedSvg), `serialized SVG must strip onclick=, got: ${decodedSvg}`);
+  assert.ok(!/\bonerror=/i.test(decodedSvg), `serialized SVG must strip onerror=, got: ${decodedSvg}`);
+  assert.ok(!/javascript:/i.test(decodedSvg), `serialized SVG must strip javascript: href, got: ${decodedSvg}`);
+  assert.ok(!/data:text\/html/i.test(decodedSvg), `serialized SVG must strip data:text/html href, got: ${decodedSvg}`);
+  assert.ok(!/<set\b/i.test(decodedSvg), `serialized SVG must strip <set attributeName="href">, got: ${decodedSvg}`);
+  assert.ok(decodedSvg.includes('d="M0 0L10 10"'), 'serialized SVG must preserve benign <path> geometry');
+  assert.ok(decodedSvg.includes('href="#safe-node"'), 'serialized SVG must preserve benign fragment href');
+  // Original live SVG must not be mutated
+  assert.strictEqual(maliciousSvg.childNodes.length, 7, 'sanitize must only mutate cloned SVG, not live DOM');
+}
+
 localEnv.api.teardown();
+
+// ===========================================================================
+// 9. Performance: __agDomScheduler integration + fallback streaming filter & maxWaitMs
+// ===========================================================================
+{
+  // 9a. When window.__agDomScheduler is present, media_zoom subscribes to 'media-viewer'
+  //     and constructs ZERO extra MutationObservers.
+  let fallbackObsConstructed = 0;
+  let subscribedId = null;
+  let subscribedOpts = null;
+  let subscribedCb = null;
+  let unsubCalled = false;
+
+  const schedEnvDoc = (() => {
+    const h = createHarness();
+    h.api.teardown();
+    return h;
+  })();
+  // Fresh context with __agDomScheduler pre-installed
+  const miniWin = {
+    document: schedEnvDoc.doc,
+    __APP_CONFIG__: {},
+    __agDomScheduler: {
+      __installed: true,
+      subscribe(id, cb, opts) {
+        subscribedId = id;
+        subscribedCb = cb;
+        subscribedOpts = opts;
+        return () => { unsubCalled = true; };
+      },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    getSelection() { return { toString: () => '' }; },
+  };
+  schedEnvDoc.doc.defaultView = miniWin;
+  class CountingMO {
+    constructor() { fallbackObsConstructed++; }
+    observe() {}
+    disconnect() {}
+  }
+  const sCtx = {
+    window: miniWin,
+    document: schedEnvDoc.doc,
+    navigator: {},
+    performance: { now: () => 1000 },
+    Date,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    MutationObserver: CountingMO,
+    console,
+  };
+  vm.createContext(sCtx);
+  vm.runInContext(mediaZoomCode, sCtx);
+  assert.strictEqual(fallbackObsConstructed, 0, 'media_zoom must NOT construct its own MutationObserver when __agDomScheduler exists');
+  assert.strictEqual(subscribedId, 'media_zoom');
+  assert.deepStrictEqual(Array.from(subscribedOpts.contexts), ['media-viewer']);
+  assert.strictEqual(subscribedOpts.maxWaitMs, 150, 'media_zoom must set maxWaitMs=150 to prevent streaming starvation');
+  miniWin.__agMediaZoom.teardown();
+  assert.strictEqual(unsubCalled, true, 'teardownMediaZoom must unsubscribe from __agDomScheduler');
+
+  // 9b. Fallback observer (when __agDomScheduler is absent) ignores chat streaming mutations
+  //     and enforces maxWaitMs=150ms so fast continuous media mutations never starve scan.
+  let fbNow = 20000;
+  let fbNextId = 1;
+  const fbTimers = new Map();
+  let fbObsCb = null;
+  let qsaCalls = 0;
+
+  const fbEnv = createHarness();
+  fbEnv.api.teardown();
+  const fbDoc = fbEnv.doc;
+  const origQsa = fbDoc.querySelectorAll.bind(fbDoc);
+  fbDoc.querySelectorAll = (sel) => {
+    qsaCalls++;
+    return origQsa(sel);
+  };
+  const fbWin = {
+    document: fbDoc,
+    __APP_CONFIG__: {},
+    addEventListener() {},
+    removeEventListener() {},
+    getSelection() { return { toString: () => '' }; },
+  };
+  fbDoc.defaultView = fbWin;
+  class CapturingMO {
+    constructor(cb) { fbObsCb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+  const fbSetTimer = (fn, ms) => {
+    const id = fbNextId++;
+    fbTimers.set(id, { fn, at: fbNow + (ms || 0) });
+    return id;
+  };
+  const fbClearTimer = (id) => fbTimers.delete(id);
+  const fbAdvance = (ms) => {
+    const target = fbNow + ms;
+    while (true) {
+      let earliest = null;
+      let earliestId = null;
+      for (const [id, t] of fbTimers.entries()) {
+        if (t.at <= target && (!earliest || t.at < earliest.at)) {
+          earliest = t;
+          earliestId = id;
+        }
+      }
+      if (!earliest) break;
+      fbNow = earliest.at;
+      fbTimers.delete(earliestId);
+      earliest.fn();
+    }
+    fbNow = target;
+  };
+  const fbCtx = {
+    window: fbWin,
+    document: fbDoc,
+    navigator: {},
+    performance: { now: () => fbNow },
+    Date: Object.assign(function (...a) { return new Date(...a); }, { now: () => fbNow }),
+    setTimeout: fbSetTimer,
+    clearTimeout: fbClearTimer,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    MutationObserver: CapturingMO,
+    console,
+  };
+  vm.createContext(fbCtx);
+  vm.runInContext(mediaZoomCode, fbCtx);
+  assert.ok(typeof fbObsCb === 'function', 'fallback observer must install when __agDomScheduler is absent');
+
+  // Stream 50 chunks into [data-testid="agent-response"] -> must trigger ZERO scans!
+  const streamBox = makeNodeIn(fbDoc, fbDoc.body, 'div', { 'data-testid': 'agent-response' }, { width: 360, height: 300 });
+  qsaCalls = 0;
+  for (let i = 0; i < 50; i++) {
+    const sp = makeNodeIn(fbDoc, streamBox, 'span', {}, { width: 50, height: 16 });
+    fbObsCb([{ target: streamBox, addedNodes: [sp], removedNodes: [] }]);
+    fbAdvance(10);
+  }
+  fbAdvance(500);
+  assert.strictEqual(qsaCalls, 0, 'fallback observer must ignore chat streaming mutations (0 scans)');
+
+  // Continuous relevant media-modal mutations every 15ms (< 32ms debounce) must NOT starve beyond 150ms maxWaitMs!
+  const burstModal = makeNodeIn(fbDoc, fbDoc.body, 'div', { 'data-testid': 'media-modal' }, { width: 360, height: 700 });
+  qsaCalls = 0;
+  for (let i = 0; i < 12; i++) {
+    fbObsCb([{ target: fbDoc.body, addedNodes: [burstModal], removedNodes: [] }]);
+    fbAdvance(15); // 12 * 15ms = 180ms > 150ms maxWaitMs, every interval < 32ms debounce
+  }
+  assert.ok(qsaCalls > 0, 'fallback scheduleScan must fire within maxWaitMs=150ms even under continuous 15ms mutations');
+  fbWin.__agMediaZoom.teardown();
+}
+
 console.log('media_zoom selftest: OK');
 EOF
 fi

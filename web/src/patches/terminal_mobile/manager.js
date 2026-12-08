@@ -135,11 +135,14 @@ function registerTerminal(term, containerEl, onResize, fitFn) {
 
   var existing = findEntryByTerm(term);
   if (existing) {
-    existing.containerEl = containerEl;
-    existing.onResize = onResize;
-    existing.fitFn = fitFn;
-    activeTerminalEntry = existing;
-    return;
+    if (existing.containerEl !== containerEl) {
+      unregisterTerminal(term);
+    } else {
+      existing.onResize = onResize;
+      existing.fitFn = fitFn;
+      activeTerminalEntry = existing;
+      return;
+    }
   }
 
   var hostEl = findHostEl(containerEl);

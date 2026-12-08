@@ -51,49 +51,102 @@ function containsAny(haystack, needles) {
   return false;
 }
 
-function extractJsonStringField(json, field) {
-  const needle = `"${field}"`;
-  const idx = json.indexOf(needle);
-  if (idx < 0) return '';
-  const colon = json.indexOf(':', idx + needle.length);
-  if (colon < 0) return '';
-  const startQuote = json.indexOf('"', colon + 1);
-  if (startQuote < 0) return '';
-  let out = '';
-  let escaped = false;
-  for (let i = startQuote + 1; i < json.length; i++) {
-    const c = json[i];
-    if (escaped) {
-      out += c;
-      escaped = false;
-    } else if (c === '\\') {
-      escaped = true;
-    } else if (c === '"') {
-      break;
-    } else {
-      out += c;
+export function extractJsonStringField(json, field) {
+  if (!json || typeof json !== 'string' || !field) return '';
+  try {
+    const parsed = JSON.parse(json);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (Object.prototype.hasOwnProperty.call(parsed, field) && typeof parsed[field] === 'string') {
+        return parsed[field].trim();
+      }
+      if (
+        parsed.error &&
+        typeof parsed.error === 'object' &&
+        !Array.isArray(parsed.error) &&
+        Object.prototype.hasOwnProperty.call(parsed.error, field) &&
+        typeof parsed.error[field] === 'string'
+      ) {
+        return parsed.error[field].trim();
+      }
+      return '';
     }
+  } catch {
+    // Fallback to safe scanner for truncated/non-JSON payloads
   }
-  return out.trim();
+
+  const needle = `"${field}"`;
+  let searchFrom = 0;
+  while (searchFrom < json.length) {
+    const idx = json.indexOf(needle, searchFrom);
+    if (idx < 0) return '';
+    let pos = idx + needle.length;
+    while (pos < json.length && /\s/.test(json[pos])) pos++;
+    if (pos >= json.length || json[pos] !== ':') {
+      searchFrom = idx + needle.length;
+      continue;
+    }
+    pos++;
+    while (pos < json.length && /\s/.test(json[pos])) pos++;
+    if (pos >= json.length || json[pos] !== '"') {
+      // Non-string value (null, number, bool, object, array): do NOT grab next key/string!
+      searchFrom = pos + 1;
+      continue;
+    }
+    let out = '';
+    let escaped = false;
+    for (let i = pos + 1; i < json.length; i++) {
+      const c = json[i];
+      if (escaped) {
+        out += c;
+        escaped = false;
+      } else if (c === '\\') {
+        escaped = true;
+      } else if (c === '"') {
+        break;
+      } else {
+        out += c;
+      }
+    }
+    return out.trim();
+  }
+  return '';
 }
 
-function redactSensitiveTokens(text) {
+export function redactSensitiveTokens(text, extraSecrets = []) {
   if (!text || typeof text !== 'string') return '';
-  return text
+  let out = text
+    .replace(/(https?:\/\/)([^/@\s]+)@/gi, '$1[REDACTED]@')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/((?:x-api-key|x-goog-api-key|api[-_]?key)\s*[:=]\s*["']?)[A-Za-z0-9._~+/-]{4,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:key|api_key|apikey|token|access_token)=)[^&\s'"}\]]+/gi, '$1[REDACTED]')
     .replace(
-      /\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{10,}|gsk_[0-9A-Za-z_-]{10,}|xai-[0-9A-Za-z_-]{10,})\b/g,
+      /\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{10,}|gsk_[0-9A-Za-z_-]{10,}|xai-[0-9A-Za-z_-]{10,}|hf_[0-9A-Za-z_-]{10,}|r8_[0-9A-Za-z_-]{10,})\b/g,
       '[REDACTED]',
     );
+  if (Array.isArray(extraSecrets) && extraSecrets.length > 0) {
+    const uniq = Array.from(
+      new Set(
+        extraSecrets
+          .filter((s) => typeof s === 'string' && s.trim().length >= 6)
+          .map((s) => s.trim()),
+      ),
+    ).sort((a, b) => b.length - a.length);
+    for (const secret of uniq) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED]');
+      }
+    }
+  }
+  return out;
 }
 
-function extractShortError(body) {
+function extractShortError(body, extraSecrets = []) {
   if (!body || typeof body !== 'string') return '';
   const trimmed = body.trim();
   if (!trimmed) return '';
   let extracted = extractJsonStringField(trimmed, 'message');
   if (!extracted) extracted = extractJsonStringField(trimmed, 'detail');
-  const clean = redactSensitiveTokens((extracted || trimmed).replace(/\s+/g, ' '));
+  const clean = redactSensitiveTokens((extracted || trimmed).replace(/\s+/g, ' '), extraSecrets);
   return clean.length > 140 ? `${clean.slice(0, 140)}...` : clean;
 }
 
@@ -183,10 +236,11 @@ export function classifyHttpFailure(
   retryAfterHeader,
   configuredCooldownMs,
   nowMs = Date.now(),
+  extraSecrets = [],
 ) {
   const baseCd = clampCooldown(configuredCooldownMs);
   const bodyLower = typeof responseBody === 'string' ? responseBody.toLowerCase() : '';
-  const preview = extractShortError(responseBody);
+  const preview = extractShortError(responseBody, extraSecrets);
 
   if (statusCode === 401) {
     const cd = Math.max(baseCd, 86_400_000);
@@ -339,17 +393,22 @@ export function classifyHttpFailure(
     if (
       containsAny(bodyLower, [
         'credit balance',
-        'insufficient',
-        'quota',
+        'insufficient_quota',
+        'insufficient quota',
+        'insufficient credits',
+        'insufficient balance',
+        'insufficient funds',
+        'exceeded your current quota',
+        'quota exceeded',
         'billing',
-        'balance',
-        'payment',
+        'payment required',
         'spend limit',
-        'budget',
+        'spending limit',
         'account suspended',
         'out of credits',
         'no credits',
-        'used up',
+        'credits used up',
+        'quota used up',
       ])
     ) {
       return {
@@ -420,7 +479,7 @@ export function classifyHttpFailure(
   };
 }
 
-export function classifyNetworkFailure(err, configuredCooldownMs) {
+export function classifyNetworkFailure(err, configuredCooldownMs, extraSecrets = []) {
   const baseCd = clampCooldown(configuredCooldownMs);
   const cd = Math.min(baseCd, 30_000);
   let msg =
@@ -429,6 +488,7 @@ export function classifyNetworkFailure(err, configuredCooldownMs) {
       : err && err.name
         ? err.name
         : 'Network error';
+  msg = redactSensitiveTokens(msg.replace(/\s+/g, ' '), extraSecrets);
   if (msg.length > 140) msg = `${msg.slice(0, 140)}...`;
   return {
     shouldFailover: true,
@@ -509,7 +569,13 @@ export class AiProfileHealth {
   clearTransientIfNotExhausted(profileId) {
     if (!profileId || !String(profileId).trim()) return;
     const st = this.states.get(profileId);
-    if (st && st.status !== STATUS_EXHAUSTED && st.status !== STATUS_HEALTHY) {
+    if (
+      st &&
+      st.status !== STATUS_EXHAUSTED &&
+      st.status !== STATUS_AUTH_ERROR &&
+      st.status !== STATUS_HEALTHY &&
+      !st.permanent
+    ) {
       st.status = STATUS_HEALTHY;
       st.lastError = '';
       st.lastErrorCode = 0;

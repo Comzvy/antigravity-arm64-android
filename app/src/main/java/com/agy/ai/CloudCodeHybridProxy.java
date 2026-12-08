@@ -1469,6 +1469,7 @@ public final class CloudCodeHybridProxy {
         try {
             String proto = cand.wireProtocol;
             String targetUrl;
+            JSONObject outboundReq;
             byte[] outBytes;
 
             if ("genai".equals(proto)) {
@@ -1504,17 +1505,20 @@ public final class CloudCodeHybridProxy {
                         }
                     }
                 }
+                outboundReq = genReq;
                 outBytes = genReq.toString().getBytes(StandardCharsets.UTF_8);
             } else if ("anthropic".equals(proto)) {
                 String baseUrl = cand.baseUrl.isEmpty() ? "https://api.anthropic.com/v1" : cand.baseUrl;
                 targetUrl = AiModelManager.resolveAnthropicMessagesUrl(baseUrl);
                 JSONObject anthReq = GeminiWireTranslator.geminiToAnthropicRequest(
                         innerGeminiReq, actualModelId, cand.rawJson, isStream, effectiveEffort);
+                outboundReq = anthReq;
                 outBytes = anthReq.toString().getBytes(StandardCharsets.UTF_8);
             } else {
                 targetUrl = AiModelManager.resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, proto);
                 JSONObject oaiReq = GeminiWireTranslator.geminiToOpenAiRequest(
                         innerGeminiReq, actualModelId, isStream, effectiveEffort, cand.providerId);
+                outboundReq = oaiReq;
                 outBytes = oaiReq.toString().getBytes(StandardCharsets.UTF_8);
             }
 
@@ -1587,7 +1591,7 @@ public final class CloudCodeHybridProxy {
                         "application/json; charset=utf-8", errBody);
             }
 
-            int approxPromptTokens = Math.max(1, outBytes.length / 4);
+            int approxPromptTokens = GeminiWireTranslator.estimatePromptTokens(outboundReq);
             if ("genai".equals(proto)) {
                 if (isStream) {
                     GeminiWireTranslator.wrapGenAiSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);

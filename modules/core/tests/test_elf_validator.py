@@ -2,6 +2,7 @@
 """
 test_elf_validator.py - Unit tests for ELF header, AArch64 architecture, and type verification.
 """
+import json
 import unittest
 import os
 import sys
@@ -23,6 +24,7 @@ class TestElfValidator(unittest.TestCase):
     def setUp(self):
         self.loader_path = os.path.join(MODULE_ROOT, "glibc", "ld-linux-aarch64.so.1")
         self.archive_path = os.path.join(MODULE_ROOT, "pristine", "language_server.tar.gz")
+        self.checksums_path = os.path.join(MODULE_ROOT, "spec", "checksums.json")
 
     def test_01_valid_elf_loader(self):
         self.assertTrue(os.path.isfile(self.loader_path))
@@ -35,12 +37,20 @@ class TestElfValidator(unittest.TestCase):
             elf_header.validate_elf_header(self.archive_path)
 
     def test_03_checksum_verification(self):
-        expected_binary_sha = "12752824b47ad5ea9eb6e02b02b340805a0f8da017d500bd67e7fc591b58d527"
+        with open(self.checksums_path, "r", encoding="utf-8") as f:
+            spec = json.load(f)
+        expected_archive_sha = spec["archive"]["sha256"]
+        expected_binary_sha = spec["binary"]["sha256"]
+        expected_binary_size = spec["binary"].get("size")
+
+        self.assertTrue(checksum_checker.verify_checksum(self.archive_path, expected_archive_sha))
         tmp_dir = tempfile.mkdtemp(prefix="agy_elf_test_")
         try:
-            extracted_bin = os.path.join(tmp_dir, "language_server")
+            extracted_bin = os.path.join(tmp_dir, spec["binary"]["filename"])
             self.assertTrue(extractor.extract_core(self.archive_path, extracted_bin))
             self.assertTrue(checksum_checker.verify_checksum(extracted_bin, expected_binary_sha))
+            if expected_binary_size is not None:
+                self.assertEqual(os.path.getsize(extracted_bin), int(expected_binary_size))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

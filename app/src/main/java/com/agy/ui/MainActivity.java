@@ -84,8 +84,15 @@ public class MainActivity extends Activity
     private boolean activityStarted = false;
     private boolean activityResumed = false;
     private boolean webViewTimersSuspended = false;
+    private final Object voiceStateLock = new Object();
     private volatile boolean voiceModeActive = false;
     private volatile long voiceModeExpiresAtMs = 0L;
+    private boolean voiceSttActive = false;
+    private long voiceSttExpiresAtMs = 0L;
+    private boolean voiceTtsActive = false;
+    private long voiceTtsExpiresAtMs = 0L;
+    private int voiceTranscribeCount = 0;
+    private long voiceTranscribeExpiresAtMs = 0L;
     private int loadedGeneration = -1;
     private long splashDeadline;
 
@@ -130,7 +137,7 @@ public class MainActivity extends Activity
             return;
         }
         if (CoreRuntimeState.serverUrl != null && webViewHost != null) {
-            splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+            splashDeadline = WakeLockHolder.monotonicNowMs() + SPLASH_TIMEOUT_MS;
             int generation = CoreRuntimeState.readyGeneration;
             if (!appLoaded || generation != loadedGeneration) {
                 appLoaded = true;
@@ -149,7 +156,7 @@ public class MainActivity extends Activity
             splash.showLoading();
         }
         if (CoreRuntimeState.serverUrl == null && splash != null && !splash.isFatalShown()
-                && System.currentTimeMillis() > splashDeadline) {
+                && WakeLockHolder.monotonicNowMs() > splashDeadline) {
             splash.showFatalError("core did not start within " + (SPLASH_TIMEOUT_MS / 1000) + "s");
         }
     }
@@ -162,7 +169,7 @@ public class MainActivity extends Activity
                 @Override
                 public void run() {
                     act.handler.removeCallbacks(act.splashWatchdog);
-                    act.splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+                    act.splashDeadline = WakeLockHolder.monotonicNowMs() + SPLASH_TIMEOUT_MS;
                     if (act.splash != null && !act.splash.isFatalShown()) {
                         act.splash.showLoading();
                     }
@@ -231,7 +238,7 @@ public class MainActivity extends Activity
 
         splash.installExitAnimation(this);
 
-        splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+        splashDeadline = WakeLockHolder.monotonicNowMs() + SPLASH_TIMEOUT_MS;
         requestStoragePermissions();
 
         startCoreService();
@@ -256,7 +263,7 @@ public class MainActivity extends Activity
         splash.clearFatal();
         appLoaded = false;
         loadedGeneration = -1;
-        splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+        splashDeadline = WakeLockHolder.monotonicNowMs() + SPLASH_TIMEOUT_MS;
         splash.showLoading();
         CoreServiceLauncher.stop(this);
         try {
@@ -328,29 +335,134 @@ public class MainActivity extends Activity
         }
     }
 
-    /** Tracks active Voice Mode so background timer suspension and screen-on flags stay accurate. */
-    public void setVoiceModeActive(final boolean active) {
-        this.voiceModeActive = active;
-        this.voiceModeExpiresAtMs = active
-                ? System.currentTimeMillis() + WakeLockHolder.VOICE_LEASE_TIMEOUT_MS
-                : 0L;
+    /** Tracks active Voice Mode (manual compatibility hook). */
+    public void setVoiceModeActive(boolean active) {
+        long now = WakeLockHolder.monotonicNowMs();
+        synchronized (voiceStateLock) {
+            this.voiceModeActive = active;
+            this.voiceModeExpiresAtMs = active ? now + WakeLockHolder.VOICE_LEASE_TIMEOUT_MS : 0L;
+        }
+        syncVoiceWindowAndIdleState();
+    }
+
+    /** Tracks Speech-to-Text activity independently from TTS/transcribe leases. */
+    public void setVoiceSttActive(boolean active) {
+        long now = WakeLockHolder.monotonicNowMs();
+        synchronized (voiceStateLock) {
+            this.voiceSttActive = active;
+            this.voiceSttExpiresAtMs = active ? now + WakeLockHolder.VOICE_LEASE_TIMEOUT_MS : 0L;
+        }
+        if (active) {
+            CoreServerService.pulseWakeLease(
+                    WakeLockHolder.LEASE_VOICE_STT,
+                    WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        } else {
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_STT);
+        }
+        syncVoiceWindowAndIdleState();
+    }
+
+    /** Tracks Text-to-Speech activity independently from STT/transcribe leases. */
+    public void setVoiceTtsActive(boolean active) {
+        long now = WakeLockHolder.monotonicNowMs();
+        synchronized (voiceStateLock) {
+            this.voiceTtsActive = active;
+            this.voiceTtsExpiresAtMs = active ? now + WakeLockHolder.VOICE_LEASE_TIMEOUT_MS : 0L;
+        }
+        if (active) {
+            CoreServerService.pulseWakeLease(
+                    WakeLockHolder.LEASE_VOICE_TTS,
+                    WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        } else {
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TTS);
+        }
+        syncVoiceWindowAndIdleState();
+    }
+
+    /** Tracks cloud audio transcription requests independently from STT/TTS leases. */
+    public void beginVoiceTranscribe() {
+        long now = WakeLockHolder.monotonicNowMs();
+        synchronized (voiceStateLock) {
+            voiceTranscribeCount++;
+            voiceTranscribeExpiresAtMs = now + WakeLockHolder.VOICE_LEASE_TIMEOUT_MS;
+        }
+        CoreServerService.acquireWakeLease(
+                WakeLockHolder.LEASE_VOICE_TRANSCRIBE,
+                WakeLockHolder.VOICE_LEASE_TIMEOUT_MS);
+        syncVoiceWindowAndIdleState();
+    }
+
+    public void endVoiceTranscribe() {
+        synchronized (voiceStateLock) {
+            if (voiceTranscribeCount > 0) {
+                voiceTranscribeCount--;
+            }
+            if (voiceTranscribeCount == 0) {
+                voiceTranscribeExpiresAtMs = 0L;
+            }
+        }
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TRANSCRIBE);
+        syncVoiceWindowAndIdleState();
+    }
+
+    public static void onVoiceSttEnded() {
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_STT);
+        MainActivity act = activeActivity;
+        if (act != null) {
+            act.setVoiceSttActive(false);
+        }
+    }
+
+    public static void onVoiceTtsEnded() {
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TTS);
+        MainActivity act = activeActivity;
+        if (act != null) {
+            act.setVoiceTtsActive(false);
+        }
+    }
+
+    private void syncVoiceWindowAndIdleState() {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (active && activityResumed) {
+                boolean activeNow = isVoiceModeActive();
+                if (activeNow && activityResumed) {
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 } else {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 }
-                if (!active && !activityStarted) {
+                if (!activeNow && !activityStarted) {
                     maybeSuspendIdleWebView();
                 }
             }
         });
     }
 
-    private boolean isVoiceModeActive() {
-        return voiceModeActive && System.currentTimeMillis() < voiceModeExpiresAtMs;
+    public boolean isVoiceModeActive() {
+        long now = WakeLockHolder.monotonicNowMs();
+        synchronized (voiceStateLock) {
+            boolean stt = voiceSttActive && now < voiceSttExpiresAtMs;
+            if (!stt) {
+                voiceSttActive = false;
+                voiceSttExpiresAtMs = 0L;
+            }
+            boolean tts = voiceTtsActive && now < voiceTtsExpiresAtMs;
+            if (!tts) {
+                voiceTtsActive = false;
+                voiceTtsExpiresAtMs = 0L;
+            }
+            boolean tr = voiceTranscribeCount > 0 && now < voiceTranscribeExpiresAtMs;
+            if (!tr && voiceTranscribeCount > 0) {
+                voiceTranscribeCount = 0;
+                voiceTranscribeExpiresAtMs = 0L;
+            }
+            boolean manual = voiceModeActive && now < voiceModeExpiresAtMs;
+            if (!manual) {
+                voiceModeActive = false;
+                voiceModeExpiresAtMs = 0L;
+            }
+            return stt || tts || tr || manual;
+        }
     }
 
     /** True while MainActivity is started in the foreground (used by CoreServerService on cold bind). */
@@ -418,10 +530,21 @@ public class MainActivity extends Activity
         activityStarted = false;
         activityResumed = false;
         foregroundActive = false;
-        voiceModeActive = false;
-        voiceModeExpiresAtMs = 0L;
+        synchronized (voiceStateLock) {
+            voiceModeActive = false;
+            voiceModeExpiresAtMs = 0L;
+            voiceSttActive = false;
+            voiceSttExpiresAtMs = 0L;
+            voiceTtsActive = false;
+            voiceTtsExpiresAtMs = 0L;
+            voiceTranscribeCount = 0;
+            voiceTranscribeExpiresAtMs = 0L;
+        }
         CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_FOREGROUND);
         CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE);
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_STT);
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TTS);
+        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TRANSCRIBE);
         CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
         com.agy.voice.VoiceBridge.shutdown();
         if (activeActivity == this) {
@@ -498,7 +621,11 @@ public class MainActivity extends Activity
                 WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
         if (webViewTimersSuspended && webViewHost != null) {
             webViewTimersSuspended = false;
-            AppLifecycle.resumeTimersOnly(webViewHost.getWebView());
+            if (remoteSessionHost == null || !remoteSessionHost.isShowing()) {
+                AppLifecycle.resume(webViewHost.getWebView());
+            } else {
+                AppLifecycle.resumeTimersOnly(webViewHost.getWebView());
+            }
         }
     }
 
@@ -903,8 +1030,7 @@ public class MainActivity extends Activity
             if (granted) {
                 if (ok != null) ok.run();
             } else {
-                setVoiceModeActive(false);
-                CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE);
+                setVoiceSttActive(false);
                 if (fail != null) fail.run();
             }
             return;

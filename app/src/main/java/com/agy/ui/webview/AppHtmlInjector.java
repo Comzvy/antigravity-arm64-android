@@ -15,7 +15,8 @@ import java.util.regex.Pattern;
  * Injects the boot config and the startup_ready script ahead of the app UI,
  * and appends a deterministic cache-busting {@code ?v=<token>} parameter to
  * local static {@code <script src="./...">} and {@code <link href="./...">}
- * URLs so Chromium/V8 can safely cache compiled bytecode across cold starts.
+ * HTML tags (skipping inline {@code <script>}/{@code <style>} bodies and
+ * HTML comments).
  */
 public final class AppHtmlInjector {
 
@@ -96,27 +97,167 @@ public final class AppHtmlInjector {
 
     /**
      * Rewrites relative local static {@code <script src="./...">} and
-     * {@code <link href="./...">} references to include {@code ?v=<assetVersion>}.
-     * External URLs, {@code data:} URIs, HTML files, and already-versioned URLs
-     * are left untouched.
+     * {@code <link href="./...">} tags to include {@code ?v=<assetVersion>}.
+     * Inline {@code <script>}/{@code <style>} bodies, HTML comments, external
+     * URLs, {@code data:} URIs, HTML files, and already-versioned URLs are left
+     * untouched.
      */
     static String appendAssetVersionToHtml(String html, String assetVersion) {
         String safeVersion = LocalAssetServer.sanitizeVersionToken(assetVersion);
         if (html == null || html.isEmpty() || safeVersion == null) {
             return html;
         }
-        Matcher matcher = LOCAL_ASSET_TAG_PATTERN.matcher(html);
-        StringBuffer sb = new StringBuffer(html.length() + 256);
-        while (matcher.find()) {
+        int len = html.length();
+        StringBuilder out = new StringBuilder(len + 256);
+        int i = 0;
+        while (i < len) {
+            int lt = html.indexOf('<', i);
+            if (lt < 0) {
+                out.append(html, i, len);
+                break;
+            }
+            out.append(html, i, lt);
+
+            // Preserve HTML comments verbatim.
+            if (html.startsWith("<!--", lt)) {
+                int commentEnd = html.indexOf("-->", lt + 4);
+                int next = commentEnd >= 0 ? commentEnd + 3 : len;
+                out.append(html, lt, next);
+                i = next;
+                continue;
+            }
+
+            if (matchesTagStart(html, lt, "script")) {
+                int gt = findTagEnd(html, lt);
+                if (gt < 0) {
+                    out.append(html, lt, len);
+                    break;
+                }
+                String openTag = html.substring(lt, gt + 1);
+                out.append(rewriteSingleTag(openTag, safeVersion));
+                // Skip raw inline JS body verbatim up to closing </script> so JS string
+                // literals containing "<script src='./...'>" are never mutated.
+                int closeStart = findClosingTag(html, gt + 1, "script");
+                if (closeStart < 0) {
+                    out.append(html, gt + 1, len);
+                    break;
+                }
+                int closeEnd = html.indexOf('>', closeStart);
+                int next = closeEnd >= 0 ? closeEnd + 1 : len;
+                out.append(html, gt + 1, next);
+                i = next;
+                continue;
+            }
+
+            if (matchesTagStart(html, lt, "style")) {
+                int gt = findTagEnd(html, lt);
+                if (gt < 0) {
+                    out.append(html, lt, len);
+                    break;
+                }
+                int closeStart = findClosingTag(html, gt + 1, "style");
+                if (closeStart < 0) {
+                    out.append(html, lt, len);
+                    break;
+                }
+                int closeEnd = html.indexOf('>', closeStart);
+                int next = closeEnd >= 0 ? closeEnd + 1 : len;
+                out.append(html, lt, next);
+                i = next;
+                continue;
+            }
+
+            if (matchesTagStart(html, lt, "link")) {
+                int gt = findTagEnd(html, lt);
+                if (gt < 0) {
+                    out.append(html, lt, len);
+                    break;
+                }
+                String openTag = html.substring(lt, gt + 1);
+                out.append(rewriteSingleTag(openTag, safeVersion));
+                i = gt + 1;
+                continue;
+            }
+
+            out.append('<');
+            i = lt + 1;
+        }
+        return out.toString();
+    }
+
+    private static String rewriteSingleTag(String openTag, String safeVersion) {
+        Matcher matcher = LOCAL_ASSET_TAG_PATTERN.matcher(openTag);
+        if (!matcher.find()) {
+            return openTag;
+        }
+        StringBuffer sb = new StringBuffer(openTag.length() + 32);
+        do {
             String prefix = matcher.group(1);
             String quote = matcher.group(2);
             String rawUrl = matcher.group(3);
             String rewritten = appendVersionToUrl(rawUrl, safeVersion);
             String replacement = prefix + quote + rewritten + quote;
             matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
-        }
+        } while (matcher.find());
         matcher.appendTail(sb);
         return sb.toString();
+    }
+
+    private static boolean matchesTagStart(String html, int lt, String tagName) {
+        int nameStart = lt + 1;
+        int nameLen = tagName.length();
+        if (nameStart + nameLen > html.length()) {
+            return false;
+        }
+        if (!html.regionMatches(true, nameStart, tagName, 0, nameLen)) {
+            return false;
+        }
+        if (nameStart + nameLen == html.length()) {
+            return true;
+        }
+        char next = html.charAt(nameStart + nameLen);
+        return Character.isWhitespace(next) || next == '>' || next == '/';
+    }
+
+    private static int findTagEnd(String html, int start) {
+        char quote = 0;
+        for (int i = start + 1; i < html.length(); i++) {
+            char c = html.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int findClosingTag(String html, int fromIndex, String tagName) {
+        int len = html.length();
+        int nameLen = tagName.length();
+        int idx = fromIndex;
+        while (idx < len) {
+            int pos = html.indexOf("</", idx);
+            if (pos < 0 || pos + 2 + nameLen > len) {
+                return -1;
+            }
+            if (html.regionMatches(true, pos + 2, tagName, 0, nameLen)) {
+                int after = pos + 2 + nameLen;
+                if (after == len) {
+                    return pos;
+                }
+                char c = html.charAt(after);
+                if (Character.isWhitespace(c) || c == '>') {
+                    return pos;
+                }
+            }
+            idx = pos + 2;
+        }
+        return -1;
     }
 
     static String appendVersionToUrl(String url, String assetVersion) {

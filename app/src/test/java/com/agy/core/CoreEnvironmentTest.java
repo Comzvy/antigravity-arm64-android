@@ -82,18 +82,40 @@ public final class CoreEnvironmentTest {
         assertEq("empty -> 0", 0L, CoreEnvironment.parseMemTotalBytes(""));
         assertEq("null -> 0", 0L, CoreEnvironment.parseMemTotalBytes(null));
 
-        File tmp = File.createTempFile("agy-meminfo-", ".txt");
+        File tmpDir = createTempDir("agy-meminfo-");
+        File tmp = new File(tmpDir, "meminfo.txt");
         try {
             Files.write(tmp.toPath(), sample.getBytes(StandardCharsets.UTF_8));
             assertEq("readTotalRamFromMemInfo reads file", 7812400L * 1024L,
                     CoreEnvironment.readTotalRamFromMemInfo(tmp));
         } finally {
             tmp.delete();
+            tmpDir.delete();
         }
         assertEq("missing file -> 0", 0L,
                 CoreEnvironment.readTotalRamFromMemInfo(new File("/nonexistent/agy/meminfo")));
         assertTrue("detectTotalRamBytes(null) does not throw",
                 CoreEnvironment.detectTotalRamBytes(null) >= 0L);
+    }
+
+    private static File createTempDir(String prefix) throws Exception {
+        String home = System.getenv("HOME");
+        String[] candidates = {
+                System.getProperty("java.io.tmpdir"),
+                System.getenv("TMPDIR"),
+                home != null && !home.isEmpty() ? (home + "/tmp") : null,
+                "/data/user/0/com.agy/cache",
+                System.getProperty("user.dir")
+        };
+        for (String dir : candidates) {
+            if (dir != null && !dir.isEmpty()) {
+                File f = new File(dir);
+                if (f.isDirectory() && f.canWrite()) {
+                    return Files.createTempDirectory(f.toPath(), prefix).toFile();
+                }
+            }
+        }
+        return Files.createTempDirectory(prefix).toFile();
     }
 
     public static void main(String[] args) throws Exception {

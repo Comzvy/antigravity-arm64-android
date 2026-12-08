@@ -3,6 +3,7 @@ package com.agy.core;
 import android.content.Context;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.util.HashMap;
@@ -37,6 +38,9 @@ public final class WakeLockHolder {
     public static final String LEASE_GATEWAY_REQUEST = "gateway-request";
     public static final String LEASE_DAEMON_TASK = "daemon-task";
     public static final String LEASE_VOICE = "voice";
+    public static final String LEASE_VOICE_STT = "voice-stt";
+    public static final String LEASE_VOICE_TTS = "voice-tts";
+    public static final String LEASE_VOICE_TRANSCRIBE = "voice-transcribe";
     public static final String LEASE_REMOTE_DESKTOP = "remote-desktop";
     public static final String LEASE_SIDECAR_SSE = "sidecar-sse";
 
@@ -46,7 +50,7 @@ public final class WakeLockHolder {
     public static final long STARTUP_LEASE_TIMEOUT_MS = 90_000L;
     public static final long FOREGROUND_LEASE_TIMEOUT_MS = 15L * 60L * 1000L;
     public static final long STREAM_LEASE_TIMEOUT_MS = 10L * 60L * 1000L;
-    public static final long TUNNEL_ACTIVITY_LEASE_TIMEOUT_MS = 20_000L;
+    public static final long TUNNEL_ACTIVITY_LEASE_TIMEOUT_MS = 90_000L;
     public static final long GATEWAY_REQUEST_LEASE_TIMEOUT_MS = 60_000L;
     public static final long VOICE_LEASE_TIMEOUT_MS = 5L * 60L * 1000L;
     public static final long REMOTE_DESKTOP_LEASE_TIMEOUT_MS = 15L * 60L * 1000L;
@@ -77,10 +81,22 @@ public final class WakeLockHolder {
         }
     }
 
+    /**
+     * Returns monotonic milliseconds via {@link SystemClock#elapsedRealtime()}, falling back
+     * to {@link System#nanoTime()} for pure-JVM unit tests against {@code android.jar} stubs.
+     */
+    public static long monotonicNowMs() {
+        try {
+            return SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {
+            return System.nanoTime() / 1_000_000L;
+        }
+    }
+
     private static final Clock SYSTEM_CLOCK = new Clock() {
         @Override
         public long nowMs() {
-            return System.currentTimeMillis();
+            return monotonicNowMs();
         }
     };
 
@@ -91,7 +107,11 @@ public final class WakeLockHolder {
     private LockBackend backend;
     private ScheduledExecutorService expiryExecutor;
     private ScheduledFuture<?> pendingExpiryTask;
-    private long acquiredUntilMs = 0L;
+    private long scheduledExpiryTargetMs = Long.MIN_VALUE;
+    private long expiryScheduleSeq = 0L;
+    private int scheduleCount = 0;
+    private long acquiredUntilMs = Long.MIN_VALUE;
+    private boolean streamingWasActive = false;
     private boolean shutdown = false;
     private volatile BackgroundStreamingListener streamingIdleListener;
 
@@ -144,6 +164,7 @@ public final class WakeLockHolder {
     public void acquireLease(String tag, long timeoutMs) {
         String key = normalizeTag(tag);
         long clamped = clampTimeout(timeoutMs);
+        boolean notifyStreamingIdle = false;
         synchronized (this) {
             if (shutdown) {
                 return;
@@ -161,6 +182,10 @@ public final class WakeLockHolder {
                 }
             }
             syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
         }
     }
 
@@ -172,6 +197,7 @@ public final class WakeLockHolder {
     public void pulseLease(String tag, long timeoutMs) {
         String key = normalizeTag(tag);
         long clamped = clampTimeout(timeoutMs);
+        boolean notifyStreamingIdle = false;
         synchronized (this) {
             if (shutdown) {
                 return;
@@ -191,6 +217,10 @@ public final class WakeLockHolder {
                 }
             }
             syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
         }
     }
 
@@ -204,7 +234,6 @@ public final class WakeLockHolder {
         boolean notifyStreamingIdle = false;
         synchronized (this) {
             long now = clock.nowMs();
-            boolean hadStreaming = hasActiveStreamingLeaseLocked();
             pruneExpiredLocked(now);
             LeaseEntry existing = leases.get(key);
             if (existing != null) {
@@ -214,9 +243,7 @@ public final class WakeLockHolder {
                 }
             }
             syncBackendLocked(now);
-            if (hadStreaming && !hasActiveStreamingLeaseLocked()) {
-                notifyStreamingIdle = true;
-            }
+            notifyStreamingIdle = updateStreamingStateLocked();
         }
         if (notifyStreamingIdle) {
             notifyStreamingIdle();
@@ -227,13 +254,10 @@ public final class WakeLockHolder {
     public void releaseAll() {
         boolean notifyStreamingIdle = false;
         synchronized (this) {
-            boolean hadStreaming = hasActiveStreamingLeaseLocked();
             leases.clear();
             cancelExpiryTaskLocked();
             releaseBackendLocked();
-            if (hadStreaming) {
-                notifyStreamingIdle = true;
-            }
+            notifyStreamingIdle = updateStreamingStateLocked();
         }
         if (notifyStreamingIdle) {
             notifyStreamingIdle();
@@ -251,6 +275,7 @@ public final class WakeLockHolder {
         synchronized (this) {
             shutdown = true;
             leases.clear();
+            streamingWasActive = false;
             cancelExpiryTaskLocked();
             releaseBackendLocked();
             toShutdown = expiryExecutor;
@@ -269,69 +294,126 @@ public final class WakeLockHolder {
         boolean notifyStreamingIdle = false;
         synchronized (this) {
             long now = clock.nowMs();
-            boolean hadStreaming = hasActiveStreamingLeaseLocked();
             pruneExpiredLocked(now);
             syncBackendLocked(now);
-            if (hadStreaming && !hasActiveStreamingLeaseLocked()) {
-                notifyStreamingIdle = true;
-            }
+            notifyStreamingIdle = updateStreamingStateLocked();
         }
         if (notifyStreamingIdle) {
             notifyStreamingIdle();
         }
     }
 
-    public synchronized boolean isHeld() {
-        long now = clock.nowMs();
-        pruneExpiredLocked(now);
-        syncBackendLocked(now);
-        return !leases.isEmpty() && (backend == null || backend.isHeld());
+    public boolean isHeld() {
+        boolean held;
+        boolean notifyStreamingIdle;
+        synchronized (this) {
+            long now = clock.nowMs();
+            pruneExpiredLocked(now);
+            syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+            held = !leases.isEmpty() && (backend == null || backend.isHeld());
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
+        }
+        return held;
     }
 
-    public synchronized int getActiveLeaseCount() {
-        long now = clock.nowMs();
-        pruneExpiredLocked(now);
-        syncBackendLocked(now);
+    public int getActiveLeaseCount() {
         int total = 0;
-        for (LeaseEntry entry : leases.values()) {
-            total += entry.refCount;
+        boolean notifyStreamingIdle;
+        synchronized (this) {
+            long now = clock.nowMs();
+            pruneExpiredLocked(now);
+            syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+            for (LeaseEntry entry : leases.values()) {
+                total += entry.refCount;
+            }
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
         }
         return total;
     }
 
-    public synchronized int getActiveTagCount() {
-        long now = clock.nowMs();
-        pruneExpiredLocked(now);
-        syncBackendLocked(now);
-        return leases.size();
+    public int getActiveTagCount() {
+        int count;
+        boolean notifyStreamingIdle;
+        synchronized (this) {
+            long now = clock.nowMs();
+            pruneExpiredLocked(now);
+            syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+            count = leases.size();
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
+        }
+        return count;
     }
 
-    public synchronized boolean hasLease(String tag) {
-        long now = clock.nowMs();
-        pruneExpiredLocked(now);
-        syncBackendLocked(now);
-        return leases.containsKey(normalizeTag(tag));
+    public boolean hasLease(String tag) {
+        String key = normalizeTag(tag);
+        boolean present;
+        boolean notifyStreamingIdle;
+        synchronized (this) {
+            long now = clock.nowMs();
+            pruneExpiredLocked(now);
+            syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+            present = leases.containsKey(key);
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
+        }
+        return present;
     }
 
     /** Returns true if any active non-foreground lease is currently held. */
-    public synchronized boolean hasActiveBackgroundWork() {
-        long now = clock.nowMs();
-        pruneExpiredLocked(now);
-        syncBackendLocked(now);
-        for (String tag : leases.keySet()) {
-            if (!LEASE_FOREGROUND.equals(tag)) {
-                return true;
+    public boolean hasActiveBackgroundWork() {
+        boolean active = false;
+        boolean notifyStreamingIdle;
+        synchronized (this) {
+            long now = clock.nowMs();
+            pruneExpiredLocked(now);
+            syncBackendLocked(now);
+            notifyStreamingIdle = updateStreamingStateLocked();
+            for (String tag : leases.keySet()) {
+                if (!LEASE_FOREGROUND.equals(tag)) {
+                    active = true;
+                    break;
+                }
             }
         }
-        return false;
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
+        }
+        return active;
     }
 
     /** Returns true if an active AI/proxy/sidecar stream lease is currently held. */
-    public synchronized boolean hasActiveStreamingWork() {
-        long now = clock.nowMs();
-        pruneExpiredLocked(now);
-        syncBackendLocked(now);
-        return hasActiveStreamingLeaseLocked();
+    public boolean hasActiveStreamingWork() {
+        boolean active;
+        boolean notifyStreamingIdle;
+        synchronized (this) {
+            long now = clock.nowMs();
+            pruneExpiredLocked(now);
+            syncBackendLocked(now);
+            active = hasActiveStreamingLeaseLocked();
+            notifyStreamingIdle = updateStreamingStateLocked();
+        }
+        if (notifyStreamingIdle) {
+            notifyStreamingIdle();
+        }
+        return active;
+    }
+
+    private boolean updateStreamingStateLocked() {
+        boolean nowActive = hasActiveStreamingLeaseLocked();
+        boolean becameIdle = streamingWasActive && !nowActive;
+        streamingWasActive = nowActive;
+        return becameIdle;
     }
 
     private boolean hasActiveStreamingLeaseLocked() {
@@ -380,19 +462,21 @@ public final class WakeLockHolder {
         }
 
         if (autoScheduleExpiry && !shutdown) {
-            long delayMs = Math.max(1L, earliestExpiry - now) + EXPIRY_SWEEP_SLACK_MS;
-            scheduleExpiryLocked(delayMs);
+            if (pendingExpiryTask == null || pendingExpiryTask.isDone() || earliestExpiry != scheduledExpiryTargetMs) {
+                long delayMs = Math.max(1L, earliestExpiry - now) + EXPIRY_SWEEP_SLACK_MS;
+                scheduleExpiryLocked(delayMs, earliestExpiry);
+            }
         }
     }
 
     private void releaseBackendLocked() {
-        acquiredUntilMs = 0L;
-        if (backend != null && backend.isHeld()) {
+        acquiredUntilMs = Long.MIN_VALUE;
+        if (backend != null) {
             backend.release();
         }
     }
 
-    private void scheduleExpiryLocked(long delayMs) {
+    private void scheduleExpiryLocked(long delayMs, long targetMs) {
         cancelExpiryTaskLocked();
         if (expiryExecutor == null) {
             expiryExecutor = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
@@ -405,17 +489,33 @@ public final class WakeLockHolder {
             });
         }
         try {
+            final long gen = ++expiryScheduleSeq;
             pendingExpiryTask = expiryExecutor.schedule(new Runnable() {
                 @Override
                 public void run() {
+                    synchronized (WakeLockHolder.this) {
+                        if (expiryScheduleSeq == gen) {
+                            pendingExpiryTask = null;
+                            scheduledExpiryTargetMs = Long.MIN_VALUE;
+                        }
+                    }
                     pruneExpired();
                 }
             }, delayMs, TimeUnit.MILLISECONDS);
+            scheduledExpiryTargetMs = targetMs;
+            scheduleCount++;
         } catch (Throwable ignored) {
+            scheduledExpiryTargetMs = Long.MIN_VALUE;
         }
     }
 
+    synchronized int getScheduleCount() {
+        return scheduleCount;
+    }
+
     private void cancelExpiryTaskLocked() {
+        expiryScheduleSeq++;
+        scheduledExpiryTargetMs = Long.MIN_VALUE;
         if (pendingExpiryTask != null) {
             try {
                 pendingExpiryTask.cancel(false);
@@ -443,7 +543,7 @@ public final class WakeLockHolder {
         return trimmed.isEmpty() ? "default" : trimmed;
     }
 
-    static long clampTimeout(long timeoutMs) {
+    public static long clampTimeout(long timeoutMs) {
         if (timeoutMs <= 0L) {
             return DEFAULT_LEASE_TIMEOUT_MS;
         }
@@ -541,6 +641,9 @@ public final class WakeLockHolder {
 
         @Override
         public boolean isHeld() {
+            if (wakeLock == null && wifiLock == null) {
+                return false;
+            }
             boolean cpuHeld = false;
             boolean wifiHeld = false;
             try {
@@ -551,7 +654,7 @@ public final class WakeLockHolder {
                 wifiHeld = wifiLock != null && wifiLock.isHeld();
             } catch (Throwable ignored) {
             }
-            return cpuHeld || wifiHeld;
+            return (wakeLock == null || cpuHeld) && (wifiLock == null || wifiHeld);
         }
 
         private static void logWarn(String msg) {

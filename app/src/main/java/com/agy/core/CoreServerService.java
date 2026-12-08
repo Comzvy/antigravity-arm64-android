@@ -35,12 +35,12 @@ public final class CoreServerService extends Service {
     private static Runnable pendingProcessExit;
 
     private RuntimeManager runtime;
-    private WakeLockHolder wakeLock;
+    private volatile WakeLockHolder wakeLock;
     private OpenUrlWatcher openUrlWatcher;
-    private CoreProcessSupervisor supervisor;
+    private volatile CoreProcessSupervisor supervisor;
     private com.agy.log.LogRingBuffer logBuffer;
     private com.agy.gateway.SystemGatewayServer gatewayServer;
-    private com.agy.browser.AgentBrowserCdpRouter browserCdpRouter;
+    private volatile com.agy.browser.AgentBrowserCdpRouter browserCdpRouter;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
     private volatile boolean destroyed;
@@ -97,10 +97,24 @@ public final class CoreServerService extends Service {
     public void onCreate() {
         super.onCreate();
         cancelPendingProcessExit();
-        activeService = this;
         destroyed = false;
         stoppingByUser = false;
         cleanedUp.set(false);
+
+        WakeLockHolder holder = new WakeLockHolder();
+        holder.bind(this);
+        holder.setBackgroundStreamingListener(new WakeLockHolder.BackgroundStreamingListener() {
+            @Override
+            public void onStreamingBecameIdle() {
+                com.agy.ui.MainActivity.onBackgroundStreamingIdle();
+            }
+        });
+        if (com.agy.ui.MainActivity.isForegroundActive()) {
+            holder.pulseLease(WakeLockHolder.LEASE_FOREGROUND,
+                    WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
+        }
+        wakeLock = holder;
+        activeService = this;
 
         runtime = new RuntimeManager(this);
         logBuffer = new com.agy.log.LogRingBuffer();
@@ -129,18 +143,6 @@ public final class CoreServerService extends Service {
         CoreRuntimeState.serverUrl = null;
 
         ForegroundNotification.start(this, "Core running");
-        wakeLock = new WakeLockHolder();
-        wakeLock.bind(this);
-        wakeLock.setBackgroundStreamingListener(new WakeLockHolder.BackgroundStreamingListener() {
-            @Override
-            public void onStreamingBecameIdle() {
-                com.agy.ui.MainActivity.onBackgroundStreamingIdle();
-            }
-        });
-        if (com.agy.ui.MainActivity.isForegroundActive()) {
-            wakeLock.pulseLease(WakeLockHolder.LEASE_FOREGROUND,
-                    WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
-        }
 
         openUrlWatcher = new OpenUrlWatcher(this);
         openUrlWatcher.start();
@@ -368,42 +370,50 @@ public final class CoreServerService extends Service {
         return svc != null ? svc.browserCdpRouter : null;
     }
 
+    public static WakeLockHolder getWakeLockHolder() {
+        CoreServerService svc = activeService;
+        return (svc != null && !svc.destroyed) ? svc.wakeLock : null;
+    }
+
     /** Acquires a bounded, reference-counted adaptive WakeLock/WifiLock lease. */
     public static void acquireWakeLease(String tag, long timeoutMs) {
         CoreServerService svc = activeService;
-        if (svc != null && !svc.destroyed && svc.wakeLock != null) {
-            svc.wakeLock.acquireLease(tag, timeoutMs);
+        WakeLockHolder wl = (svc != null && !svc.destroyed) ? svc.wakeLock : null;
+        if (wl != null) {
+            wl.acquireLease(tag, timeoutMs);
         }
     }
 
     /** Renews a rolling adaptive WakeLock/WifiLock lease without growing refCount. */
     public static void pulseWakeLease(String tag, long timeoutMs) {
         CoreServerService svc = activeService;
-        if (svc != null && !svc.destroyed && svc.wakeLock != null) {
-            svc.wakeLock.pulseLease(tag, timeoutMs);
+        WakeLockHolder wl = (svc != null && !svc.destroyed) ? svc.wakeLock : null;
+        if (wl != null) {
+            wl.pulseLease(tag, timeoutMs);
         }
     }
 
     /** Releases a previously acquired adaptive WakeLock/WifiLock lease. */
     public static void releaseWakeLease(String tag) {
         CoreServerService svc = activeService;
-        if (svc != null && svc.wakeLock != null) {
-            svc.wakeLock.releaseLease(tag);
+        WakeLockHolder wl = svc != null ? svc.wakeLock : null;
+        if (wl != null) {
+            wl.releaseLease(tag);
         }
     }
 
     /** True while any active non-foreground background lease (streaming, voice, daemon, etc.) is held. */
     public static boolean hasActiveBackgroundWork() {
         CoreServerService svc = activeService;
-        return svc != null && !svc.destroyed && svc.wakeLock != null
-                && svc.wakeLock.hasActiveBackgroundWork();
+        WakeLockHolder wl = (svc != null && !svc.destroyed) ? svc.wakeLock : null;
+        return wl != null && wl.hasActiveBackgroundWork();
     }
 
     /** True while an active AI/proxy/sidecar stream lease is currently held. */
     public static boolean hasActiveStreamingWork() {
         CoreServerService svc = activeService;
-        return svc != null && !svc.destroyed && svc.wakeLock != null
-                && svc.wakeLock.hasActiveStreamingWork();
+        WakeLockHolder wl = (svc != null && !svc.destroyed) ? svc.wakeLock : null;
+        return wl != null && wl.hasActiveStreamingWork();
     }
 
     @Override

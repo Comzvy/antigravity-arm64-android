@@ -224,9 +224,11 @@ function openSelectCopyModal(term) {
 
   var textWrap = document.createElement('div');
   textWrap.className = 'agy-term-copy-text-wrap';
+  textWrap.setAttribute('data-agy-no-swipe-dismiss', '1');
   var pre = document.createElement('pre');
   pre.className = 'agy-term-copy-pre';
   pre.setAttribute('data-testid', 'terminal-select-copy-text');
+  pre.setAttribute('data-agy-no-swipe-dismiss', '1');
   pre.textContent = displayText;
   textWrap.appendChild(pre);
   sheet.appendChild(textWrap);

@@ -15,6 +15,8 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
+import { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import { URL } from 'node:url';
 
@@ -25,6 +27,7 @@ import {
   STATUS_EXHAUSTED,
   classifyHttpFailure,
   classifyNetworkFailure,
+  redactSensitiveTokens,
 } from './profile-health.mjs';
 import {
   AUTO_PROFILE_ID,
@@ -44,7 +47,9 @@ import {
   findModelSupportedEfforts,
   formatEffortDisplayName,
   getUsableProfilesForHybrid,
+  isOfficialAnthropicUrl,
   isReasoningModelId,
+  isValidModelId,
   makeByokModelKey,
   migrateAndNormalizeConfig,
   parseByokModelEffort,
@@ -54,11 +59,14 @@ import {
   resolveModelForProfile,
   resolveOpenAiChatUrl,
   sanitizeSlotMap,
+  validateGenAiModelId,
+  validateUpstreamUrl,
 } from './profile-store.mjs';
 import {
   applyGenAiThinkingEffort,
   convertAnthropicJsonToCloudCode,
   convertOpenAiJsonToCloudCode,
+  estimateApproxPromptTokens,
   geminiToAnthropicRequest,
   geminiToOpenAiRequest,
   streamAnthropicSseToCloudCode,
@@ -77,7 +85,18 @@ const CONNECT_TIMEOUT_MS = 15_000;
 const STREAM_READ_TIMEOUT_MS = 300_000;
 const GENERATE_READ_TIMEOUT_MS = 300_000;
 const NON_STREAM_READ_TIMEOUT_MS = 60_000;
-const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
+export const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
+export const MAX_ERROR_BODY_BYTES = 1 * 1024 * 1024;
+
+const LOOPBACK_HOST_HEADER_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const RFC7230_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SECRET_HEADER_NAME_RE = /(auth|key|token|secret|cookie|credential|bearer|pass)/i;
+const CORS_SAFELISTED_CONTENT_TYPES = new Set([
+  'text/plain',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+]);
+const SUPPORTED_CONTENT_ENCODINGS = new Set(['', 'identity', 'gzip', 'x-gzip', 'br', 'deflate']);
 
 const HOP_BY_HOP_HEADERS = new Set([
   'host',
@@ -111,13 +130,132 @@ export function normalizeLoopbackHost(host) {
 }
 
 /**
- * Redacts Bearer tokens / API keys from arbitrary diagnostic text before logging.
+ * Redacts Bearer tokens / API keys / URL credentials / active secrets from diagnostic text.
  */
-export function redactSecrets(text) {
-  if (typeof text !== 'string') return '';
-  return text
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{10,}|gsk_[0-9A-Za-z_-]{10,}|xai-[0-9A-Za-z_-]{10,})\b/g, '[REDACTED]');
+export function redactSecrets(text, extraSecrets = []) {
+  return redactSensitiveTokens(text, extraSecrets);
+}
+
+/**
+ * Strips any URL userinfo credentials before exposing an upstream URL in /health or logs.
+ */
+export function sanitizeUrlForDisplay(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const u = new URL(rawUrl.trim());
+    u.username = '';
+    u.password = '';
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return redactSecrets(rawUrl);
+  }
+}
+
+/**
+ * Validates incoming requests against browser CSRF and DNS-rebinding attacks:
+ * - Enforces strict loopback `Host` header (`127.0.0.1`, `localhost`, `[::1]` with optional port)
+ * - Rejects requests carrying `Origin` or `Sec-Fetch-Site` (other than `none`) with HTTP 403
+ * - Rejects CORS-safelisted `Content-Type` (`text/plain`, `application/x-www-form-urlencoded`,
+ *   `multipart/form-data`) on POST/PUT/PATCH `/cloudcode/*` with HTTP 415
+ */
+export function validateIncomingRequestSecurity(req, pathname) {
+  const headers = (req && req.headers) || {};
+  const hostHeader = typeof headers.host === 'string' ? headers.host.trim() : '';
+  if (!hostHeader || !LOOPBACK_HOST_HEADER_RE.test(hostHeader)) {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Forbidden: Host header must be a loopback address (127.0.0.1, localhost, or [::1])',
+    };
+  }
+
+  if (headers.origin !== undefined && String(headers.origin).trim() !== '') {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Forbidden: browser Origin header is not permitted',
+    };
+  }
+
+  if (headers['sec-fetch-site'] !== undefined) {
+    const sfs = String(headers['sec-fetch-site']).trim().toLowerCase();
+    if (sfs && sfs !== 'none') {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Forbidden: cross-origin Sec-Fetch-Site header is not permitted',
+      };
+    }
+  }
+
+  const method = String((req && req.method) || 'GET').toUpperCase();
+  const isCloudCode = pathname === '/cloudcode' || pathname.startsWith('/cloudcode/');
+  if (isCloudCode && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+    const rawCt = typeof headers['content-type'] === 'string' ? headers['content-type'] : '';
+    const mediaType = rawCt.split(';')[0].trim().toLowerCase();
+    if (mediaType && CORS_SAFELISTED_CONTENT_TYPES.has(mediaType)) {
+      return {
+        ok: false,
+        status: 415,
+        message: `Unsupported Media Type: "${mediaType}" is not permitted on /cloudcode/*; use application/json`,
+      };
+    }
+  }
+
+  return { ok: true, status: 200, message: '' };
+}
+
+/**
+ * Sanitizes profile customHeaders:
+ * - Blocks hop-by-hop and HTTP framing headers (Host, Content-Length, Transfer-Encoding, etc.)
+ * - Validates RFC 7230 header field-name token chars and rejects CR/LF/NUL in values
+ * - Deduplicates case-insensitively
+ */
+export function sanitizeCustomHeaders(rawCustomHeaders) {
+  const result = {};
+  const seenLower = new Map();
+  if (!isPlainObject(rawCustomHeaders)) return result;
+  for (const [k, v] of Object.entries(rawCustomHeaders)) {
+    const kt = String(k || '').trim();
+    const vt = String(v ?? '').trim();
+    if (!kt || !vt) continue;
+    const kl = kt.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(kl)) continue;
+    if (!RFC7230_TOKEN_RE.test(kt)) continue;
+    if (/[\r\n\x00]/.test(vt)) continue;
+    const prevKey = seenLower.get(kl);
+    if (prevKey !== undefined && prevKey !== kt) {
+      delete result[prevKey];
+    }
+    seenLower.set(kl, kt);
+    result[kt] = vt;
+  }
+  return result;
+}
+
+function setHeaderCaseInsensitive(headersObj, name, value) {
+  const targetLower = name.toLowerCase();
+  for (const existing of Object.keys(headersObj)) {
+    if (existing.toLowerCase() === targetLower && existing !== name) {
+      delete headersObj[existing];
+    }
+  }
+  headersObj[name] = value;
+}
+
+function collectAttemptSecrets(cand, sanitizedCustomHeaders) {
+  const secrets = [];
+  if (cand && typeof cand.apiKey === 'string' && cand.apiKey.trim()) {
+    secrets.push(cand.apiKey.trim());
+  }
+  if (isPlainObject(sanitizedCustomHeaders)) {
+    for (const [k, v] of Object.entries(sanitizedCustomHeaders)) {
+      if (SECRET_HEADER_NAME_RE.test(k) && typeof v === 'string' && v.trim()) {
+        secrets.push(v.trim());
+      }
+    }
+  }
+  return secrets;
 }
 
 export function stripProxyEpochPrefix(subPath) {
@@ -429,30 +567,80 @@ export function injectHybridModelsIntoCatalog(root, { config, slotMap, health, r
   return { injectedIds, slotMapChanged };
 }
 
-function readIncomingBody(req) {
+function readIncomingBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    req.on('data', (chunk) => {
+    let settled = false;
+    const onData = (chunk) => {
+      if (settled) return;
       total += chunk.length;
-      if (total > MAX_REQUEST_BODY_BYTES) {
-        reject(new Error('Request body exceeds maximum allowed size'));
-        req.destroy();
+      if (total > maxBytes) {
+        settled = true;
+        req.removeListener('data', onData);
+        req.pause();
+        const err = new Error(`Request body exceeds maximum allowed size (${maxBytes} bytes)`);
+        err.statusCode = 413;
+        err.code = 'ERR_BODY_TOO_LARGE';
+        reject(err);
         return;
       }
       chunks.push(chunk);
+    };
+    req.on('data', onData);
+    req.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      }
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
-function readStreamToBuffer(stream) {
+function readStreamToBuffer(stream, maxBytes = MAX_REQUEST_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    stream.on('data', (c) => chunks.push(c));
-    stream.on('end', () => resolve(Buffer.concat(chunks)));
-    stream.on('error', reject);
+    let total = 0;
+    let settled = false;
+    stream.on('data', (c) => {
+      if (settled) return;
+      total += c.length;
+      if (total > maxBytes) {
+        settled = true;
+        const err = new Error(`Stream body exceeds maximum allowed size (${maxBytes} bytes)`);
+        err.code = 'ERR_BODY_TOO_LARGE';
+        if (typeof stream.destroy === 'function' && !stream.destroyed) {
+          stream.destroy(err);
+        }
+        reject(err);
+        return;
+      }
+      chunks.push(c);
+    });
+    stream.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      }
+    });
+    stream.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    stream.on('aborted', () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Upstream stream aborted mid-transfer'));
+      }
+    });
   });
 }
 
@@ -461,62 +649,131 @@ function normalizeContentEncoding(contentEncoding) {
   return contentEncoding.split(',')[0].trim().toLowerCase();
 }
 
-function decodeEncodedBuffer(buf, contentEncoding) {
+export function isSupportedContentEncoding(contentEncoding) {
+  return SUPPORTED_CONTENT_ENCODINGS.has(normalizeContentEncoding(contentEncoding));
+}
+
+export function decodeEncodedBuffer(buf, contentEncoding, maxOutputLength = MAX_REQUEST_BODY_BYTES) {
   if (!buf || buf.length === 0) return buf;
   const enc = normalizeContentEncoding(contentEncoding);
-  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
-  if (enc === 'br') return zlib.brotliDecompressSync(buf);
-  if (enc === 'deflate') return zlib.inflateSync(buf);
+  if (enc === '' || enc === 'identity') return buf;
+  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf, { maxOutputLength });
+  if (enc === 'br') return zlib.brotliDecompressSync(buf, { maxOutputLength });
+  if (enc === 'deflate') return zlib.inflateSync(buf, { maxOutputLength });
   return buf;
 }
 
-function createDecodedResponseStream(upstreamRes, contentEncoding) {
+function createDecodedResponseStream(upstreamRes, contentEncoding, maxOutputLength = MAX_REQUEST_BODY_BYTES) {
   const enc = normalizeContentEncoding(contentEncoding);
   let decoder = null;
   if (enc === 'gzip' || enc === 'x-gzip') {
-    decoder = zlib.createGunzip();
+    decoder = zlib.createGunzip({ maxOutputLength });
   } else if (enc === 'br') {
-    decoder = zlib.createBrotliDecompress();
+    decoder = zlib.createBrotliDecompress({ maxOutputLength });
   } else if (enc === 'deflate') {
-    decoder = zlib.createInflate();
+    decoder = zlib.createInflate({ maxOutputLength });
   }
   if (!decoder) return upstreamRes;
-  upstreamRes.on('error', (err) => {
+
+  let decodedBytes = 0;
+  const limiter = new Transform({
+    transform(chunk, _encoding, callback) {
+      decodedBytes += chunk.length;
+      if (decodedBytes > maxOutputLength) {
+        const err = new Error(`Decoded response stream exceeds maximum allowed size (${maxOutputLength} bytes)`);
+        err.code = 'ERR_BODY_TOO_LARGE';
+        callback(err);
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+
+  const tearDownUpstream = () => {
+    if (!upstreamRes.destroyed) upstreamRes.destroy();
+  };
+  const tearDownDecoder = (err) => {
     if (!decoder.destroyed) decoder.destroy(err);
+    if (!limiter.destroyed) limiter.destroy(err);
+  };
+
+  upstreamRes.on('error', (err) => tearDownDecoder(err));
+  upstreamRes.on('aborted', () => tearDownDecoder(new Error('Upstream response aborted mid-stream')));
+  decoder.on('error', (err) => {
+    tearDownUpstream();
+    if (!limiter.destroyed) limiter.destroy(err);
   });
-  upstreamRes.on('aborted', () => {
-    if (!decoder.destroyed) decoder.destroy(new Error('Upstream response aborted mid-stream'));
+  limiter.on('error', () => {
+    if (!decoder.destroyed) decoder.destroy();
+    tearDownUpstream();
   });
-  return upstreamRes.pipe(decoder);
+  limiter.on('close', () => {
+    if (!decoder.destroyed) decoder.destroy();
+    if (!upstreamRes.complete && !upstreamRes.destroyed) tearDownUpstream();
+  });
+
+  upstreamRes.pipe(decoder).pipe(limiter);
+  return limiter;
 }
 
-function writeJsonResponse(res, status, obj) {
+function writeJsonResponse(res, status, obj, extraHeaders = null) {
   if (res.headersSent) return;
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
     'Cache-Control': 'no-store',
+    ...(extraHeaders || {}),
   });
   res.end(body);
 }
 
-function writeHttpJsonError(res, status, message) {
-  writeJsonResponse(res, status, {
-    error: {
-      message: String(message || 'Proxy error'),
-      code: status,
+function writeHttpJsonError(res, status, message, extraHeaders = null) {
+  writeJsonResponse(
+    res,
+    status,
+    {
+      error: {
+        message: String(message || 'Proxy error'),
+        code: status,
+      },
     },
+    extraHeaders,
+  );
+}
+
+function waitForDrainOrClose(res) {
+  return new Promise((resolve) => {
+    if (res.destroyed || res.writableEnded) {
+      resolve();
+      return;
+    }
+    const onDone = () => {
+      res.removeListener('drain', onDone);
+      res.removeListener('close', onDone);
+      res.removeListener('error', onDone);
+      resolve();
+    };
+    res.once('drain', onDone);
+    res.once('close', onDone);
+    res.once('error', onDone);
   });
 }
 
-function openHttpRequest({ urlString, method, headers, bodyBuf, timeoutMs, signal }) {
+function openHttpRequest({ urlString, method, headers, bodyBuf, timeoutMs, signal, selfPort = 0 }) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) {
       reject(new Error('Client cancelled request'));
       return;
     }
-    const parsed = new URL(urlString);
+    let parsed;
+    try {
+      parsed = validateUpstreamUrl(urlString, { selfPort });
+    } catch (err) {
+      err.code = 'ERR_INVALID_UPSTREAM_URL';
+      reject(err);
+      return;
+    }
     const mod = parsed.protocol === 'https:' ? https : http;
     const reqHeaders = { ...headers };
     if (bodyBuf && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
@@ -524,6 +781,7 @@ function openHttpRequest({ urlString, method, headers, bodyBuf, timeoutMs, signa
     }
 
     let settled = false;
+    let activeTimeoutMs = CONNECT_TIMEOUT_MS;
     const upstreamReq = mod.request(
       {
         protocol: parsed.protocol,
@@ -536,10 +794,12 @@ function openHttpRequest({ urlString, method, headers, bodyBuf, timeoutMs, signa
       },
       (upstreamRes) => {
         if (settled) {
+          upstreamRes.on('error', () => {});
           upstreamRes.resume();
           return;
         }
         settled = true;
+        activeTimeoutMs = timeoutMs;
         upstreamReq.setTimeout(timeoutMs);
         resolve({ upstreamReq, upstreamRes });
       },
@@ -554,7 +814,7 @@ function openHttpRequest({ urlString, method, headers, bodyBuf, timeoutMs, signa
     }
 
     upstreamReq.on('timeout', () => {
-      upstreamReq.destroy(new Error(`Upstream timeout after ${timeoutMs}ms`));
+      upstreamReq.destroy(new Error(`Upstream timeout after ${activeTimeoutMs}ms`));
     });
     upstreamReq.on('error', (err) => {
       if (!settled) {
@@ -613,10 +873,18 @@ export function createHybridProxyServer(options = {}) {
 
   const cloudCodeHosts =
     Array.isArray(options.cloudCodeHosts) && options.cloudCodeHosts.length > 0
-      ? options.cloudCodeHosts.map((h) => String(h).replace(/\/+$/, ''))
+      ? options.cloudCodeHosts.map((h) => {
+          const cleaned = String(h).trim().replace(/\/+$/, '');
+          validateUpstreamUrl(cleaned);
+          return cleaned;
+        })
       : [...DEFAULT_CLOUDCODE_HOSTS];
 
   const configPath = options.configPath || null;
+  const maxRequestBodyBytes =
+    Number.isInteger(options.maxRequestBodyBytes) && options.maxRequestBodyBytes > 0
+      ? options.maxRequestBodyBytes
+      : MAX_REQUEST_BODY_BYTES;
   const persistSlots = options.persistSlots !== false && Boolean(configPath);
   const health = options.health || new AiProfileHealth();
   const logger = options.logger || {
@@ -628,6 +896,8 @@ export function createHybridProxyServer(options = {}) {
     config: migrateAndNormalizeConfig(options.initialConfig || {}),
     slotMap: sanitizeSlotMap(options.initialSlotMap || {}),
     mtimeMs: 0,
+    size: 0,
+    ino: 0,
   };
 
   const runtimeState = {
@@ -635,11 +905,43 @@ export function createHybridProxyServer(options = {}) {
     syntheticOrchestratorFallbackModel: null,
   };
 
+  const activeControllers = new Set();
+
+  function getBoundPort() {
+    const addr = server.address();
+    return addr && typeof addr === 'object' ? addr.port : requestedPort;
+  }
+
+  function clearHealthForChangedProfiles(prevConfig, nextConfig) {
+    const prevById = new Map(extractSpecs(prevConfig).map((s) => [s.id, s]));
+    const nextSpecs = extractSpecs(nextConfig);
+    const nextIds = new Set();
+    for (const nextSpec of nextSpecs) {
+      nextIds.add(nextSpec.id);
+      const prevSpec = prevById.get(nextSpec.id);
+      if (
+        !prevSpec ||
+        prevSpec.apiKey !== nextSpec.apiKey ||
+        prevSpec.baseUrl !== nextSpec.baseUrl ||
+        prevSpec.providerId !== nextSpec.providerId
+      ) {
+        health.clearProfile(nextSpec.id);
+      }
+    }
+    for (const prevId of prevById.keys()) {
+      if (!nextIds.has(prevId)) {
+        health.clearProfile(prevId);
+      }
+    }
+  }
+
   function reloadStateIfNeeded() {
     if (typeof options.getState === 'function') {
       const ext = options.getState();
       if (ext && isPlainObject(ext.config)) {
-        state.config = migrateAndNormalizeConfig(ext.config);
+        const nextConfig = migrateAndNormalizeConfig(ext.config);
+        clearHealthForChangedProfiles(state.config, nextConfig);
+        state.config = nextConfig;
         state.slotMap = ext.slotMap || state.slotMap;
       }
       return state;
@@ -648,16 +950,19 @@ export function createHybridProxyServer(options = {}) {
     try {
       if (!fs.existsSync(configPath)) return state;
       const st = fs.statSync(configPath);
-      if (st.mtimeMs !== state.mtimeMs) {
+      if (st.mtimeMs !== state.mtimeMs || st.size !== state.size || st.ino !== state.ino) {
         const loaded = loadStoredState(configPath);
+        clearHealthForChangedProfiles(state.config, loaded.config);
         state = {
           config: loaded.config,
           slotMap: loaded.slotMap,
           mtimeMs: loaded.mtimeMs,
+          size: loaded.size,
+          ino: loaded.ino,
         };
       }
     } catch (err) {
-      logger.warn(`Failed to reload config: ${err.message}`);
+      logger.warn(`Failed to reload config: ${redactSecrets(err.message)}`);
     }
     return state;
   }
@@ -666,9 +971,12 @@ export function createHybridProxyServer(options = {}) {
     if (!persistSlots || !configPath) return;
     try {
       saveStoredState(configPath, { config: state.config, slotMap: state.slotMap });
-      state.mtimeMs = fs.statSync(configPath).mtimeMs;
+      const st = fs.statSync(configPath);
+      state.mtimeMs = st.mtimeMs;
+      state.size = st.size;
+      state.ino = st.ino;
     } catch (err) {
-      logger.warn(`Failed to persist updated slotMap: ${err.message}`);
+      logger.warn(`Failed to persist updated slotMap: ${redactSecrets(err.message)}`);
     }
   }
 
@@ -688,6 +996,7 @@ export function createHybridProxyServer(options = {}) {
   ) {
     const fwdHeaders = buildForwardHeaders(incomingHeaders, method, headerOverrides);
     const normalizedSubPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
+    const selfPort = getBoundPort();
     let lastErr = null;
     for (let i = 0; i < cloudCodeHosts.length; i++) {
       const targetUrl = `${cloudCodeHosts[i]}${normalizedSubPath}`;
@@ -699,9 +1008,11 @@ export function createHybridProxyServer(options = {}) {
           bodyBuf,
           timeoutMs,
           signal,
+          selfPort,
         });
         const status = opened.upstreamRes.statusCode || 502;
         if ((status === 404 || status >= 500) && i + 1 < cloudCodeHosts.length && !signal.aborted) {
+          opened.upstreamRes.on('error', () => {});
           opened.upstreamRes.resume();
           continue;
         }
@@ -745,23 +1056,75 @@ export function createHybridProxyServer(options = {}) {
       res.flushHeaders?.();
 
       await new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          res.removeListener('drain', onDrain);
+          res.removeListener('close', onClientClose);
+          res.removeListener('error', onClientError);
+        };
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const finishReject = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        const onDrain = () => {
+          if (!upstreamRes.destroyed) upstreamRes.resume();
+        };
+        const onClientClose = () => {
+          if (!upstreamRes.destroyed) upstreamRes.destroy();
+          finishResolve();
+        };
+        const onClientError = () => {
+          if (!upstreamRes.destroyed) upstreamRes.destroy();
+          finishResolve();
+        };
+
+        res.on('drain', onDrain);
+        res.once('close', onClientClose);
+        res.once('error', onClientError);
+
         upstreamRes.on('data', (chunk) => {
-          if (!res.destroyed) res.write(chunk);
+          if (res.destroyed || res.writableEnded) {
+            if (!upstreamRes.destroyed) upstreamRes.destroy();
+            return;
+          }
+          const ok = res.write(chunk);
+          if (!ok) {
+            upstreamRes.pause();
+          }
         });
         upstreamRes.on('end', () => {
           if (!res.destroyed && !res.writableEnded) res.end();
-          resolve();
+          finishResolve();
+        });
+        upstreamRes.on('aborted', () => {
+          const err = new Error('Upstream SSE response aborted mid-stream');
+          if (!res.destroyed) res.destroy(err);
+          finishReject(err);
+        });
+        upstreamRes.on('close', () => {
+          if (!settled && !upstreamRes.complete) {
+            const err = new Error('Upstream SSE connection closed unexpectedly');
+            if (!res.destroyed) res.destroy(err);
+            finishReject(err);
+          }
         });
         upstreamRes.on('error', (err) => {
-          // Abort response socket cleanly without emitting normal chunk terminator
           if (!res.destroyed) res.destroy(err);
-          reject(err);
+          finishReject(err);
         });
       });
       return;
     }
 
-    const respBuf = bodyless ? Buffer.alloc(0) : await readStreamToBuffer(upstreamRes);
+    const respBuf = bodyless ? Buffer.alloc(0) : await readStreamToBuffer(upstreamRes, maxRequestBodyBytes);
     const respHeaders = {
       'Content-Type': ct,
       'Content-Length': String(respBuf.length),
@@ -784,7 +1147,7 @@ export function createHybridProxyServer(options = {}) {
     const status = upstreamRes.statusCode || 200;
     const ct = upstreamRes.headers['content-type'] || 'application/json; charset=utf-8';
     const ce = upstreamRes.headers['content-encoding'];
-    const rawBuf = await readStreamToBuffer(upstreamRes);
+    const rawBuf = await readStreamToBuffer(upstreamRes, maxRequestBodyBytes);
 
     if (status < 200 || status >= 300) {
       const hdrs = { 'Content-Type': ct, 'Content-Length': String(rawBuf.length) };
@@ -794,14 +1157,23 @@ export function createHybridProxyServer(options = {}) {
       return;
     }
 
-    const plainResp = decodeEncodedBuffer(rawBuf, ce);
+    if (!isSupportedContentEncoding(ce)) {
+      // Preserve unknown Content-Encoding verbatim instead of echoing compressed bytes stripped of header
+      const hdrs = { 'Content-Type': ct, 'Content-Length': String(rawBuf.length) };
+      if (ce) hdrs['Content-Encoding'] = ce;
+      res.writeHead(status, hdrs);
+      res.end(rawBuf);
+      return;
+    }
+
+    const plainResp = decodeEncodedBuffer(rawBuf, ce, maxRequestBodyBytes);
     let root;
     try {
       const txt = plainResp.toString('utf8');
       root = JSON.parse(txt.trim() ? txt : '{}');
     } catch {
       res.writeHead(status, {
-        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Type': ct,
         'Content-Length': String(plainResp.length),
       });
       res.end(plainResp);
@@ -837,6 +1209,10 @@ export function createHybridProxyServer(options = {}) {
     signal,
   }) {
     const proto = cand.wireProtocol;
+    const selfPort = getBoundPort();
+    const sanitizedCustom = sanitizeCustomHeaders(cand.rawJson ? cand.rawJson.customHeaders : null);
+    const activeSecrets = collectAttemptSecrets(cand, sanitizedCustom);
+
     let targetUrl;
     let outPayload;
     const reqHeaders = {
@@ -845,43 +1221,58 @@ export function createHybridProxyServer(options = {}) {
       Accept: isStream ? 'text/event-stream' : 'application/json',
     };
 
-    if (proto === 'genai') {
-      targetUrl = resolveGenAiUrl(cand.baseUrl, actualModelId, isStream);
-      outPayload = applyGenAiThinkingEffort(innerGeminiReq, effectiveEffort);
-      if (cand.apiKey) {
-        reqHeaders['x-goog-api-key'] = cand.apiKey;
-      }
-    } else if (proto === 'anthropic') {
-      targetUrl = resolveAnthropicMessagesUrl(cand.baseUrl);
-      outPayload = geminiToAnthropicRequest(innerGeminiReq, actualModelId, cand.rawJson, isStream, effectiveEffort);
-      reqHeaders['anthropic-version'] = '2023-06-01';
-      if (cand.apiKey) {
-        reqHeaders['x-api-key'] = cand.apiKey;
-        if (!targetUrl.includes('api.anthropic.com')) {
+    try {
+      if (proto === 'genai') {
+        const safeGenAiModel = validateGenAiModelId(actualModelId);
+        targetUrl = resolveGenAiUrl(cand.baseUrl, safeGenAiModel, isStream);
+        outPayload = applyGenAiThinkingEffort(innerGeminiReq, effectiveEffort);
+        if (cand.apiKey) {
+          reqHeaders['x-goog-api-key'] = cand.apiKey;
+        }
+      } else if (proto === 'anthropic') {
+        targetUrl = resolveAnthropicMessagesUrl(cand.baseUrl);
+        outPayload = geminiToAnthropicRequest(innerGeminiReq, actualModelId, cand.rawJson, isStream, effectiveEffort);
+        reqHeaders['anthropic-version'] = '2023-06-01';
+        if (cand.apiKey) {
+          reqHeaders['x-api-key'] = cand.apiKey;
+          if (!isOfficialAnthropicUrl(targetUrl)) {
+            reqHeaders.Authorization = `Bearer ${cand.apiKey}`;
+          }
+        }
+      } else {
+        targetUrl = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, proto);
+        outPayload = geminiToOpenAiRequest(innerGeminiReq, actualModelId, isStream, effectiveEffort, cand.providerId);
+        if (cand.apiKey) {
           reqHeaders.Authorization = `Bearer ${cand.apiKey}`;
+          if (cand.providerId === 'openrouter') {
+            reqHeaders['HTTP-Referer'] = 'https://antigravity.google';
+            reqHeaders['X-Title'] = 'Antigravity Desktop BYOK Proxy';
+          }
         }
       }
-    } else {
-      targetUrl = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, proto);
-      outPayload = geminiToOpenAiRequest(innerGeminiReq, actualModelId, isStream, effectiveEffort, cand.providerId);
-      if (cand.apiKey) {
-        reqHeaders.Authorization = `Bearer ${cand.apiKey}`;
-        if (cand.providerId === 'openrouter') {
-          reqHeaders['HTTP-Referer'] = 'https://antigravity.google';
-          reqHeaders['X-Title'] = 'Antigravity Desktop BYOK Proxy';
-        }
-      }
+
+      validateUpstreamUrl(targetUrl, { selfPort });
+    } catch (validationErr) {
+      return {
+        outcome: 'TERMINAL_ERROR',
+        decision: null,
+        httpStatus: 400,
+        contentType: 'application/json; charset=utf-8',
+        errorBody: JSON.stringify({
+          error: {
+            message: redactSecrets(validationErr.message || 'Invalid upstream BYOK target', activeSecrets),
+            code: 400,
+          },
+        }),
+      };
     }
 
-    if (cand.rawJson && isPlainObject(cand.rawJson.customHeaders)) {
-      for (const [k, v] of Object.entries(cand.rawJson.customHeaders)) {
-        const kt = String(k || '').trim();
-        const vt = String(v ?? '').trim();
-        if (kt && vt) reqHeaders[kt] = vt;
-      }
+    for (const [k, v] of Object.entries(sanitizedCustom)) {
+      setHeaderCaseInsensitive(reqHeaders, k, v);
     }
 
     const outBytes = Buffer.from(JSON.stringify(outPayload), 'utf8');
+    const approxPromptTokens = estimateApproxPromptTokens(innerGeminiReq);
 
     try {
       const { upstreamRes } = await openHttpRequest({
@@ -891,22 +1282,30 @@ export function createHybridProxyServer(options = {}) {
         bodyBuf: outBytes,
         timeoutMs: isStream ? STREAM_READ_TIMEOUT_MS : GENERATE_READ_TIMEOUT_MS,
         signal,
+        selfPort,
       });
 
       const status = upstreamRes.statusCode || 502;
       const ce = upstreamRes.headers['content-encoding'];
       if (status < 200 || status >= 300) {
-        const rawErr = await readStreamToBuffer(upstreamRes);
-        const errBody = decodeEncodedBuffer(rawErr, ce).toString('utf8');
+        const rawErr = await readStreamToBuffer(upstreamRes, MAX_ERROR_BODY_BYTES);
+        const errBody = decodeEncodedBuffer(rawErr, ce, MAX_ERROR_BODY_BYTES).toString('utf8');
         const retryAfter = upstreamRes.headers['retry-after'] || '';
-        const decision = classifyHttpFailure(status, errBody, String(retryAfter), cooldownMs, Date.now());
+        const decision = classifyHttpFailure(
+          status,
+          errBody,
+          String(retryAfter),
+          cooldownMs,
+          Date.now(),
+          activeSecrets,
+        );
         if (decision.shouldFailover) {
           return {
             outcome: 'FAILOVER_RETRYABLE',
             decision,
             httpStatus: status,
             contentType: 'application/json; charset=utf-8',
-            errorBody: errBody,
+            errorBody: redactSecrets(errBody, activeSecrets),
           };
         }
         return {
@@ -914,11 +1313,11 @@ export function createHybridProxyServer(options = {}) {
           decision: null,
           httpStatus: status,
           contentType: 'application/json; charset=utf-8',
-          errorBody: errBody,
+          errorBody: redactSecrets(errBody, activeSecrets),
         };
       }
 
-      const decodedStream = createDecodedResponseStream(upstreamRes, ce);
+      const decodedStream = createDecodedResponseStream(upstreamRes, ce, maxRequestBodyBytes);
 
       if (isStream) {
         res.writeHead(200, {
@@ -927,33 +1326,35 @@ export function createHybridProxyServer(options = {}) {
         });
         res.flushHeaders?.();
 
-        const emitEvent = (wrapperObj) => {
-          if (!res.destroyed && !res.writableEnded) {
-            res.write(`data: ${JSON.stringify(wrapperObj)}\n\n`);
+        const emitEvent = async (wrapperObj) => {
+          if (res.destroyed || res.writableEnded) return;
+          const ok = res.write(`data: ${JSON.stringify(wrapperObj)}\n\n`);
+          if (!ok) {
+            await waitForDrainOrClose(res);
           }
         };
 
         if (proto === 'genai') {
           await wrapGenAiSseToCloudCode(decodedStream, emitEvent);
         } else if (proto === 'anthropic') {
-          await streamAnthropicSseToCloudCode(decodedStream, emitEvent);
+          await streamAnthropicSseToCloudCode(decodedStream, emitEvent, approxPromptTokens);
         } else {
-          await streamOpenAiSseToCloudCode(decodedStream, emitEvent);
+          await streamOpenAiSseToCloudCode(decodedStream, emitEvent, approxPromptTokens);
         }
         if (!res.destroyed && !res.writableEnded) {
           res.end();
         }
       } else {
-        const bodyBuf = await readStreamToBuffer(decodedStream);
+        const bodyBuf = await readStreamToBuffer(decodedStream, maxRequestBodyBytes);
         const bodyText = bodyBuf.toString('utf8');
         const parsed = bodyText.trim() ? JSON.parse(bodyText) : {};
         let ccObj;
         if (proto === 'genai') {
           ccObj = { response: parsed };
         } else if (proto === 'anthropic') {
-          ccObj = convertAnthropicJsonToCloudCode(parsed);
+          ccObj = convertAnthropicJsonToCloudCode(parsed, approxPromptTokens);
         } else {
-          ccObj = convertOpenAiJsonToCloudCode(parsed);
+          ccObj = convertOpenAiJsonToCloudCode(parsed, approxPromptTokens);
         }
         writeJsonResponse(res, 200, ccObj);
       }
@@ -966,7 +1367,7 @@ export function createHybridProxyServer(options = {}) {
         }
         return { outcome: 'COMMITTED_ERROR', decision: null, httpStatus: 0, contentType: '', errorBody: '' };
       }
-      const decision = classifyNetworkFailure(err, cooldownMs);
+      const decision = classifyNetworkFailure(err, cooldownMs, activeSecrets);
       return {
         outcome: 'FAILOVER_RETRYABLE',
         decision,
@@ -984,6 +1385,11 @@ export function createHybridProxyServer(options = {}) {
       return;
     }
     const [preferredProfileId, baseModelId] = parsed;
+    if (!isValidModelId(baseModelId, { allowSlash: true })) {
+      writeHttpJsonError(res, 400, `Invalid BYOK model ID: ${baseModelId}`);
+      return;
+    }
+
     const curState = reloadStateIfNeeded();
     const cfg = curState.config;
     const allSpecs = extractSpecs(cfg);
@@ -1003,7 +1409,17 @@ export function createHybridProxyServer(options = {}) {
 
     const innerGeminiReq = isPlainObject(cloudCodeReq.request) ? cloudCodeReq.request : cloudCodeReq;
     const primary = chain[0];
+    if (
+      primary.wireProtocol === 'genai' &&
+      !isValidModelId(baseModelId, { allowSlash: false })
+    ) {
+      writeHttpJsonError(res, 400, `Invalid GenAI model ID: ${baseModelId}`);
+      return;
+    }
     const configuredActive = allSpecs.find((s) => s.id === activeProfileId) || null;
+    const expectedPrimaryId =
+      preferredProfileId && preferredProfileId !== AUTO_PROFILE_ID ? preferredProfileId : activeProfileId;
+    const expectedPrimarySpec = allSpecs.find((s) => s.id === expectedPrimaryId) || configuredActive;
     const requestedEffort = parseByokModelEffort(byokModelKey);
     const requestedIsReasoning =
       (requestedEffort !== '' && requestedEffort !== 'none') || isReasoningModelId(baseModelId);
@@ -1031,8 +1447,8 @@ export function createHybridProxyServer(options = {}) {
 
       if (attempt.outcome === 'SUCCEEDED') {
         health.recordSuccess(cand.id, Date.now());
-        if (i > 0 || (activeProfileId && cand.id !== activeProfileId)) {
-          const fromSpec = i > 0 ? primary : configuredActive;
+        if (i > 0 || (expectedPrimaryId && cand.id !== expectedPrimaryId)) {
+          const fromSpec = i > 0 ? primary : expectedPrimarySpec;
           const reason = lastReason || 'Previous active profile exhausted/blocked';
           health.recordSwitchEvent({
             timestampMs: Date.now(),
@@ -1111,8 +1527,8 @@ export function createHybridProxyServer(options = {}) {
 
     if (model.startsWith(BYOK_MODEL_PREFIX)) {
       if (subPath.startsWith('/v1internal:countTokens')) {
-        const approxTokens = Math.max(1, Math.floor(bodyStr.length / 4));
-        writeJsonResponse(res, 200, { totalTokens: approxTokens });
+        const approxTokens = estimateApproxPromptTokens(isPlainObject(reqJson.request) ? reqJson.request : reqJson);
+        writeJsonResponse(res, 200, { totalTokens: Math.max(1, approxTokens) });
         return;
       }
       const isStream = subPath.includes('streamGenerateContent');
@@ -1129,8 +1545,7 @@ export function createHybridProxyServer(options = {}) {
     const allSpecs = extractSpecs(cfg);
     const usable = filterUsableSpecs(allSpecs);
     const { entries } = buildActiveByokEntries(cfg, { ...curState.slotMap }, health, Date.now());
-    const boundAddr = server.address();
-    const activePort = boundAddr && typeof boundAddr === 'object' ? boundAddr.port : requestedPort;
+    const activePort = getBoundPort();
     const hostDisplay = host === '::1' ? '[::1]' : host;
 
     writeJsonResponse(res, 200, {
@@ -1139,13 +1554,14 @@ export function createHybridProxyServer(options = {}) {
       version: PROXY_VERSION,
       listen: `http://${hostDisplay}:${activePort}`,
       cloudCodeUrl: `http://${hostDisplay}:${activePort}/cloudcode`,
+      configPath: configPath ? path.resolve(configPath) : '',
       byokEnabled: Boolean(cfg.enabled),
       usableProfiles: usable.length,
       totalProfiles: allSpecs.length,
       activeProfileId: cfg.activeProfileId || '',
       multiProviderMode: Boolean(cfg.multiProviderMode),
       injectedSlotCount: entries.length,
-      upstreamHosts: cloudCodeHosts,
+      upstreamHosts: cloudCodeHosts.map(sanitizeUrlForDisplay),
       health: health.toStatusJson(Date.now(), cfg.activeProfileId || ''),
     });
   }
@@ -1153,6 +1569,7 @@ export function createHybridProxyServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     const reqUrl = req.url || '/';
     const abortController = new AbortController();
+    activeControllers.add(abortController);
     const onClientAbort = () => {
       if (!res.writableEnded) {
         abortController.abort();
@@ -1167,6 +1584,12 @@ export function createHybridProxyServer(options = {}) {
     try {
       const qIdx = reqUrl.indexOf('?');
       const pathname = qIdx >= 0 ? reqUrl.slice(0, qIdx) : reqUrl;
+
+      const sec = validateIncomingRequestSecurity(req, pathname);
+      if (!sec.ok) {
+        writeHttpJsonError(res, sec.status, sec.message);
+        return;
+      }
 
       if (pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
         if (req.method === 'HEAD') {
@@ -1187,8 +1610,24 @@ export function createHybridProxyServer(options = {}) {
       subPath = stripProxyEpochPrefix(subPath);
       if (!subPath) subPath = '/';
 
-      const rawBody = await readIncomingBody(req);
-      const plainBody = decodeEncodedBuffer(rawBody, req.headers['content-encoding']);
+      const incomingCe = req.headers['content-encoding'];
+      if (incomingCe && !isSupportedContentEncoding(incomingCe)) {
+        writeHttpJsonError(res, 415, `Unsupported Content-Encoding: ${String(incomingCe)}`);
+        return;
+      }
+
+      const rawBody = await readIncomingBody(req, maxRequestBodyBytes);
+      let plainBody;
+      try {
+        plainBody = decodeEncodedBuffer(rawBody, incomingCe, maxRequestBodyBytes);
+      } catch (decErr) {
+        if (decErr && (decErr.code === 'ERR_BUFFER_TOO_LARGE' || decErr.code === 'ERR_BODY_TOO_LARGE')) {
+          decErr.statusCode = 413;
+        } else if (decErr) {
+          decErr.statusCode = 400;
+        }
+        throw decErr;
+      }
 
       if (subPath.startsWith('/v1internal:fetchAvailableModels')) {
         await handleFetchAvailableModels(req, res, subPath, plainBody, abortController.signal);
@@ -1209,12 +1648,26 @@ export function createHybridProxyServer(options = {}) {
       if (abortController.signal.aborted) {
         return;
       }
+      const safeMsg = redactSecrets(err && err.message ? err.message : String(err));
       if (!res.headersSent) {
-        logger.warn(`Proxy error on ${reqUrl.split('?')[0]}: ${err.message}`);
-        writeHttpJsonError(res, 502, `CloudCode proxy error: ${err.message}`);
+        if (err && (err.statusCode === 413 || err.code === 'ERR_BODY_TOO_LARGE')) {
+          logger.warn(`Payload too large on ${reqUrl.split('?')[0]}: ${safeMsg}`);
+          writeHttpJsonError(res, 413, `Payload too large: ${safeMsg}`, { Connection: 'close' });
+          return;
+        }
+        if (err && (err.statusCode === 400 || err.statusCode === 415 || err.code === 'ERR_INVALID_UPSTREAM_URL')) {
+          const code = err.statusCode || 400;
+          logger.warn(`Rejected request on ${reqUrl.split('?')[0]} (${code}): ${safeMsg}`);
+          writeHttpJsonError(res, code, safeMsg);
+          return;
+        }
+        logger.warn(`Proxy error on ${reqUrl.split('?')[0]}: ${safeMsg}`);
+        writeHttpJsonError(res, 502, `CloudCode proxy error: ${safeMsg}`);
       } else if (!res.destroyed && !res.writableEnded) {
         res.destroy(err);
       }
+    } finally {
+      activeControllers.delete(abortController);
     }
   });
 
@@ -1245,14 +1698,25 @@ export function createHybridProxyServer(options = {}) {
         });
       });
     },
-    stop() {
+    stop({ forceCloseDelayMs = 250 } = {}) {
       return new Promise((resolve) => {
+        for (const ac of activeControllers) {
+          ac.abort();
+        }
+        activeControllers.clear();
         if (!server.listening) {
           resolve();
           return;
         }
         server.closeIdleConnections?.();
-        server.close(() => resolve());
+        const timer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, Math.max(0, Number(forceCloseDelayMs) || 0));
+        timer.unref?.();
+        server.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
     },
   };

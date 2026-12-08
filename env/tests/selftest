@@ -506,11 +506,17 @@ if [ -f "$CLIP_SET" ] && [ -f "$CLIP_GET" ] \
 else
     bad "termux-clipboard shims missing or syntax error"
 fi
+if [ "$(head -n 1 "$CLIP_SET")" = "#!/usr/bin/env sh" ] \
+        && [ "$(head -n 1 "$CLIP_GET")" = "#!/usr/bin/env sh" ]; then
+    ok "termux-clipboard shims use Android 7-9 compatible #!/usr/bin/env sh shebang"
+else
+    bad "termux-clipboard shims must use #!/usr/bin/env sh shebang"
+fi
 if PYTHONDONTWRITEBYTECODE=1 python3 -B - "$CLIP_SET" "$CLIP_GET" <<'PYEOF'
-import http.server, json, os, subprocess, sys, tempfile, threading
+import http.server, json, os, shutil, socket, stat, subprocess, sys, tempfile, threading
 
 clip_set, clip_get = sys.argv[1], sys.argv[2]
-store = {"text": ""}
+store = {"text": "", "ensure_ascii": False}
 token = "cafebabe9876543210"
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -519,14 +525,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("X-Agy-Gateway-Token") != token:
             self.send_response(401); self.end_headers(); return
         length = int(self.headers.get("Content-Length", "0"))
-        req = json.loads(self.rfile.read(length).decode("utf-8"))
+        raw_body = self.rfile.read(length)
+        req = json.loads(raw_body.decode("utf-8"))
         assert req["command"] == "clipboard"
         if req["payload"]["action"] == "set":
             store["text"] = req["payload"]["text"]
             resp = {"ok": True, "length": len(store["text"])}
         else:
             resp = {"ok": True, "text": store["text"]}
-        raw = json.dumps(resp).encode("utf-8")
+        raw = json.dumps(resp, ensure_ascii=store["ensure_ascii"]).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -543,18 +550,139 @@ try:
             f.write(f"{port}\n")
         with open(os.path.join(home, "logs", "gateway.token"), "w") as f:
             f.write(f"{token}\n")
-        for no_py in ("0", "1"):
+
+        # Prepare a POSIX-awk wrapper directory when awk supports --posix (e.g. gawk)
+        real_awk = shutil.which("awk")
+        posix_bin_dir = None
+        if real_awk:
+            chk = subprocess.run([real_awk, "--posix", "BEGIN { exit 0 }"], capture_output=True)
+            if chk.returncode == 0:
+                exec_base = os.environ.get("TMPDIR") or "/tmp"
+                if exec_base.startswith(("/storage/", "/sdcard/")):
+                    exec_base = os.path.join(os.environ.get("HOME", "/data/user/0/com.agy/files"), "usr", "tmp")
+                    os.makedirs(exec_base, exist_ok=True)
+                posix_bin_dir = tempfile.mkdtemp(prefix="agy-posix-awk-", dir=exec_base)
+                wrapper = os.path.join(posix_bin_dir, "awk")
+                with open(wrapper, "w") as wf:
+                    wf.write(f"#!/system/bin/sh\nexec '{real_awk}' --posix \"$@\"\n")
+                os.chmod(wrapper, 0o755)
+
+        try:
+            cases = [
+                "3E78-1CD1",
+                "",
+                "\n",
+                "line1\nline2\n",
+                "line1\nline2\n\n",
+                "back\\slash\"quote\\\"end",
+                "ctrl:\x1b[31mred\x1b[0m\x08bs\x0cff\x01soh\x1fus\r\t!",
+                "unicode: café 日本語 😀\n",
+            ]
+            modes = [("0", None, False), ("1", None, False), ("1", None, True)]
+            if posix_bin_dir:
+                modes.append(("1", posix_bin_dir, False))
+                modes.append(("1", posix_bin_dir, True))
+
+            for no_py, extra_bin, esc_ascii in modes:
+                store["ensure_ascii"] = esc_ascii
+                env = os.environ.copy()
+                env["HOME"] = home
+                env["AGY_CLIPBOARD_NO_PYTHON"] = no_py
+                if extra_bin:
+                    env["PATH"] = extra_bin + os.pathsep + env.get("PATH", "")
+                for sample in cases:
+                    subprocess.run(
+                        ["sh", clip_set],
+                        input=sample.encode("utf-8"),
+                        env=env,
+                        check=True,
+                    )
+                    assert store["text"] == sample, (
+                        f"set mismatch no_py={no_py} posix={bool(extra_bin)} "
+                        f"got={store['text']!r} want={sample!r}"
+                    )
+                    out = subprocess.run(
+                        ["sh", clip_get],
+                        capture_output=True,
+                        env=env,
+                        check=True,
+                    ).stdout.decode("utf-8")
+                    assert out == sample, (
+                        f"get mismatch no_py={no_py} posix={bool(extra_bin)} "
+                        f"ascii={esc_ascii} got={out!r} want={sample!r}"
+                    )
+
+            # Explicit \uXXXX / \b / \f decode from server (e.g. Android JSONObject.quote)
+            store["ensure_ascii"] = True
+            store["text"] = "\x1b\x08\x0c\u00e9\u4e2d\U0001f600\n"
             env = os.environ.copy()
             env["HOME"] = home
-            env["AGY_CLIPBOARD_NO_PYTHON"] = no_py
-            subprocess.run(["sh", clip_set], input="3E78-1CD1", text=True, env=env, check=True)
-            out = subprocess.run(["sh", clip_get], capture_output=True, text=True, env=env, check=True).stdout
-            assert out == "3E78-1CD1", f"no_py={no_py} got {out!r}"
+            env["AGY_CLIPBOARD_NO_PYTHON"] = "1"
+            if posix_bin_dir:
+                env["PATH"] = posix_bin_dir + os.pathsep + env.get("PATH", "")
+            out = subprocess.run(["sh", clip_get], capture_output=True, env=env, check=True).stdout.decode("utf-8")
+            assert out == store["text"], f"uXXXX decode mismatch: {out!r}"
+
+            # Python branch: non-UTF-8 binary stdin replaces invalid bytes with U+FFFD (no lone surrogates)
+            env_py = os.environ.copy()
+            env_py["HOME"] = home
+            env_py["AGY_CLIPBOARD_NO_PYTHON"] = "0"
+            subprocess.run(["sh", clip_set], input=b"raw\xff\xfebytes", env=env_py, check=True)
+            assert store["text"] == "raw\ufffd\ufffdbytes", f"binary stdin got {store['text']!r}"
+
+            # Python branch: unreachable port returns concise single-line stderr (no raw traceback)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                dead_port = s.getsockname()[1]
+            with open(os.path.join(home, "logs", "gateway.port"), "w") as f:
+                f.write(f"{dead_port}\n")
+            for script in (clip_set, clip_get):
+                res = subprocess.run(["sh", script], input=b"hi", capture_output=True, env=env_py)
+                err = res.stderr.decode("utf-8", errors="replace").strip()
+                assert res.returncode != 0, f"{script} should fail on dead port"
+                assert "Traceback" not in err, f"{script} leaked traceback: {err!r}"
+                assert len(err.splitlines()) == 1, f"{script} stderr not single line: {err!r}"
+
+            # Default port fallback mirrors client.py: 45160 for com.agy, 45161 for com.agy.dev / DEV_MODE=1
+            os.remove(os.path.join(home, "logs", "gateway.port"))
+            exec_base = os.environ.get("TMPDIR") or "/tmp"
+            if exec_base.startswith(("/storage/", "/sdcard/")):
+                exec_base = os.path.join(os.environ.get("HOME", "/data/user/0/com.agy/files"), "usr", "tmp")
+                os.makedirs(exec_base, exist_ok=True)
+            curl_stub_dir = tempfile.mkdtemp(prefix="agy-curl-stub-", dir=exec_base)
+            try:
+                stub = os.path.join(curl_stub_dir, "curl")
+                with open(stub, "w") as cf:
+                    cf.write("#!/system/bin/sh\ncat > \"$AGY_CURL_CFG_CAPTURE\"\nprintf '{\"ok\":true,\"text\":\"ok\"}'\n")
+                os.chmod(stub, 0o755)
+                cap_file = os.path.join(home, "curl_cfg.txt")
+                for label, extra_env, want_port in (
+                    ("default", {"AGY_APPLICATION_ID": "com.agy", "DEV_MODE": "0"}, "45160"),
+                    ("dev_app_id", {"AGY_APPLICATION_ID": "com.agy.dev", "DEV_MODE": "0"}, "45161"),
+                    ("dev_mode", {"AGY_APPLICATION_ID": "", "DEV_MODE": "1"}, "45161"),
+                ):
+                    for script in (clip_get, clip_set):
+                        env_fb = os.environ.copy()
+                        env_fb["HOME"] = home
+                        env_fb["AGY_CLIPBOARD_NO_PYTHON"] = "1"
+                        env_fb["AGY_CURL_CFG_CAPTURE"] = cap_file
+                        env_fb["PATH"] = curl_stub_dir + os.pathsep + env_fb.get("PATH", "")
+                        env_fb.update(extra_env)
+                        subprocess.run(["sh", script], input=b"x", capture_output=True, env=env_fb, check=True)
+                        cfg = open(cap_file).read()
+                        assert f"http://127.0.0.1:{want_port}/gateway" in cfg, (
+                            f"{label} {script} expected port {want_port}, got {cfg!r}"
+                        )
+            finally:
+                shutil.rmtree(curl_stub_dir, ignore_errors=True)
+        finally:
+            if posix_bin_dir:
+                shutil.rmtree(posix_bin_dir, ignore_errors=True)
 finally:
     srv.shutdown()
 PYEOF
 then
-    ok "termux-clipboard shims round-trip via gateway (python + curl/awk fallback)"
+    ok "termux-clipboard shims round-trip (python + curl/awk + POSIX awk, control chars, trailing \\n, \\uXXXX, binary stdin)"
 else
     bad "termux-clipboard shims round-trip via gateway"
 fi

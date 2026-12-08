@@ -18,6 +18,8 @@ import android.widget.TextView;
 import com.agy.theme.ThemeColors;
 import com.agy.theme.ThemeManager;
 
+import java.util.Objects;
+
 /**
  * Owns the native splash overlay: displays {@link NativeSplashDotsView} while
  * loading and native themed error/retry/log-export views on transient restarts
@@ -49,6 +51,7 @@ public final class SplashController {
     private boolean fatalShown = false;
     private boolean destroyed = false;
     private int mode = MODE_LOADING;
+    private String lastTransientMsg = null;
 
     public SplashController(Context context, ThemeManager theme, FrameLayout root) {
         this.context = context;
@@ -211,6 +214,7 @@ public final class SplashController {
             return;
         }
         mode = MODE_LOADING;
+        lastTransientMsg = null;
         applyThemeColors();
         showLoadingViews();
     }
@@ -224,6 +228,7 @@ public final class SplashController {
         setVisible();
         if (wasDismissed || mode != MODE_LOADING) {
             mode = MODE_LOADING;
+            lastTransientMsg = null;
             applyThemeColors();
             showLoadingViews();
         }
@@ -234,8 +239,12 @@ public final class SplashController {
         if (destroyed || fatalShown) {
             return;
         }
+        if (!dismissed && mode == MODE_TRANSIENT && Objects.equals(lastTransientMsg, message)) {
+            return;
+        }
         setVisible();
         mode = MODE_TRANSIENT;
+        lastTransientMsg = message;
         applyThemeColors();
         showOverlayViews("Restarting Antigravity", message, false);
     }
@@ -247,6 +256,7 @@ public final class SplashController {
         }
         fatalShown = true;
         mode = MODE_ERROR;
+        lastTransientMsg = null;
         setVisible();
         applyThemeColors();
         showOverlayViews("Antigravity failed to start", message, true);
@@ -255,6 +265,7 @@ public final class SplashController {
     /** Called when a fresh ready generation begins; errors can be shown again. */
     public void clearFatal() {
         fatalShown = false;
+        lastTransientMsg = null;
     }
 
     public void setVisible() {
@@ -262,6 +273,7 @@ public final class SplashController {
             return;
         }
         dismissed = false;
+        SplashAnim31.markDismissed(container, false);
         container.animate().cancel();
         container.setAlpha(1f);
         if (container.getVisibility() != View.VISIBLE) {
@@ -278,6 +290,8 @@ public final class SplashController {
             return;
         }
         dismissed = true;
+        lastTransientMsg = null;
+        SplashAnim31.markDismissed(container, true);
         container.animate()
                 .alpha(0f)
                 .setDuration(280)
@@ -314,7 +328,9 @@ public final class SplashController {
         }
         destroyed = true;
         dismissed = true;
+        lastTransientMsg = null;
         retryListener = null;
+        SplashAnim31.markDismissed(container, true);
         try {
             container.animate().cancel();
         } catch (Throwable ignored) {

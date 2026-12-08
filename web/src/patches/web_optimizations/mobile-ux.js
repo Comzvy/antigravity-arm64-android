@@ -85,9 +85,25 @@ function installSwipeDismissHelper(global, doc) {
       }
     }
 
+    function normalizeTargetEl(target) {
+      if (!target) return null;
+      return target.nodeType === 1 ? target : (target.parentElement || null);
+    }
+
+    function hasActiveTextSelection() {
+      try {
+        if (typeof global.getSelection === 'function') {
+          var sel = global.getSelection();
+          if (sel && String(sel).length > 0) return true;
+        }
+      } catch (_) {}
+      return false;
+    }
+
     function isInteractiveTarget(target) {
-      if (!target || typeof target.closest !== 'function') return false;
-      return Boolean(target.closest('button, input, select, textarea, a, label, [role="button"], [contenteditable="true"]'));
+      var el = normalizeTargetEl(target);
+      if (!el || typeof el.closest !== 'function') return false;
+      return Boolean(el.closest('button, input, select, textarea, a, label, [role="button"], [contenteditable="true"], [data-agy-no-swipe-dismiss], .agy-term-copy-pre'));
     }
 
     function getScrollEl() {
@@ -106,7 +122,7 @@ function installSwipeDismissHelper(global, doc) {
     }
 
     function hasScrolledAncestor(target) {
-      var el = target;
+      var el = normalizeTargetEl(target);
       while (el && el !== sheet) {
         if (el.scrollTop > 1 && el.scrollHeight > el.clientHeight + 1) {
           return true;
@@ -168,7 +184,7 @@ function installSwipeDismissHelper(global, doc) {
         if (isInteractiveTarget(target)) return false;
         fromHandle = true;
       } else {
-        if (isMouse || isInteractiveTarget(target)) return false;
+        if (isMouse || isInteractiveTarget(target) || hasActiveTextSelection()) return false;
         if (hasScrolledAncestor(target)) return false;
         if (scrollEl && scrollEl.scrollTop > 1) return false;
         fromHandle = false;
@@ -195,6 +211,10 @@ function installSwipeDismissHelper(global, doc) {
       var dy = clientY - startY;
 
       if (!activeDrag) {
+        if (hasActiveTextSelection()) {
+          tracking = false;
+          return;
+        }
         var scrollEl = getScrollEl();
         if (hasScrolledAncestor(ev && ev.target) || (scrollEl && scrollEl.scrollTop > 1)) {
           tracking = false;

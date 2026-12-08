@@ -8,6 +8,7 @@ Validates:
 4. Complete runtime directory assembly
 5. Cryptographic manifest generation and verification
 """
+import json
 import sys
 import os
 import tempfile
@@ -28,14 +29,45 @@ import checksum_checker
 import assemble
 import manifest_verifier
 
+
+def load_version_spec(core_dir: str) -> dict:
+    spec_path = os.path.join(core_dir, "spec", "version.env")
+    if not os.path.isfile(spec_path):
+        raise FileNotFoundError(f"Missing version spec: {spec_path}")
+    spec = {}
+    with open(spec_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            spec[key.strip()] = val.strip().strip('"').strip("'")
+    return spec
+
+
+def load_checksum_spec(core_dir: str) -> dict:
+    spec_path = os.path.join(core_dir, "spec", "checksums.json")
+    if not os.path.isfile(spec_path):
+        raise FileNotFoundError(f"Missing checksum spec: {spec_path}")
+    with open(spec_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def run_pipeline():
+    version_spec = load_version_spec(CORE_DIR)
+    checksum_spec = load_checksum_spec(CORE_DIR)
+    core_version = version_spec["CORE_VERSION"]
+    loader_name = version_spec.get("LOADER_NAME", "ld-linux-aarch64.so.1")
+    archive_spec = checksum_spec["archive"]
+    binary_spec = checksum_spec["binary"]
+
     print("=" * 60)
-    print("  ANTIGRAVITY NEW CORE VERIFICATION PIPELINE (v2.39.0)")
+    print(f"  ANTIGRAVITY NEW CORE VERIFICATION PIPELINE (v{core_version})")
     print("=" * 60)
 
     # 1. Check specs
-    print("\n[Step 1/5] Verifying Core Archive Presence and Format...")
-    archive_path = os.path.join(CORE_DIR, "pristine", "language_server.tar.gz")
+    print("\n[Step 1/5] Verifying Core Archive Presence, Format, and SHA-256...")
+    archive_path = os.path.join(CORE_DIR, "pristine", archive_spec["filename"])
     assert os.path.isfile(archive_path), f"Missing archive: {archive_path}"
 
     # Detect archive format
@@ -43,16 +75,25 @@ def run_pipeline():
     assert fmt == "tar_gz", f"Unexpected archive format: {fmt}"
     print(f"  [OK] Archive format detected: {fmt}")
 
+    expected_archive_sha = archive_spec["sha256"]
+    checksum_checker.verify_checksum(archive_path, expected_archive_sha)
+    print("  [OK] Pristine archive SHA-256 match confirmed.")
+
     # 2. Extract into isolated sandbox
     tmp_dir = tempfile.mkdtemp(prefix="agy_core_val_")
     try:
         print("\n[Step 2/5] Extracting pristine language_server into clean sandbox...")
-        staged_bin = os.path.join(tmp_dir, "staged", "language_server")
+        staged_bin = os.path.join(tmp_dir, "staged", binary_spec["filename"])
         extractor.extract_core(archive_path, staged_bin)
         size_bytes = os.path.getsize(staged_bin)
         print(f"  [OK] Extracted core binary: {size_bytes:,} bytes")
+        if "size" in binary_spec:
+            expected_size = int(binary_spec["size"])
+            assert size_bytes == expected_size, (
+                f"Extracted binary size mismatch: got {size_bytes}, expected {expected_size}"
+            )
 
-        expected_binary_sha = "12752824b47ad5ea9eb6e02b02b340805a0f8da017d500bd67e7fc591b58d527"
+        expected_binary_sha = binary_spec["sha256"]
         checksum_checker.verify_checksum(staged_bin, expected_binary_sha)
         print("  [OK] Extracted core binary SHA-256 match confirmed.")
 
@@ -68,10 +109,10 @@ def run_pipeline():
         print(f"  [OK] Executable Type: {elf_type}")
 
         # Validate loader
-        loader_path = os.path.join(CORE_DIR, "glibc", "ld-linux-aarch64.so.1")
+        loader_path = os.path.join(CORE_DIR, "glibc", loader_name)
         elf_header.validate_elf_header(loader_path)
         elf_arch.validate_aarch64(loader_path)
-        print("  [OK] Loader (ld-linux-aarch64.so.1): valid AArch64 dynamic linker")
+        print(f"  [OK] Loader ({loader_name}): valid AArch64 dynamic linker")
 
         # 4. Assemble runtime
         print("\n[Step 4/5] Assembling full runtime package in sandbox...")

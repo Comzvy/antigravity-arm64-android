@@ -457,7 +457,12 @@ public final class SystemGatewayServer {
                 responseJson.put("error", "not found");
             }
 
-            writeJsonHttpResponse(out, 200, "OK", responseJson.toString());
+            int httpStatus = responseJson.optInt("status", 200);
+            if (httpStatus == 400) {
+                writeJsonHttpResponse(out, 400, "Bad Request", responseJson.toString());
+            } else {
+                writeJsonHttpResponse(out, 200, "OK", responseJson.toString());
+            }
         } catch (Exception e) {
             logDebug("client error: " + e.getMessage());
         }

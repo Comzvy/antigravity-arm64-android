@@ -8,8 +8,109 @@
 import { StringDecoder } from 'node:string_decoder';
 import { normalizeEffortValue } from './profile-store.mjs';
 
+export const MAX_SSE_LINE_BYTES = 16 * 1024 * 1024;
+const VISION_IMAGE_FLAT_TOKENS = 258;
+
 function isPlainObject(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function createToolCallIdTracker() {
+  const queues = new Map();
+  const latest = new Map();
+  return {
+    recordCall(name, callId) {
+      if (!name || !callId) return;
+      let q = queues.get(name);
+      if (!q) {
+        q = [];
+        queues.set(name, q);
+      }
+      q.push(callId);
+      latest.set(name, callId);
+    },
+    resolveResponseId(name, explicitId) {
+      if (explicitId) {
+        const q = queues.get(name);
+        if (q && q.length > 0) {
+          const idx = q.indexOf(explicitId);
+          if (idx >= 0) q.splice(idx, 1);
+        }
+        return explicitId;
+      }
+      const q = queues.get(name);
+      if (q && q.length > 0) {
+        return q.shift();
+      }
+      return latest.get(name) || '';
+    },
+  };
+}
+
+/**
+ * Estimates prompt tokens for fallback usage synthesis and countTokens,
+ * excluding raw base64 image payloads (charging ~258 vision tokens per image).
+ */
+export function estimateApproxPromptTokens(payload) {
+  if (payload == null) return 0;
+  let textChars = 0;
+  let imageTokens = 0;
+
+  const walk = (node, depth) => {
+    if (node == null || depth > 64) return;
+    if (typeof node === 'string') {
+      if (node.startsWith('data:image/') && node.includes(';base64,')) {
+        imageTokens += VISION_IMAGE_FLAT_TOKENS;
+      } else {
+        textChars += node.length;
+      }
+      return;
+    }
+    if (typeof node === 'number' || typeof node === 'boolean') {
+      textChars += String(node).length;
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (typeof node === 'object') {
+      // Gemini inlineData / inline_data base64 blob
+      if (
+        (typeof node.mimeType === 'string' || typeof node.mime_type === 'string') &&
+        typeof node.data === 'string' &&
+        node.data.length > 0
+      ) {
+        imageTokens += VISION_IMAGE_FLAT_TOKENS;
+        return;
+      }
+      // Anthropic base64 image source
+      if (node.type === 'base64' && typeof node.data === 'string' && node.data.length > 0) {
+        imageTokens += VISION_IMAGE_FLAT_TOKENS;
+        return;
+      }
+      // OpenAI image_url with data: base64 URI
+      if (node.type === 'image_url' && isPlainObject(node.image_url) && typeof node.image_url.url === 'string') {
+        if (node.image_url.url.startsWith('data:')) {
+          imageTokens += VISION_IMAGE_FLAT_TOKENS;
+          return;
+        }
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (k === 'inlineData' || k === 'inline_data') {
+          if (isPlainObject(v) && typeof v.data === 'string' && v.data.length > 0) {
+            imageTokens += VISION_IMAGE_FLAT_TOKENS;
+            continue;
+          }
+        }
+        walk(v, depth + 1);
+      }
+    }
+  };
+
+  walk(payload, 0);
+  if (textChars === 0 && imageTokens === 0) return 1;
+  return Math.max(1, Math.floor((textChars + 3) / 4) + imageTokens);
 }
 
 export function normalizeJsonSchemaType(rawType) {
@@ -144,11 +245,27 @@ export function openAiUsageToGemini(usage) {
   const prompt = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0;
   const comp = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0;
   const total = Number(usage.total_tokens ?? prompt + comp) || prompt + comp;
-  return {
+  const out = {
     promptTokenCount: prompt,
     candidatesTokenCount: comp,
     totalTokenCount: total,
   };
+  let cached = Number(usage.cached_content_tokens ?? 0) || 0;
+  if (cached <= 0 && isPlainObject(usage.prompt_tokens_details)) {
+    cached = Number(usage.prompt_tokens_details.cached_tokens ?? 0) || 0;
+  }
+  if (cached <= 0) {
+    cached = Number(usage.cached_tokens ?? usage.cache_read_input_tokens ?? 0) || 0;
+  }
+  if (cached > 0) {
+    out.cachedContentTokenCount = cached;
+  }
+  return out;
+}
+
+function hasPositiveUsage(usage) {
+  const um = openAiUsageToGemini(usage);
+  return Boolean(um && (um.promptTokenCount > 0 || um.candidatesTokenCount > 0));
 }
 
 export function mapOpenAiFinishReason(reason) {
@@ -225,7 +342,7 @@ export function geminiToOpenAiRequest(
   }
 
   const contents = Array.isArray(req.contents) ? req.contents : [];
-  const lastCallIdByName = new Map();
+  const callIdTracker = createToolCallIdTracker();
   let toolSeq = 0;
 
   for (const turn of contents) {
@@ -250,8 +367,10 @@ export function geminiToOpenAiRequest(
             : null;
         if (fr) {
           const frName = typeof fr.name === 'string' ? fr.name.trim() : '';
-          let frCallId = typeof fr.id === 'string' ? fr.id.trim() : '';
-          if (!frCallId) frCallId = lastCallIdByName.get(frName) || '';
+          let frCallId = callIdTracker.resolveResponseId(
+            frName,
+            typeof fr.id === 'string' ? fr.id.trim() : '',
+          );
           frCallId = sanitizeToolCallId(frCallId, `call_${frName}`, ++toolSeq);
           toolResponses.push({
             role: 'tool',
@@ -269,7 +388,7 @@ export function geminiToOpenAiRequest(
           const name = typeof fc.name === 'string' ? fc.name.trim() : '';
           if (!name) continue;
           const callId = sanitizeToolCallId(fc.id || '', `call_${name}`, ++toolSeq);
-          lastCallIdByName.set(name, callId);
+          callIdTracker.recordCall(name, callId);
           const argsObj = isPlainObject(fc.args) ? fc.args : {};
           toolCalls.push({
             id: callId,
@@ -307,8 +426,10 @@ export function geminiToOpenAiRequest(
             : null;
         if (fr) {
           const name = typeof fr.name === 'string' ? fr.name.trim() : '';
-          let callId = typeof fr.id === 'string' ? fr.id.trim() : '';
-          if (!callId) callId = lastCallIdByName.get(name) || '';
+          let callId = callIdTracker.resolveResponseId(
+            name,
+            typeof fr.id === 'string' ? fr.id.trim() : '',
+          );
           callId = sanitizeToolCallId(callId, `call_${name}`, ++toolSeq);
           toolResponses.push({
             role: 'tool',
@@ -406,10 +527,11 @@ export function geminiToOpenAiRequest(
   return out;
 }
 
-export function convertOpenAiJsonToCloudCode(openAiResp) {
+export function convertOpenAiJsonToCloudCode(openAiResp, approxPromptTokens = 0) {
   const resp = isPlainObject(openAiResp) ? openAiResp : {};
   const parts = [];
   let finishReason = 'STOP';
+  let approxOutputChars = 0;
   const choices = Array.isArray(resp.choices) ? resp.choices : [];
   if (choices.length > 0 && isPlainObject(choices[0])) {
     const ch = choices[0];
@@ -423,9 +545,11 @@ export function convertOpenAiJsonToCloudCode(openAiResp) {
             ? msg.reasoning
             : '';
       if (reasoning) {
+        approxOutputChars += reasoning.length;
         parts.push({ text: reasoning, thought: true });
       }
       if (typeof msg.content === 'string' && msg.content) {
+        approxOutputChars += msg.content.length;
         parts.push({ text: msg.content });
       }
       if (Array.isArray(msg.tool_calls)) {
@@ -434,7 +558,9 @@ export function convertOpenAiJsonToCloudCode(openAiResp) {
           if (!isPlainObject(tc) || !isPlainObject(tc.function)) continue;
           const fn = tc.function;
           const name = typeof fn.name === 'string' ? fn.name : '';
-          const argsObj = safeParseJsonObject(typeof fn.arguments === 'string' ? fn.arguments : '{}');
+          const rawArgs = typeof fn.arguments === 'string' ? fn.arguments : '{}';
+          approxOutputChars += rawArgs.length;
+          const argsObj = safeParseJsonObject(rawArgs);
           parts.push({
             functionCall: {
               id: typeof tc.id === 'string' && tc.id ? tc.id : `call_${i}`,
@@ -446,14 +572,24 @@ export function convertOpenAiJsonToCloudCode(openAiResp) {
       }
     }
   }
-  const inner = buildCloudCodeResponseObject(parts, finishReason, resp.usage);
+  let usage = isPlainObject(resp.usage) ? resp.usage : null;
+  if ((!usage || !hasPositiveUsage(usage)) && approxPromptTokens > 0) {
+    const estComp = approxOutputChars > 0 ? Math.max(1, Math.floor((approxOutputChars + 3) / 4)) : 0;
+    usage = {
+      prompt_tokens: approxPromptTokens,
+      completion_tokens: estComp,
+      total_tokens: approxPromptTokens + estComp,
+    };
+  }
+  const inner = buildCloudCodeResponseObject(parts, finishReason, usage);
   return { response: inner };
 }
 
 /**
- * Incrementally parses SSE lines from a Node Readable stream and invokes `onLine(line)`.
+ * Incrementally parses SSE lines from a Node Readable stream and invokes `await onLine(line)`,
+ * enforcing a per-line byte/char cap to prevent unbounded memory DoS.
  */
-async function readSseLines(readable, onLine) {
+async function readSseLines(readable, onLine, { maxLineBytes = MAX_SSE_LINE_BYTES } = {}) {
   const decoder = new StringDecoder('utf8');
   let buffer = '';
   for await (const chunk of readable) {
@@ -463,26 +599,60 @@ async function readSseLines(readable, onLine) {
       let line = buffer.slice(0, idx);
       buffer = buffer.slice(idx + 1);
       if (line.endsWith('\r')) line = line.slice(0, -1);
-      const stop = onLine(line);
+      if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+        if (typeof readable.destroy === 'function' && !readable.destroyed) {
+          readable.destroy();
+        }
+        throw new Error(`SSE line exceeds maximum allowed size (${maxLineBytes} bytes)`);
+      }
+      const stop = await onLine(line);
       if (stop === true) return;
+    }
+    if (Buffer.byteLength(buffer, 'utf8') > maxLineBytes) {
+      if (typeof readable.destroy === 'function' && !readable.destroyed) {
+        readable.destroy();
+      }
+      throw new Error(`SSE line exceeds maximum allowed size (${maxLineBytes} bytes)`);
     }
   }
   buffer += decoder.end();
   if (buffer.length > 0) {
     const line = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
-    onLine(line);
+    if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+      throw new Error(`SSE line exceeds maximum allowed size (${maxLineBytes} bytes)`);
+    }
+    await onLine(line);
   }
 }
 
-export async function streamOpenAiSseToCloudCode(upstreamReadable, emitEvent) {
+function parseStreamOptions(optionsOrApproxPromptTokens) {
+  if (typeof optionsOrApproxPromptTokens === 'number') {
+    return {
+      approxPromptTokens: Number.isFinite(optionsOrApproxPromptTokens) ? Math.max(0, Math.trunc(optionsOrApproxPromptTokens)) : 0,
+      maxLineBytes: MAX_SSE_LINE_BYTES,
+    };
+  }
+  const opts = isPlainObject(optionsOrApproxPromptTokens) ? optionsOrApproxPromptTokens : {};
+  return {
+    approxPromptTokens: Number.isFinite(opts.approxPromptTokens) ? Math.max(0, Math.trunc(opts.approxPromptTokens)) : 0,
+    maxLineBytes: Number.isFinite(opts.maxLineBytes) && opts.maxLineBytes > 0 ? Math.trunc(opts.maxLineBytes) : MAX_SSE_LINE_BYTES,
+  };
+}
+
+export async function streamOpenAiSseToCloudCode(upstreamReadable, emitEvent, optionsOrApproxPromptTokens = 0) {
+  const { approxPromptTokens, maxLineBytes } = parseStreamOptions(optionsOrApproxPromptTokens);
   const tcIds = new Map();
   const tcNames = new Map();
   const tcArgs = new Map();
   let toolCallsFlushed = false;
+  let emittedUsage = false;
+  let approxOutputChars = 0;
 
-  const flushPendingToolCalls = (finishReason, usage) => {
+  const flushPendingToolCalls = async (finishReason, usage) => {
     const parts = [];
-    for (const [idx, name] of tcNames.entries()) {
+    const sortedIndices = Array.from(tcNames.keys()).sort((a, b) => a - b);
+    for (const idx of sortedIndices) {
+      const name = tcNames.get(idx);
       const id = tcIds.has(idx) ? tcIds.get(idx) : `call_${idx}`;
       const rawArgs = tcArgs.has(idx) ? tcArgs.get(idx) : '{}';
       parts.push({
@@ -493,93 +663,131 @@ export async function streamOpenAiSseToCloudCode(upstreamReadable, emitEvent) {
         },
       });
     }
-    emitEvent({ response: buildCloudCodeResponseObject(parts, finishReason, usage) });
+    await emitEvent({ response: buildCloudCodeResponseObject(parts, finishReason, usage) });
   };
 
-  await readSseLines(upstreamReadable, (line) => {
-    if (!line.startsWith('data:')) return false;
-    const data = line.slice(5).trim();
-    if (!data) return false;
-    if (data === '[DONE]') {
-      if (!toolCallsFlushed && tcNames.size > 0) {
-        flushPendingToolCalls('STOP', null);
-        toolCallsFlushed = true;
+  await readSseLines(
+    upstreamReadable,
+    async (line) => {
+      if (!line.startsWith('data:')) return false;
+      const data = line.slice(5).trim();
+      if (!data) return false;
+      if (data === '[DONE]') {
+        if (!toolCallsFlushed && tcNames.size > 0) {
+          await flushPendingToolCalls('STOP', null);
+          toolCallsFlushed = true;
+        }
+        return true;
       }
-      return true;
-    }
-    let chunk;
-    try {
-      chunk = JSON.parse(data);
-    } catch {
-      return false;
-    }
-    if (!isPlainObject(chunk)) return false;
+      let chunk;
+      try {
+        chunk = JSON.parse(data);
+      } catch {
+        return false;
+      }
+      if (!isPlainObject(chunk)) return false;
 
-    const usage = isPlainObject(chunk.usage) ? chunk.usage : null;
-    const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
-    if (choices.length === 0) {
-      if (usage) {
-        emitEvent({ response: { usageMetadata: openAiUsageToGemini(usage) } });
+      let usage = isPlainObject(chunk.usage) ? chunk.usage : null;
+      const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+      if (choices.length === 0) {
+        if (usage) {
+          await emitEvent({ response: { usageMetadata: openAiUsageToGemini(usage) } });
+          if (hasPositiveUsage(usage)) emittedUsage = true;
+        }
+        return false;
       }
-      return false;
-    }
-    const ch = choices[0];
-    if (!isPlainObject(ch)) return false;
-    const delta = isPlainObject(ch.delta) ? ch.delta : null;
-    const finishReason = typeof ch.finish_reason === 'string' ? ch.finish_reason : '';
+      const ch = choices[0];
+      if (!isPlainObject(ch)) return false;
+      const delta = isPlainObject(ch.delta) ? ch.delta : null;
+      const finishReason = typeof ch.finish_reason === 'string' ? ch.finish_reason : '';
 
-    if (delta) {
-      const reasoning =
-        typeof delta.reasoning_content === 'string'
-          ? delta.reasoning_content
-          : typeof delta.reasoning === 'string'
-            ? delta.reasoning
-            : '';
-      if (reasoning) {
-        emitEvent({
-          response: buildCloudCodeResponseObject([{ text: reasoning, thought: true }], null, usage),
-        });
-      }
-      const text = typeof delta.content === 'string' ? delta.content : '';
-      if (text) {
-        emitEvent({
-          response: buildCloudCodeResponseObject([{ text }], null, usage),
-        });
-      }
-      if (Array.isArray(delta.tool_calls)) {
-        for (let i = 0; i < delta.tool_calls.length; i++) {
-          const tc = delta.tool_calls[i];
-          if (!isPlainObject(tc)) continue;
-          const idx = Number.isInteger(tc.index) ? tc.index : i;
-          if (typeof tc.id === 'string' && tc.id) tcIds.set(idx, tc.id);
-          if (isPlainObject(tc.function)) {
-            if (typeof tc.function.name === 'string' && tc.function.name) {
-              tcNames.set(idx, tc.function.name);
-            }
-            if (typeof tc.function.arguments === 'string' && tc.function.arguments) {
-              tcArgs.set(idx, (tcArgs.get(idx) || '') + tc.function.arguments);
+      if (delta) {
+        const reasoning =
+          typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof delta.reasoning === 'string'
+              ? delta.reasoning
+              : '';
+        if (reasoning) {
+          approxOutputChars += reasoning.length;
+          await emitEvent({
+            response: buildCloudCodeResponseObject([{ text: reasoning, thought: true }], null, usage),
+          });
+          if (usage) {
+            if (hasPositiveUsage(usage)) emittedUsage = true;
+            usage = null;
+          }
+        }
+        const text = typeof delta.content === 'string' ? delta.content : '';
+        if (text) {
+          approxOutputChars += text.length;
+          await emitEvent({
+            response: buildCloudCodeResponseObject([{ text }], null, usage),
+          });
+          if (usage) {
+            if (hasPositiveUsage(usage)) emittedUsage = true;
+            usage = null;
+          }
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (let i = 0; i < delta.tool_calls.length; i++) {
+            const tc = delta.tool_calls[i];
+            if (!isPlainObject(tc)) continue;
+            const idx = Number.isInteger(tc.index) ? tc.index : i;
+            if (typeof tc.id === 'string' && tc.id) tcIds.set(idx, tc.id);
+            if (isPlainObject(tc.function)) {
+              if (typeof tc.function.name === 'string' && tc.function.name) {
+                tcNames.set(idx, tc.function.name);
+              }
+              if (typeof tc.function.arguments === 'string' && tc.function.arguments) {
+                approxOutputChars += tc.function.arguments.length;
+                tcArgs.set(idx, (tcArgs.get(idx) || '') + tc.function.arguments);
+              }
             }
           }
         }
       }
-    }
 
-    if (finishReason && finishReason !== 'null') {
-      const gFinish = mapOpenAiFinishReason(finishReason);
-      if (tcNames.size > 0 && !toolCallsFlushed) {
-        flushPendingToolCalls(gFinish, usage);
-        toolCallsFlushed = true;
-      } else {
-        emitEvent({
-          response: buildCloudCodeResponseObject([], gFinish, usage),
-        });
+      if (finishReason && finishReason !== 'null') {
+        const gFinish = mapOpenAiFinishReason(finishReason);
+        if (tcNames.size > 0 && !toolCallsFlushed) {
+          await flushPendingToolCalls(gFinish, usage);
+          toolCallsFlushed = true;
+        } else {
+          await emitEvent({
+            response: buildCloudCodeResponseObject([], gFinish, usage),
+          });
+        }
+        if (usage) {
+          if (hasPositiveUsage(usage)) emittedUsage = true;
+          usage = null;
+        }
+      } else if (usage) {
+        await emitEvent({ response: { usageMetadata: openAiUsageToGemini(usage) } });
+        if (hasPositiveUsage(usage)) emittedUsage = true;
+        usage = null;
       }
-    }
-    return false;
-  });
+      return false;
+    },
+    { maxLineBytes },
+  );
 
   if (!toolCallsFlushed && tcNames.size > 0) {
-    flushPendingToolCalls('STOP', null);
+    await flushPendingToolCalls('STOP', null);
+    toolCallsFlushed = true;
+  }
+
+  if (!emittedUsage && approxPromptTokens > 0) {
+    const estComp = approxOutputChars > 0 ? Math.max(1, Math.floor((approxOutputChars + 3) / 4)) : 0;
+    await emitEvent({
+      response: {
+        usageMetadata: openAiUsageToGemini({
+          prompt_tokens: approxPromptTokens,
+          completion_tokens: estComp,
+          total_tokens: approxPromptTokens + estComp,
+        }),
+      },
+    });
   }
 }
 
@@ -650,6 +858,7 @@ export function geminiToAnthropicRequest(
         budget_tokens: budget,
       };
       delete out.temperature;
+      delete out.top_p;
     }
   }
   out.max_tokens = maxTokens;
@@ -666,7 +875,7 @@ export function geminiToAnthropicRequest(
 
   const contents = Array.isArray(req.contents) ? req.contents : [];
   const anthMessages = [];
-  const lastCallIdByName = new Map();
+  const callIdTracker = createToolCallIdTracker();
   let toolSeq = 0;
 
   for (const turn of contents) {
@@ -688,7 +897,7 @@ export function geminiToAnthropicRequest(
         const name = typeof fc.name === 'string' ? fc.name.trim() : '';
         if (!name) continue;
         const callId = sanitizeToolCallId(fc.id || '', `toolu_${name}`, ++toolSeq);
-        lastCallIdByName.set(name, callId);
+        callIdTracker.recordCall(name, callId);
         blocks.push({
           type: 'tool_use',
           id: callId,
@@ -705,8 +914,10 @@ export function geminiToAnthropicRequest(
           : null;
       if (fr) {
         const name = typeof fr.name === 'string' ? fr.name.trim() : '';
-        let callId = typeof fr.id === 'string' ? fr.id.trim() : '';
-        if (!callId) callId = lastCallIdByName.get(name) || '';
+        let callId = callIdTracker.resolveResponseId(
+          name,
+          typeof fr.id === 'string' ? fr.id.trim() : '',
+        );
         callId = sanitizeToolCallId(callId, `toolu_${name}`, ++toolSeq);
         blocks.push({
           type: 'tool_result',
@@ -786,23 +997,32 @@ export function geminiToAnthropicRequest(
   return out;
 }
 
-export function convertAnthropicJsonToCloudCode(anthResp) {
+export function convertAnthropicJsonToCloudCode(anthResp, approxPromptTokens = 0) {
   const resp = isPlainObject(anthResp) ? anthResp : {};
   const parts = [];
+  let approxOutputChars = 0;
   if (Array.isArray(resp.content)) {
     for (let i = 0; i < resp.content.length; i++) {
       const b = resp.content[i];
       if (!isPlainObject(b)) continue;
       if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking) {
+        approxOutputChars += b.thinking.length;
         parts.push({ text: b.thinking, thought: true });
       } else if (b.type === 'text' && typeof b.text === 'string' && b.text) {
+        approxOutputChars += b.text.length;
         parts.push({ text: b.text });
       } else if (b.type === 'tool_use') {
+        const inputObj = isPlainObject(b.input) ? b.input : {};
+        try {
+          approxOutputChars += JSON.stringify(inputObj).length;
+        } catch {
+          // ignore
+        }
         parts.push({
           functionCall: {
             id: typeof b.id === 'string' && b.id ? b.id : `toolu_${i}`,
             name: typeof b.name === 'string' ? b.name : '',
-            args: isPlainObject(b.input) ? b.input : {},
+            args: inputObj,
           },
         });
       }
@@ -811,111 +1031,244 @@ export function convertAnthropicJsonToCloudCode(anthResp) {
 
   let normUsage = null;
   if (isPlainObject(resp.usage)) {
-    const inTok = Number(resp.usage.input_tokens || 0) || 0;
-    const outTok = Number(resp.usage.output_tokens || 0) || 0;
+    const baseIn = Number(resp.usage.input_tokens || 0) || 0;
+    const cacheCreate = Number(resp.usage.cache_creation_input_tokens || 0) || 0;
+    const cacheRead = Number(resp.usage.cache_read_input_tokens || 0) || 0;
+    let inTok = baseIn + cacheCreate + cacheRead;
+    if (inTok <= 0 && approxPromptTokens > 0) {
+      inTok = approxPromptTokens;
+    }
+    let outTok = Number(resp.usage.output_tokens || 0) || 0;
+    if (outTok <= 0 && approxOutputChars > 0 && approxPromptTokens > 0 && inTok === approxPromptTokens) {
+      outTok = Math.max(1, Math.floor((approxOutputChars + 3) / 4));
+    }
     normUsage = {
       prompt_tokens: inTok,
       completion_tokens: outTok,
       total_tokens: inTok + outTok,
+    };
+    if (cacheRead > 0) {
+      normUsage.cached_content_tokens = cacheRead;
+    }
+  } else if (approxPromptTokens > 0) {
+    const estOut = approxOutputChars > 0 ? Math.max(1, Math.floor((approxOutputChars + 3) / 4)) : 0;
+    normUsage = {
+      prompt_tokens: approxPromptTokens,
+      completion_tokens: estOut,
+      total_tokens: approxPromptTokens + estOut,
     };
   }
   const finish = mapAnthropicStopReason(resp.stop_reason || 'end_turn');
   return { response: buildCloudCodeResponseObject(parts, finish, normUsage) };
 }
 
-export async function streamAnthropicSseToCloudCode(upstreamReadable, emitEvent) {
+export async function streamAnthropicSseToCloudCode(upstreamReadable, emitEvent, optionsOrApproxPromptTokens = 0) {
+  const { approxPromptTokens, maxLineBytes } = parseStreamOptions(optionsOrApproxPromptTokens);
   const toolIds = new Map();
   const toolNames = new Map();
   const toolInputJson = new Map();
   let inputTokens = 0;
+  let cacheReadTokens = 0;
   let outputTokens = 0;
+  let approxOutputChars = 0;
+  let emittedUsage = false;
 
-  await readSseLines(upstreamReadable, (line) => {
-    if (!line.startsWith('data:')) return false;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') return false;
-    let ev;
-    try {
-      ev = JSON.parse(data);
-    } catch {
-      return false;
+  const flushPendingToolBlocks = async () => {
+    if (toolNames.size === 0) return;
+    const sortedIndices = Array.from(toolNames.keys()).sort((a, b) => a - b);
+    for (const idx of sortedIndices) {
+      const name = toolNames.get(idx);
+      const id = toolIds.get(idx);
+      const rawJson = toolInputJson.get(idx) || '{}';
+      toolNames.delete(idx);
+      toolIds.delete(idx);
+      toolInputJson.delete(idx);
+      await emitEvent({
+        response: buildCloudCodeResponseObject(
+          [
+            {
+              functionCall: {
+                id,
+                name,
+                args: safeParseJsonObject(rawJson),
+              },
+            },
+          ],
+          null,
+          null,
+        ),
+      });
     }
-    if (!isPlainObject(ev)) return false;
+  };
 
-    const type = typeof ev.type === 'string' ? ev.type : '';
-    if (type === 'message_start') {
-      if (isPlainObject(ev.message) && isPlainObject(ev.message.usage)) {
-        inputTokens = Number(ev.message.usage.input_tokens || 0) || 0;
+  await readSseLines(
+    upstreamReadable,
+    async (line) => {
+      if (!line.startsWith('data:')) return false;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') return false;
+      let ev;
+      try {
+        ev = JSON.parse(data);
+      } catch {
+        return false;
       }
-    } else if (type === 'content_block_start') {
-      const idx = Number.isInteger(ev.index) ? ev.index : 0;
-      const cb = isPlainObject(ev.content_block) ? ev.content_block : null;
-      if (cb && cb.type === 'tool_use') {
-        toolIds.set(idx, typeof cb.id === 'string' && cb.id ? cb.id : `toolu_${idx}`);
-        toolNames.set(idx, typeof cb.name === 'string' ? cb.name : '');
-        toolInputJson.set(idx, '');
+      if (!isPlainObject(ev)) return false;
+
+      const type = typeof ev.type === 'string' ? ev.type : '';
+      if (type === 'error') {
+        const msg =
+          isPlainObject(ev.error) && typeof ev.error.message === 'string' && ev.error.message
+            ? ev.error.message
+            : typeof ev.message === 'string' && ev.message
+              ? ev.message
+              : 'Anthropic SSE stream error';
+        throw new Error(msg);
       }
-    } else if (type === 'content_block_delta') {
-      const idx = Number.isInteger(ev.index) ? ev.index : 0;
-      const delta = isPlainObject(ev.delta) ? ev.delta : null;
-      if (!delta) return false;
-      if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
-        emitEvent({
-          response: buildCloudCodeResponseObject([{ text: delta.thinking, thought: true }], null, null),
-        });
-      } else if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
-        emitEvent({
-          response: buildCloudCodeResponseObject([{ text: delta.text }], null, null),
-        });
-      } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string' && delta.partial_json) {
-        if (toolInputJson.has(idx)) {
-          toolInputJson.set(idx, toolInputJson.get(idx) + delta.partial_json);
+      if (type === 'message_start') {
+        if (isPlainObject(ev.message) && isPlainObject(ev.message.usage)) {
+          const u = ev.message.usage;
+          const baseIn = Number(u.input_tokens || 0) || 0;
+          const cacheCreate = Number(u.cache_creation_input_tokens || 0) || 0;
+          const cacheRead = Number(u.cache_read_input_tokens || 0) || 0;
+          inputTokens = baseIn + cacheCreate + cacheRead;
+          cacheReadTokens = cacheRead;
+        }
+      } else if (type === 'content_block_start') {
+        const idx = Number.isInteger(ev.index) ? ev.index : 0;
+        const cb = isPlainObject(ev.content_block) ? ev.content_block : null;
+        if (cb && cb.type === 'tool_use') {
+          toolIds.set(idx, typeof cb.id === 'string' && cb.id ? cb.id : `toolu_${idx}`);
+          toolNames.set(idx, typeof cb.name === 'string' ? cb.name : '');
+          toolInputJson.set(idx, '');
+        }
+      } else if (type === 'content_block_delta') {
+        const idx = Number.isInteger(ev.index) ? ev.index : 0;
+        const delta = isPlainObject(ev.delta) ? ev.delta : null;
+        if (!delta) return false;
+        if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+          approxOutputChars += delta.thinking.length;
+          await emitEvent({
+            response: buildCloudCodeResponseObject([{ text: delta.thinking, thought: true }], null, null),
+          });
+        } else if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+          approxOutputChars += delta.text.length;
+          await emitEvent({
+            response: buildCloudCodeResponseObject([{ text: delta.text }], null, null),
+          });
+        } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string' && delta.partial_json) {
+          if (toolInputJson.has(idx)) {
+            approxOutputChars += delta.partial_json.length;
+            toolInputJson.set(idx, toolInputJson.get(idx) + delta.partial_json);
+          }
+        }
+      } else if (type === 'content_block_stop') {
+        const idx = Number.isInteger(ev.index) ? ev.index : 0;
+        if (toolNames.has(idx)) {
+          const name = toolNames.get(idx);
+          const id = toolIds.get(idx);
+          const rawJson = toolInputJson.get(idx) || '{}';
+          toolNames.delete(idx);
+          toolIds.delete(idx);
+          toolInputJson.delete(idx);
+          await emitEvent({
+            response: buildCloudCodeResponseObject(
+              [
+                {
+                  functionCall: {
+                    id,
+                    name,
+                    args: safeParseJsonObject(rawJson),
+                  },
+                },
+              ],
+              null,
+              null,
+            ),
+          });
+        }
+      } else if (type === 'message_delta') {
+        const delta = isPlainObject(ev.delta) ? ev.delta : null;
+        const usage = isPlainObject(ev.usage) ? ev.usage : null;
+        if (usage) {
+          if (
+            usage.input_tokens != null ||
+            usage.cache_creation_input_tokens != null ||
+            usage.cache_read_input_tokens != null
+          ) {
+            const deltaIn =
+              (Number(usage.input_tokens || 0) || 0) +
+              (Number(usage.cache_creation_input_tokens || 0) || 0) +
+              (Number(usage.cache_read_input_tokens || 0) || 0);
+            if (deltaIn > inputTokens) {
+              inputTokens = deltaIn;
+            }
+            const deltaCacheRead = Number(usage.cache_read_input_tokens || 0) || 0;
+            if (deltaCacheRead > cacheReadTokens) {
+              cacheReadTokens = deltaCacheRead;
+            }
+          }
+          if (usage.output_tokens != null) {
+            outputTokens = Number(usage.output_tokens) || outputTokens;
+          }
+        }
+        const stopReason = delta && typeof delta.stop_reason === 'string' ? delta.stop_reason : '';
+        if (stopReason && stopReason !== 'null') {
+          await flushPendingToolBlocks();
+          const effIn = inputTokens > 0 ? inputTokens : approxPromptTokens;
+          const effOut =
+            outputTokens > 0
+              ? outputTokens
+              : approxOutputChars > 0
+                ? Math.max(1, Math.floor((approxOutputChars + 3) / 4))
+                : 0;
+          let uObj = null;
+          if (effIn > 0 || effOut > 0) {
+            uObj = {
+              prompt_tokens: effIn,
+              completion_tokens: effOut,
+              total_tokens: effIn + effOut,
+            };
+            if (cacheReadTokens > 0) {
+              uObj.cached_content_tokens = cacheReadTokens;
+            }
+            emittedUsage = true;
+          }
+          await emitEvent({
+            response: buildCloudCodeResponseObject([], mapAnthropicStopReason(stopReason), uObj),
+          });
         }
       }
-    } else if (type === 'content_block_stop') {
-      const idx = Number.isInteger(ev.index) ? ev.index : 0;
-      if (toolNames.has(idx)) {
-        const name = toolNames.get(idx);
-        const id = toolIds.get(idx);
-        const rawJson = toolInputJson.get(idx) || '{}';
-        toolNames.delete(idx);
-        toolIds.delete(idx);
-        toolInputJson.delete(idx);
-        emitEvent({
-          response: buildCloudCodeResponseObject(
-            [
-              {
-                functionCall: {
-                  id,
-                  name,
-                  args: safeParseJsonObject(rawJson),
-                },
-              },
-            ],
-            null,
-            null,
-          ),
-        });
-      }
-    } else if (type === 'message_delta') {
-      const delta = isPlainObject(ev.delta) ? ev.delta : null;
-      const usage = isPlainObject(ev.usage) ? ev.usage : null;
-      if (usage && usage.output_tokens != null) {
-        outputTokens = Number(usage.output_tokens) || outputTokens;
-      }
-      const stopReason = delta && typeof delta.stop_reason === 'string' ? delta.stop_reason : '';
-      if (stopReason && stopReason !== 'null') {
-        emitEvent({
-          response: buildCloudCodeResponseObject([], mapAnthropicStopReason(stopReason), {
-            prompt_tokens: inputTokens,
-            completion_tokens: outputTokens,
-            total_tokens: inputTokens + outputTokens,
-          }),
-        });
-      }
+      return false;
+    },
+    { maxLineBytes },
+  );
+
+  // Flush any pending Anthropic tool_use blocks if stream reached EOF before content_block_stop
+  await flushPendingToolBlocks();
+
+  if (!emittedUsage && (inputTokens > 0 || approxPromptTokens > 0)) {
+    const effIn = inputTokens > 0 ? inputTokens : approxPromptTokens;
+    const effOut =
+      outputTokens > 0
+        ? outputTokens
+        : approxOutputChars > 0
+          ? Math.max(1, Math.floor((approxOutputChars + 3) / 4))
+          : 0;
+    const uObj = {
+      prompt_tokens: effIn,
+      completion_tokens: effOut,
+      total_tokens: effIn + effOut,
+    };
+    if (cacheReadTokens > 0) {
+      uObj.cached_content_tokens = cacheReadTokens;
     }
-    return false;
-  });
+    await emitEvent({
+      response: {
+        usageMetadata: openAiUsageToGemini(uObj),
+      },
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -943,18 +1296,23 @@ export function applyGenAiThinkingEffort(innerGeminiReq, effectiveEffort) {
   return genReq;
 }
 
-export async function wrapGenAiSseToCloudCode(upstreamReadable, emitEvent) {
-  await readSseLines(upstreamReadable, (line) => {
-    if (!line.startsWith('data:')) return false;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') return false;
-    let genResp;
-    try {
-      genResp = JSON.parse(data);
-    } catch {
+export async function wrapGenAiSseToCloudCode(upstreamReadable, emitEvent, options = {}) {
+  const { maxLineBytes } = parseStreamOptions(options);
+  await readSseLines(
+    upstreamReadable,
+    async (line) => {
+      if (!line.startsWith('data:')) return false;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') return false;
+      let genResp;
+      try {
+        genResp = JSON.parse(data);
+      } catch {
+        return false;
+      }
+      await emitEvent({ response: genResp });
       return false;
-    }
-    emitEvent({ response: genResp });
-    return false;
-  });
+    },
+    { maxLineBytes },
+  );
 }

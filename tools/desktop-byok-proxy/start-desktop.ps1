@@ -10,6 +10,7 @@ launches Antigravity Desktop without breaking Google OAuth or Remote Desktop Rel
 
 [CmdletBinding()]
 param(
+    [ValidateRange(1, 65535)]
     [int]$Port = $(if ($env:AGY_BYOK_PROXY_PORT) { [int]$env:AGY_BYOK_PROXY_PORT } else { 45169 }),
     [string]$Config = $(if ($env:AGY_BYOK_CONFIG_PATH) { $env:AGY_BYOK_CONFIG_PATH } else { "" }),
     [string]$AppPath = $(if ($env:ANTIGRAVITY_DESKTOP_BIN) { $env:ANTIGRAVITY_DESKTOP_BIN } else { "" }),
@@ -37,12 +38,28 @@ $HealthUrl = "http://127.0.0.1:$Port/health"
 $CloudCodeUrl = "http://127.0.0.1:$Port/cloudcode"
 $env:CLOUD_CODE_URL = $CloudCodeUrl
 
-function Test-ProxyHealth {
+function ConvertTo-Win32Arg {
+    param([AllowEmptyString()][string]$Arg)
+    if ($null -eq $Arg -or $Arg.Length -eq 0) {
+        return '""'
+    }
+    if ($Arg -notmatch '[\s"]') {
+        return $Arg
+    }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Get-ProxyHealth {
     try {
-        $resp = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 2 -ErrorAction Stop
-        return ($resp.ok -eq $true -and $resp.service -eq "agy-desktop-byok-proxy")
+        $resp = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+        if ($resp.ok -eq $true -and $resp.service -eq "agy-desktop-byok-proxy") {
+            return $resp
+        }
+        return $null
     } catch {
-        return $false
+        return $null
     }
 }
 
@@ -52,22 +69,31 @@ if ($Config) {
 }
 
 if ($ProxyOnly) {
-    & node @NodeArgs
+    & $NodeCmd.Source @NodeArgs
     exit $LASTEXITCODE
 }
 
 $ProxyProc = $null
 try {
-    if (Test-ProxyHealth) {
+    $ExistingHealth = Get-ProxyHealth
+    if ($null -ne $ExistingHealth) {
         Write-Host "[agy-byok-proxy] Reusing already-running healthy proxy at $HealthUrl"
+        if ($Config) {
+            $ResolvedReqCfg = [System.IO.Path]::GetFullPath($Config)
+            $RunningCfg = if ($ExistingHealth.configPath) { [string]$ExistingHealth.configPath } else { "" }
+            if ($RunningCfg -ne $ResolvedReqCfg) {
+                Write-Warning "Running proxy at $HealthUrl is using config '$RunningCfg', not requested -Config '$ResolvedReqCfg'. Stop the existing proxy or pass a different -Port."
+            }
+        }
     } else {
-        $ProxyProc = Start-Process -FilePath "node" -ArgumentList $NodeArgs -NoNewWindow -PassThru
+        $QuotedArgString = ($NodeArgs | ForEach-Object { ConvertTo-Win32Arg $_ }) -join ' '
+        $ProxyProc = Start-Process -FilePath $NodeCmd.Source -ArgumentList $QuotedArgString -NoNewWindow -PassThru
         $Ready = $false
         for ($i = 0; $i -lt 40; $i++) {
             if ($ProxyProc.HasExited) {
                 throw "Proxy exited early with code $($ProxyProc.ExitCode)."
             }
-            if (Test-ProxyHealth) {
+            if ($null -ne (Get-ProxyHealth)) {
                 $Ready = $true
                 break
             }
@@ -83,10 +109,13 @@ try {
 
     $ResolvedApp = $AppPath
     if (-not $ResolvedApp) {
-        $Candidates = @(
-            (Join-Path $env:LOCALAPPDATA "Programs\Antigravity\Antigravity.exe"),
-            (Join-Path $env:ProgramFiles "Antigravity\Antigravity.exe")
-        )
+        $Candidates = @()
+        if ($env:LOCALAPPDATA) {
+            $Candidates += (Join-Path $env:LOCALAPPDATA "Programs\Antigravity\Antigravity.exe")
+        }
+        if ($env:ProgramFiles) {
+            $Candidates += (Join-Path $env:ProgramFiles "Antigravity\Antigravity.exe")
+        }
         foreach ($cand in $Candidates) {
             if ($cand -and (Test-Path $cand)) {
                 $ResolvedApp = $cand

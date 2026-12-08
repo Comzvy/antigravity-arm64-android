@@ -111,6 +111,7 @@ assert.strictEqual(parenDepth, 0, 'unclosed paren in plugin layout CSS');
 assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css), 'must not hardcode hex colors (breaks light/dark theme)');
 assert.ok(!/\brgba?\s*\(/i.test(css), 'must not hardcode rgb/rgba colors (breaks light/dark theme)');
 assert.ok(!/\bhsla?\s*\(/i.test(css), 'must not hardcode hsl/hsla colors (breaks light/dark theme)');
+assert.ok(!css.includes(':has('), 'plugin_layout CSS must avoid :has() for Chromium <105 compatibility');
 
 // 4. Verify upstream main.js DOM anchors still match our CSS selectors
 const upstreamAnchors = [
@@ -166,7 +167,7 @@ const mobileInfoProps = parseRuleProps(mobileCss, 'section[aria-label="Accounts"
 const mobileTruncateProps = parseRuleProps(mobileCss, 'section[aria-label="Accounts"] p.truncate');
 const baseScopeProps = parseRuleProps(baseCss, 'section[aria-label="Accounts"] ul:not([aria-label]) li.break-all');
 const mobileInputProps = parseRuleProps(mobileCss, 'section[aria-label="Accounts"] input[type="text"]');
-const mobilePagePadProps = parseRuleProps(mobileCss, 'div.max-w-4xl.px-8:has(#plugin-detail-tabpanel)');
+const mobilePagePadProps = parseRuleProps(mobileCss, 'div.max-w-4xl.px-8.agy-pl-page-wrap');
 
 const baseBasisMatch = /^1\s+1\s+(\d+)px$/.exec(baseInfoProps.flex || '');
 assert.ok(baseBasisMatch, `expected numeric base flex-basis on Accounts info col, got: ${baseInfoProps.flex}`);
@@ -214,6 +215,129 @@ assert.strictEqual(narrowModal.infoFinalWidth, 440, 'narrow modal info col must 
 const desktop = simulateOAuthCard(1280, 760);
 assert.strictEqual(desktop.wraps, false, 'wide desktop OAuth card must remain side-by-side');
 assert.strictEqual(desktop.infoFinalWidth, 760 - 236 - 12, 'wide desktop info col must fill remaining width');
+
+// 6. Verify syncPluginLayoutClasses tags/untags Plugin Detail ancestors and integrates with __agDomScheduler
+{
+  function makeMockNode(tag, { id = '', className = '', attrs = {} } = {}) {
+    const classes = new Set(String(className || '').split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id,
+      attrs: { ...attrs },
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return k in el.attrs ? el.attrs[k] : null; },
+      appendChild(child) {
+        child.parentNode = el;
+        child.parentElement = el;
+        el.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const i = el.children.indexOf(child);
+        if (i >= 0) el.children.splice(i, 1);
+        child.parentNode = null;
+        child.parentElement = null;
+        return child;
+      },
+      matchesSingle(sel) {
+        sel = sel.trim();
+        if (sel === '#plugin-detail-tabpanel') return el.id === 'plugin-detail-tabpanel';
+        if (sel === 'section[aria-label="Accounts"]') return el.tagName === 'SECTION' && el.getAttribute('aria-label') === 'Accounts';
+        if (sel === 'section[aria-label="Connections"]') return el.tagName === 'SECTION' && el.getAttribute('aria-label') === 'Connections';
+        if (sel === '[data-testid="plugin-connection-cloud"]') return el.getAttribute('data-testid') === 'plugin-connection-cloud';
+        if (sel === 'div.max-w-4xl.px-8') return el.tagName === 'DIV' && classes.has('max-w-4xl') && classes.has('px-8');
+        if (sel === 'div.w-full.px-4') return el.tagName === 'DIV' && classes.has('w-full') && classes.has('px-4');
+        if (sel === '.agy-pl-page-wrap') return classes.has('agy-pl-page-wrap');
+        if (sel === '.agy-pl-detail-wrap') return classes.has('agy-pl-detail-wrap');
+        if (sel === '.agy-pl-title-row') return classes.has('agy-pl-title-row');
+        if (sel === 'h1') return el.tagName === 'H1';
+        return false;
+      },
+      querySelectorAll(selList) {
+        const parts = String(selList).split(',');
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (parts.some((p) => c.matchesSingle(p))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(selList) { return el.querySelectorAll(selList)[0] || null; },
+    };
+    return el;
+  }
+
+  const root = makeMockNode('html');
+  const head = makeMockNode('head');
+  const body = makeMockNode('body');
+  root.appendChild(head);
+  root.appendChild(body);
+
+  const pluginPage = makeMockNode('div', { className: 'w-full max-w-4xl mx-auto px-8 py-6' });
+  const detailWrap = makeMockNode('div', { className: 'w-full px-4' });
+  const titleRow = makeMockNode('div', { className: 'flex items-center gap-3 min-w-0' });
+  const h1 = makeMockNode('h1', { className: 'truncate' });
+  const tabpanel = makeMockNode('div', { id: 'plugin-detail-tabpanel' });
+  titleRow.appendChild(h1);
+  detailWrap.appendChild(titleRow);
+  detailWrap.appendChild(tabpanel);
+  pluginPage.appendChild(detailWrap);
+  body.appendChild(pluginPage);
+
+  const unrelatedPage = makeMockNode('div', { className: 'w-full max-w-4xl mx-auto px-8 py-6' });
+  body.appendChild(unrelatedPage);
+
+  const subCalls = [];
+  const doc = {
+    head,
+    documentElement: root,
+    createElement: (t) => makeMockNode(t),
+    getElementById: (id) => head.children.find((c) => c.id === id) || null,
+    querySelector: (sel) => root.querySelector(sel),
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+  };
+  const win = {
+    document: doc,
+    __APP_CONFIG__: {},
+    __agDomScheduler: {
+      subscribe(id, cb, opts) {
+        subCalls.push({ id, cb, opts });
+        cb({ reason: 'start' });
+        return () => {};
+      },
+    },
+  };
+  const ctx = { window: win, document: doc, console };
+  vm.createContext(ctx);
+  vm.runInContext(pluginLayoutCode, ctx);
+
+  assert.strictEqual(subCalls.length, 1, 'plugin_layout must subscribe to __agDomScheduler when present');
+  assert.strictEqual(subCalls[0].id, 'plugin_layout');
+  assert.deepStrictEqual(Array.from(subCalls[0].opts.contexts), ['customizations']);
+  assert.strictEqual(pluginPage.classList.contains('agy-pl-page-wrap'), true, 'Plugin Detail page wrapper must get .agy-pl-page-wrap');
+  assert.strictEqual(detailWrap.classList.contains('agy-pl-detail-wrap'), true, 'Plugin Detail inner wrapper must get .agy-pl-detail-wrap');
+  assert.strictEqual(titleRow.classList.contains('agy-pl-title-row'), true, 'Plugin Detail h1 parent must get .agy-pl-title-row');
+  assert.strictEqual(unrelatedPage.classList.contains('agy-pl-page-wrap'), false, 'Non-plugin max-w-4xl page must NOT get .agy-pl-page-wrap');
+
+  // Removing tabpanel and re-syncing must clean up helper classes
+  detailWrap.removeChild(tabpanel);
+  win.__agPluginLayout.syncClasses(doc);
+  assert.strictEqual(pluginPage.classList.contains('agy-pl-page-wrap'), false, 'Leaving Plugin Detail must clear .agy-pl-page-wrap');
+  assert.strictEqual(detailWrap.classList.contains('agy-pl-detail-wrap'), false, 'Leaving Plugin Detail must clear .agy-pl-detail-wrap');
+  assert.strictEqual(titleRow.classList.contains('agy-pl-title-row'), false, 'Leaving Plugin Detail must clear .agy-pl-title-row');
+}
 
 console.log('plugin_layout selftest: OK');
 EOF

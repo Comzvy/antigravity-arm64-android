@@ -7,7 +7,7 @@
 App release `v2.39.0` (`versionCode 43`, upstream `language_server` `v2.39.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.39.0` directly.
 
 - **Upstream Antigravity v2.39.0 Sync:** Synced Linux ARM64 `language_server` (`230,577,128` bytes, Go `go1.28-20261102-RC01`, build `2.39.0-6460267027103744`) and updated web workbench assets (`main.js`, `compiled_tailwind.css`, `audio_processor.js` multi-channel downmix); verified all 11 fail-closed ELF patches and re-anchored all 23 web patches (including migrating Google account quota lookup to `cloudCodeService.retrieveUserQuotaSummary`).
-- **Android Host Performance, Battery & Polish:** Added a monochrome SystemUI status bar icon (`ic_stat_antigravity`), native zero-WebView splash (`SplashController` + `NativeSplashDotsView`), deterministic `?v=<versionCode>-<hash>` immutable V8 bytecode asset caching, RAM-adaptive `GOMEMLIMIT`, lease-based `WakeLockHolder` + idle WebView timer suspension, and dynamic `RuntimeConfig.CORE_VERSION` user-agent fallback in `RemoteRelayClient`.
+- **Android Host Performance, Battery & Polish:** Added a monochrome SystemUI status bar icon (`ic_stat_antigravity`), native zero-WebView splash (`SplashController` + `NativeSplashDotsView`), deterministic `?v=<versionCode>-<hash>` asset URL versioning with `Cache-Control: immutable`/`ETag` and loopback-scoped CORS headers, RAM-adaptive `GOMEMLIMIT`, lease-based `WakeLockHolder` + idle WebView timer suspension, and dynamic `RuntimeConfig.CORE_VERSION` user-agent fallback in `RemoteRelayClient`.
 - **Context/Quota Indicator, Cloud Remote Guard & Desktop Companion BYOK Proxy:** Fixed the Context & Quota indicator across pre-turn/new conversations and BYOK streams (with fallback `usageMetadata` synthesis), added Cloud Remote BYOK/Hybrid Orchestrator guards (`Local / Desktop only` badge + auto-fallback), added encrypted `agy-byok-bundle-v1` export/import (`PBKDF2-SHA256` + `AES-256-GCM`), and shipped the zero-dependency Node.js **Desktop Companion Hybrid BYOK Proxy** (`tools/desktop-byok-proxy/`).
 - **Mobile Terminal, Image/Mermaid Zoom & Web Performance:** Fixed 2-column terminal resize wrap and added a mobile toolbar, touch scroll, and `termux-clipboard-{get,set}` copy integration; added touch & desktop zoom/pan + lightbox for images and Mermaid diagrams (`media_zoom`); consolidated 5 patch `MutationObserver`s into a shared streaming-aware scheduler (`dom-scheduler.js`); and fixed Plugin/Customizations mobile layout wrapping + Chromium `<105` `:has()` compatibility.
 - **Event-Driven `agy-daemon`:** Replaced the 10 Hz busy-polling loop with a zero-dependency Linux `poll(2)` + `inotify` + `pipe2` self-pipe scheduler (`0` idle wakeups, `<10 ms` stop/reload latency, exact cron/interval deadline wakeup).
@@ -20,7 +20,7 @@ App release `v2.39.0` (`versionCode 43`, upstream `language_server` `v2.39.0`). 
 - **Fail-Closed ELF & Web Patchers:** Disassembly-verified all 11 binary patch modules (`modules/patches/groups/`, `allow_missing=False`, including `exebox.newBox` and `isSandboxEnabled`), updated `modules/core`, `modules/runner`, `config/app.env`, `rust/agy-upgrade`, and CI metadata to `v2.39.0` (`versionCode 43`), and re-anchored all 23 fail-closed `web/patch_main.py` patches (adapting Google account quota fetching from removed `lsClient.retrieveUserQuotaSummary` to `cloudCodeService.retrieveUserQuotaSummary(bool)`).
 
 #### Android Host, Performance & Rust Daemon
-- **Startup, Caching & Status Bar (`AppHtmlInjector`, `LocalAssetServer`, `SplashController`, `ActivityPainter`):** Added monochrome status bar icon (`ic_stat_antigravity`) with light/dark system bar polarity sync, replaced splash HTML with native `SplashController` + `NativeSplashDotsView`, and added deterministic `?v=<versionCode>-<hash>` URL versioning serving static `.js`/`.css`/font/image assets with `public, max-age=31536000, immutable` for persistent V8 bytecode caching while keeping HTML and dynamic paths `no-cache, no-store`.
+- **Startup, Caching & Status Bar (`AppHtmlInjector`, `LocalAssetServer`, `SplashController`, `ActivityPainter`):** Added monochrome status bar icon (`ic_stat_antigravity`) with light/dark system bar polarity sync, replaced splash HTML with native `SplashController` + `NativeSplashDotsView`, and added deterministic `?v=<versionCode>-<hash>` URL versioning serving static `.js`/`.css`/font/image assets via `shouldInterceptRequest` with `Cache-Control: public, max-age=31536000, immutable`, `ETag`, and loopback-scoped `Access-Control-Allow-Origin` headers (while keeping HTML and dynamic paths `no-cache, no-store`; note that intercepted `WebResourceResponse` streams bypass Chromium's `net::HttpCache`/V8 disk bytecode store).
 - **Memory, WakeLock & Gateway Tuning (`CoreEnvironment`, `WakeLockHolder`, `WebViewLifecycle`, `SystemGatewayServer`, `RemoteRelayClient`):** Added RAM-adaptive `GOMEMLIMIT` (`768MiB`–`2048MiB` via `ActivityManager` + `/proc/meminfo` fallback), converted `WakeLockHolder` to bounded lease-based acquisition (`acquireLease`/`pulseLease`/`releaseLease`, releasing when idle in background), added idle background WebView timer suspension and adaptive `FLAG_KEEP_SCREEN_ON`, standardized single-buffered client sockets on `SystemGatewayServer`/`LoopbackHttpProxy`, and switched `RemoteRelayClient`'s fallback `User-Agent` to `"antigravity/" + RuntimeConfig.CORE_VERSION`.
 - **Event-Driven `agy-daemon` (`rust/agy-daemon`):** Replaced the 10 Hz busy-polling loop with Linux `poll(2)` + `inotify` + `pipe2` self-pipe scheduling (`src/watcher.rs`) sleeping indefinitely when idle or until exact cron/interval deadlines (`cron::next_match_unix_secs`, including immediate wakeup if cron crosses into a matching minute before deadline calculation).
 
@@ -36,6 +36,9 @@ App release `v2.39.0` (`versionCode 43`, upstream `language_server` `v2.39.0`). 
 </details>
 
 ---
+
+<details>
+<summary><strong>Earlier Releases (v2.38.4 – v2.33.0)</strong></summary>
 
 ## v2.38.4
 
@@ -90,9 +93,6 @@ All `v2.38.3+` releases signed with this production key upgrade seamlessly in pl
 </details>
 
 ---
-
-<details>
-<summary><strong>Earlier Releases (v2.38.2 – v2.33.0)</strong></summary>
 
 ## v2.38.2
 

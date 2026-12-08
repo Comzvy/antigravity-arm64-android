@@ -365,3 +365,85 @@ fn live_watch_file_fires_promptly_via_inotify_without_waiting_interval() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn live_webhook_binds_and_releases_port_via_cli_remove() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let root = unique_test_root("webhook_cli");
+    let cfg = config_dir(&root);
+    let log_path = cfg.join("daemon.log");
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut guard = spawn_daemon(&root);
+    assert!(
+        wait_for_log_contains(
+            &log_path,
+            "Antigravity background micro-daemon loop started (Rust).",
+            Duration::from_secs(3)
+        ),
+        "daemon did not start"
+    );
+
+    let port_str = port.to_string();
+    let add_out = run_cli(
+        &root,
+        &[
+            "task",
+            "add",
+            "--name",
+            "wh_live",
+            "--webhook-port",
+            &port_str,
+            "--webhook-token",
+            "tok_test_123",
+            "--command",
+            "true",
+        ],
+    );
+    assert!(add_out.status.success());
+
+    let start = Instant::now();
+    let mut active = false;
+    while start.elapsed() < Duration::from_secs(3) {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.write_all(b"GET / HTTP/1.1\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 404") {
+                active = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(active, "live webhook did not bind port {}", port);
+
+    let rm_out = run_cli(&root, &["task", "remove", "wh_live"]);
+    assert!(rm_out.status.success());
+
+    let rel = Instant::now();
+    let mut freed = false;
+    while rel.elapsed() < Duration::from_secs(3) {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(l);
+            freed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(freed, "live webhook port {} not released after task remove", port);
+
+    let pid = guard.pid();
+    unsafe {
+        let _ = kill(pid, SIGTERM);
+    }
+    let mut child = guard.take();
+    assert!(child.wait().unwrap().success());
+
+    let _ = fs::remove_dir_all(&root);
+}

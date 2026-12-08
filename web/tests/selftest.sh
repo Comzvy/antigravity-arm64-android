@@ -1532,6 +1532,7 @@ function createFakeClock(startMs = 10000) {
   let customGetResponse = undefined;
   function makeMockEl(tag) {
     const el = {
+      nodeType: 1,
       tagName: String(tag || 'div').toUpperCase(),
       id: '',
       className: '',
@@ -1708,6 +1709,99 @@ function createFakeClock(startMs = 10000) {
     });
     win.__agGoogleAccounts.refreshLiveQuota(true);
     assert.deepStrictEqual(quotaFetchArgs, [true], 'refreshLiveQuota(true) must pass boolean true to cloudCodeService quota fetcher');
+  }
+
+  // v2.39.0 setQuotaFetcher installs live quota listeners (visibilitychange, agy:host-resume, 60s interval)
+  // and triggers initial refreshLiveQuota(false) even when onUserStatus / legacy agentService is never called
+  {
+    const qClock = createFakeClock(50000);
+    const qDocListeners = {};
+    const qWinListeners = {};
+    const qIntervals = [];
+    const qCalls = [];
+    const qBody = makeMockEl('body');
+    const qHead = makeMockEl('head');
+    const qDoc = {
+      readyState: 'complete',
+      hidden: false,
+      visibilityState: 'visible',
+      body: qBody,
+      head: qHead,
+      addEventListener: (t, fn) => { (qDocListeners[t] = qDocListeners[t] || []).push(fn); },
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: makeMockEl,
+    };
+    const qWin = {
+      __APP_CONFIG__: {},
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-ga-q',
+      document: qDoc,
+      Android: {
+        getGoogleAccounts: () => JSON.stringify({
+          ok: true,
+          hasDiskToken: true,
+          activeAccountId: 'acc-1',
+          accounts: [{ id: 'acc-1', email: 'alpha@example.com', active: true, quotaModels: [] }],
+        }),
+        syncGoogleAccountQuotaDetails: () => '{"ok":true}',
+      },
+      addEventListener: (t, fn) => { (qWinListeners[t] = qWinListeners[t] || []).push(fn); },
+      removeEventListener: () => {},
+    };
+    const qCtx = {
+      window: qWin,
+      document: qDoc,
+      Date: qClock.Date,
+      setTimeout: qClock.setTimeout,
+      clearTimeout: qClock.clearTimeout,
+      setInterval: (fn, ms) => { qIntervals.push({ fn, ms }); return qIntervals.length; },
+      MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    vm.createContext(qCtx);
+    vm.runInContext(googleAccountsCode, qCtx);
+
+    const visBefore = (qDocListeners.visibilitychange || []).length;
+    const resumeBefore = (qWinListeners['agy:host-resume'] || []).length;
+    assert.strictEqual(qIntervals.length, 0, '60s live quota interval must not exist before setQuotaFetcher');
+
+    qWin.__agGoogleAccounts.setQuotaFetcher((force) => {
+      qCalls.push(force);
+      return Promise.resolve({ response: { groups: [] } });
+    });
+
+    assert.strictEqual(qIntervals.length, 1, 'setQuotaFetcher must install 60s live quota interval');
+    assert.strictEqual(qIntervals[0].ms, 60000);
+    assert.strictEqual((qDocListeners.visibilitychange || []).length, visBefore + 1,
+      'setQuotaFetcher must install visibilitychange live quota listener');
+    assert.strictEqual((qWinListeners['agy:host-resume'] || []).length, resumeBefore + 1,
+      'setQuotaFetcher must install agy:host-resume live quota listener');
+
+    // Initial tick triggers refreshLiveQuota(false) when latestQuotaBuckets.length === 0
+    qClock.advance(5);
+    assert.deepStrictEqual(qCalls, [false], 'setQuotaFetcher must trigger initial refreshLiveQuota(false) when buckets empty');
+
+    // Wait for Promise microtask to settle liveQuotaInFlight, then verify visibilitychange, agy:host-resume, and 60s interval
+    (async () => {
+      await new Promise((r) => setImmediate(r));
+      qClock.advance(12000);
+      qDocListeners.visibilitychange[qDocListeners.visibilitychange.length - 1]();
+      assert.strictEqual(qCalls.length, 2, 'visibilitychange(visible) live quota listener must refresh');
+
+      await new Promise((r) => setImmediate(r));
+      qClock.advance(12000);
+      qWinListeners['agy:host-resume'][qWinListeners['agy:host-resume'].length - 1]();
+      assert.strictEqual(qCalls.length, 3, 'agy:host-resume live quota listener must refresh');
+
+      await new Promise((r) => setImmediate(r));
+      qClock.advance(60000);
+      qIntervals[0].fn();
+      assert.strictEqual(qCalls.length, 4, '60s interval live quota listener must refresh');
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
   }
 
   // Account mutation via UI (openModal -> Remove button) invalidates cache automatically
@@ -1996,7 +2090,7 @@ grep -Fq 'async resize(a,b){var c=e,d=e;try{if(!this.isDisposed&&a>=10&&b>=2&&' 
     echo "PTY resize degenerate-dimension guard missing in generated/main.js" >&2; exit 1; }
 
 if command -v node >/dev/null 2>&1; then
-    node - "$TMP/web/generated/main.js" "$TMP/web/generated/patches/terminal_mobile.js" <<'EOF'
+    node - "$TMP/web/generated/main.js" "$TMP/web/generated/patches/terminal_mobile.js" "$TMP/web/generated/patches/web_optimizations.js" <<'EOF'
 const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
@@ -2137,6 +2231,7 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
     const attrs = new Map();
     const classes = new Set();
     const el = {
+      nodeType: 1,
       tagName: String(tag || 'div').toUpperCase(),
       style: {},
       children: [],
@@ -2181,6 +2276,8 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
           if (sel.includes('[data-testid="terminal-active"]') && cur.getAttribute('data-testid') === 'terminal-active') return cur;
           if (sel.includes('.agy-term-toolbar') && cur.classList.contains('agy-term-toolbar')) return cur;
           if (sel.includes('.agy-term-scroll-bottom-btn') && cur.classList.contains('agy-term-scroll-bottom-btn')) return cur;
+          if (sel.includes('[data-agy-no-swipe-dismiss]') && cur.getAttribute('data-agy-no-swipe-dismiss') !== null) return cur;
+          if (sel.includes('.agy-term-copy-pre') && cur.classList.contains('agy-term-copy-pre')) return cur;
           cur = cur.parentElement;
         }
         return null;
@@ -2416,6 +2513,46 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
   assert.strictEqual(imStopped, true, 'Android IME sticky Ctrl must stop propagation before xterm reads raw char');
   assert.strictEqual(inputsSent.pop(), '\x03', 'sticky Ctrl + Android IME input(c) must send \\x03');
 
+  // Sticky Ctrl + Android Gboard composing IME: input(isComposing/insertCompositionText) must NOT disarm early;
+  // compositionend commits ^C cleanly without leaking literal char.
+  api.sendKey('ctrl');
+  const t1 = Date.now();
+  while (Date.now() - t1 < 40) {}
+  textarea.value = 'c';
+  const beforeComposeInputs = inputsSent.length;
+  doc.dispatch('input', {
+    target: textarea,
+    data: 'c',
+    isComposing: true,
+    inputType: 'insertCompositionText',
+    cancelable: false,
+    stopImmediatePropagation: () => {},
+    stopPropagation: () => {},
+  });
+  assert.strictEqual(api.isStickyCtrlArmed(), true, 'composing input must keep sticky Ctrl armed until compositionend');
+  assert.strictEqual(inputsSent.length, beforeComposeInputs, 'composing input must not fire ctrl sequence mid-composition');
+  let compEndStopped = false;
+  doc.dispatch('compositionend', {
+    target: textarea,
+    data: 'c',
+    cancelable: false,
+    stopImmediatePropagation: () => { compEndStopped = true; },
+    stopPropagation: () => {},
+  });
+  assert.strictEqual(compEndStopped, true, 'compositionend must stop propagation before xterm CompositionHelper');
+  assert.strictEqual(api.isStickyCtrlArmed(), false, 'compositionend must disarm sticky Ctrl');
+  assert.strictEqual(textarea.value, '', 'compositionend must clear textarea.value');
+  assert.strictEqual(inputsSent.pop(), '\x03', 'sticky Ctrl + compositionend(c) must send \\x03');
+
+  // Text-node touch target inside .agy-term-toolbar must NOT trigger terminal touch scroll
+  const toolbarBtn = toolbar.querySelector('[data-term-key="up"]');
+  const textNodeTarget = { nodeType: 3, parentElement: toolbarBtn };
+  const scrollsBeforeToolbarTouch = scrollDeltas.length;
+  containerEl.dispatch('touchstart', { touches: [{ clientX: 180, clientY: 200 }], target: textNodeTarget });
+  containerEl.dispatch('touchmove', { touches: [{ clientX: 180, clientY: 260 }], target: textNodeTarget, cancelable: true, preventDefault: () => {}, stopPropagation: () => {} });
+  containerEl.dispatch('touchend', { touches: [], changedTouches: [{ clientX: 180, clientY: 260 }], cancelable: true, preventDefault: () => {} });
+  assert.strictEqual(scrollDeltas.length, scrollsBeforeToolbarTouch, 'Text-node touch inside toolbar must not start terminal scroll');
+
   // Vertical touch drag DOWN on terminal scrolls UP into scrollback (negative lines)
   containerEl.dispatch('touchstart', { touches: [{ clientX: 180, clientY: 200 }], target: containerEl });
   containerEl.dispatch('touchmove', { touches: [{ clientX: 181, clientY: 260 }], target: containerEl, cancelable: true, preventDefault: () => {}, stopPropagation: () => {} });
@@ -2448,12 +2585,93 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
   assert.ok(chipVals.includes('https://github.com/login/device'), `quick chips must include URL, got ${JSON.stringify(chipVals)}`);
   assert.ok(!chipVals.includes('AUTO-EXEC'), 'quick chips must not false-positive on plain uppercase hyphenated words');
 
-  // Select & Copy modal opens, copies via AndroidBridge, and closes cleanly on Android Back
-  assert.strictEqual(api.openSelectModal(mockTerm), true);
-  const sheet = body.querySelector('[data-testid="terminal-select-copy-sheet"]');
-  assert.ok(sheet, 'Select & Copy modal must mount');
-  assert.strictEqual(win.__agHandleAndroidBack(), true, 'Android Back must close Select & Copy modal');
-  assert.strictEqual(body.querySelector('[data-testid="terminal-select-copy-sheet"]'), null, 'Select & Copy modal must unmount on Back');
+  // Select & Copy modal opens, excludes .agy-term-copy-pre / [data-agy-no-swipe-dismiss] from swipe-dismiss,
+  // and closes cleanly on handle swipe or Android Back
+  {
+    const webOptCode = fs.readFileSync(process.argv[4], 'utf8');
+    // Install __agAttachSwipeDismiss into this sandbox via web_optimizations bundle
+    let mockSelectionText = '';
+    win.getSelection = () => ({ toString: () => mockSelectionText });
+    win.document = doc;
+    doc.removeEventListener = (type, fn) => {
+      const arr = docListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    };
+    const savedBack = win.__agHandleAndroidBack;
+    vm.runInContext(webOptCode, ctx);
+    win.__agHandleAndroidBack = savedBack;
+    assert.strictEqual(typeof win.__agAttachSwipeDismiss, 'function', '__agAttachSwipeDismiss must be installed');
+
+    assert.strictEqual(api.openSelectModal(mockTerm), true);
+    const sheet = body.querySelector('[data-testid="terminal-select-copy-sheet"]');
+    const pre = body.querySelector('[data-testid="terminal-select-copy-text"]');
+    const textWrap = body.querySelector('.agy-term-copy-text-wrap');
+    const handle = body.querySelector('.agy-sheet-handle');
+    assert.ok(sheet && pre && textWrap && handle, 'Select & Copy modal elements must mount');
+    assert.strictEqual(pre.getAttribute('data-agy-no-swipe-dismiss'), '1');
+    assert.strictEqual(textWrap.getAttribute('data-agy-no-swipe-dismiss'), '1');
+    textWrap.scrollTop = 0;
+
+    // 1. Dragging downward on <pre> (and Text node inside <pre>) at scrollTop=0 must NOT preventDefault or swipe-dismiss
+    let prePrevented = false;
+    sheet.dispatch('touchstart', { touches: [{ clientX: 120, clientY: 200 }], target: pre });
+    sheet.dispatch('touchmove', { touches: [{ clientX: 120, clientY: 360 }], target: pre, cancelable: true, preventDefault: () => { prePrevented = true; } });
+    sheet.dispatch('touchend', { touches: [], target: pre });
+    assert.strictEqual(prePrevented, false, 'touch drag on .agy-term-copy-pre must not call preventDefault (blocks text selection)');
+    assert.strictEqual(sheet.style.transform || '', '', 'touch drag on .agy-term-copy-pre must not translate/dismiss sheet');
+
+    let preTextPrevented = false;
+    const preTextNode = { nodeType: 3, parentElement: pre };
+    sheet.dispatch('touchstart', { touches: [{ clientX: 120, clientY: 200 }], target: preTextNode });
+    sheet.dispatch('touchmove', { touches: [{ clientX: 120, clientY: 360 }], target: preTextNode, cancelable: true, preventDefault: () => { preTextPrevented = true; } });
+    sheet.dispatch('touchend', { touches: [], target: preTextNode });
+    assert.strictEqual(preTextPrevented, false, 'touch drag on Text node inside .agy-term-copy-pre must not trigger swipe-dismiss');
+
+    // 2. Dragging downward on sheet body while text selection is active must NOT swipe-dismiss
+    mockSelectionText = '3E78-1CD1';
+    let selPrevented = false;
+    sheet.dispatch('touchstart', { touches: [{ clientX: 120, clientY: 200 }], target: sheet });
+    sheet.dispatch('touchmove', { touches: [{ clientX: 120, clientY: 360 }], target: sheet, cancelable: true, preventDefault: () => { selPrevented = true; } });
+    sheet.dispatch('touchend', { touches: [], target: sheet });
+    assert.strictEqual(selPrevented, false, 'body swipe-dismiss must yield while text selection is active');
+    mockSelectionText = '';
+
+    // 3. Dragging downward on .agy-sheet-handle STILL translates/dismisses cleanly
+    let handlePrevented = false;
+    sheet.dispatch('touchstart', { touches: [{ clientX: 120, clientY: 100 }], target: handle });
+    sheet.dispatch('touchmove', { touches: [{ clientX: 120, clientY: 260 }], target: handle, cancelable: true, preventDefault: () => { handlePrevented = true; } });
+    assert.strictEqual(handlePrevented, true, 'dragging on .agy-sheet-handle must engage swipe-dismiss');
+    sheet.dispatch('touchend', { touches: [], target: handle });
+
+    // Re-open & verify Android Back closes cleanly
+    assert.strictEqual(api.openSelectModal(mockTerm), true);
+    assert.ok(body.querySelector('[data-testid="terminal-select-copy-sheet"]'), 'Select & Copy modal must mount');
+    assert.strictEqual(win.__agHandleAndroidBack(), true, 'Android Back must close Select & Copy modal');
+    assert.strictEqual(body.querySelector('[data-testid="terminal-select-copy-sheet"]'), null, 'Select & Copy modal must unmount on Back');
+  }
+
+  // Re-registering same term with a NEW containerEl unregisters cleanly and rebinds to new container
+  {
+    const hostEl2 = makeMockEl('div');
+    hostEl2.setAttribute('data-testid', 'terminal-active');
+    const containerEl2 = makeMockEl('div');
+    hostEl2.appendChild(containerEl2);
+    body.appendChild(hostEl2);
+
+    api.registerTerminal(mockTerm, containerEl2, () => {}, () => {});
+    assert.strictEqual(containerEl.classList.contains('agy-term-viewport-wrap'), false,
+      're-registering term with new containerEl must clean up old containerEl classes');
+    assert.strictEqual(containerEl.querySelector('[data-testid="terminal-scroll-bottom-btn"]'), null,
+      're-registering term with new containerEl must remove old scroll-bottom button');
+    assert.strictEqual(containerEl2.classList.contains('agy-term-viewport-wrap'), true,
+      're-registering term with new containerEl must attach classes to new containerEl');
+    assert.ok(containerEl2.querySelector('[data-testid="terminal-scroll-bottom-btn"]'),
+      're-registering term with new containerEl must mount scroll-bottom button on new containerEl');
+    assert.ok(hostEl2.querySelector('[data-testid="terminal-mobile-toolbar"]'),
+      're-registering term with new containerEl must mount toolbar on new hostEl');
+  }
 
   // Copy & Paste via AndroidBridge
   Promise.all([

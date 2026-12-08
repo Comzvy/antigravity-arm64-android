@@ -116,11 +116,48 @@ public final class VoiceBridgeTest {
         assertEq("preview with only partial", "solo", VoiceBridge.buildCombinedPreview(" solo "));
     }
 
+    private static void testTtsUtteranceLeaseReleaseAndStaleUtteranceGuard() {
+        final AtomicInteger sttEnded = new AtomicInteger(0);
+        final AtomicInteger ttsEnded = new AtomicInteger(0);
+        VoiceBridge.VoiceLeaseCallbacks prev = VoiceBridge.setLeaseCallbacksForTest(
+                new VoiceBridge.VoiceLeaseCallbacks() {
+                    @Override
+                    public void onSttEnded(com.agy.ui.MainActivity activity) {
+                        sttEnded.incrementAndGet();
+                    }
+
+                    @Override
+                    public void onTtsEnded() {
+                        ttsEnded.incrementAndGet();
+                    }
+                });
+        try {
+            VoiceBridge.seedActiveUtteranceForTest("agy-tts-2");
+            // Flushed earlier utterance callback must NOT clear newer utterance's lease
+            assertFalse("stale utterance ignored", VoiceBridge.onTtsUtteranceFinished("agy-tts-1"));
+            assertEq("ttsEnded not fired for stale utterance", 0, ttsEnded.get());
+
+            // Matching utterance fires onTtsEnded once; duplicate callback is a no-op
+            assertTrue("active utterance completes", VoiceBridge.onTtsUtteranceFinished("agy-tts-2"));
+            assertEq("ttsEnded fired once", 1, ttsEnded.get());
+            assertFalse("duplicate utterance callback ignored", VoiceBridge.onTtsUtteranceFinished("agy-tts-2"));
+            assertEq("ttsEnded still 1", 1, ttsEnded.get());
+
+            // shutdownInternal notifies both TTS and STT ended cleanly
+            VoiceBridge.shutdownInternal();
+            assertEq("shutdown notified ttsEnded", 2, ttsEnded.get());
+            assertEq("shutdown notified sttEnded", 1, sttEnded.get());
+        } finally {
+            VoiceBridge.setLeaseCallbacksForTest(prev);
+        }
+    }
+
     public static void main(String[] args) {
         testNullSafeIdempotentShutdown();
         testReleaseQuietlyRunsSecondEvenIfFirstThrows();
         testStaleTtsInitIgnoredAfterShutdown();
         testTranscriptPreviewHelpers();
+        testTtsUtteranceLeaseReleaseAndStaleUtteranceGuard();
         System.out.println("VoiceBridgeTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

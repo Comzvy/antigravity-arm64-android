@@ -1,8 +1,10 @@
 package com.agy.ui.webview;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Map;
 
 /**
  * Pure-JVM unit tests for {@link LocalAssetServer} versioned V8 bytecode caching,
@@ -76,7 +78,7 @@ public final class LocalAssetServerTest {
     }
 
     private static void testDeterministicAssetVersionBustsOnBundleChange() throws Exception {
-        File webDir = Files.createTempDirectory("agy-web-ver-").toFile();
+        File webDir = createTempDir("agy-web-ver-");
         try {
             File genDir = new File(webDir, "generated");
             File patchesDir = new File(genDir, "patches");
@@ -149,6 +151,75 @@ public final class LocalAssetServerTest {
         assertEq("preserves existing query and fragment",
                 "./app.js?mode=1&v=42-abc#sec",
                 AppHtmlInjector.appendVersionToUrl("./app.js?mode=1#sec", "42-abc"));
+
+        // Inline <script>, <style>, and HTML comments must NEVER have string literals rewritten
+        String inlineJsHtml = "<!doctype html><html><head>"
+                + "<!-- <script src=\"./commented.js\"></script><link href=\"./commented.css\"> -->"
+                + "<script>var a = '<script src=\"./inline-fake.js\"><\\/script>'; var b = '<link rel=\"stylesheet\" href=\"./inline-fake.css\">';</script>"
+                + "<style>.x::after { content: '<link href=\"./style-fake.css\">'; }</style>"
+                + "<script src=\"./real.js\"></script>"
+                + "<link rel=\"stylesheet\" href=\"./real.css\" />"
+                + "</head><body></body></html>";
+        String inlineRewritten = AppHtmlInjector.appendAssetVersionToHtml(inlineJsHtml, "42-safe123");
+        assertTrue("real.js rewritten", inlineRewritten.contains("src=\"./real.js?v=42-safe123\""));
+        assertTrue("real.css rewritten", inlineRewritten.contains("href=\"./real.css?v=42-safe123\""));
+        assertTrue("inline JS <script> string untouched",
+                inlineRewritten.contains("src=\"./inline-fake.js\""));
+        assertTrue("inline JS <link> string untouched",
+                inlineRewritten.contains("href=\"./inline-fake.css\""));
+        assertTrue("inline <style> string untouched",
+                inlineRewritten.contains("href=\"./style-fake.css\""));
+        assertTrue("HTML comment <script> untouched",
+                inlineRewritten.contains("src=\"./commented.js\""));
+        assertTrue("HTML comment <link> untouched",
+                inlineRewritten.contains("href=\"./commented.css\""));
+    }
+
+    private static void testLoopbackOriginCorsHeaders() {
+        assertEq("exact loopback HTTPS origin for valid port",
+                "https://127.0.0.1:45157",
+                LocalAssetServer.resolveAllowedOrigin(45157));
+        assertEq("unset port 0 omits origin", null, LocalAssetServer.resolveAllowedOrigin(0));
+        assertEq("negative port omits origin", null, LocalAssetServer.resolveAllowedOrigin(-1));
+        assertEq("out-of-range port omits origin", null, LocalAssetServer.resolveAllowedOrigin(70000));
+
+        Map<String, String> headers = LocalAssetServer.buildResponseHeaders(
+                "/generated/main.js", "v=42-abcdef012345", 1024L, 45157);
+        assertEq("ACAO pinned to exact loopback origin",
+                "https://127.0.0.1:45157", headers.get("Access-Control-Allow-Origin"));
+        assertFalse("ACAO is never wildcard *", "*".equals(headers.get("Access-Control-Allow-Origin")));
+        assertEq("Vary Origin set with ACAO", "Origin", headers.get("Vary"));
+        assertEq("Cache-Control immutable for versioned JS",
+                LocalAssetServer.CACHE_CONTROL_IMMUTABLE, headers.get("Cache-Control"));
+        assertEq("ETag matches version token", "\"42-abcdef012345\"", headers.get("ETag"));
+        assertEq("Content-Length set", "1024", headers.get("Content-Length"));
+
+        Map<String, String> noPortHeaders = LocalAssetServer.buildResponseHeaders(
+                "/generated/main.js", null, 512L, 0);
+        assertFalse("unset port omits ACAO (no wildcard fallback)",
+                noPortHeaders.containsKey("Access-Control-Allow-Origin"));
+        assertEq("unversioned JS is no-store",
+                LocalAssetServer.CACHE_CONTROL_NO_STORE, noPortHeaders.get("Cache-Control"));
+    }
+
+    private static File createTempDir(String prefix) throws IOException {
+        String home = System.getenv("HOME");
+        String[] candidates = {
+                System.getProperty("java.io.tmpdir"),
+                System.getenv("TMPDIR"),
+                home != null && !home.isEmpty() ? (home + "/tmp") : null,
+                "/data/user/0/com.agy/cache",
+                System.getProperty("user.dir")
+        };
+        for (String dir : candidates) {
+            if (dir != null && !dir.isEmpty()) {
+                File f = new File(dir);
+                if (f.isDirectory() && f.canWrite()) {
+                    return Files.createTempDirectory(f.toPath(), prefix).toFile();
+                }
+            }
+        }
+        return Files.createTempDirectory(prefix).toFile();
     }
 
     private static void testWebViewTimerPausePredicate() {
@@ -183,6 +254,7 @@ public final class LocalAssetServerTest {
         testCacheControlHeaders();
         testDeterministicAssetVersionBustsOnBundleChange();
         testHtmlVersionRewriting();
+        testLoopbackOriginCorsHeaders();
         testWebViewTimerPausePredicate();
         System.out.println("LocalAssetServerTest: ALL " + passed + " ASSERTIONS PASSED");
     }

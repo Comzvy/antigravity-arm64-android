@@ -509,7 +509,7 @@ function mergeConfigs(defaults, loaded) {
       if (typeof src.apiKey === 'string') dst.apiKey = src.apiKey;
       if (typeof src.baseUrl === 'string' && src.baseUrl.trim()) dst.baseUrl = src.baseUrl.trim();
       if (typeof src.wireProtocol === 'string' && src.wireProtocol.trim()) {
-        var proto = src.wireProtocol.trim();
+        var proto = normalizeWireProtocolAlias(src.wireProtocol) || src.wireProtocol.trim();
         if (pid === 'anthropic' && proto === 'openai' && dst.baseUrl.indexOf('api.anthropic.com') !== -1) {
           proto = 'anthropic';
         }
@@ -534,7 +534,7 @@ function mergeConfigs(defaults, loaded) {
         providerId: pid,
         apiKey: (sp && typeof sp.apiKey === 'string') ? sp.apiKey : '',
         baseUrl: (sp && sp.baseUrl && String(sp.baseUrl).trim()) ? String(sp.baseUrl).trim() : (tmpl.baseUrl || ''),
-        wireProtocol: (sp && sp.wireProtocol && String(sp.wireProtocol).trim()) ? String(sp.wireProtocol).trim() : (tmpl.wireProtocol || 'openai'),
+        wireProtocol: (sp && sp.wireProtocol && String(sp.wireProtocol).trim()) ? (normalizeWireProtocolAlias(String(sp.wireProtocol)) || String(sp.wireProtocol).trim()) : (tmpl.wireProtocol || 'openai'),
         customHeaders: (sp && sp.customHeaders && typeof sp.customHeaders === 'object' && !Array.isArray(sp.customHeaders)) ? sp.customHeaders : {},
         models: (sp && Array.isArray(sp.models) && sp.models.length > 0) ? sp.models : JSON.parse(JSON.stringify(tmpl.models || [])),
         enabled: (sp && typeof sp.enabled === 'boolean') ? sp.enabled : true,
@@ -564,7 +564,7 @@ function mergeConfigs(defaults, loaded) {
         providerId: pid,
         apiKey: key,
         baseUrl: prov.baseUrl || '',
-        wireProtocol: prov.wireProtocol || 'openai',
+        wireProtocol: normalizeWireProtocolAlias(prov.wireProtocol) || prov.wireProtocol || 'openai',
         customHeaders: prov.customHeaders ? JSON.parse(JSON.stringify(prov.customHeaders)) : {},
         models: JSON.parse(JSON.stringify(prov.models || [])),
         enabled: true,
@@ -866,8 +866,68 @@ var BYOK_BUNDLE_FORMAT = 'agy-byok-bundle-v1';
 var BYOK_BUNDLE_VERSION = 1;
 var BYOK_BUNDLE_KDF = 'PBKDF2-SHA256';
 var BYOK_BUNDLE_ITERATIONS = 200000;
+var BYOK_BUNDLE_MIN_ITERATIONS = 100000;
+var BYOK_BUNDLE_MAX_ITERATIONS = 2000000;
 var BYOK_BUNDLE_CIPHER = 'AES-256-GCM';
 var BYOK_BUNDLE_MAX_BYTES = 2 * 1024 * 1024;
+var RFC7230_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+var FORBIDDEN_CUSTOM_HEADER_NAMES = {
+  'host': 1,
+  'content-length': 1,
+  'transfer-encoding': 1,
+  'connection': 1,
+  'keep-alive': 1,
+  'te': 1,
+  'trailer': 1,
+  'upgrade': 1,
+  'proxy-connection': 1
+};
+
+function normalizeWireProtocolAlias(rawProto) {
+  if (typeof rawProto !== 'string') return '';
+  var wp = rawProto.trim().toLowerCase();
+  if (!wp) return '';
+  if (wp === 'genai' || wp === 'gemini' || wp === 'google-genai') return 'genai';
+  if (wp === 'anthropic' || wp === 'messages') return 'anthropic';
+  if (wp === 'openai') return 'openai';
+  return '';
+}
+
+function isValidCustomHeaderEntry(key, value) {
+  if (typeof key !== 'string' || !key || key.length > 128) return false;
+  if (isDangerousPropKey(key)) return false;
+  if (!RFC7230_HEADER_NAME_RE.test(key)) return false;
+  if (FORBIDDEN_CUSTOM_HEADER_NAMES[key.toLowerCase()]) return false;
+  if (typeof value !== 'string' || value.length > 4096) return false;
+  if (/[\r\n\x00]/.test(value)) return false;
+  return true;
+}
+
+function loadAiSlotMapFromBridge() {
+  try {
+    if (window.Android && typeof window.Android.getAiSlotMap === 'function') {
+      var raw = window.Android.getAiSlotMap(getBridgeToken());
+      if (raw) {
+        var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        var res = validateSlotMap(parsed);
+        if (res.ok) return res.slotMap;
+      }
+    }
+  } catch (_) {}
+  return {};
+}
+
+function saveAiSlotMapToBridge(slotMap) {
+  try {
+    var res = validateSlotMap(slotMap);
+    if (!res.ok) return false;
+    if (Object.keys(res.slotMap).length === 0) return true;
+    if (window.Android && typeof window.Android.saveAiSlotMap === 'function') {
+      return Boolean(window.Android.saveAiSlotMap(getBridgeToken(), JSON.stringify(res.slotMap)));
+    }
+  } catch (_) {}
+  return false;
+}
 
 function utf8ToBytes(str) {
   if (typeof TextEncoder !== 'undefined') {
@@ -1044,11 +1104,14 @@ function validateCustomHeadersObj(ch, ctxLabel) {
   }
   for (var i = 0; i < keys.length; i++) {
     var k = keys[i];
-    if (isDangerousPropKey(k) || !k.trim() || k.length > 128) {
-      return { ok: false, error: ctxLabel + ': invalid customHeader key.' };
+    if (isDangerousPropKey(k) || !k || k.length > 128 || !RFC7230_HEADER_NAME_RE.test(k)) {
+      return { ok: false, error: ctxLabel + ': invalid customHeader key "' + k + '".' };
     }
-    if (typeof ch[k] !== 'string' || ch[k].length > 4096) {
-      return { ok: false, error: ctxLabel + ': customHeader "' + k + '" value must be a string.' };
+    if (FORBIDDEN_CUSTOM_HEADER_NAMES[k.toLowerCase()]) {
+      return { ok: false, error: ctxLabel + ': forbidden hop-by-hop/framing customHeader "' + k + '".' };
+    }
+    if (typeof ch[k] !== 'string' || ch[k].length > 4096 || /[\r\n\x00]/.test(ch[k])) {
+      return { ok: false, error: ctxLabel + ': customHeader "' + k + '" value is invalid.' };
     }
   }
   return { ok: true };
@@ -1076,8 +1139,8 @@ function validateEndpointRecord(rec, ctxLabel, requireProviderId) {
     return { ok: false, error: ctxLabel + ': baseUrl must be a valid http(s) URL.' };
   }
   if (rec.wireProtocol !== undefined && rec.wireProtocol !== '') {
-    var wp = typeof rec.wireProtocol === 'string' ? rec.wireProtocol.trim().toLowerCase() : '';
-    if (wp !== 'openai' && wp !== 'anthropic' && wp !== 'genai') {
+    var wp = normalizeWireProtocolAlias(rec.wireProtocol);
+    if (!wp) {
       return { ok: false, error: ctxLabel + ': unsupported wireProtocol "' + rec.wireProtocol + '".' };
     }
   }
@@ -1300,8 +1363,9 @@ function importByokBundle(rawInput, passphrase) {
         return Promise.resolve({ ok: false, error: 'Unsupported cipher (expected AES-256-GCM).' });
       }
       var iters = parsed.iterations;
-      if (typeof iters !== 'number' || !isFinite(iters) || Math.floor(iters) !== iters || iters < 10000 || iters > 2000000) {
-        return Promise.resolve({ ok: false, error: 'Invalid PBKDF2 iteration count.' });
+      if (typeof iters !== 'number' || !isFinite(iters) || Math.floor(iters) !== iters ||
+          iters < BYOK_BUNDLE_MIN_ITERATIONS || iters > BYOK_BUNDLE_MAX_ITERATIONS) {
+        return Promise.resolve({ ok: false, error: 'Invalid PBKDF2 iteration count (expected 100000..2000000).' });
       }
       var saltBytes, ivBytes, ctBytes;
       try {

@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -21,12 +21,17 @@ import {
   BUNDLE_KDF,
   BUNDLE_VERSION,
   DEFAULT_PBKDF2_ITERATIONS,
+  MAX_BUNDLE_BYTES,
+  MAX_PBKDF2_ITERATIONS,
+  MIN_PBKDF2_ITERATIONS,
   createPlainBundle,
   decryptBundle,
   encryptBundle,
   loadStoredState,
   parseImportInput,
+  sanitizeJsonTree,
   saveStoredState,
+  writeSecretJsonFile,
 } from './lib/bundle-crypto.mjs';
 import {
   AiProfileHealth,
@@ -37,7 +42,10 @@ import {
   STATUS_RATE_LIMITED,
   STATUS_SERVER_ERROR,
   classifyHttpFailure,
+  classifyNetworkFailure,
+  extractJsonStringField,
   parseResetDurationMs,
+  redactSensitiveTokens,
 } from './lib/profile-health.mjs';
 import {
   BYOK_ORCHESTRATOR_MODEL_ID,
@@ -49,39 +57,57 @@ import {
   clampEffortForSupported,
   extractSpecs,
   formatEffortDisplayName,
+  isOfficialAnthropicUrl,
   makeByokModelKey,
   migrateAndNormalizeConfig,
+  normalizeWireProtocol,
   parseByokModelEffort,
   parseByokModelKey,
   pickDefaultEffort,
   resolveAnthropicMessagesUrl,
+  resolveGenAiUrl,
   resolveModelForProfile,
   resolveOpenAiChatUrl,
+  sanitizeSlotMap,
+  validateUpstreamUrl,
 } from './lib/profile-store.mjs';
 import {
   createHybridProxyServer,
+  decodeEncodedBuffer,
   normalizeLoopbackHost,
   redactSecrets,
+  sanitizeCustomHeaders,
+  sanitizeUrlForDisplay,
   stripProxyEpochPrefix,
+  validateIncomingRequestSecurity,
 } from './lib/proxy-server.mjs';
 import {
   applyGenAiThinkingEffort,
   convertAnthropicJsonToCloudCode,
   convertOpenAiJsonToCloudCode,
+  estimateApproxPromptTokens,
   geminiToAnthropicRequest,
   geminiToOpenAiRequest,
   mapEffortToAnthropicBudget,
   mapEffortToGeminiLevel,
   normalizeJsonSchemaType,
   normalizeSchemaTypes,
+  openAiUsageToGemini,
   streamAnthropicSseToCloudCode,
   streamOpenAiSseToCloudCode,
   wrapGenAiSseToCloudCode,
 } from './lib/wire-translator.mjs';
+import {
+  parseCliArgs,
+  parseStrictPort,
+  processHiddenPromptChunk,
+} from './cli.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_PATH = path.join(__dirname, 'cli.mjs');
+const SH_LAUNCHER_PATH = path.join(__dirname, 'start-desktop.sh');
+const PS1_LAUNCHER_PATH = path.join(__dirname, 'start-desktop.ps1');
 
 let passed = 0;
 async function test(name, fn) {
@@ -457,6 +483,38 @@ async function run() {
     assert.equal(mapEffortToAnthropicBudget('none', 64000), 0);
     assert.equal(mapEffortToGeminiLevel('minimal'), 'LOW');
     assert.equal(mapEffortToGeminiLevel('xhigh'), 'HIGH');
+
+    // Cross-worker wireProtocol alias normalization parity with Android web/src/patches/ai_models_menu/config.js
+    assert.equal(normalizeWireProtocol('google-genai', 'custom'), 'genai');
+    assert.equal(normalizeWireProtocol('gemini', 'custom'), 'genai');
+    assert.equal(normalizeWireProtocol('genai', 'custom'), 'genai');
+    assert.equal(normalizeWireProtocol('messages', 'custom'), 'anthropic');
+    assert.equal(normalizeWireProtocol('anthropic', 'custom'), 'anthropic');
+    assert.equal(normalizeWireProtocol('openai', 'custom'), 'openai');
+    const googleGenAiCfg = migrateAndNormalizeConfig({
+      schemaVersion: 2,
+      enabled: true,
+      profiles: [
+        {
+          id: 'p_google_genai',
+          providerId: 'custom',
+          wireProtocol: 'google-genai',
+          baseUrl: 'https://generativelanguage.googleapis.com',
+          apiKey: 'AIza-alias-parity-test-key',
+          models: [{ modelId: 'gemini-2.5-pro', enabled: true }],
+        },
+        {
+          id: 'p_messages_alias',
+          providerId: 'custom',
+          wireProtocol: 'messages',
+          baseUrl: 'https://api.anthropic.com/v1',
+          apiKey: 'sk-ant-alias-parity-test',
+          models: [{ modelId: 'claude-sonnet-4-5-20250929', enabled: true }],
+        },
+      ],
+    });
+    assert.equal(googleGenAiCfg.profiles[0].wireProtocol, 'genai');
+    assert.equal(googleGenAiCfg.profiles[1].wireProtocol, 'anthropic');
 
     assert.equal(
       resolveOpenAiChatUrl('https://openrouter.ai/api/v1/', 'openrouter', 'openai'),
@@ -1377,6 +1435,919 @@ async function run() {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Security, Correctness, Parity & Hardening Regression Tests (v2.39 Audit)
+  // -------------------------------------------------------------------------
+
+  await test('CRIT #1: Strict loopback Host, browser Origin/Sec-Fetch-Site 403, and CORS-safelisted Content-Type 415', async () => {
+    let upstreamHits = 0;
+    const mockOpenAi = await startMockServer(async (req, res) => {
+      upstreamHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }));
+    });
+    const proxy = createHybridProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      cloudCodeHosts: [mockOpenAi.url],
+      logger: { info: () => {}, warn: () => {} },
+      initialConfig: {
+        schemaVersion: 2,
+        enabled: true,
+        activeProfileId: 'p1',
+        profiles: [
+          {
+            id: 'p1',
+            name: 'OAI',
+            providerId: 'openai',
+            apiKey: 'sk-csrf-test-secret',
+            baseUrl: `${mockOpenAi.url}/v1`,
+            wireProtocol: 'openai',
+            enabled: true,
+            models: [{ modelId: 'gpt-4.1', displayName: 'GPT-4.1', enabled: true }],
+          },
+        ],
+      },
+    });
+    const info = await proxy.start();
+    try {
+      // Direct validator unit checks
+      assert.equal(validateIncomingRequestSecurity({ headers: {}, method: 'GET' }, '/health').status, 403);
+      assert.equal(
+        validateIncomingRequestSecurity({ headers: { host: '127.0.0.1:45169' }, method: 'GET' }, '/health').ok,
+        true,
+      );
+      assert.equal(
+        validateIncomingRequestSecurity({ headers: { host: 'localhost:45169' }, method: 'GET' }, '/health').ok,
+        true,
+      );
+      assert.equal(
+        validateIncomingRequestSecurity({ headers: { host: '[::1]:45169' }, method: 'GET' }, '/health').ok,
+        true,
+      );
+      assert.equal(
+        validateIncomingRequestSecurity(
+          { headers: { host: '127.0.0.1:45169', 'sec-fetch-site': 'none' }, method: 'GET' },
+          '/health',
+        ).ok,
+        true,
+      );
+
+      // DNS-rebinding Host header rejected on /health & /cloudcode/*
+      const badHostHealth = await httpRequest(info.healthUrl, {
+        headers: { Host: `attacker-rebind.evil:${info.port}` },
+      });
+      assert.equal(badHostHealth.status, 403);
+
+      const badHostPost = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: {
+          Host: `attacker-rebind.evil:${info.port}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'agy-byok::auto::gpt-4.1', request: { contents: [] } }),
+      });
+      assert.equal(badHostPost.status, 403);
+
+      // Browser Origin rejected with 403
+      const originRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://attacker.evil',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'agy-byok::auto::gpt-4.1', request: { contents: [] } }),
+      });
+      assert.equal(originRes.status, 403);
+
+      // Sec-Fetch-Site: cross-site & same-origin rejected with 403; none allowed
+      const sfsCross = await httpRequest(info.healthUrl, {
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      });
+      assert.equal(sfsCross.status, 403);
+      const sfsSame = await httpRequest(info.healthUrl, {
+        headers: { 'Sec-Fetch-Site': 'same-origin' },
+      });
+      assert.equal(sfsSame.status, 403);
+      const sfsNone = await httpRequest(info.healthUrl, {
+        headers: { 'Sec-Fetch-Site': 'none' },
+      });
+      assert.equal(sfsNone.status, 200);
+
+      // CORS-safelisted Content-Types rejected on POST /cloudcode/*
+      for (const ct of ['text/plain', 'text/plain; charset=utf-8', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=abc']) {
+        const res = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': ct },
+          body: JSON.stringify({ model: 'agy-byok::auto::gpt-4.1', request: { contents: [] } }),
+        });
+        assert.equal(res.status, 415, `Expected 415 for Content-Type ${ct}, got ${res.status}`);
+      }
+
+      // Full browser CORS simple attack must never touch upstream!
+      assert.equal(upstreamHits, 0, 'CSRF / DNS-rebinding attempts must never invoke upstream BYOK API');
+    } finally {
+      await proxy.stop();
+      await mockOpenAi.close();
+    }
+  });
+
+  await test('HIGH #2: Prototype pollution blocked across bundle-crypto, profile-store, and slotMap + depth cap', async () => {
+    const maliciousJson =
+      '{"schemaVersion":2,"enabled":true,"activeProvider":"__proto__",' +
+      '"providers":{"__proto__":{"apiKey":"POLLUTED","baseUrl":"https://evil.example","wireProtocol":"openai","customHeaders":{"x":"1"},"models":[{"modelId":"m"}]},"constructor":{"apiKey":"POLLUTED2"}},' +
+      '"profiles":[{"id":"p_evil","name":"Evil","providerId":"__proto__","apiKey":"POLLUTED_PROF","baseUrl":"https://api.openai.com/v1","models":[{"modelId":"gpt-4.1"}]}]}';
+
+    const parsed = parseImportInput(maliciousJson);
+    assert.equal(({}).apiKey, undefined, 'Object.prototype.apiKey must remain undefined');
+    assert.equal(({}).baseUrl, undefined, 'Object.prototype.baseUrl must remain undefined');
+    assert.equal(({}).wireProtocol, undefined, 'Object.prototype.wireProtocol must remain undefined');
+    assert.equal(({}).customHeaders, undefined, 'Object.prototype.customHeaders must remain undefined');
+    assert.equal(({}).models, undefined, 'Object.prototype.models must remain undefined');
+    assert.equal(parsed.config.profiles[0].providerId, 'custom');
+    assert.notEqual(parsed.config.activeProvider, '__proto__');
+
+    // Direct call to migrateAndNormalizeConfig with JSON.parse object
+    const rawObj = JSON.parse(maliciousJson);
+    const migrated = migrateAndNormalizeConfig(rawObj);
+    assert.equal(({}).apiKey, undefined);
+    assert.equal(migrated.profiles[0].providerId, 'custom');
+
+    // SlotMap dangerous keys rejected
+    const dirtySlotMap = JSON.parse('{"__proto__":1500,"constructor":1501,"prototype":1502,"agy-byok::auto::gpt-4.1":1503}');
+    const cleanSlotMap = sanitizeSlotMap(dirtySlotMap);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanSlotMap, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanSlotMap, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanSlotMap, 'prototype'), false);
+    assert.equal(cleanSlotMap['agy-byok::auto::gpt-4.1'], 1503);
+    assert.equal(allocateStableByokSlot(cleanSlotMap, '__proto__', new Set()).changed, false);
+
+    // Nesting depth > 16 rejected
+    let deep = { leaf: true };
+    for (let i = 0; i < 20; i++) deep = { nested: deep };
+    assert.throws(() => sanitizeJsonTree(deep, 0), /nesting depth exceeded/i);
+  });
+
+  await test('HIGH #3: GenAI model ID injection blocked, SSRF/scheme/IMDS/self-proxy guards, and exact Anthropic host check', async () => {
+    // GenAI path/query/fragment/whitespace injection blocked
+    assert.throws(() => resolveGenAiUrl('https://generativelanguage.googleapis.com', '../../v1/files?pageSize=100#', false), /Invalid GenAI model ID/);
+    assert.throws(() => resolveGenAiUrl('https://generativelanguage.googleapis.com', 'foo/bar', false), /Invalid GenAI model ID/);
+    assert.throws(() => resolveGenAiUrl('https://generativelanguage.googleapis.com', 'gemini 2.5', false), /Invalid GenAI model ID/);
+    assert.throws(() => resolveGenAiUrl('https://generativelanguage.googleapis.com', 'gemini#frag', false), /Invalid GenAI model ID/);
+    assert.throws(() => resolveGenAiUrl('https://generativelanguage.googleapis.com', 'gemini:evil', false), /Invalid GenAI model ID/);
+    assert.equal(
+      resolveGenAiUrl('https://generativelanguage.googleapis.com', 'gemini-2.5-pro', true),
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse',
+    );
+
+    // SSRF / Scheme / IMDS / Link-local / Self-proxy validation
+    assert.throws(() => validateUpstreamUrl('file:///etc/passwd'), /scheme/i);
+    assert.throws(() => validateUpstreamUrl('ftp://example.com/v1'), /scheme/i);
+    assert.throws(() => validateUpstreamUrl('http://169.254.169.254/latest/meta-data'), /link-local|IMDS/i);
+    assert.throws(() => validateUpstreamUrl('http://0xa9fea9fe/latest/meta-data'), /link-local|IMDS/i);
+    assert.throws(() => validateUpstreamUrl('http://[fe80::1]/v1'), /link-local/i);
+    assert.throws(() => validateUpstreamUrl('http://[febf::1]/v1'), /link-local/i);
+    assert.throws(() => validateUpstreamUrl('http://[::ffff:169.254.169.254]/latest'), /link-local|IMDS/i);
+    assert.throws(() => validateUpstreamUrl('http://metadata.google.internal/computeMetadata/v1'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[fd00:ec2::254]/latest'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://127.0.0.1:45169/v1', { selfPort: 45169 }), /self-proxy/i);
+    assert.throws(() => validateUpstreamUrl('http://localhost:45169/v1', { selfPort: 45169 }), /self-proxy/i);
+    assert.throws(() => validateUpstreamUrl('http://[::1]:45169/v1', { selfPort: 45169 }), /self-proxy/i);
+    assert.ok(validateUpstreamUrl('http://127.0.0.1:11434/v1', { selfPort: 45169 }));
+
+    // Exact Anthropic hostname match (never substring .includes('api.anthropic.com'))
+    assert.equal(isOfficialAnthropicUrl('https://api.anthropic.com/v1/messages'), true);
+    assert.equal(isOfficialAnthropicUrl('https://evil.example.com/api.anthropic.com/v1/messages'), false);
+    assert.equal(isOfficialAnthropicUrl('https://api.anthropic.com.evil.example/v1/messages'), false);
+
+    // Invalid cloudCodeHosts rejected at construction
+    assert.throws(() => createHybridProxyServer({ cloudCodeHosts: ['file:///etc/passwd'] }), /scheme/i);
+    assert.throws(() => createHybridProxyServer({ cloudCodeHosts: ['http://169.254.169.254'] }), /link-local|IMDS/i);
+
+    // End-to-end: GenAI injection & self-proxy target both blocked with HTTP 400 and 0 upstream calls
+    let genAiHits = 0;
+    const mockGenAi = await startMockServer(async (req, res) => {
+      genAiHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+    const fakeAnthropicRelayAuths = [];
+    const mockRelay = await startMockServer(async (req, res) => {
+      fakeAnthropicRelayAuths.push({ auth: req.headers.authorization || '', xApiKey: req.headers['x-api-key'] || '' });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: 'relay ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+
+    const dynamicCfg = {
+      schemaVersion: 2,
+      enabled: true,
+      multiProviderMode: true,
+      activeProfileId: 'prof_genai',
+      profiles: [
+        {
+          id: 'prof_genai',
+          name: 'Gemini',
+          providerId: 'gemini',
+          apiKey: 'AIza-secret-do-not-leak',
+          baseUrl: mockGenAi.url,
+          wireProtocol: 'genai',
+          enabled: true,
+          models: [{ modelId: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', enabled: true }],
+        },
+        {
+          id: 'prof_self',
+          name: 'SelfLoop',
+          providerId: 'openai',
+          apiKey: 'sk-self-loop-test',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          wireProtocol: 'openai',
+          enabled: true,
+          models: [{ modelId: 'gpt-4.1', displayName: 'GPT', enabled: true }],
+        },
+        {
+          id: 'prof_anth_relay',
+          name: 'Anthropic Relay with api.anthropic.com in path',
+          providerId: 'custom_anthropic',
+          apiKey: 'sk-relay-key-12345',
+          baseUrl: `${mockRelay.url}/api.anthropic.com/v1`,
+          wireProtocol: 'anthropic',
+          enabled: true,
+          models: [{ modelId: 'claude-sonnet-4-5-20250929', displayName: 'Claude Relay', enabled: true }],
+        },
+      ],
+    };
+    const proxy = createHybridProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      cloudCodeHosts: [mockGenAi.url],
+      logger: { info: () => {}, warn: () => {} },
+      getState: () => ({ config: dynamicCfg, slotMap: {} }),
+    });
+    const info = await proxy.start();
+    dynamicCfg.profiles[1].baseUrl = `${info.listenUrl}/v1`;
+    try {
+      const inj1 = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'agy-byok::prof_genai::../../v1/files?pageSize=100#', request: { contents: [] } }),
+      });
+      assert.equal(inj1.status, 400);
+      const inj2 = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'agy-byok::prof_genai::v1/files', request: { contents: [] } }),
+      });
+      assert.equal(inj2.status, 400);
+      assert.equal(genAiHits, 0, 'Injected GenAI model IDs must never hit upstream');
+
+      // Self-proxy loopback target rejected with 400
+      const selfRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'agy-byok::prof_self::gpt-4.1', request: { contents: [] } }),
+      });
+      assert.equal(selfRes.status, 400);
+      assert.match(selfRes.text, /self-proxy/i);
+
+      // Non-official Anthropic relay with "api.anthropic.com" in path still receives Bearer header (exact hostname check)
+      const relayRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'agy-byok::prof_anth_relay::claude-sonnet-4-5-20250929', request: { contents: [] } }),
+      });
+      assert.equal(relayRes.status, 200);
+      assert.equal(fakeAnthropicRelayAuths[0].auth, 'Bearer sk-relay-key-12345');
+    } finally {
+      await proxy.stop();
+      await Promise.all([mockGenAi.close(), mockRelay.close()]);
+    }
+  });
+
+  await test('HIGH #4 & LOW #14/#16: Decompression bombs, size caps (2MB/413), PBKDF2 [100k, 2M], unknown format & Content-Encoding', async () => {
+    // PBKDF2 bounds aligned to [100_000, 2_000_000]
+    assert.equal(MIN_PBKDF2_ITERATIONS, 100_000);
+    assert.equal(MAX_PBKDF2_ITERATIONS, 2_000_000);
+    const minCfg = { schemaVersion: 2, enabled: true, profiles: [] };
+    assert.throws(() => encryptBundle({ config: minCfg, passphrase: 'pw', iterations: 50_000 }), /Invalid PBKDF2 iterations/);
+    assert.throws(() => encryptBundle({ config: minCfg, passphrase: 'pw', iterations: 2_500_000 }), /Invalid PBKDF2 iterations/);
+    assert.throws(
+      () =>
+        decryptBundle(
+          {
+            format: BUNDLE_FORMAT,
+            version: 1,
+            encrypted: true,
+            kdf: BUNDLE_KDF,
+            iterations: 2_500_000,
+            salt: Buffer.alloc(16).toString('base64'),
+            cipher: BUNDLE_CIPHER,
+            iv: Buffer.alloc(12).toString('base64'),
+            ciphertext: Buffer.alloc(32).toString('base64'),
+          },
+          'pw',
+        ),
+      /Unsupported PBKDF2 iteration count/,
+    );
+
+    // Unknown obj.format rejected instead of falling through to raw-config
+    assert.throws(
+      () => parseImportInput({ format: 'agy-byok-bundle-v99', profiles: [] }),
+      /Unsupported bundle format/,
+    );
+
+    // 2 MB bundle limit enforced in parseImportInput
+    const bigStr = JSON.stringify({ schemaVersion: 2, enabled: true, profiles: [], pad: 'x'.repeat(MAX_BUNDLE_BYTES + 100) });
+    assert.throws(() => parseImportInput(bigStr), /maximum allowed size/i);
+
+    // Sync zlib maxOutputLength blocks gzip bomb
+    const gzipBomb = zlib.gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x41));
+    assert.throws(() => decodeEncodedBuffer(gzipBomb, 'gzip', 4096), /larger than|too large|ERR_BUFFER_TOO_LARGE/i);
+
+    // SSE line size cap blocks unbounded line memory DoS
+    await assert.rejects(
+      () => streamOpenAiSseToCloudCode(Readable.from([Buffer.from(`data: ${'a'.repeat(4096)}\n\n`)]), () => {}, { maxLineBytes: 1024 }),
+      /SSE line exceeds maximum allowed size/i,
+    );
+
+    // Streaming gzip bomb from upstream is terminated cleanly without OOM
+    const mockStreamBomb = await startMockServer(async (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Encoding': 'gzip' });
+      res.end(zlib.gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x41)));
+    });
+    const bombProxy = createHybridProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      maxRequestBodyBytes: 4096,
+      cloudCodeHosts: [mockStreamBomb.url],
+      logger: { info: () => {}, warn: () => {} },
+      initialConfig: {
+        schemaVersion: 2,
+        enabled: true,
+        activeProfileId: 'p_bomb',
+        profiles: [
+          {
+            id: 'p_bomb',
+            name: 'Bomb',
+            providerId: 'openai',
+            apiKey: 'sk-bomb-test',
+            baseUrl: `${mockStreamBomb.url}/v1`,
+            wireProtocol: 'openai',
+            enabled: true,
+            models: [{ modelId: 'gpt-4.1', displayName: 'GPT', enabled: true }],
+          },
+        ],
+      },
+    });
+    const bombInfo = await bombProxy.start();
+    try {
+      // Non-stream and stream decoders enforce maxOutputLength (sync & stream limiter)
+      const streamRes = await httpRequest(`${bombInfo.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'agy-byok::auto::gpt-4.1', request: { contents: [] } }),
+      });
+      assert.ok(streamRes.status >= 400, `Expected upstream bomb rejection, got ${streamRes.status}`);
+    } finally {
+      await bombProxy.stop();
+      await mockStreamBomb.close();
+    }
+
+    // Proxy HTTP 413 on oversized uncompressed & gzip-bomb incoming body + 415 on unknown incoming Content-Encoding
+    // + unknown Content-Encoding preserved on fetchAvailableModels
+    const mockUnknownCe = await startMockServer(async (req, res) => {
+      if (req.url.startsWith('/v1internal:fetchAvailableModels')) {
+        const fakeZstdBytes = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02]);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'zstd' });
+        res.end(fakeZstdBytes);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+
+    const proxy = createHybridProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      maxRequestBodyBytes: 4096,
+      cloudCodeHosts: [mockUnknownCe.url],
+      logger: { info: () => {}, warn: () => {} },
+    });
+    const info = await proxy.start();
+    try {
+      // Oversized raw incoming body returns 413 (not 502!)
+      const bigRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: Buffer.alloc(8192, 0x61),
+      });
+      assert.equal(bigRes.status, 413, `Expected 413 for oversized body, got ${bigRes.status}`);
+
+      // Incoming gzip bomb (small compressed payload expanding > 4096) returns 413!
+      const smallGzipBomb = zlib.gzipSync(Buffer.alloc(16384, 0x41));
+      assert.ok(smallGzipBomb.length < 4096);
+      const bombRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+        body: smallGzipBomb,
+      });
+      assert.equal(bombRes.status, 413, `Expected 413 for gzip bomb, got ${bombRes.status}`);
+
+      // Unknown incoming Content-Encoding returns 415
+      const badCeRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'zstd' },
+        body: '{}',
+      });
+      assert.equal(badCeRes.status, 415);
+
+      // Unknown upstream Content-Encoding on fetchAvailableModels preserves header & bytes intact
+      const zstdCat = await httpRequest(`${info.cloudCodeUrl}/v1internal:fetchAvailableModels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(zstdCat.status, 200);
+      assert.equal(zstdCat.headers['content-encoding'], 'zstd');
+      assert.deepEqual(zstdCat.bodyBuf, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02]));
+    } finally {
+      await proxy.stop();
+      await mockUnknownCe.close();
+    }
+  });
+
+  await test('HIGH #6, MEDIUM #8, LOW #16: Wire translator usage/cache parity, fallback tokens, EOF tool flush, top_p delete, FIFO tools', async () => {
+    // 1. OpenAI SSE: non-empty choices + empty delta: {} + finish_reason: null MUST emit usage
+    const oaiEmptyDeltaSse =
+      'data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}\n\n' +
+      'data: {"choices":[{"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":10,"total_tokens":60,"prompt_tokens_details":{"cached_tokens":30}}}\n\n' +
+      'data: [DONE]\n\n';
+    const emptyDeltaEvents = [];
+    await streamOpenAiSseToCloudCode(Readable.from([Buffer.from(oaiEmptyDeltaSse)]), (ev) => emptyDeltaEvents.push(ev), 100);
+    assert.equal(emptyDeltaEvents.length, 2);
+    assert.equal(emptyDeltaEvents[1].response.usageMetadata.promptTokenCount, 50);
+    assert.equal(emptyDeltaEvents[1].response.usageMetadata.cachedContentTokenCount, 30);
+
+    // 2. OpenAI SSE: deduplicate usageMetadata when reasoning + content + finish_reason share one chunk
+    const oaiComboSse =
+      'data: {"choices":[{"delta":{"reasoning_content":"R","content":"C"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}\n\n' +
+      'data: [DONE]\n\n';
+    const comboEvents = [];
+    await streamOpenAiSseToCloudCode(Readable.from([Buffer.from(oaiComboSse)]), (ev) => comboEvents.push(ev));
+    const usageEvents = comboEvents.filter((e) => Boolean(e.response.usageMetadata));
+    assert.equal(usageEvents.length, 1, 'usageMetadata must be emitted exactly once per chunk, not 3x');
+    assert.equal(usageEvents[0].response.usageMetadata.totalTokenCount, 25);
+
+    // 3. OpenAI openAiUsageToGemini maps cached_tokens
+    assert.equal(
+      openAiUsageToGemini({ prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 80 } })
+        .cachedContentTokenCount,
+      80,
+    );
+
+    // 4. Anthropic JSON & SSE sum cache_creation_input_tokens + cache_read_input_tokens + set cachedContentTokenCount
+    const anthJson = convertAnthropicJsonToCloudCode({
+      content: [{ type: 'text', text: 'Cached reply' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 5, cache_creation_input_tokens: 2000, cache_read_input_tokens: 80000, output_tokens: 12 },
+    });
+    assert.equal(anthJson.response.usageMetadata.promptTokenCount, 82005);
+    assert.equal(anthJson.response.usageMetadata.candidatesTokenCount, 12);
+    assert.equal(anthJson.response.usageMetadata.totalTokenCount, 82017);
+    assert.equal(anthJson.response.usageMetadata.cachedContentTokenCount, 80000);
+
+    const anthCacheSse =
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":2000,"cache_read_input_tokens":80000}}}\n\n' +
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}\n\n' +
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\n';
+    const anthCacheEvents = [];
+    await streamAnthropicSseToCloudCode(Readable.from([Buffer.from(anthCacheSse)]), (ev) => anthCacheEvents.push(ev));
+    const anthFinal = anthCacheEvents[anthCacheEvents.length - 1];
+    assert.equal(anthFinal.response.usageMetadata.promptTokenCount, 82005);
+    assert.equal(anthFinal.response.usageMetadata.cachedContentTokenCount, 80000);
+
+    // 5. Fallback usageMetadata synthesis & base64 image exclusion (~258 vision tokens/image)
+    const imgReq = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: 'Describe this image.' },
+            { inlineData: { mimeType: 'image/png', data: 'A'.repeat(400_000) } },
+          ],
+        },
+      ],
+    };
+    const estTokens = estimateApproxPromptTokens(imgReq);
+    assert.ok(estTokens >= 258 && estTokens < 400, `Expected ~263 tokens excluding base64 blob, got ${estTokens}`);
+
+    const oaiNoUsage = convertOpenAiJsonToCloudCode(
+      { choices: [{ finish_reason: 'stop', message: { content: '12345678' } }] },
+      estTokens,
+    );
+    assert.equal(oaiNoUsage.response.usageMetadata.promptTokenCount, estTokens);
+    assert.equal(oaiNoUsage.response.usageMetadata.candidatesTokenCount, 2);
+
+    const oaiSseNoUsageEvents = [];
+    await streamOpenAiSseToCloudCode(
+      Readable.from([Buffer.from('data: {"choices":[{"delta":{"content":"hello world!"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')]),
+      (ev) => oaiSseNoUsageEvents.push(ev),
+      42,
+    );
+    assert.equal(oaiSseNoUsageEvents[oaiSseNoUsageEvents.length - 1].response.usageMetadata.promptTokenCount, 42);
+    assert.equal(oaiSseNoUsageEvents[oaiSseNoUsageEvents.length - 1].response.usageMetadata.candidatesTokenCount, 3);
+
+    // 6. Anthropic SSE flushes pending tool_use on EOF before content_block_stop & throws on type:"error"
+    const anthEofToolSse =
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_eof","name":"lookup"}}\n\n' +
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"k\\":\\"v\\"}"}}\n\n';
+    const eofToolEvents = [];
+    await streamAnthropicSseToCloudCode(Readable.from([Buffer.from(anthEofToolSse)]), (ev) => eofToolEvents.push(ev), 50);
+    assert.deepEqual(eofToolEvents[0].response.candidates[0].content.parts[0].functionCall, {
+      id: 'tu_eof',
+      name: 'lookup',
+      args: { k: 'v' },
+    });
+    assert.equal(eofToolEvents[1].response.usageMetadata.promptTokenCount, 50);
+
+    await assert.rejects(
+      () =>
+        streamAnthropicSseToCloudCode(
+          Readable.from([Buffer.from('data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}\n\n')]),
+          () => {},
+        ),
+      /overloaded/,
+    );
+
+    // 7. MEDIUM #8: geminiToAnthropicRequest deletes BOTH temperature and top_p when thinking is enabled
+    const anthThinkReq = geminiToAnthropicRequest(
+      {
+        contents: [{ role: 'user', parts: [{ text: 'solve' }] }],
+        generationConfig: { temperature: 0.5, topP: 0.8, maxOutputTokens: 8192 },
+      },
+      'claude-sonnet-4-5-20250929',
+      null,
+      true,
+      'high',
+    );
+    assert.equal(anthThinkReq.thinking.type, 'enabled');
+    assert.equal(anthThinkReq.temperature, undefined);
+    assert.equal(anthThinkReq.top_p, undefined, 'top_p must be deleted when Anthropic thinking is enabled');
+
+    // 8. LOW #16: FIFO queue per tool name for parallel calls to the same tool (OpenAI & Anthropic)
+    const parallelToolReq = {
+      contents: [
+        { role: 'user', parts: [{ text: 'Check Tokyo and Paris' }] },
+        {
+          role: 'model',
+          parts: [
+            { functionCall: { id: 'fc_tokyo', name: 'get_weather', args: { city: 'Tokyo' } } },
+            { functionCall: { id: 'fc_paris', name: 'get_weather', args: { city: 'Paris' } } },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            { functionResponse: { name: 'get_weather', response: { temp: 22 } } },
+            { functionResponse: { name: 'get_weather', response: { temp: 18 } } },
+          ],
+        },
+      ],
+    };
+    const oaiPar = geminiToOpenAiRequest(parallelToolReq, 'gpt-4.1', false);
+    const oaiToolMsgs = oaiPar.messages.filter((m) => m.role === 'tool');
+    assert.equal(oaiToolMsgs[0].tool_call_id, 'fc_tokyo');
+    assert.equal(oaiToolMsgs[1].tool_call_id, 'fc_paris');
+
+    const anthPar = geminiToAnthropicRequest(parallelToolReq, 'claude-sonnet-4-5-20250929', null, false);
+    const anthToolBlocks = anthPar.messages[2].content.filter((b) => b.type === 'tool_result');
+    assert.equal(anthToolBlocks[0].tool_use_id, 'fc_tokyo');
+    assert.equal(anthToolBlocks[1].tool_use_id, 'fc_paris');
+  });
+
+  await test('MEDIUM #8/#11 & LOW #16: Health HTTP 400 billing precision, JSON extraction, AUTH_ERROR preservation, header sanitization & redaction', async () => {
+    const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+
+    // HTTP 400 non-billing validation errors must NOT mark profile permanently exhausted
+    const think400 = classifyHttpFailure(
+      400,
+      '{"error":{"message":"thinking.budget_tokens: Input should be greater than or equal to 1024"}}',
+      '',
+      300000,
+      now,
+    );
+    assert.equal(think400.category, STATUS_CLIENT_ERROR);
+    assert.equal(think400.shouldFailover, false);
+    assert.equal(think400.permanent, false);
+
+    const ctx400 = classifyHttpFailure(400, '{"message":"insufficient context window for request"}', '', 300000, now);
+    assert.equal(ctx400.category, STATUS_CLIENT_ERROR);
+    assert.equal(ctx400.permanent, false);
+
+    const bal400 = classifyHttpFailure(400, '{"message":"unbalanced braces in schema"}', '', 300000, now);
+    assert.equal(bal400.category, STATUS_CLIENT_ERROR);
+
+    // Genuine billing 400 still classifies as exhausted
+    const realBilling400 = classifyHttpFailure(
+      400,
+      '{"error":{"message":"Your credit balance is too low to access the Anthropic API"}}',
+      '',
+      300000,
+      now,
+    );
+    assert.equal(realBilling400.category, STATUS_EXHAUSTED);
+    assert.equal(realBilling400.permanent, true);
+
+    // LOW #16: extractJsonStringField does not grab next key on non-string value
+    assert.equal(extractJsonStringField('{"message":null,"code":"x"}', 'message'), '');
+    assert.equal(extractJsonStringField('{"message":123,"code":"x"}', 'message'), '');
+    assert.equal(extractJsonStringField('{"error":{"message":"real error"}}', 'message'), 'real error');
+    assert.equal(extractJsonStringField('{"message":null,"detail":"truncated', 'message'), '');
+
+    // LOW #16: clearTransientIfNotExhausted preserves STATUS_AUTH_ERROR
+    const health = new AiProfileHealth();
+    health.recordFailure('p_auth', classifyHttpFailure(401, 'bad key', '', 300000, now), now);
+    health.recordFailure('p_srv', classifyHttpFailure(503, 'temp error', '', 300000, now), now);
+    health.clearTransientIfNotExhausted('p_auth');
+    health.clearTransientIfNotExhausted('p_srv');
+    assert.equal(health.getState('p_auth').status, STATUS_AUTH_ERROR, 'STATUS_AUTH_ERROR must be preserved');
+    assert.equal(health.getState('p_srv').status, 'healthy');
+
+    // MEDIUM #11: customHeaders sanitization blocks hop-by-hop/framing/CRLF/invalid tokens & deduplicates
+    const cleanHdrs = sanitizeCustomHeaders({
+      Host: 'evil.com',
+      'Content-Length': '999',
+      'Transfer-Encoding': 'chunked',
+      Connection: 'close',
+      'Bad Header\r\n': 'x',
+      'X-CRLF-Inject': 'ok\r\nX-Injected: bad',
+      'x-custom': 'first',
+      'X-Custom': 'second',
+      'X-Valid-Token': 'value-123',
+    });
+    assert.deepEqual(cleanHdrs, { 'X-Custom': 'second', 'X-Valid-Token': 'value-123' });
+
+    // MEDIUM #11: redaction of classifyNetworkFailure, x-api-key, x-goog-api-key, ?key=, URL userinfo, and active secrets
+    const netFail = classifyNetworkFailure(
+      new Error('connect failed https://user:superpass@relay.example/v1?key=customKey999 x-api-key: mistral_non_sk_987654'),
+      300000,
+      ['mistral_non_sk_987654'],
+    );
+    assert.ok(!netFail.shortReason.includes('superpass'));
+    assert.ok(!netFail.shortReason.includes('customKey999'));
+    assert.ok(!netFail.shortReason.includes('mistral_non_sk_987654'));
+    assert.equal(sanitizeUrlForDisplay('https://alice:secret@cloudcode.example.com/'), 'https://cloudcode.example.com');
+    assert.ok(!redactSensitiveTokens('x-goog-api-key: MyCustomKey123456').includes('MyCustomKey123456'));
+  });
+
+  await test('MEDIUM #9, #10, #11, #13: Hot-reload clears changed profile health, multi-provider no bogus failover, active SSE stop(), safe dir perms', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-byok-hard-'));
+    try {
+      // MEDIUM #13: Pre-existing dir permissions must NOT be mutated by saveStoredState / writeSecretJsonFile
+      const sharedDir = path.join(tmpDir, 'shared');
+      fs.mkdirSync(sharedDir, { mode: 0o755 });
+      if (process.platform !== 'win32') fs.chmodSync(sharedDir, 0o755);
+      const cfgPath = path.join(sharedDir, 'config.json');
+      const exportPath = path.join(sharedDir, 'export.json');
+
+      const mockUp = await startMockServer(async (req, res) => {
+        if (req.url.includes('stream') || req.headers.accept === 'text/event-stream') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('data: {"choices":[{"delta":{"content":"started"}}]}\n\n');
+          // Intentionally keep SSE stream open forever to test proxy.stop()!
+          return;
+        }
+        if (req.headers.authorization === 'Bearer mistral_old_bad_key_11111') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end('{"error":{"message":"Invalid token mistral_old_bad_key_11111"}}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'fresh key ok' } }] }));
+      });
+
+      const baseCfg = {
+        schemaVersion: 2,
+        enabled: true,
+        multiProviderMode: true,
+        activeProfileId: 'p_one',
+        autoFailover: false,
+        profiles: [
+          {
+            id: 'p_one',
+            name: 'Profile One',
+            providerId: 'mistral',
+            apiKey: 'mistral_old_bad_key_11111',
+            baseUrl: `${mockUp.url}/v1`,
+            wireProtocol: 'openai',
+            enabled: true,
+            priority: 0,
+            models: [{ modelId: 'codestral-latest', displayName: 'Codestral', enabled: true }],
+          },
+          {
+            id: 'p_two',
+            name: 'Profile Two',
+            providerId: 'openai',
+            apiKey: 'sk-two-healthy-secret',
+            baseUrl: `${mockUp.url}/v1`,
+            wireProtocol: 'openai',
+            enabled: true,
+            priority: 1,
+            models: [{ modelId: 'gpt-4.1', displayName: 'GPT-4.1', enabled: true }],
+          },
+        ],
+      };
+
+      saveStoredState(cfgPath, { config: baseCfg, slotMap: {} });
+      writeSecretJsonFile(exportPath, { ok: true });
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755, 'Pre-existing shared dir permissions must NOT be chmodded');
+        assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(exportPath).mode & 0o777, 0o600);
+      }
+
+      const proxy = createHybridProxyServer({
+        host: '127.0.0.1',
+        port: 0,
+        configPath: cfgPath,
+        cloudCodeHosts: [`http://user:pass@127.0.0.1:${new URL(mockUp.url).port}`],
+        logger: { info: () => {}, warn: () => {} },
+      });
+      const info = await proxy.start();
+      try {
+        // /health strips URL userinfo from upstreamHosts
+        const h1 = await httpRequest(info.healthUrl);
+        assert.ok(!h1.text.includes('user:pass'), '/health must strip URL credentials from upstreamHosts');
+
+        // 1. MEDIUM #9(b): multiProviderMode calling healthy non-default p_two must NOT record bogus failover switch
+        const p2Res = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'agy-byok::p_two::gpt-4.1', request: { contents: [] } }),
+        });
+        assert.equal(p2Res.status, 200);
+        assert.equal(proxy.health.getRecentSwitches().length, 0, 'Healthy non-default profile in multiProviderMode must not log bogus failover');
+
+        // 2. Hard-block p_one with 401 & verify active non-sk key is redacted in /health
+        const p1Fail = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'agy-byok::p_one::codestral-latest', request: { contents: [] } }),
+        });
+        assert.equal(p1Fail.status, 401);
+        assert.equal(proxy.health.isHardBlocked('p_one', Date.now()), true);
+        const hFail = await httpRequest(info.healthUrl);
+        assert.ok(!hFail.text.includes('mistral_old_bad_key_11111'), 'Active non-sk apiKey must be redacted from /health');
+
+        // 3. MEDIUM #9(a): Update p_one apiKey on disk -> reload clears p_one hard-block!
+        baseCfg.profiles[0].apiKey = 'mistral_new_good_key_2222222';
+        saveStoredState(cfgPath, { config: baseCfg, slotMap: {} });
+        const p1Ok = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'agy-byok::p_one::codestral-latest', request: { contents: [] } }),
+        });
+        assert.equal(p1Ok.status, 200, 'Hot-reloaded fresh API key must clear previous 401 hard-block');
+        assert.equal(JSON.parse(p1Ok.text).response.candidates[0].content.parts[0].text, 'fresh key ok');
+
+        // 4. MEDIUM #10: Active hung SSE stream must NOT hang proxy.stop()!
+        const u = new URL(`${info.cloudCodeUrl}/v1internal:streamGenerateContent?alt=sse`);
+        const sseReq = http.request({
+          hostname: u.hostname,
+          port: u.port,
+          path: `${u.pathname}${u.search}`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        sseReq.on('error', () => {});
+        const sseStarted = new Promise((resolve) => {
+          sseReq.on('response', (res) => {
+            res.on('error', () => {});
+            res.once('data', () => resolve());
+          });
+        });
+        sseReq.end(JSON.stringify({ model: 'agy-byok::p_two::gpt-4.1', request: { contents: [] } }));
+        await sseStarted;
+
+        const tStop = Date.now();
+        await proxy.stop();
+        const stopElapsed = Date.now() - tStop;
+        sseReq.destroy();
+        assert.ok(stopElapsed < 2000, `proxy.stop() with active SSE stream should finish < 2000ms, took ${stopElapsed}ms`);
+      } finally {
+        await proxy.stop();
+        await mockUp.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('HIGH #5, MEDIUM #12, LOW #14/#15: CLI strict flags/ports/promptHidden + start-desktop.sh & start-desktop.ps1 hardening', async () => {
+    // CLI flag validation & =true/=false boolean support
+    assert.throws(() => parseCliArgs(['start', '--unknown-flag']), /Unknown option: --unknown-flag/);
+    assert.throws(() => parseCliArgs(['start', '--bogus=1']), /Unknown option: --bogus/);
+    assert.throws(() => parseCliArgs(['start', '-z']), /Unknown option: -z/);
+
+    const parsedBool = parseCliArgs(['import', '--enable=true', '--json=false', '--plain=1', '-']);
+    assert.equal(parsedBool.flags.enable, true);
+    assert.equal(parsedBool.flags.json, false);
+    assert.equal(parsedBool.flags.plain, true);
+    assert.deepEqual(parsedBool.positionals, ['import', '-']);
+
+    // CLI subprocess rejects unknown flag and > 2 MB bundle import
+    const badFlagRes = spawnSync(process.execPath, [CLI_PATH, 'models', '--nonexistent-flag'], { encoding: 'utf8' });
+    assert.notEqual(badFlagRes.status, 0);
+    assert.match(badFlagRes.stderr || '', /Unknown option: --nonexistent-flag/);
+    const bigStdinRes = spawnSync(process.execPath, [CLI_PATH, 'import', '-'], {
+      input: Buffer.alloc(MAX_BUNDLE_BYTES + 128, 0x20),
+      encoding: 'utf8',
+    });
+    assert.notEqual(bigStdinRes.status, 0);
+    assert.match(bigStdinRes.stderr || '', /maximum allowed size/i);
+
+    // Strict port validation rejects trailing garbage
+    assert.equal(parseStrictPort('45169'), 45169);
+    assert.equal(parseStrictPort('0'), 0);
+    assert.throws(() => parseStrictPort('45169abc'), /Invalid port/);
+    assert.throws(() => parseStrictPort('70000'), /Invalid port/);
+    assert.throws(() => parseStrictPort('-1'), /Invalid port/);
+
+    // promptHidden state machine handles Ctrl-D, Ctrl-C, ANSI escapes, and backspace
+    const st = { buf: '', escState: 'none' };
+    assert.equal(processHiddenPromptChunk(st, 'ab\u001b[A\u001b[3~c\u007fd').action, 'continue');
+    assert.equal(st.buf, 'abd');
+    assert.deepEqual(processHiddenPromptChunk(st, '\r'), { action: 'submit', value: 'abd' });
+    assert.equal(processHiddenPromptChunk({ buf: 'x', escState: 'none' }, '\u0004').action, 'cancel');
+    assert.equal(processHiddenPromptChunk({ buf: 'x', escState: 'none' }, '\u0003').action, 'cancel');
+
+    // start-desktop.sh validation (missing option values under set -u & invalid ports)
+    const runShExpectFail = (args) => {
+      try {
+        execFileSync('bash', [SH_LAUNCHER_PATH, ...args], { encoding: 'utf8', stdio: 'pipe' });
+        assert.fail(`Expected start-desktop.sh ${args.join(' ')} to exit non-zero`);
+      } catch (err) {
+        assert.ok(err.status !== 0);
+        const combined = `${err.stdout || ''}${err.stderr || ''}`;
+        assert.ok(!combined.includes('unbound variable'), `Must not crash with unbound variable: ${combined}`);
+      }
+    };
+    runShExpectFail(['--port']);
+    runShExpectFail(['--config']);
+    runShExpectFail(['--app']);
+    runShExpectFail(['--port', '0']);
+    runShExpectFail(['--port', '99999']);
+    runShExpectFail(['--port', '45169abc']);
+
+    // Verify BSD mktemp suffix format & split traps in start-desktop.sh
+    const shSrc = fs.readFileSync(SH_LAUNCHER_PATH, 'utf8');
+    assert.ok(shSrc.includes('agy-byok-proxy.log.XXXXXX'), 'mktemp template must end with XXXXXX for macOS BSD mktemp');
+    assert.ok(shSrc.includes("trap cleanup EXIT") && shSrc.includes("trap 'exit 130' INT") && shSrc.includes("trap 'exit 143' TERM"));
+
+    // Verify start-desktop.sh warns on --config mismatch when reusing a running proxy
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-byok-sh-'));
+    const cfgA = path.join(tmpDir, 'a.json');
+    const cfgB = path.join(tmpDir, 'b.json');
+    saveStoredState(cfgA, { config: { schemaVersion: 2, enabled: false, profiles: [] }, slotMap: {} });
+    saveStoredState(cfgB, { config: { schemaVersion: 2, enabled: false, profiles: [] }, slotMap: {} });
+    const proxy = createHybridProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      configPath: cfgA,
+      logger: { info: () => {}, warn: () => {} },
+    });
+    const info = await proxy.start();
+    try {
+      // Must spawn asynchronously so the in-process proxy event loop can serve /health!
+      const res = await new Promise((resolve, reject) => {
+        const child = spawn(
+          'bash',
+          [SH_LAUNCHER_PATH, '--port', String(info.port), '--config', cfgB, '--app', process.execPath, '--', '-e', 'process.exit(0)'],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+        child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ status: code, stdout, stderr }));
+      });
+      assert.equal(res.status, 0, `start-desktop.sh reuse failed: ${res.stderr || res.stdout}`);
+      assert.match(res.stderr, /Warning:.*not requested --config/i);
+      assert.match(res.stdout, /Reusing already-running healthy proxy/i);
+    } finally {
+      await proxy.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // HIGH #5: Verify start-desktop.ps1 Win32 quoting, -UseBasicParsing, ValidateRange, and env null-checks
+    const ps1Src = fs.readFileSync(PS1_LAUNCHER_PATH, 'utf8');
+    assert.ok(ps1Src.includes('[ValidateRange(1, 65535)]'), 'start-desktop.ps1 must validate $Port range 1..65535');
+    assert.ok(ps1Src.includes('-UseBasicParsing'), 'start-desktop.ps1 must pass -UseBasicParsing to Invoke-RestMethod');
+    assert.ok(ps1Src.includes('function ConvertTo-Win32Arg'), 'start-desktop.ps1 must Win32-quote Start-Process args');
+    assert.ok(!ps1Src.includes('-ArgumentList $NodeArgs'), 'start-desktop.ps1 must not pass raw unquoted $NodeArgs array to Start-Process');
+    assert.ok(ps1Src.includes('if ($env:LOCALAPPDATA)') && ps1Src.includes('if ($env:ProgramFiles)'), 'start-desktop.ps1 must null-check env vars before Join-Path');
   });
 
   console.log(`\nALL ${passed} TESTS PASSED!`);

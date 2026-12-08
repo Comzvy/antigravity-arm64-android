@@ -22,7 +22,13 @@ cargo test --manifest-path rust/Cargo.toml
 # Web bundle & patcher selftests
 PYTHONDONTWRITEBYTECODE=1 bash web/tests/selftest.sh
 
-# Full modular test suite (certificate expiry, core, patches, io, env, builder, runner)
+# Desktop Companion BYOK proxy tests (Node.js >= 18)
+node tools/desktop-byok-proxy/test.mjs
+
+# Env pkg & termux-clipboard offline selftests
+bash env/tests/selftest
+
+# Full modular test suite (certificate expiry, core, patches, io, env, builder, web, proxy, optional Java, Rust, runner)
 PYTHONDONTWRITEBYTECODE=1 bash test_all_modules.sh
 
 # Build APK (dev edition com.agy.dev on port 45158)

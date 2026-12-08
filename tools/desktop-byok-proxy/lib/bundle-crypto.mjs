@@ -13,7 +13,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { migrateAndNormalizeConfig, sanitizeSlotMap } from './profile-store.mjs';
+import {
+  isDangerousPropKey,
+  migrateAndNormalizeConfig,
+  sanitizeJsonTree,
+  sanitizeSlotMap,
+  validateUpstreamUrl,
+} from './profile-store.mjs';
+
+export { sanitizeJsonTree };
 
 export const BUNDLE_FORMAT = 'agy-byok-bundle-v1';
 export const BUNDLE_VERSION = 1;
@@ -21,7 +29,8 @@ export const BUNDLE_KDF = 'PBKDF2-SHA256';
 export const BUNDLE_CIPHER = 'AES-256-GCM';
 export const DEFAULT_PBKDF2_ITERATIONS = 200_000;
 export const MIN_PBKDF2_ITERATIONS = 100_000;
-export const MAX_PBKDF2_ITERATIONS = 5_000_000;
+export const MAX_PBKDF2_ITERATIONS = 2_000_000;
+export const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 export const SALT_BYTES = 16;
 export const IV_BYTES = 12;
 export const TAG_BYTES = 16;
@@ -72,6 +81,17 @@ function validateConfigShape(cfg) {
       if (p.models !== undefined && !Array.isArray(p.models)) {
         throw new Error(`Invalid config: profiles[${i}].models must be an array`);
       }
+      if (typeof p.baseUrl === 'string' && p.baseUrl.trim()) {
+        validateUpstreamUrl(p.baseUrl);
+      }
+    }
+  }
+  if (isPlainObject(cfg.providers)) {
+    for (const [k, prov] of Object.entries(cfg.providers)) {
+      if (isDangerousPropKey(k) || !isPlainObject(prov)) continue;
+      if (typeof prov.baseUrl === 'string' && prov.baseUrl.trim()) {
+        validateUpstreamUrl(prov.baseUrl);
+      }
     }
   }
 }
@@ -100,14 +120,16 @@ function extractConfigAndSlotMapFromInner(innerObj) {
  * Builds a plaintext `agy-byok-bundle-v1` object.
  */
 export function createPlainBundle({ config, slotMap = {}, exportedAt = new Date().toISOString() }) {
-  validateConfigShape(config);
+  const safeConfig = sanitizeJsonTree(config, 0);
+  const safeSlotMap = sanitizeJsonTree(slotMap, 0);
+  validateConfigShape(safeConfig);
   return {
     format: BUNDLE_FORMAT,
     version: BUNDLE_VERSION,
     encrypted: false,
     exportedAt: String(exportedAt),
-    config: migrateAndNormalizeConfig(config),
-    slotMap: sanitizeSlotMap(slotMap),
+    config: migrateAndNormalizeConfig(safeConfig),
+    slotMap: sanitizeSlotMap(safeSlotMap),
   };
 }
 
@@ -124,7 +146,9 @@ export function encryptBundle({
   salt = null,
   iv = null,
 }) {
-  validateConfigShape(config);
+  const safeConfig = sanitizeJsonTree(config, 0);
+  const safeSlotMap = sanitizeJsonTree(slotMap, 0);
+  validateConfigShape(safeConfig);
   if (typeof passphrase !== 'string' || passphrase.length === 0) {
     throw new Error('Passphrase is required for encrypted bundle export');
   }
@@ -142,12 +166,18 @@ export function encryptBundle({
   }
 
   const innerPayload = {
-    config: migrateAndNormalizeConfig(config),
-    slotMap: sanitizeSlotMap(slotMap),
+    config: migrateAndNormalizeConfig(safeConfig),
+    slotMap: sanitizeSlotMap(safeSlotMap),
   };
   const plaintext = Buffer.from(JSON.stringify(innerPayload), 'utf8');
-  const key = crypto.pbkdf2Sync(Buffer.from(passphrase, 'utf8'), saltBuf, iterations, KEY_BYTES, 'sha256');
+  if (plaintext.length > MAX_BUNDLE_BYTES) {
+    plaintext.fill(0);
+    throw new Error(`Bundle payload exceeds maximum allowed size (${MAX_BUNDLE_BYTES} bytes)`);
+  }
+  const passBuf = Buffer.from(passphrase, 'utf8');
+  let key = null;
   try {
+    key = crypto.pbkdf2Sync(passBuf, saltBuf, iterations, KEY_BYTES, 'sha256');
     const cipher = crypto.createCipheriv('aes-256-gcm', key, ivBuf);
     const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const tag = cipher.getAuthTag();
@@ -165,7 +195,9 @@ export function encryptBundle({
       ciphertext: combined.toString('base64'),
     };
   } finally {
-    key.fill(0);
+    passBuf.fill(0);
+    plaintext.fill(0);
+    if (key) key.fill(0);
   }
 }
 
@@ -211,26 +243,41 @@ export function decryptBundle(bundleObj, passphrase) {
   if (combinedBuf.length < TAG_BYTES) {
     throw new Error('Invalid bundle ciphertext: shorter than 16-byte GCM auth tag');
   }
+  if (combinedBuf.length > MAX_BUNDLE_BYTES + TAG_BYTES) {
+    throw new Error(`Encrypted bundle payload exceeds maximum allowed size (${MAX_BUNDLE_BYTES} bytes)`);
+  }
 
   const ciphertext = combinedBuf.subarray(0, combinedBuf.length - TAG_BYTES);
   const authTag = combinedBuf.subarray(combinedBuf.length - TAG_BYTES);
-  const key = crypto.pbkdf2Sync(Buffer.from(passphrase, 'utf8'), saltBuf, iterations, KEY_BYTES, 'sha256');
+  const passBuf = Buffer.from(passphrase, 'utf8');
+  let key = null;
+  let plainBuf = null;
   let plaintextStr = '';
   try {
+    key = crypto.pbkdf2Sync(passBuf, saltBuf, iterations, KEY_BYTES, 'sha256');
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, ivBuf);
     decipher.setAuthTag(authTag);
-    const plainBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    plainBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    if (plainBuf.length > MAX_BUNDLE_BYTES) {
+      const sizeErr = new Error(`Decrypted bundle payload exceeds maximum allowed size (${MAX_BUNDLE_BYTES} bytes)`);
+      sizeErr.code = 'ERR_BUNDLE_TOO_LARGE';
+      throw sizeErr;
+    }
     plaintextStr = plainBuf.toString('utf8');
-  } catch {
+  } catch (err) {
+    if (err && err.code === 'ERR_BUNDLE_TOO_LARGE') throw err;
     throw new Error('Decryption failed: wrong passphrase or corrupted bundle');
   } finally {
-    key.fill(0);
+    passBuf.fill(0);
+    if (plainBuf) plainBuf.fill(0);
+    if (key) key.fill(0);
   }
 
   let parsedInner;
   try {
-    parsedInner = JSON.parse(plaintextStr);
-  } catch {
+    parsedInner = sanitizeJsonTree(JSON.parse(plaintextStr), 0);
+  } catch (err) {
+    if (err && err.message === 'Bundle nesting depth exceeded') throw err;
     throw new Error('Decrypted bundle payload is not valid JSON');
   }
   return extractConfigAndSlotMapFromInner(parsedInner);
@@ -246,6 +293,9 @@ export function decryptBundle(bundleObj, passphrase) {
 export function parseImportInput(rawTextOrObj, passphrase = '') {
   let obj;
   if (typeof rawTextOrObj === 'string') {
+    if (Buffer.byteLength(rawTextOrObj, 'utf8') > MAX_BUNDLE_BYTES) {
+      throw new Error(`Input bundle exceeds maximum allowed size (${MAX_BUNDLE_BYTES} bytes)`);
+    }
     const trimmed = rawTextOrObj.trim();
     if (!trimmed) throw new Error('Input bundle is empty');
     try {
@@ -262,6 +312,7 @@ export function parseImportInput(rawTextOrObj, passphrase = '') {
   if (!isPlainObject(obj)) {
     throw new Error('Bundle root must be a JSON object');
   }
+  obj = sanitizeJsonTree(obj, 0);
 
   if (obj.format === BUNDLE_FORMAT) {
     if (obj.version !== BUNDLE_VERSION) {
@@ -293,7 +344,10 @@ export function parseImportInput(rawTextOrObj, passphrase = '') {
     throw new Error('Bundle is missing boolean "encrypted" field');
   }
 
-  if (obj.format === LOCAL_STATE_FORMAT && isPlainObject(obj.config)) {
+  if (obj.format === LOCAL_STATE_FORMAT) {
+    if (!isPlainObject(obj.config)) {
+      throw new Error('Invalid desktop state: missing "config" object');
+    }
     validateConfigShape(obj.config);
     return {
       config: migrateAndNormalizeConfig(obj.config),
@@ -302,6 +356,10 @@ export function parseImportInput(rawTextOrObj, passphrase = '') {
       encrypted: false,
       exportedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
     };
+  }
+
+  if (obj.format !== undefined && obj.format !== null && obj.format !== '') {
+    throw new Error(`Unsupported bundle format: ${String(obj.format)}`);
   }
 
   // Raw config_json_v1
@@ -343,39 +401,67 @@ function enforcePosixMode(targetPath, mode) {
   }
 }
 
-/**
- * Atomically writes the local desktop BYOK state (`config` + `slotMap`) with
- * `0600` file permissions and `0700` parent directory permissions on POSIX.
- */
-export function saveStoredState(filePath, { config, slotMap = {} }) {
-  const resolved = path.resolve(filePath || getDefaultConfigPath());
-  const dir = path.dirname(resolved);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  enforcePosixMode(dir, 0o700);
+function ensureParentDir(dir, { chmodDedicated = false } = {}) {
+  const firstCreated = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (firstCreated) {
+    // Only apply 0700 to directories we actually created; never mutate pre-existing $HOME or /tmp
+    const stopAt = path.resolve(firstCreated);
+    let cur = path.resolve(dir);
+    for (let depth = 0; depth < 64; depth++) {
+      enforcePosixMode(cur, 0o700);
+      if (cur === stopAt) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  } else if (chmodDedicated && path.basename(path.resolve(dir)) === 'agy-desktop-byok') {
+    enforcePosixMode(dir, 0o700);
+  }
+}
 
-  const payload = {
-    format: LOCAL_STATE_FORMAT,
-    version: 1,
-    updatedAt: new Date().toISOString(),
-    config: migrateAndNormalizeConfig(config),
-    slotMap: sanitizeSlotMap(slotMap),
-  };
-  const data = `${JSON.stringify(payload, null, 2)}\n`;
-  const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+function writeAtomicSecretText(resolved, data, { chmodDedicated = false } = {}) {
+  const dir = path.dirname(resolved);
+  ensureParentDir(dir, { chmodDedicated });
+  const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(12).toString('hex')}`;
+  let createdTmp = false;
   try {
-    fs.writeFileSync(tmpPath, data, { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(tmpPath, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    createdTmp = true;
     enforcePosixMode(tmpPath, 0o600);
     fs.renameSync(tmpPath, resolved);
+    createdTmp = false;
     enforcePosixMode(resolved, 0o600);
   } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
+    if (createdTmp) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
     }
     throw err;
   }
   return resolved;
+}
+
+/**
+ * Atomically writes the local desktop BYOK state (`config` + `slotMap`) with
+ * `0600` file permissions and `0700` on newly created parent directories (or the
+ * dedicated `agy-desktop-byok` directory) without altering pre-existing shared dirs.
+ */
+export function saveStoredState(filePath, { config, slotMap = {} }) {
+  const resolved = path.resolve(filePath || getDefaultConfigPath());
+  const safeConfig = sanitizeJsonTree(config, 0);
+  const safeSlotMap = sanitizeJsonTree(slotMap, 0);
+  const payload = {
+    format: LOCAL_STATE_FORMAT,
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    config: migrateAndNormalizeConfig(safeConfig),
+    slotMap: sanitizeSlotMap(safeSlotMap),
+  };
+  const data = `${JSON.stringify(payload, null, 2)}\n`;
+  return writeAtomicSecretText(resolved, data, { chmodDedicated: true });
 }
 
 /**
@@ -383,29 +469,13 @@ export function saveStoredState(filePath, { config, slotMap = {} }) {
  */
 export function writeSecretJsonFile(filePath, obj) {
   const resolved = path.resolve(filePath);
-  const dir = path.dirname(resolved);
-  fs.mkdirSync(dir, { recursive: true });
   const data = `${JSON.stringify(obj, null, 2)}\n`;
-  const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.writeFileSync(tmpPath, data, { encoding: 'utf8', mode: 0o600 });
-    enforcePosixMode(tmpPath, 0o600);
-    fs.renameSync(tmpPath, resolved);
-    enforcePosixMode(resolved, 0o600);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore
-    }
-    throw err;
-  }
-  return resolved;
+  return writeAtomicSecretText(resolved, data, { chmodDedicated: false });
 }
 
 /**
  * Loads stored state from disk (supports local state wrapper, plaintext bundle, or raw config).
- * Returns `{ config, slotMap, exists, filePath, mtimeMs }`.
+ * Returns `{ config, slotMap, exists, filePath, mtimeMs, size, ino }`.
  */
 export function loadStoredState(filePath) {
   const resolved = path.resolve(filePath || getDefaultConfigPath());
@@ -416,9 +486,14 @@ export function loadStoredState(filePath) {
       exists: false,
       filePath: resolved,
       mtimeMs: 0,
+      size: 0,
+      ino: 0,
     };
   }
   const stat = fs.statSync(resolved);
+  if (stat.size > MAX_BUNDLE_BYTES) {
+    throw new Error(`Stored config file exceeds maximum allowed size (${MAX_BUNDLE_BYTES} bytes): ${resolved}`);
+  }
   const raw = fs.readFileSync(resolved, 'utf8');
   const parsed = parseImportInput(raw);
   return {
@@ -427,5 +502,7 @@ export function loadStoredState(filePath) {
     exists: true,
     filePath: resolved,
     mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    ino: stat.ino,
   };
 }

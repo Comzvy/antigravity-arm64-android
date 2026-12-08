@@ -150,7 +150,8 @@ function attachTerminalTouchScroll(entry) {
       clearLongPress();
       return;
     }
-    if (ev.target && typeof ev.target.closest === 'function' && ev.target.closest('.agy-term-toolbar, .agy-term-scroll-bottom-btn, [data-testid="terminal-password-prompt-blocked"], .selection-popup')) {
+    var touchEl = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
+    if (touchEl && typeof touchEl.closest === 'function' && touchEl.closest('.agy-term-toolbar, .agy-term-scroll-bottom-btn, [data-testid="terminal-password-prompt-blocked"], .selection-popup')) {
       return;
     }
     cancelInertia();

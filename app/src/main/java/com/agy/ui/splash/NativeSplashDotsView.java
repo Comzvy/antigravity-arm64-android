@@ -33,6 +33,7 @@ public class NativeSplashDotsView extends View {
     private float pulseAlpha = 1f;
     private boolean isDark = true;
     private boolean released = false;
+    private boolean windowVisible = true;
 
     public NativeSplashDotsView(Context context) {
         super(context);
@@ -148,12 +149,21 @@ public class NativeSplashDotsView extends View {
         }
     }
 
+    private void updateAnimationState() {
+        if (!released && isAttachedToWindow() && windowVisible && isShown()) {
+            if (pulseAnimator == null || !pulseAnimator.isRunning()) {
+                startAnimation();
+            }
+        } else {
+            stopAnimation();
+        }
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (!released && getVisibility() == VISIBLE) {
-            startAnimation();
-        }
+        windowVisible = (getWindowVisibility() == VISIBLE);
+        updateAnimationState();
     }
 
     @Override
@@ -165,19 +175,23 @@ public class NativeSplashDotsView extends View {
     @Override
     protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (!released && visibility == VISIBLE && isAttachedToWindow()) {
-            startAnimation();
-        } else {
-            stopAnimation();
-        }
+        updateAnimationState();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowVisible = (visibility == VISIBLE);
+        updateAnimationState();
     }
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        float totalSize = logoSizePx + getPaddingLeft() + getPaddingRight();
+        float totalWidth = logoSizePx + getPaddingLeft() + getPaddingRight();
+        float totalHeight = logoSizePx + getPaddingTop() + getPaddingBottom();
         setMeasuredDimension(
-                resolveSize((int) Math.ceil(totalSize), widthMeasureSpec),
-                resolveSize((int) Math.ceil(totalSize), heightMeasureSpec)
+                resolveSize((int) Math.ceil(totalWidth), widthMeasureSpec),
+                resolveSize((int) Math.ceil(totalHeight), heightMeasureSpec)
         );
     }
 

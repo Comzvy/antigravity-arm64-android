@@ -15,7 +15,19 @@ import android.view.View;
  */
 public final class SplashAnim31 {
 
+    private static final String DISMISSED_TAG = "agy.splash.dismissed";
+
     private SplashAnim31() {
+    }
+
+    static void markDismissed(View splashView, boolean dismissed) {
+        if (splashView != null) {
+            splashView.setTag(dismissed ? DISMISSED_TAG : null);
+        }
+    }
+
+    static boolean isDismissed(View splashView) {
+        return splashView != null && DISMISSED_TAG.equals(splashView.getTag());
     }
 
     public static void install(final Activity activity, final View dotSplash) {
@@ -74,7 +86,9 @@ public final class SplashAnim31 {
             } else {
                 reflectVoid(provider, "remove");
             }
-            if (dotSplash != null) {
+            if (dotSplash != null
+                    && dotSplash.getVisibility() == View.VISIBLE
+                    && !isDismissed(dotSplash)) {
                 dotSplash.setAlpha(0f);
                 dotSplash.animate().alpha(1f).setDuration(280).start();
             }

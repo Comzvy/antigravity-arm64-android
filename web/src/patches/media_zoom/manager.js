@@ -10,10 +10,31 @@ var mzInstalled = false;
 var mzStageEntries = [];
 var mzViewportEntries = [];
 var mzObserver = null;
+var mzSchedulerUnsub = null;
 var mzScanTimer = 0;
+var mzScanBurstStart = 0;
+var MZ_SCAN_DEBOUNCE_MS = 32;
+var MZ_SCAN_MAX_WAIT_MS = 150;
 var mzBackHookInstalled = false;
 var mzInlineTouchStart = null;
 var mzInlineCleanups = [];
+
+var MZ_OBSERVER_MEDIA_SELECTOR = MZ_MODAL_SELECTOR + ', ' + MZ_VIEWPORT_SELECTOR + ', ' + MZ_VIEWPORT_CONTENT_SELECTOR;
+var MZ_STREAMING_TARGET_SELECTOR = [
+  '[data-testid="agent-response"]',
+  '[data-testid="agent-message-bubble"]',
+  '[data-testid="chat-container"]',
+  '[data-testid="chat-messages"]',
+  '[data-testid="message-list"]',
+  '[data-testid="chat-message"]',
+  '[data-testid="assistant-message"]',
+  '[data-testid="conversation-list-sidebar"]',
+  '[data-testid="bottom-terminal-panel"]',
+  '[data-streaming="true"]',
+  '.prose',
+  '.xterm',
+  '.monaco-editor'
+].join(', ');
 
 function findStageEntry(stage) {
   for (var i = 0; i < mzStageEntries.length; i++) {
@@ -158,6 +179,7 @@ function enhanceMediaViewport(viewportEl) {
   if (viewportEl.classList) viewportEl.classList.add('agy-mz-viewport-enhanced');
 
   var toolbarHost = viewportEl.querySelector(MZ_VIEWPORT_TOOLBAR_SELECTOR);
+  var hiddenUpstreamZoomGroup = null;
   var toolbar = null;
 
   var controller = createZoomController({
@@ -179,6 +201,19 @@ function enhanceMediaViewport(viewportEl) {
   });
 
   if (toolbarHost) {
+    var upstreamZoomPct = typeof toolbarHost.querySelector === 'function'
+      ? toolbarHost.querySelector('[data-testid="media-zoom-percent"]')
+      : null;
+    if (upstreamZoomPct) {
+      var zoomGroup = upstreamZoomPct;
+      while (zoomGroup && zoomGroup.parentNode && zoomGroup.parentNode !== toolbarHost) {
+        zoomGroup = zoomGroup.parentNode;
+      }
+      if (zoomGroup && zoomGroup.parentNode === toolbarHost && zoomGroup.classList) {
+        zoomGroup.classList.add('agy-mz-upstream-zoom-hidden');
+        hiddenUpstreamZoomGroup = zoomGroup;
+      }
+    }
     toolbar = buildZoomToolbar(controller, { doc: doc, variant: 'inline' });
     var dimsHud = toolbarHost.querySelector('[data-testid="media-dimensions-hud"]');
     if (dimsHud && dimsHud.parentNode === toolbarHost) {
@@ -198,6 +233,9 @@ function enhanceMediaViewport(viewportEl) {
       try { if (toolbar) toolbar.destroy(); } catch (_) {}
       try { controller.destroy(); } catch (_) {}
       try {
+        if (hiddenUpstreamZoomGroup && hiddenUpstreamZoomGroup.classList) {
+          hiddenUpstreamZoomGroup.classList.remove('agy-mz-upstream-zoom-hidden');
+        }
         if (viewportEl && viewportEl.classList) viewportEl.classList.remove('agy-mz-viewport-enhanced');
       } catch (_) {}
     }
@@ -224,12 +262,107 @@ function scanAndEnhanceAll(doc) {
   }
 }
 
+function mzIsOwnInjectedNode(node) {
+  if (!node || node.nodeType !== 1) return false;
+  var cls = mzGetClassString(node);
+  if (!cls) return false;
+  return /\bagy-mz-(?:overlay|toolbar|inline-bar|btn|inline-btn|icon-btn|header|stage|footer|transform-layer|media-img|sep)\b/.test(cls);
+}
+
+function mzNodeMatchesMediaViewer(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (mzIsOwnInjectedNode(node)) return false;
+  var tid = typeof node.getAttribute === 'function' ? (node.getAttribute('data-testid') || '') : '';
+  if (tid === 'media-modal' || tid === 'zoomable-media-viewport' || tid === 'image-file-viewer' ||
+      tid === 'media-modal-stage' || tid === 'media-viewport-stage') {
+    return true;
+  }
+  var hasKids = typeof node.childElementCount === 'number'
+    ? node.childElementCount > 0
+    : Boolean(node.children && node.children.length > 0);
+  if (hasKids && typeof node.querySelector === 'function') {
+    try {
+      return Boolean(node.querySelector(MZ_OBSERVER_MEDIA_SELECTOR));
+    } catch (_) {}
+  }
+  return false;
+}
+
+function mzMutationRecordsNeedScan(records) {
+  if (!records || !records.length) return true;
+  for (var i = 0; i < records.length; i++) {
+    var rec = records[i];
+    if (!rec) continue;
+    var target = rec.target;
+    var targetEl = target && target.nodeType === 1 ? target : (target && target.parentElement);
+
+    if (targetEl && mzSafeClosest(targetEl, '.agy-mz-overlay, .agy-mz-toolbar, .agy-mz-inline-bar')) {
+      continue;
+    }
+
+    // Mutations inside an already-mounted media modal or viewport (excluding our own toolbar)
+    if (targetEl && mzSafeClosest(targetEl, MZ_MODAL_SELECTOR + ', ' + MZ_VIEWPORT_SELECTOR)) {
+      var aNodes = rec.addedNodes || [];
+      var rNodes = rec.removedNodes || [];
+      var foreign = false;
+      for (var k = 0; k < aNodes.length; k++) {
+        if (aNodes[k] && (aNodes[k].nodeType !== 1 || !mzIsOwnInjectedNode(aNodes[k]))) {
+          foreign = true;
+          break;
+        }
+      }
+      if (!foreign) {
+        for (var m = 0; m < rNodes.length; m++) {
+          if (rNodes[m] && (rNodes[m].nodeType !== 1 || !mzIsOwnInjectedNode(rNodes[m]))) {
+            foreign = true;
+            break;
+          }
+        }
+      }
+      if (foreign) return true;
+      continue;
+    }
+
+    // Fast-ignore chat streaming mutations in fallback observer mode
+    if (targetEl && mzSafeClosest(targetEl, MZ_STREAMING_TARGET_SELECTOR)) {
+      continue;
+    }
+
+    var added = rec.addedNodes;
+    if (added && added.length) {
+      for (var a = 0; a < added.length; a++) {
+        if (mzNodeMatchesMediaViewer(added[a])) return true;
+      }
+    }
+    var removed = rec.removedNodes;
+    if (removed && removed.length) {
+      for (var r = 0; r < removed.length; r++) {
+        if (mzNodeMatchesMediaViewer(removed[r])) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function scheduleScan(doc) {
+  var now = nowMs();
+  if (!mzScanBurstStart) mzScanBurstStart = now;
   if (mzScanTimer) clearTimeout(mzScanTimer);
+
+  var elapsed = now - mzScanBurstStart;
+  if (elapsed < 0) {
+    mzScanBurstStart = now;
+    elapsed = 0;
+  }
+  var delay = elapsed >= MZ_SCAN_MAX_WAIT_MS
+    ? 0
+    : Math.min(MZ_SCAN_DEBOUNCE_MS, MZ_SCAN_MAX_WAIT_MS - elapsed);
+
   mzScanTimer = setTimeout(function () {
     mzScanTimer = 0;
+    mzScanBurstStart = 0;
     try { scanAndEnhanceAll(doc); } catch (_) {}
-  }, 32);
+  }, delay);
 }
 
 function installInlineTapInspector(doc) {
@@ -403,13 +536,36 @@ function installMediaZoom(global, doc) {
   installMediaZoomBackHook(targetGlobal, targetDoc);
   installInlineTapInspector(targetDoc);
 
+  var scheduler = targetGlobal.__agDomScheduler;
+  var canUseScheduler = Boolean(
+    scheduler &&
+    typeof scheduler.subscribe === 'function' &&
+    (!targetGlobal.document || targetGlobal.document === targetDoc)
+  );
+
+  if (canUseScheduler) {
+    if (!mzSchedulerUnsub) {
+      mzSchedulerUnsub = scheduler.subscribe('media_zoom', function () {
+        try { scanAndEnhanceAll(targetDoc); } catch (_) {}
+      }, {
+        contexts: ['media-viewer'],
+        debounceMs: MZ_SCAN_DEBOUNCE_MS,
+        maxWaitMs: MZ_SCAN_MAX_WAIT_MS,
+        runOnStart: true
+      });
+    }
+    return true;
+  }
+
   function startObserving() {
     scanAndEnhanceAll(targetDoc);
     try {
       var obsRoot = targetDoc.body || targetDoc.documentElement;
       if (obsRoot && typeof MutationObserver === 'function' && !mzObserver) {
-        mzObserver = new MutationObserver(function () {
-          scheduleScan(targetDoc);
+        mzObserver = new MutationObserver(function (records) {
+          if (mzMutationRecordsNeedScan(records)) {
+            scheduleScan(targetDoc);
+          }
         });
         mzObserver.observe(obsRoot, { childList: true, subtree: true });
       }
@@ -429,6 +585,11 @@ function teardownMediaZoom() {
   if (mzScanTimer) {
     clearTimeout(mzScanTimer);
     mzScanTimer = 0;
+  }
+  mzScanBurstStart = 0;
+  if (typeof mzSchedulerUnsub === 'function') {
+    try { mzSchedulerUnsub(); } catch (_) {}
+    mzSchedulerUnsub = null;
   }
   if (mzObserver) {
     try { mzObserver.disconnect(); } catch (_) {}
