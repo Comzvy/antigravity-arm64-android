@@ -1034,7 +1034,8 @@ function bootAllPatches({ enableTreeWalker = true, savedAccounts = [], readyStat
 }
 
 // =========================================================================
-// TEST 11: Remote Desktop boot overlay dismissal, topbar trigger patch & streaming dormancy
+// TEST 11: Remote Desktop boot overlay dismissal (sidebar alone!), topbar
+//          trigger patch & streaming dormancy (incl. inner sidebar mutations)
 // =========================================================================
 {
   const { clock, dom, win } = bootAllPatches({
@@ -1044,14 +1045,41 @@ function bootAllPatches({ enableTreeWalker = true, savedAccounts = [], readyStat
   assert.ok(dom.doc.getElementById('agy-remote-status-overlay'),
     'Remote Desktop boot overlay must show before sidebar loads');
 
+  // 11a. Mount conversation-list-sidebar ALONE (no instance-selector-trigger in batch!)
+  const dispatchesBeforeSidebar = win.__agDomScheduler.getStats().dispatches;
+  const sidebar = dom.doc.createElement('div');
+  sidebar.setAttribute('data-testid', 'conversation-list-sidebar');
+  dom.root.appendChild(sidebar);
+  dom.flushMutations();
+  clock.advance(150);
+
+  assert.strictEqual(dom.doc.getElementById('agy-remote-status-overlay'), null,
+    'Remote boot overlay must hide when conversation-list-sidebar mounts alone');
+  assert.strictEqual(win.__agDomScheduler.getStats().dispatches - dispatchesBeforeSidebar, 1,
+    'Mounting conversation-list-sidebar alone must wake ONLY remote_desktop (1 dispatch)');
+
+  // 11b. Mutations INSIDE already-mounted conversation-list-sidebar must stay 100% dormant!
+  const beforeSidebarStream = win.__agDomScheduler.getStats().dispatches;
+  dom.resetCounters();
+  for (let i = 0; i < 30; i++) {
+    const row = dom.doc.createElement('div');
+    row.textContent = `conv_row_spinner_${i}`;
+    sidebar.appendChild(row);
+    dom.flushMutations();
+    clock.advance(20);
+  }
+  clock.advance(600);
+  assert.strictEqual(win.__agDomScheduler.getStats().dispatches, beforeSidebarStream,
+    'Inner conversation-list-sidebar streaming mutations must trigger 0 injector dispatches');
+  assert.strictEqual(dom.qsaCalls, 0);
+
+  // 11c. Mount topbar trigger + conversation-view separately, then stream chat tokens
   const topbar = dom.doc.createElement('header');
   const instTrigger = dom.doc.createElement('button');
   instTrigger.setAttribute('data-testid', 'instance-selector-trigger');
   instTrigger.textContent = 'Local';
   topbar.appendChild(instTrigger);
 
-  const sidebar = dom.doc.createElement('div');
-  sidebar.setAttribute('data-testid', 'conversation-list-sidebar');
   const convView = dom.doc.createElement('div');
   convView.setAttribute('data-testid', 'conversation-view');
   const agentResp = dom.doc.createElement('div');
@@ -1059,13 +1087,10 @@ function bootAllPatches({ enableTreeWalker = true, savedAccounts = [], readyStat
   convView.appendChild(agentResp);
 
   dom.root.appendChild(topbar);
-  dom.root.appendChild(sidebar);
   dom.root.appendChild(convView);
   dom.flushMutations();
   clock.advance(150);
 
-  assert.strictEqual(dom.doc.getElementById('agy-remote-status-overlay'), null,
-    'Remote boot overlay must hide once conversation-list-sidebar mounts');
   assert.strictEqual(instTrigger.getAttribute('data-agy-instance-trigger-patched'), '1',
     'Desktop instance-selector-trigger must be patched');
   assert.strictEqual(instTrigger.getAttribute('data-agy-instance-name'), 'Studio Mac');

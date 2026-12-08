@@ -456,9 +456,18 @@ function classifyAddedElement(el, insideConvView, outContexts) {
   var role = getElemAttr(el, 'role');
   if (role === 'tooltip') return false;
 
+  var tid = getElemAttr(el, 'data-testid') || '';
+
+  // conversation-list-sidebar mounting itself must wake remote_desktop (e.g. to dismiss
+  // agy-remote-status-overlay on mobile portrait without instance-selector-trigger), while
+  // mutations *inside* an already-mounted sidebar still classify as streaming noise.
+  if (tid === 'conversation-list-sidebar') {
+    outContexts.remote = true;
+    return true;
+  }
+
   if (isStrictStreamingElement(el)) return false;
 
-  var tid = getElemAttr(el, 'data-testid') || '';
   var id = el.id || '';
   var cls = getElemClassStr(el);
   var foundAny = false;
@@ -517,7 +526,7 @@ function classifyAddedElement(el, insideConvView, outContexts) {
     outContexts.customizations = true;
     foundAny = true;
   }
-  if (tid === 'instance-selector-trigger' || tid === 'conversation-list-sidebar') {
+  if (tid === 'instance-selector-trigger') {
     outContexts.remote = true;
     foundAny = true;
   }
