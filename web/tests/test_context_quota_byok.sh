@@ -181,6 +181,8 @@ async function run() {
     assert.equal(sandbox.__agContextIndicator.__installed, true, 'context_indicator must install');
     assert.ok(appendedStyle && appendedStyle.textContent.includes('min(320px, calc(100vw - 16px))'),
       'viewport clamping CSS must be injected');
+    assert.ok(!appendedStyle.textContent.includes(':has('),
+      'context_indicator CSS must avoid :has() so Chromium <105 never discards selector blocks');
     assert.ok(appendedStyle.textContent.includes('button[data-testid="context-usage-indicator"]'),
       'indicator button visibility CSS must be injected');
 
@@ -246,6 +248,26 @@ async function run() {
     // Verify exact expression exists in generated/main.js
     const expr = '_agIsCloudRemote=q===void 0&&(r==="remote-agent"||(_agCidRes!==void 0?(_agBt===2||_agBt===3):_agDraftCloud))';
     assert.ok(mainJs.includes(expr), 'Exact _agIsCloudRemote predicate must exist in generated/main.js');
+    assert.ok(mainJs.includes('_agPms=Id()?.core.projectManagementService,'),
+      'mDd must read projectManagementService via null-safe Id()?.core.projectManagementService');
+    assert.ok(!mainJs.includes('_agPms=So(),'),
+      'mDd must not call throwing So() outside CoreProvider');
+    const byokPredSrc = '_agIsByokOpt=ia=>!!(ia&&((typeof ia.modelId==="string"&&(ia.modelId.indexOf("agy-byok::")===0||ia.modelId==="gemini-pro-orchestrator-hybrid"))||ia.tagTitle==="Hybrid"||(typeof ia.value==="number"&&ia.value>=2500&&ia.value<=2650)))';
+    assert.ok(mainJs.includes(byokPredSrc),
+      '_agIsByokOpt in mDd must include synthetic Hybrid Orchestrator (modelId, tagTitle, enum 2650)');
+    assert.ok(mainJs.includes('selectOrchestrator:()=>{if(_agOrchOpt&&!(a.isCloudRemote&&(_agOrchOpt.modelId==="gemini-pro-orchestrator-hybrid"||_agOrchOpt.tagTitle==="Hybrid"||_agOrchOpt.value===2650))&&typeof b==="function")'),
+      '__agOrchestratorBridge.selectOrchestrator must refuse synthetic Hybrid Orchestrator on Cloud Remote');
+
+    const evalByokOpt = ia => !!(ia && ((typeof ia.modelId === 'string' && (ia.modelId.indexOf('agy-byok::') === 0 || ia.modelId === 'gemini-pro-orchestrator-hybrid')) || ia.tagTitle === 'Hybrid' || (typeof ia.value === 'number' && ia.value >= 2500 && ia.value <= 2650)));
+    assert.equal(evalByokOpt({ modelId: 'agy-byok::p1::gpt-4o', value: 2500 }), true);
+    assert.equal(evalByokOpt({ modelId: 'gemini-pro-orchestrator-hybrid', tagTitle: 'Hybrid', value: 2650 }), true,
+      'synthetic Hybrid Orchestrator must be blocked/auto-switched on Cloud Remote');
+    assert.equal(evalByokOpt({ modelId: 'custom-orch', tagTitle: 'Hybrid', value: 99 }), true,
+      'Hybrid tagTitle option must be blocked/auto-switched on Cloud Remote');
+    assert.equal(evalByokOpt({ modelId: 'gemini-pro-orchestrator', tagTitle: 'Orchestrator', value: 1001 }), false,
+      'standard Google Orchestrator must remain allowed on Cloud Remote');
+    assert.equal(evalByokOpt({ modelId: 'claude-sonnet-4-5', value: 1026 }), false,
+      'standard Google model must remain allowed on Cloud Remote');
 
     function evalCloudRemote({ q, r, cid, bt, draftBt, draftEnv, draftOk = true, cloudEn = true }) {
       const vZ = (a, b, c = true) => (c ? a === 2 || b?.type === 'cloud' : false);

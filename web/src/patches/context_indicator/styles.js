@@ -30,16 +30,14 @@ function ensureContextIndicatorStyles(doc) {
     '  -webkit-tap-highlight-color: transparent;',
     '}',
     /* Desktop / tablet floating popover clamping so it never clips offscreen on 360px-430px viewports */
-    '[data-popover-popup].agy-ctx-popover,',
-    '[data-popover-popup]:has([data-testid="context-usage-panel"]) {',
+    '[data-popover-popup].agy-ctx-popover {',
     '  width: min(320px, calc(100vw - 16px)) !important;',
     '  max-width: calc(100vw - 16px) !important;',
     '  max-height: min(75dvh, calc(var(--agy-vvh, 100dvh) - 64px)) !important;',
     '  overflow: hidden;',
     '  box-sizing: border-box;',
     '}',
-    '[data-popover-popup].agy-ctx-popover > div,',
-    '[data-popover-popup]:has([data-testid="context-usage-panel"]) > div {',
+    '[data-popover-popup].agy-ctx-popover > div {',
     '  max-height: min(72dvh, calc(var(--agy-vvh, 100dvh) - 76px)) !important;',
     '}',
     /* Clean spacing & wrapping inside both Popover and Mobile Bottom Sheet across light & dark themes */
