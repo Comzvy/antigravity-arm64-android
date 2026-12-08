@@ -51,19 +51,23 @@ is_already_iife() {
     {
         line = $0
         if (in_block) {
-            if (line ~ /\*\//) {
-                sub(/^.*\*\//, "", line)
+            cend = index(line, "*/")
+            if (cend > 0) {
+                line = substr(line, cend + 2)
                 in_block = 0
             } else {
                 next
             }
         }
-        while (line ~ /\/\*.*\*\//) {
-            sub(/\/\*.*?\*\//, "", line)
-        }
-        if (line ~ /\/\*/) {
-            sub(/\/\*.*$/, "", line)
-            in_block = 1
+        while ((cstart = index(line, "/*")) > 0) {
+            cend = index(substr(line, cstart + 2), "*/")
+            if (cend > 0) {
+                line = substr(line, 1, cstart - 1) substr(line, cstart + 2 + cend + 1)
+            } else {
+                line = substr(line, 1, cstart - 1)
+                in_block = 1
+                break
+            }
         }
         sub(/^[ \t]+/, "", line)
         sub(/[ \t]+$/, "", line)

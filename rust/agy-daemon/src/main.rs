@@ -3612,19 +3612,30 @@ mod tests {
         fs::create_dir_all(&exec_dir).unwrap();
         let rish_started = root.join("rish_started.txt");
         let fake_rish = exec_dir.join("rish");
-        fs::write(
-            &fake_rish,
-            format!(
-                "#!/system/bin/sh\nprintf 'started' > {}\nsleep 0.35\nprintf '  level: 10\\n'\n",
-                shell_quote(&rish_started.to_string_lossy())
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake_rish, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let sh = if Path::new("/system/bin/sh").exists() {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        };
+        let script = format!(
+            "#!{}\nprintf 'started' > {}\nsleep 0.35\nprintf '  level: 10\\n'\n",
+            sh,
+            shell_quote(&rish_started.to_string_lossy())
+        );
+        let fake_rish_str = fake_rish.to_string_lossy().into_owned();
+        // Create & chmod the executable script in a short child shell process so
+        // multithreaded Linux `cargo test` never hits ETXTBSY.
+        let created = Command::new(sh)
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"",
+                "--",
+                &script,
+                &fake_rish_str,
+            ])
+            .status()
+            .unwrap();
+        assert!(created.success(), "failed to create fake rish script");
         paths.rish_bin = fake_rish;
 
         let marker = root.join("bat_fired.txt");

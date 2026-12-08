@@ -25,7 +25,7 @@ release_sha256() {
         /^SHA256:[ \t]*$/ { in_sha = 1; next }
         /^[^ \t]/ { in_sha = 0 }
         in_sha && NF >= 3 && $3 == target {
-            if ($1 ~ /^[0-9a-fA-F]{64}$/) {
+            if (length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/) {
                 print tolower($1)
                 exit
             }

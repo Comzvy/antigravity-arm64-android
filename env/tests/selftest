@@ -551,6 +551,8 @@ try:
         with open(os.path.join(home, "logs", "gateway.token"), "w") as f:
             f.write(f"{token}\n")
 
+        sh_bin = "/system/bin/sh" if os.path.exists("/system/bin/sh") else "/bin/sh"
+
         # Prepare a POSIX-awk wrapper directory when awk supports --posix (e.g. gawk)
         real_awk = shutil.which("awk")
         posix_bin_dir = None
@@ -564,7 +566,7 @@ try:
                 posix_bin_dir = tempfile.mkdtemp(prefix="agy-posix-awk-", dir=exec_base)
                 wrapper = os.path.join(posix_bin_dir, "awk")
                 with open(wrapper, "w") as wf:
-                    wf.write(f"#!/system/bin/sh\nexec '{real_awk}' --posix \"$@\"\n")
+                    wf.write(f"#!{sh_bin}\nexec '{real_awk}' --posix \"$@\"\n")
                 os.chmod(wrapper, 0o755)
 
         try:
@@ -653,7 +655,7 @@ try:
             try:
                 stub = os.path.join(curl_stub_dir, "curl")
                 with open(stub, "w") as cf:
-                    cf.write("#!/system/bin/sh\ncat > \"$AGY_CURL_CFG_CAPTURE\"\nprintf '{\"ok\":true,\"text\":\"ok\"}'\n")
+                    cf.write(f"#!{sh_bin}\ncat > \"$AGY_CURL_CFG_CAPTURE\"\nprintf '{{\"ok\":true,\"text\":\"ok\"}}'\n")
                 os.chmod(stub, 0o755)
                 cap_file = os.path.join(home, "curl_cfg.txt")
                 for label, extra_env, want_port in (
