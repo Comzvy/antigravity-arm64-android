@@ -425,6 +425,44 @@ public final class TerminalActionModeTest {
         assertEq("onDestroyActionMode delegated", Integer.valueOf(1), Integer.valueOf(destroyCalls[0]));
     }
 
+    private static void testFinishBeforePasteOrdering() {
+        final List<String> events = new ArrayList<String>();
+        TerminalActionMode.finishAndDispatchPaste(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        events.add("finish");
+                    }
+                },
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        events.add("paste");
+                    }
+                });
+        assertEq("two events recorded", Integer.valueOf(2), Integer.valueOf(events.size()));
+        assertEq("finish runs first", "finish", events.get(0));
+        assertEq("paste runs second", "paste", events.get(1));
+
+        // Even if mode.finish() throws, paste must still execute
+        final int[] pasteAfterThrow = {0};
+        TerminalActionMode.finishAndDispatchPaste(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        throw new RuntimeException("simulated finish error");
+                    }
+                },
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        pasteAfterThrow[0]++;
+                    }
+                });
+        assertEq("paste executes even when finish throws",
+                Integer.valueOf(1), Integer.valueOf(pasteAfterThrow[0]));
+    }
+
     private static void testClipboardMimePredicate() {
         assertFalse("no clip -> false",
                 TerminalActionMode.isClipboardTextMimeType(false, true, true, true));
@@ -443,6 +481,7 @@ public final class TerminalActionModeTest {
         testConversationUntouchedWhenInactive();
         testSyncPasteOrderingAndDeduplication();
         testActionModeLifecycleAndClickDispatch();
+        testFinishBeforePasteOrdering();
         testClipboardMimePredicate();
         System.out.println("TerminalActionModeTest: ALL " + passed + " ASSERTIONS PASSED");
     }

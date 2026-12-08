@@ -254,6 +254,23 @@ final class TerminalActionMode {
         }
     }
 
+    /**
+     * Dismisses the native ActionMode BEFORE queuing {@code PASTE_JS} so Chromium's
+     * synchronous {@code onDestroyActionMode} / unselect IPC reaches Blink before
+     * {@code pasteFromClipboard()} pastes and refocuses the terminal.
+     */
+    static void finishAndDispatchPaste(Runnable finishAction, Runnable pasteAction) {
+        if (finishAction != null) {
+            try {
+                finishAction.run();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (pasteAction != null) {
+            pasteAction.run();
+        }
+    }
+
     private static final class TerminalCallback implements ActionMode.Callback, TerminalCallbackMarker {
         private final ActionMode.Callback delegate;
         private final StateProvider state;
@@ -293,17 +310,15 @@ final class TerminalActionMode {
         }
 
         @Override
-        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+        public boolean onActionItemClicked(final ActionMode mode, MenuItem item) {
             if (item != null && item.getItemId() == MENU_ID_TERMINAL_PASTE) {
-                if (pasteAction != null) {
-                    pasteAction.run();
-                }
-                if (mode != null) {
-                    try {
+                Runnable finishAction = mode != null ? new Runnable() {
+                    @Override
+                    public void run() {
                         mode.finish();
-                    } catch (Throwable ignored) {
                     }
-                }
+                } : null;
+                finishAndDispatchPaste(finishAction, pasteAction);
                 return true;
             }
             return delegate.onActionItemClicked(mode, item);
