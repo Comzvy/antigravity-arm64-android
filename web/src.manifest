@@ -106,8 +106,9 @@ bundle iife patches/terminal_mobile.js
 src/patches/terminal_mobile/config.js
 src/patches/terminal_mobile/clipboard.js
 src/patches/terminal_mobile/styles.js
-src/patches/terminal_mobile/scroll.js
 src/patches/terminal_mobile/copy.js
+src/patches/terminal_mobile/selection.js
+src/patches/terminal_mobile/scroll.js
 src/patches/terminal_mobile/toolbar.js
 src/patches/terminal_mobile/manager.js
 src/patches/terminal_mobile/public-api.js

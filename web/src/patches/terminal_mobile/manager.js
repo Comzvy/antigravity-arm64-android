@@ -41,8 +41,14 @@ function getActiveTerminal() {
 function refitAllVisibleTerminals() {
   for (var i = 0; i < terminalEntries.length; i++) {
     var e = terminalEntries[i];
+    if (e.selectionController && typeof e.selectionController.updateActiveState === 'function') {
+      try { e.selectionController.updateActiveState(); } catch (_) {}
+    }
     if (e.containerEl && isValidResizeContainer(e.containerEl) && typeof e.fitFn === 'function') {
       try { e.fitFn(); } catch (_) {}
+    }
+    if (e.selectionController && typeof e.selectionController.scheduleSync === 'function') {
+      try { e.selectionController.scheduleSync(); } catch (_) {}
     }
   }
 }
@@ -71,6 +77,9 @@ function installBackButtonHook() {
       try {
         if (activeCopyModal) {
           closeSelectCopyModal();
+          return true;
+        }
+        if (typeof dismissActiveTerminalSelectionOrPill === 'function' && dismissActiveTerminalSelectionOrPill()) {
           return true;
         }
       } catch (_) {}
@@ -154,6 +163,7 @@ function registerTerminal(term, containerEl, onResize, fitFn) {
     fitFn: fitFn,
     toolbar: null,
     scrollBottomBtn: null,
+    selectionController: null,
     cleanupScroll: null,
     cleanupFocus: null,
     popoverObserver: null,
@@ -191,6 +201,9 @@ function registerTerminal(term, containerEl, onResize, fitFn) {
         if (typeof term.scrollToBottom === 'function') term.scrollToBottom();
       } catch (_) {}
       entry.updateScrollBottomPill();
+      if (entry.selectionController && typeof entry.selectionController.scheduleSync === 'function') {
+        entry.selectionController.scheduleSync();
+      }
       keepTerminalFocus(term);
     });
     containerEl.appendChild(bottomBtn);
@@ -202,10 +215,14 @@ function registerTerminal(term, containerEl, onResize, fitFn) {
     }
   }
 
+  entry.selectionController = typeof attachTerminalNativeSelection === 'function'
+    ? attachTerminalNativeSelection(entry)
+    : null;
   entry.cleanupScroll = attachTerminalTouchScroll(entry);
 
   var onFocusIn = function () {
     activeTerminalEntry = entry;
+    if (entry.selectionFrozen) return;
     if (typeof entry.fitFn === 'function' && isValidResizeContainer(containerEl)) {
       try { entry.fitFn(); } catch (_) {}
     }
@@ -268,7 +285,10 @@ function unregisterTerminal(term) {
   terminalEntries.splice(idx, 1);
 
   if (activeCopyModal && activeCopyModal.term === term) {
-    closeSelectCopyModal();
+    closeSelectCopyModal({ refocus: false });
+  }
+  if (entry.selectionController && typeof entry.selectionController.destroy === 'function') {
+    try { entry.selectionController.destroy(); } catch (_) {}
   }
   if (typeof entry.cleanupScroll === 'function') {
     try { entry.cleanupScroll(); } catch (_) {}
@@ -295,6 +315,9 @@ function unregisterTerminal(term) {
   if (activeTerminalEntry === entry) {
     activeTerminalEntry = terminalEntries.length > 0 ? terminalEntries[terminalEntries.length - 1] : null;
   }
+  if (terminalEntries.length === 0 && typeof setNativeTerminalContext === 'function') {
+    setNativeTerminalContext(false);
+  }
 }
 
 function setToolbarEnabled(enabled) {
@@ -308,6 +331,9 @@ function setToolbarEnabled(enabled) {
     } else if (!show && e.toolbar) {
       e.toolbar.destroy();
       e.toolbar = null;
+    }
+    if (e.selectionController && typeof e.selectionController.updateActiveState === 'function') {
+      try { e.selectionController.updateActiveState(); } catch (_) {}
     }
   }
   setTimeout(refitAllVisibleTerminals, 30);

@@ -1,45 +1,260 @@
 /**
  * patches/terminal_mobile/copy.js - Clean terminal buffer text extraction
- * (joining soft-wrapped rows), smart quick-copy chip detection (device codes,
- * URLs), and a native selectable text bottom sheet for effortless mobile copying.
+ * (Closure-minified xterm.js safe, joining soft-wrapped rows), smart quick-copy
+ * chip detection (device codes, URLs), keyboard dismissal, and an optional
+ * full-output Select & Copy bottom sheet.
  */
 
 var activeCopyModal = null;
 
 /**
+ * Dismisses terminal focus and Android soft keyboard (IME) reliably so selection
+ * handles or the Select & Copy sheet are never obscured by Gboard.
+ */
+function blurTerminalAndKeyboard(term) {
+  try {
+    if (term && typeof term.blur === 'function') {
+      term.blur();
+    }
+  } catch (_) {}
+  try {
+    if (term && term.textarea && typeof term.textarea.blur === 'function') {
+      term.textarea.blur();
+    }
+  } catch (_) {}
+  try {
+    var ae = document && document.activeElement;
+    if (ae && ae !== document.body && ae !== document.documentElement && typeof ae.blur === 'function') {
+      ae.blur();
+    }
+  } catch (_) {}
+}
+
+/**
+ * Resolves the active xterm.js buffer across both standard unminified xterm
+ * (`term.buffer.active.getLine`) and Closure-minified `web/main.js` builds
+ * (where `YPc.prototype.getLine` is devirtualized into a module-local function,
+ * while `term._core.buffer.lines.get` / `term._core.buffers.active.lines.get`
+ * and `YPc`'s internal buffer property remain directly accessible).
+ */
+function resolveActiveBuffer(term) {
+  if (!term) return null;
+
+  var pubBuf = null;
+  try {
+    pubBuf = term.buffer && term.buffer.active ? term.buffer.active : null;
+  } catch (_) {
+    pubBuf = null;
+  }
+
+  // 1. Standard public xterm.js API (unminified / standard BufferApiView)
+  if (pubBuf && typeof pubBuf.getLine === 'function') {
+    return {
+      type: typeof pubBuf.type === 'string' ? pubBuf.type : 'normal',
+      length: typeof pubBuf.length === 'number' ? pubBuf.length : 0,
+      viewportY: typeof pubBuf.viewportY === 'number' ? pubBuf.viewportY : 0,
+      baseY: typeof pubBuf.baseY === 'number' ? pubBuf.baseY : 0,
+      cursorX: typeof pubBuf.cursorX === 'number' ? pubBuf.cursorX : 0,
+      cursorY: typeof pubBuf.cursorY === 'number' ? pubBuf.cursorY : 0,
+      getLine: function (idx) {
+        return pubBuf.getLine(idx);
+      }
+    };
+  }
+
+  // 2. Real Closure-minified web/main.js core Buffer (`term._core.buffer` / `buffers.active`)
+  var coreBuf = null;
+  try {
+    var core = term._core;
+    if (core) {
+      if (core.buffer && core.buffer.lines && typeof core.buffer.lines.get === 'function') {
+        coreBuf = core.buffer;
+      } else if (core.buffers && core.buffers.active && core.buffers.active.lines && typeof core.buffers.active.lines.get === 'function') {
+        coreBuf = core.buffers.active;
+      } else if (core._bufferService && core._bufferService.buffer && core._bufferService.buffer.lines && typeof core._bufferService.buffer.lines.get === 'function') {
+        coreBuf = core._bufferService.buffer;
+      }
+    }
+  } catch (_) {
+    coreBuf = null;
+  }
+
+  if (coreBuf && coreBuf.lines && typeof coreBuf.lines.get === 'function') {
+    var bufType = 'normal';
+    try {
+      if (pubBuf && typeof pubBuf.type === 'string') {
+        bufType = pubBuf.type;
+      } else if (term._core && term._core.buffers && coreBuf === term._core.buffers.alt) {
+        bufType = 'alternate';
+      }
+    } catch (_) {}
+    return {
+      type: bufType,
+      length: typeof coreBuf.lines.length === 'number' ? coreBuf.lines.length : 0,
+      viewportY: typeof coreBuf.ydisp === 'number' ? coreBuf.ydisp : (pubBuf && typeof pubBuf.viewportY === 'number' ? pubBuf.viewportY : 0),
+      baseY: typeof coreBuf.ybase === 'number' ? coreBuf.ybase : (pubBuf && typeof pubBuf.baseY === 'number' ? pubBuf.baseY : 0),
+      cursorX: typeof coreBuf.x === 'number' ? coreBuf.x : (pubBuf && typeof pubBuf.cursorX === 'number' ? pubBuf.cursorX : 0),
+      cursorY: typeof coreBuf.y === 'number' ? coreBuf.y : (pubBuf && typeof pubBuf.cursorY === 'number' ? pubBuf.cursorY : 0),
+      getLine: function (idx) {
+        return coreBuf.lines.get(idx);
+      }
+    };
+  }
+
+  // 3. Closure-mangled BufferApiView (`YPc` with `JSC$*__buffer.lines.get`) without `_core`
+  if (pubBuf && typeof pubBuf === 'object') {
+    try {
+      var keys = Object.keys(pubBuf);
+      for (var k = 0; k < keys.length; k++) {
+        var inner = pubBuf[keys[k]];
+        if (inner && typeof inner === 'object' && inner.lines && typeof inner.lines.get === 'function') {
+          return {
+            type: typeof pubBuf.type === 'string' ? pubBuf.type : 'normal',
+            length: typeof pubBuf.length === 'number' ? pubBuf.length : (typeof inner.lines.length === 'number' ? inner.lines.length : 0),
+            viewportY: typeof pubBuf.viewportY === 'number' ? pubBuf.viewportY : (typeof inner.ydisp === 'number' ? inner.ydisp : 0),
+            baseY: typeof pubBuf.baseY === 'number' ? pubBuf.baseY : (typeof inner.ybase === 'number' ? inner.ybase : 0),
+            cursorX: typeof pubBuf.cursorX === 'number' ? pubBuf.cursorX : (typeof inner.x === 'number' ? inner.x : 0),
+            cursorY: typeof pubBuf.cursorY === 'number' ? pubBuf.cursorY : (typeof inner.y === 'number' ? inner.y : 0),
+            getLine: (function (list) {
+              return function (idx) {
+                return list.get(idx);
+              };
+            })(inner.lines)
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
+function readBufferLineString(line, trimRight) {
+  if (!line || typeof line.translateToString !== 'function') return '';
+  try {
+    return line.translateToString(Boolean(trimRight)) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/**
+ * Fallback DOM row reader for `.xterm-rows > div` or `.xterm-accessibility-tree > div`
+ * in case buffer line objects are unavailable.
+ */
+function extractDomRows(term) {
+  var rows = [];
+  if (!term || !term.element || typeof term.element.querySelectorAll !== 'function') {
+    return rows;
+  }
+  try {
+    var nodes = term.element.querySelectorAll('.xterm-rows > div');
+    var fromA11y = false;
+    if (!nodes || nodes.length === 0) {
+      nodes = term.element.querySelectorAll('.xterm-accessibility-tree > div');
+      fromA11y = true;
+    }
+    if (!nodes || nodes.length === 0) return rows;
+    for (var i = 0; i < nodes.length; i++) {
+      var raw = typeof nodes[i].textContent === 'string' ? nodes[i].textContent : '';
+      if (fromA11y && raw === '\u00a0') {
+        raw = '';
+      }
+      var trimmed = raw.replace(/[ \t\r\n]+$/, '');
+      rows.push({
+        rowIndex: i,
+        bufferIndex: i,
+        text: trimmed,
+        isWrapped: false,
+        nextWrapped: false
+      });
+    }
+  } catch (_) {}
+  return rows;
+}
+
+function hasAnyNonEmptyRow(rows) {
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i] && rows[i].text && rows[i].text.trim() !== '') return true;
+  }
+  return false;
+}
+
+/**
+ * Returns the currently visible terminal viewport rows with wrap metadata
+ * for the pixel-aligned native selection overlay.
+ */
+function extractVisibleRows(term) {
+  if (!term) return [];
+  var buf = resolveActiveBuffer(term);
+  var rowCount = typeof term.rows === 'number' && term.rows > 0 ? term.rows : 24;
+  var out = [];
+
+  if (buf && buf.length > 0) {
+    var vp = Math.max(0, typeof buf.viewportY === 'number' ? buf.viewportY : 0);
+    for (var r = 0; r < rowCount; r++) {
+      var idx = vp + r;
+      var line = idx < buf.length ? buf.getLine(idx) : null;
+      var nextLine = idx + 1 < buf.length ? buf.getLine(idx + 1) : null;
+      var isWrapped = Boolean(line && line.isWrapped);
+      var nextWrapped = Boolean(nextLine && nextLine.isWrapped);
+      var text = readBufferLineString(line, !nextWrapped);
+      out.push({
+        rowIndex: r,
+        bufferIndex: idx,
+        text: text,
+        isWrapped: isWrapped,
+        nextWrapped: nextWrapped
+      });
+    }
+    if (hasAnyNonEmptyRow(out)) {
+      return out;
+    }
+  }
+
+  var domRows = extractDomRows(term);
+  if (hasAnyNonEmptyRow(domRows)) {
+    return domRows;
+  }
+  return out;
+}
+
+/**
  * Extracts clean plain text from an xterm.js terminal buffer, properly joining
- * soft-wrapped lines (line.isWrapped) so URLs and codes are never split across newlines.
+ * soft-wrapped lines (`line.isWrapped`) so URLs and codes are never split across newlines.
  */
 function extractBufferText(term, opts) {
   var o = opts || {};
-  if (!term || !term.buffer || !term.buffer.active) return '';
-  var buf = term.buffer.active;
-  var totalLines = typeof buf.length === 'number' ? buf.length : 0;
-  if (totalLines <= 0) return '';
+  if (!term) return '';
 
-  var start = 0;
-  var end = totalLines;
-  if (o.visibleOnly) {
-    var vp = typeof buf.viewportY === 'number' ? buf.viewportY : 0;
-    var rows = typeof term.rows === 'number' && term.rows > 0 ? term.rows : 24;
-    start = Math.max(0, vp);
-    end = Math.min(totalLines, start + rows);
-  } else if (typeof o.maxLines === 'number' && o.maxLines > 0 && totalLines > o.maxLines) {
-    start = totalLines - o.maxLines;
-  }
-
+  var buf = resolveActiveBuffer(term);
   var logicalLines = [];
-  for (var i = start; i < end; i++) {
-    var line = typeof buf.getLine === 'function' ? buf.getLine(i) : null;
-    if (!line || typeof line.translateToString !== 'function') continue;
-    var nextLine = (i + 1 < end && typeof buf.getLine === 'function') ? buf.getLine(i + 1) : null;
-    var nextWrapped = Boolean(nextLine && nextLine.isWrapped);
-    // Keep trailing spaces on wrapped segments (when next row continues this line), trim on logical ends.
-    var chunk = line.translateToString(!nextWrapped);
-    if (line.isWrapped && logicalLines.length > 0) {
-      logicalLines[logicalLines.length - 1] += chunk;
-    } else {
-      logicalLines.push(chunk);
+
+  if (buf && buf.length > 0) {
+    var totalLines = buf.length;
+    var start = 0;
+    var end = totalLines;
+    if (o.visibleOnly) {
+      var vp = typeof buf.viewportY === 'number' ? buf.viewportY : 0;
+      var rows = typeof term.rows === 'number' && term.rows > 0 ? term.rows : 24;
+      start = Math.max(0, vp);
+      end = Math.min(totalLines, start + rows);
+    } else if (typeof o.maxLines === 'number' && o.maxLines > 0 && totalLines > o.maxLines) {
+      start = totalLines - o.maxLines;
+    }
+
+    for (var i = start; i < end; i++) {
+      var line = buf.getLine(i);
+      if (!line || typeof line.translateToString !== 'function') continue;
+      var nextLine = i + 1 < end ? buf.getLine(i + 1) : null;
+      var nextWrapped = Boolean(nextLine && nextLine.isWrapped);
+      // Keep trailing spaces on wrapped segments (when next row continues this line), trim on logical ends.
+      var chunk = readBufferLineString(line, !nextWrapped);
+      if (line.isWrapped && logicalLines.length > 0) {
+        logicalLines[logicalLines.length - 1] += chunk;
+      } else {
+        logicalLines.push(chunk);
+      }
     }
   }
 
@@ -49,7 +264,30 @@ function extractBufferText(term, opts) {
   while (logicalLines.length > 0 && logicalLines[0].trim() === '') {
     logicalLines.shift();
   }
-  return logicalLines.join('\n');
+
+  if (logicalLines.length > 0) {
+    return logicalLines.join('\n');
+  }
+
+  // Fallback to rendered DOM rows if buffer lines were empty or inaccessible.
+  var domRows = extractDomRows(term);
+  if (domRows.length > 0) {
+    var domLines = [];
+    for (var d = 0; d < domRows.length; d++) {
+      domLines.push(domRows[d].text);
+    }
+    while (domLines.length > 0 && domLines[domLines.length - 1].trim() === '') {
+      domLines.pop();
+    }
+    while (domLines.length > 0 && domLines[0].trim() === '') {
+      domLines.shift();
+    }
+    if (domLines.length > 0) {
+      return domLines.join('\n');
+    }
+  }
+
+  return '';
 }
 
 /**
@@ -123,8 +361,9 @@ function getSelectedTextInside(el) {
   }
 }
 
-function closeSelectCopyModal() {
+function closeSelectCopyModal(opts) {
   if (!activeCopyModal) return false;
+  var o = opts || {};
   var modal = activeCopyModal;
   activeCopyModal = null;
   try {
@@ -137,11 +376,13 @@ function closeSelectCopyModal() {
       modal.backdrop.parentNode.removeChild(modal.backdrop);
     }
   } catch (_) {}
-  try {
-    if (modal.term && typeof modal.term.focus === 'function') {
-      modal.term.focus();
-    }
-  } catch (_) {}
+  if (o.refocus !== false) {
+    try {
+      if (modal.term && typeof modal.term.focus === 'function') {
+        modal.term.focus();
+      }
+    } catch (_) {}
+  }
   return true;
 }
 
@@ -151,7 +392,17 @@ function openSelectCopyModal(term) {
   if (!targetTerm) return false;
 
   ensureTerminalMobileStyles();
-  closeSelectCopyModal();
+  closeSelectCopyModal({ refocus: false });
+
+  // Clear active native terminal selection / floating pill & dismiss Android soft keyboard
+  // before mounting the sheet so Gboard never covers half of the Select & Copy view.
+  if (typeof clearActiveTerminalSelection === 'function') {
+    try { clearActiveTerminalSelection(); } catch (_) {}
+  }
+  if (typeof setNativeTerminalContext === 'function') {
+    try { setNativeTerminalContext(false); } catch (_) {}
+  }
+  blurTerminalAndKeyboard(targetTerm);
 
   var fullText = extractBufferText(targetTerm, { maxLines: 600 });
   var visibleText = extractBufferText(targetTerm, { visibleOnly: true });
@@ -284,9 +535,22 @@ function openSelectCopyModal(term) {
     closeSelectCopyModal();
   });
 
+  var pasteBtn = document.createElement('button');
+  pasteBtn.type = 'button';
+  pasteBtn.className = 'agy-term-copy-btn';
+  pasteBtn.textContent = 'Paste';
+  pasteBtn.setAttribute('data-testid', 'terminal-sheet-paste-btn');
+  pasteBtn.addEventListener('click', function () {
+    closeSelectCopyModal({ refocus: false });
+    if (typeof pasteClipboardToTerminal === 'function') {
+      pasteClipboardToTerminal(targetTerm);
+    }
+  });
+
   leftBtns.appendChild(copySelBtn);
   leftBtns.appendChild(copyVisBtn);
   leftBtns.appendChild(copyAllBtn);
+  leftBtns.appendChild(pasteBtn);
   footer.appendChild(leftBtns);
   sheet.appendChild(footer);
 
@@ -331,6 +595,21 @@ function copySelectionOrVisible(term) {
   var targetTerm = term || (typeof getActiveTerminal === 'function' ? getActiveTerminal() : null);
   if (!targetTerm) return Promise.resolve(false);
 
+  // 1. Prefer active in-place native selection inside the terminal overlay
+  var overlaySel = '';
+  if (typeof getActiveOverlaySelectionText === 'function') {
+    try {
+      overlaySel = getActiveOverlaySelectionText(targetTerm) || '';
+    } catch (_) {}
+  }
+  if (overlaySel) {
+    if (typeof clearActiveTerminalSelection === 'function') {
+      try { clearActiveTerminalSelection(); } catch (_) {}
+    }
+    return copyText(overlaySel, { message: 'Copied selection' });
+  }
+
+  // 2. Next check xterm's own desktop selection
   var selected = '';
   try {
     if (typeof targetTerm.hasSelection === 'function' && targetTerm.hasSelection() && typeof targetTerm.getSelection === 'function') {
@@ -345,7 +624,8 @@ function copySelectionOrVisible(term) {
     return copyText(selected, { message: 'Copied selection' });
   }
 
-  var visible = extractBufferText(targetTerm, { visibleOnly: true });
+  // 3. Fallback to visible viewport text (or full output if scrolled onto blank lines)
+  var visible = extractBufferText(targetTerm, { visibleOnly: true }) || extractBufferText(targetTerm, { maxLines: 600 });
   if (!visible) {
     showTermToast('Terminal is empty');
     return Promise.resolve(false);
