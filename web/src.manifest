@@ -122,3 +122,8 @@ src/patches/media_zoom/toolbar.js
 src/patches/media_zoom/lightbox.js
 src/patches/media_zoom/manager.js
 src/patches/media_zoom/public-api.js
+
+bundle iife patches/context_indicator.js
+src/patches/context_indicator/styles.js
+src/patches/context_indicator/touch.js
+src/patches/context_indicator/public-api.js

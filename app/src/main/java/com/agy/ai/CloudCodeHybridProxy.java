@@ -1587,6 +1587,7 @@ public final class CloudCodeHybridProxy {
                         "application/json; charset=utf-8", errBody);
             }
 
+            int approxPromptTokens = Math.max(1, outBytes.length / 4);
             if ("genai".equals(proto)) {
                 if (isStream) {
                     GeminiWireTranslator.wrapGenAiSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);
@@ -1599,21 +1600,23 @@ public final class CloudCodeHybridProxy {
                 }
             } else if ("anthropic".equals(proto)) {
                 if (isStream) {
-                    GeminiWireTranslator.streamAnthropicSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);
+                    GeminiWireTranslator.streamAnthropicSseToCloudCode(
+                            conn.getInputStream(), clientOut, streamMetrics, approxPromptTokens);
                 } else {
                     String body = readUtf8(conn.getInputStream());
                     JSONObject cc = GeminiWireTranslator.convertAnthropicJsonToCloudCode(
-                            new JSONObject(body.isEmpty() ? "{}" : body));
+                            new JSONObject(body.isEmpty() ? "{}" : body), approxPromptTokens);
                     writeRawResponse(clientOut, 200, "application/json; charset=utf-8",
                             cc.toString().getBytes(StandardCharsets.UTF_8));
                 }
             } else {
                 if (isStream) {
-                    GeminiWireTranslator.streamOpenAiSseToCloudCode(conn.getInputStream(), clientOut, streamMetrics);
+                    GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                            conn.getInputStream(), clientOut, streamMetrics, approxPromptTokens);
                 } else {
                     String body = readUtf8(conn.getInputStream());
                     JSONObject cc = GeminiWireTranslator.convertOpenAiJsonToCloudCode(
-                            new JSONObject(body.isEmpty() ? "{}" : body));
+                            new JSONObject(body.isEmpty() ? "{}" : body), approxPromptTokens);
                     writeRawResponse(clientOut, 200, "application/json; charset=utf-8",
                             cc.toString().getBytes(StandardCharsets.UTF_8));
                 }

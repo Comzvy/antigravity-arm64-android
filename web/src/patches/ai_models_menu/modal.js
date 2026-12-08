@@ -426,6 +426,15 @@ function openAiModelsModal(initialProvider, initialTab) {
   var isApplyingOrch = false;
   var profilesDirty = false;
   var orchDraft = { initialized: false, plannerVal: 0, executorVal: 0 };
+  var transferMode = ''; // '' | 'export' | 'import'
+  var exportPassphrase = '';
+  var showExportPass = false;
+  var isExporting = false;
+  var importRawText = '';
+  var importPassphrase = '';
+  var showImportPass = false;
+  var importStrategy = 'replace'; // 'replace' | 'merge'
+  var isImporting = false;
 
   var backdrop = document.createElement('div');
   backdrop.className = 'agy-ai-backdrop';
@@ -509,6 +518,9 @@ function openAiModelsModal(initialProvider, initialTab) {
   }, 1000);
 
   activeModalCleanup = function () {
+    exportPassphrase = '';
+    importPassphrase = '';
+    importRawText = '';
     clearInterval(cdTimer);
     window.removeEventListener('agy:orchestrator-bridge-ready', onOrchBridgeReady);
     window.removeEventListener('agy:hybrid-orch-changed', onOrchBridgeReady);
@@ -909,6 +921,385 @@ function openAiModelsModal(initialProvider, initialTab) {
     body.appendChild(byokSec);
   }
 
+  function resetTransferState() {
+    transferMode = '';
+    exportPassphrase = '';
+    showExportPass = false;
+    isExporting = false;
+    importRawText = '';
+    importPassphrase = '';
+    showImportPass = false;
+    isImporting = false;
+  }
+
+  function makeBundleFilename(encrypted) {
+    var d = new Date();
+    var pad = function (n) { return n < 10 ? ('0' + n) : String(n); };
+    var stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+    return 'agy-byok-profiles-' + stamp + (encrypted ? '.enc.json' : '.json');
+  }
+
+  function renderTransferPanel(container) {
+    if (!transferMode) return;
+    var panel = document.createElement('div');
+    panel.className = 'agy-ai-transfer-panel';
+    panel.setAttribute('data-testid', 'byok-transfer-panel');
+    panel.setAttribute('data-mode', transferMode);
+
+    if (transferMode === 'export') {
+      var exHead = document.createElement('div');
+      exHead.className = 'agy-ai-transfer-head';
+      var exTitle = document.createElement('span');
+      exTitle.className = 'agy-ai-label';
+      exTitle.style.margin = '0';
+      exTitle.textContent = 'Export BYOK Profiles';
+      var exBadge = document.createElement('span');
+      exBadge.className = 'agy-ai-transfer-badge' + (exportPassphrase ? ' enc' : '');
+      exBadge.textContent = exportPassphrase ? 'AES-256-GCM Encrypted' : 'Plaintext JSON';
+      exHead.appendChild(exTitle);
+      exHead.appendChild(exBadge);
+      panel.appendChild(exHead);
+
+      var exHint = document.createElement('div');
+      exHint.className = 'agy-ai-hint';
+      exHint.textContent = 'Exports agy-byok-bundle-v1 compatible with Desktop Companion Hybrid Proxy and Android backups. Enter a passphrase to encrypt with PBKDF2-SHA256 + AES-256-GCM (recommended).';
+      panel.appendChild(exHint);
+
+      var passRow = document.createElement('div');
+      passRow.className = 'agy-ai-row';
+      var passInput = document.createElement('input');
+      passInput.type = showExportPass ? 'text' : 'password';
+      passInput.className = 'agy-ai-input';
+      passInput.setAttribute('data-testid', 'byok-export-passphrase');
+      passInput.autocomplete = 'off';
+      passInput.spellcheck = false;
+      passInput.placeholder = 'Optional passphrase (recommended for encryption)';
+      passInput.value = exportPassphrase;
+      passInput.addEventListener('input', function (e) {
+        exportPassphrase = e.target.value || '';
+        exBadge.className = 'agy-ai-transfer-badge' + (exportPassphrase ? ' enc' : '');
+        exBadge.textContent = exportPassphrase ? 'AES-256-GCM Encrypted' : 'Plaintext JSON';
+      });
+      var togglePassBtn = document.createElement('button');
+      togglePassBtn.type = 'button';
+      togglePassBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      togglePassBtn.textContent = showExportPass ? 'Hide' : 'Show';
+      togglePassBtn.addEventListener('click', function () {
+        showExportPass = !showExportPass;
+        render();
+      });
+      passRow.appendChild(passInput);
+      passRow.appendChild(togglePassBtn);
+      panel.appendChild(passRow);
+
+      var exBtns = document.createElement('div');
+      exBtns.className = 'agy-ai-row';
+
+      function buildExportBundle(onReady) {
+        if (isExporting) return;
+        var validCount = (cfg.profiles || []).filter(isProfileUsable).length;
+        if (validCount === 0 && (cfg.profiles || []).length === 0) {
+          setStatus('err', 'Add at least 1 API profile before exporting.');
+          return;
+        }
+        isExporting = true;
+        render();
+        var passCopy = exportPassphrase;
+        exportByokBundle(cfg, { passphrase: passCopy }).then(function (bundleObj) {
+          isExporting = false;
+          var jsonStr = JSON.stringify(bundleObj, null, 2);
+          onReady(bundleObj, jsonStr);
+        }, function (err) {
+          isExporting = false;
+          setStatus('err', 'Export failed: ' + String(err && err.message ? err.message : err));
+        });
+      }
+
+      var dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'agy-ai-btn agy-ai-btn-sm agy-ai-btn-primary';
+      dlBtn.setAttribute('data-testid', 'byok-export-download');
+      dlBtn.disabled = isExporting;
+      dlBtn.textContent = isExporting ? 'Encrypting...' : 'Download .json';
+      dlBtn.addEventListener('click', function () {
+        buildExportBundle(function (bundleObj, jsonStr) {
+          var fname = makeBundleFilename(Boolean(bundleObj.encrypted));
+          var res = downloadJsonBundleFile(jsonStr, fname);
+          if (res && res.ok) {
+            setStatus('ok', (bundleObj.encrypted ? 'Encrypted' : 'Plaintext') + ' bundle saved as ' + fname + ' (' + cfg.profiles.length + ' profile(s)).');
+          } else {
+            setStatus('err', 'Download failed: ' + (res && res.error ? res.error : 'Unknown error'));
+          }
+        });
+      });
+
+      var copyJsonBtn = document.createElement('button');
+      copyJsonBtn.type = 'button';
+      copyJsonBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      copyJsonBtn.setAttribute('data-testid', 'byok-export-copy');
+      copyJsonBtn.disabled = isExporting;
+      copyJsonBtn.textContent = 'Copy JSON';
+      copyJsonBtn.addEventListener('click', function () {
+        buildExportBundle(function (bundleObj, jsonStr) {
+          copyBundleTextToClipboard(jsonStr).then(function (copied) {
+            if (copied) {
+              setStatus('ok', (bundleObj.encrypted ? 'Encrypted' : 'Plaintext') + ' bundle JSON copied to clipboard (' + cfg.profiles.length + ' profile(s)).');
+            } else {
+              setStatus('err', 'Clipboard access unavailable — use Download .json instead.');
+            }
+          });
+        });
+      });
+
+      var closeExBtn = document.createElement('button');
+      closeExBtn.type = 'button';
+      closeExBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      closeExBtn.textContent = 'Close';
+      closeExBtn.addEventListener('click', function () {
+        resetTransferState();
+        statusMsg = '';
+        render();
+      });
+
+      exBtns.appendChild(dlBtn);
+      exBtns.appendChild(copyJsonBtn);
+      exBtns.appendChild(closeExBtn);
+      panel.appendChild(exBtns);
+      container.appendChild(panel);
+      return;
+    }
+
+    // Import panel
+    var imHead = document.createElement('div');
+    imHead.className = 'agy-ai-transfer-head';
+    var imTitle = document.createElement('span');
+    imTitle.className = 'agy-ai-label';
+    imTitle.style.margin = '0';
+    imTitle.textContent = 'Import BYOK Profiles';
+    var inspection = inspectByokBundleText(importRawText);
+    var imBadge = document.createElement('span');
+    imBadge.setAttribute('data-testid', 'byok-import-detected');
+    if (inspection.empty) {
+      imBadge.className = 'agy-ai-transfer-badge';
+      imBadge.textContent = 'agy-byok-bundle-v1';
+    } else if (!inspection.ok) {
+      imBadge.className = 'agy-ai-transfer-badge err';
+      imBadge.textContent = inspection.error || 'Invalid JSON';
+    } else if (inspection.encrypted) {
+      imBadge.className = 'agy-ai-transfer-badge enc';
+      imBadge.textContent = 'Encrypted (AES-256-GCM)';
+    } else {
+      imBadge.className = 'agy-ai-transfer-badge ok';
+      imBadge.textContent = 'Plaintext (' + (inspection.profileCount || 0) + ' profile(s))';
+    }
+    imHead.appendChild(imTitle);
+    imHead.appendChild(imBadge);
+    panel.appendChild(imHead);
+
+    var srcRow = document.createElement('div');
+    srcRow.className = 'agy-ai-row';
+
+    var fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.json,application/json';
+    fileInput.style.display = 'none';
+    fileInput.setAttribute('data-testid', 'byok-import-file-input');
+    fileInput.addEventListener('change', function (ev) {
+      var files = ev.target && ev.target.files;
+      if (!files || !files[0]) return;
+      var file = files[0];
+      if (file.size > BYOK_BUNDLE_MAX_BYTES) {
+        setStatus('err', 'Selected file exceeds 2 MB limit.');
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        importRawText = typeof reader.result === 'string' ? reader.result : '';
+        statusMsg = '';
+        render();
+      };
+      reader.onerror = function () {
+        setStatus('err', 'Failed to read selected JSON file.');
+      };
+      reader.readAsText(file, 'utf-8');
+    });
+    panel.appendChild(fileInput);
+
+    var pickFileBtn = document.createElement('button');
+    pickFileBtn.type = 'button';
+    pickFileBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    pickFileBtn.setAttribute('data-testid', 'byok-import-file-btn');
+    pickFileBtn.textContent = 'Choose .json File';
+    pickFileBtn.addEventListener('click', function () {
+      fileInput.click();
+    });
+
+    var pasteBtn = document.createElement('button');
+    pasteBtn.type = 'button';
+    pasteBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    pasteBtn.setAttribute('data-testid', 'byok-import-paste-btn');
+    pasteBtn.textContent = 'Paste Clipboard';
+    pasteBtn.addEventListener('click', function () {
+      readBundleTextFromClipboard().then(function (txt) {
+        if (!txt || !txt.trim()) {
+          setStatus('err', 'Clipboard is empty.');
+          return;
+        }
+        importRawText = txt;
+        statusMsg = '';
+        render();
+      });
+    });
+
+    srcRow.appendChild(pickFileBtn);
+    srcRow.appendChild(pasteBtn);
+    panel.appendChild(srcRow);
+
+    var imArea = document.createElement('textarea');
+    imArea.className = 'agy-ai-transfer-textarea';
+    imArea.setAttribute('data-testid', 'byok-import-textarea');
+    imArea.placeholder = 'Paste agy-byok-bundle-v1 JSON here or choose a .json file above...';
+    imArea.value = importRawText;
+    imArea.addEventListener('input', function (e) {
+      var prevEnc = Boolean(inspectByokBundleText(importRawText).encrypted);
+      importRawText = e.target.value || '';
+      var nextInsp = inspectByokBundleText(importRawText);
+      if (Boolean(nextInsp.encrypted) !== prevEnc) {
+        render();
+        return;
+      }
+      if (nextInsp.empty) {
+        imBadge.className = 'agy-ai-transfer-badge';
+        imBadge.textContent = 'agy-byok-bundle-v1';
+      } else if (!nextInsp.ok) {
+        imBadge.className = 'agy-ai-transfer-badge err';
+        imBadge.textContent = nextInsp.error || 'Invalid JSON';
+      } else if (nextInsp.encrypted) {
+        imBadge.className = 'agy-ai-transfer-badge enc';
+        imBadge.textContent = 'Encrypted (AES-256-GCM)';
+      } else {
+        imBadge.className = 'agy-ai-transfer-badge ok';
+        imBadge.textContent = 'Plaintext (' + (nextInsp.profileCount || 0) + ' profile(s))';
+      }
+    });
+    panel.appendChild(imArea);
+
+    if (inspection.encrypted) {
+      var imPassRow = document.createElement('div');
+      imPassRow.className = 'agy-ai-row';
+      var imPassInput = document.createElement('input');
+      imPassInput.type = showImportPass ? 'text' : 'password';
+      imPassInput.className = 'agy-ai-input';
+      imPassInput.setAttribute('data-testid', 'byok-import-passphrase');
+      imPassInput.autocomplete = 'off';
+      imPassInput.spellcheck = false;
+      imPassInput.placeholder = 'Enter bundle passphrase to decrypt';
+      imPassInput.value = importPassphrase;
+      imPassInput.addEventListener('input', function (e) {
+        importPassphrase = e.target.value || '';
+      });
+      var imTogglePass = document.createElement('button');
+      imTogglePass.type = 'button';
+      imTogglePass.className = 'agy-ai-btn agy-ai-btn-sm';
+      imTogglePass.textContent = showImportPass ? 'Hide' : 'Show';
+      imTogglePass.addEventListener('click', function () {
+        showImportPass = !showImportPass;
+        render();
+      });
+      imPassRow.appendChild(imPassInput);
+      imPassRow.appendChild(imTogglePass);
+      panel.appendChild(imPassRow);
+    }
+
+    var modeRow = document.createElement('div');
+    modeRow.className = 'agy-ai-row';
+    var modeHint = document.createElement('span');
+    modeHint.className = 'agy-ai-hint';
+    modeHint.textContent = 'Import mode:';
+    var repBtn = document.createElement('button');
+    repBtn.type = 'button';
+    repBtn.className = 'agy-ai-preset-chip' + (importStrategy === 'replace' ? ' active' : '');
+    repBtn.textContent = 'Replace all';
+    repBtn.addEventListener('click', function () {
+      importStrategy = 'replace';
+      render();
+    });
+    var mrgBtn = document.createElement('button');
+    mrgBtn.type = 'button';
+    mrgBtn.className = 'agy-ai-preset-chip' + (importStrategy === 'merge' ? ' active' : '');
+    mrgBtn.textContent = 'Merge';
+    mrgBtn.addEventListener('click', function () {
+      importStrategy = 'merge';
+      render();
+    });
+    modeRow.appendChild(modeHint);
+    modeRow.appendChild(repBtn);
+    modeRow.appendChild(mrgBtn);
+    panel.appendChild(modeRow);
+
+    var imBtns = document.createElement('div');
+    imBtns.className = 'agy-ai-row';
+
+    var applyImportBtn = document.createElement('button');
+    applyImportBtn.type = 'button';
+    applyImportBtn.className = 'agy-ai-btn agy-ai-btn-sm agy-ai-btn-primary';
+    applyImportBtn.setAttribute('data-testid', 'byok-import-apply');
+    applyImportBtn.disabled = isImporting;
+    applyImportBtn.textContent = isImporting ? 'Importing...' : 'Import & Apply';
+    applyImportBtn.addEventListener('click', function () {
+      if (isImporting) return;
+      isImporting = true;
+      render();
+      importByokBundle(importRawText, importPassphrase).then(function (res) {
+        isImporting = false;
+        if (!res || !res.ok) {
+          setStatus('err', (res && res.error) ? res.error : 'Import validation failed.');
+          return;
+        }
+        var nextCfg = mergeImportedProfilesIntoConfig(cfg, res.config, importStrategy);
+        var saved = saveAiConfigToBridge(nextCfg);
+        if (!saved) {
+          setStatus('err', 'Validated bundle, but failed to save to Android Bridge.');
+          return;
+        }
+        cfg = nextCfg;
+        editingProfileId = cfg.activeProfileId || (cfg.profiles[0] ? cfg.profiles[0].id : '');
+        profilesDirty = false;
+        resetTransferState();
+        try {
+          var summaryEls = document.querySelectorAll('[data-agy-ai-summary="1"]');
+          for (var si = 0; si < summaryEls.length; si++) {
+            if (typeof getActiveSummaryText === 'function') {
+              summaryEls[si].textContent = getActiveSummaryText();
+            }
+          }
+          if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.refreshCatalog === 'function') {
+            window.__agGoogleAccounts.refreshCatalog();
+          }
+        } catch (_) {}
+        setStatus('ok', 'Imported ' + res.profileCount + ' profile(s) (' + (res.encrypted ? 'decrypted AES-256-GCM' : 'plaintext') + ') and saved.');
+      }, function (err) {
+        isImporting = false;
+        setStatus('err', 'Import error: ' + String(err && err.message ? err.message : err));
+      });
+    });
+
+    var cancelImBtn = document.createElement('button');
+    cancelImBtn.type = 'button';
+    cancelImBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    cancelImBtn.textContent = 'Cancel';
+    cancelImBtn.addEventListener('click', function () {
+      resetTransferState();
+      statusMsg = '';
+      render();
+    });
+
+    imBtns.appendChild(applyImportBtn);
+    imBtns.appendChild(cancelImBtn);
+    panel.appendChild(imBtns);
+    container.appendChild(panel);
+  }
+
   function renderProfilesTab(body) {
     renderModeBanner(body);
 
@@ -927,6 +1318,36 @@ function openAiModelsModal(initialProvider, initialTab) {
           + 'Switch to <b>"Custom API Key"</b> above to configure multiple API profiles with automatic credit/error failover ('
           + savedCount + ' saved profile(s) ready).');
       infoSec.appendChild(infoText);
+
+      var offTransferRow = document.createElement('div');
+      offTransferRow.className = 'agy-ai-row';
+      if (savedCount > 0) {
+        var offExpBtn = document.createElement('button');
+        offExpBtn.type = 'button';
+        offExpBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        offExpBtn.setAttribute('data-testid', 'byok-export-btn');
+        offExpBtn.textContent = 'Export';
+        offExpBtn.addEventListener('click', function () {
+          transferMode = (transferMode === 'export') ? '' : 'export';
+          statusMsg = '';
+          render();
+        });
+        offTransferRow.appendChild(offExpBtn);
+      }
+      var offImpBtn = document.createElement('button');
+      offImpBtn.type = 'button';
+      offImpBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      offImpBtn.setAttribute('data-testid', 'byok-import-btn');
+      offImpBtn.textContent = 'Import';
+      offImpBtn.addEventListener('click', function () {
+        transferMode = (transferMode === 'import') ? '' : 'import';
+        statusMsg = '';
+        render();
+      });
+      offTransferRow.appendChild(offImpBtn);
+      infoSec.appendChild(offTransferRow);
+      renderTransferPanel(infoSec);
+
       body.appendChild(infoSec);
       return;
     }
@@ -1030,9 +1451,47 @@ function openAiModelsModal(initialProvider, initialTab) {
       profHdrBtns.appendChild(resetHealthBtn);
     }
 
+    var exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    exportBtn.setAttribute('data-testid', 'byok-export-btn');
+    exportBtn.title = 'Export BYOK profiles bundle (agy-byok-bundle-v1) for Desktop Companion Proxy or backup';
+    exportBtn.textContent = 'Export';
+    exportBtn.addEventListener('click', function () {
+      if (transferMode === 'export') {
+        resetTransferState();
+      } else {
+        exportPassphrase = '';
+        transferMode = 'export';
+      }
+      statusMsg = '';
+      render();
+    });
+    profHdrBtns.appendChild(exportBtn);
+
+    var importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    importBtn.setAttribute('data-testid', 'byok-import-btn');
+    importBtn.title = 'Import BYOK profiles bundle (agy-byok-bundle-v1)';
+    importBtn.textContent = 'Import';
+    importBtn.addEventListener('click', function () {
+      if (transferMode === 'import') {
+        resetTransferState();
+      } else {
+        importPassphrase = '';
+        transferMode = 'import';
+      }
+      statusMsg = '';
+      render();
+    });
+    profHdrBtns.appendChild(importBtn);
+
     profHeader.appendChild(profLabel);
     profHeader.appendChild(profHdrBtns);
     profSec.appendChild(profHeader);
+
+    renderTransferPanel(profSec);
 
     var failoverBar = document.createElement('div');
     failoverBar.className = 'agy-ai-failover-bar';

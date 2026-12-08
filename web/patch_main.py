@@ -799,14 +799,70 @@ def patch_google_accounts_hooks(content):
 
 
 def patch_hybrid_models(content):
-    """Separate Custom API Key models into their own Model Picker section."""
-    if "__agHybridModelsPatch" in content:
-        print("[web-patch] Hybrid models patch already present in main.js")
+    """Separate Custom API Key models into their own Model Picker section and disable BYOK on Cloud Remote."""
+    if "__agHybridModelsPatch" in content and "__agCloudRemoteByokFilterPatch" in content:
+        print("[web-patch] Hybrid models & Cloud Remote BYOK filter patch already present in main.js")
         return content, False
 
     modified = False
 
-    # Model Picker dropdown (bDd): separate Google Account and Custom API Key sections
+    # 1. Detect Cloud Remote (BACKEND_TYPE_REMOTE_AICODE = 2/3 or remote-agent) in mDd while keeping
+    #    Local (1) and Paired Remote Desktop (BACKEND_TYPE_REMOTE_CONTROL = 4 / q !== void 0) enabled.
+    mdd_top_target = (
+        'function mDd({placement:a,conversationId:b,fallbackConversationId:c,isSideQuestion:d=!1,canStartSideQuestion:f=!d,bestOfNConfig:g,footerExtra:h,orchestratorPickable:k=!0}){'
+        'var l=oL(),{cascadeContext:m}=xK(),n=m.state?.agentStateProvider,p=bm(),q=yV(b,c),r=onc(b,c),'
+    )
+    mdd_top_repl = (
+        'function mDd({placement:a,conversationId:b,fallbackConversationId:c,isSideQuestion:d=!1,canStartSideQuestion:f=!d,bestOfNConfig:g,footerExtra:h,orchestratorPickable:k=!0}){'
+        '/*__agCloudRemoteByokFilterPatch*/'
+        'var l=oL(),{cascadeContext:m}=xK(),n=m.state?.agentStateProvider,p=bm(),q=yV(b,c),r=onc(b,c),'
+        '_agIsByokOpt=ia=>!!(ia&&((typeof ia.modelId==="string"&&ia.modelId.indexOf("agy-byok::")===0)||(typeof ia.value==="number"&&ia.value>=2500&&ia.value<=2649))),'
+        '_agCid=c??b,'
+        '_agCidRes=cm(ia=>_agCid!==void 0&&tp(ia,_agCid)===void 0?vV(ia,_agCid):void 0)??_agCid,'
+        '_agBt=YP(_agCidRes,void 0,!1),'
+        '_agDp=EP(),_agDok=mOc(),_agDpid=_agDp&&_agDok?_agDp:void 0,_agPms=So(),'
+        '_agDps=fm((0,F.useMemo)(()=>_agDpid&&_agPms?_agPms.getProjectStateProvider(_agDpid):void 0,[_agDpid,_agPms])),'
+        '_agClEn=fm(_agPms?.cloudEnabledProvider)??!0,'
+        '_agDenv=cm(ia=>_agDpid?ia.newConvoResourceSelector?.selectedEnvironmentByProject?.[_agDpid]:void 0),'
+        '_agDbt=_agDps?.project?.backendType,'
+        '_agDraftCloud=_agDok&&(vZ(_agDbt,_agDenv,_agClEn)||_agDbt===2||_agDbt===3),'
+        '_agIsCloudRemote=q===void 0&&(r==="remote-agent"||(_agCidRes!==void 0?(_agBt===2||_agBt===3):_agDraftCloud)),'
+    )
+    mdd_seed_target = '(0,F.useEffect)(()=>{b===void 0||B||y||!Q||p(D8a({conversationId:b,model:Q.value,customLabel:Q.label,...(r!==void 0&&{scope:r})}))},[b,B,y,Q,p,r]);'
+    mdd_seed_repl = (
+        '(0,F.useEffect)(()=>{b===void 0||B||y||!Q||(_agIsCloudRemote&&_agIsByokOpt(Q))||p(D8a({conversationId:b,model:Q.value,customLabel:Q.label,...(r!==void 0&&{scope:r})}))},[b,B,y,Q,p,r,_agIsCloudRemote]);'
+        '(0,F.useEffect)(()=>{if(_agIsCloudRemote&&!L&&!y&&Q&&_agIsByokOpt(Q)&&(b!==void 0||r==="remote-agent")){var _gf=(w||[]).find(ia=>ia&&!ia.disabled&&!_agIsByokOpt(ia)&&!jV(ia)&&ia.value!==H.Model.UNSPECIFIED);_gf&&p(B8a({conversationId:b,...(c!==void 0&&{fallbackConversationId:c}),model:_gf.value,...(r!==void 0&&{scope:r})}))}},[_agIsCloudRemote,L,y,Q,w,b,c,r,p]);'
+    )
+    mdd_w_target = (
+        'W=(0,F.useCallback)((ia,ra)=>{if(!L){l(fh.MODEL_CHANGED,"model_selector_button",{extra:{name:ia.label,...(ra&&{context_window:ra})}});'
+        'var wa=ia.isCustom?ia:kDd(w,t,ia.label);if(wa){ia=n?.getState();let oa=ia?.trajectorySlice;p(B8a({conversationId:b,...(c!==void 0&&{fallbackConversationId:c}),model:wa.value,customLabel:wa.isCustom?wa.label:void 0,contextWindow:ra,pick:{atStep:oa?.totalStepsLength||\n'
+        'oa?.stepsInSlice.length||0,queuedMessageIds:gLc(ia)},...(r!==void 0&&{scope:r})}));V(wa)}else console.error(`[Model Select] Invalid model label: ${ia.label}`);R()?.focus()}},[L,p,w,t,b,c,R,l,n,V,r])'
+    )
+    mdd_w_repl = (
+        'W=(0,F.useCallback)((ia,ra)=>{if(!L&&!(_agIsCloudRemote&&_agIsByokOpt(ia))){l(fh.MODEL_CHANGED,"model_selector_button",{extra:{name:ia.label,...(ra&&{context_window:ra})}});'
+        'var wa=ia.isCustom?ia:kDd(w,t,ia.label);if(wa&&!(_agIsCloudRemote&&_agIsByokOpt(wa))){ia=n?.getState();let oa=ia?.trajectorySlice;p(B8a({conversationId:b,...(c!==void 0&&{fallbackConversationId:c}),model:wa.value,customLabel:wa.isCustom?wa.label:void 0,contextWindow:ra,pick:{atStep:oa?.totalStepsLength||\n'
+        'oa?.stepsInSlice.length||0,queuedMessageIds:gLc(ia)},...(r!==void 0&&{scope:r})}));V(wa)}else if(!wa)console.error(`[Model Select] Invalid model label: ${ia.label}`);R()?.focus()}},[L,p,w,t,b,c,R,l,n,V,r,_agIsCloudRemote])'
+    )
+    mdd_idd_target = 'F.createElement(iDd,{placement:a,selectedModel:k,setSelectedModel:W,'
+    mdd_idd_repl = 'F.createElement(iDd,{placement:a,selectedModel:k,setSelectedModel:W,isCloudRemote:_agIsCloudRemote,'
+    if mdd_top_target in content and mdd_seed_target in content and mdd_w_target in content and mdd_idd_target in content:
+        content = (
+            content.replace(mdd_top_target, mdd_top_repl, 1)
+            .replace(mdd_seed_target, mdd_seed_repl, 1)
+            .replace(mdd_w_target, mdd_w_repl, 1)
+            .replace(mdd_idd_target, mdd_idd_repl, 1)
+        )
+        modified = True
+    else:
+        print(
+            f"[web-patch] WARNING: mDd Cloud Remote BYOK filter patterns did not match "
+            f"(top={mdd_top_target in content}, seed={mdd_seed_target in content}, "
+            f"w={mdd_w_target in content}, idd={mdd_idd_target in content})",
+            file=sys.stderr,
+        )
+
+    # 2. Model Picker dropdown (bDd): separate Google Account and Custom API Key sections,
+    #    disabling BYOK rows with clear "Local / Desktop only" badge on Cloud Remote.
     cmd_target = (
         'var bDd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,customModels:d,onAddCustomModel:f,onEditCustomModel:g,showCustomModelHeader:h,bestOfNConfig:k,isModelListLoading:l}=rV(),'
         '{scrollRef:m,overflow:n,onScroll:p}=HJ(),q=k?.isBestOfNEnabled??!1,r=a!==void 0&&!q,{available:t,locked:v}=F.useMemo(()=>r?ZCd(b):{available:b,locked:[]},[r,b]);'
@@ -817,13 +873,13 @@ def patch_hybrid_models(content):
         'F.createElement("div",{"data-testid":"model-selector-empty",className:"flex flex-col items-center gap-3 px-2 py-4"},F.createElement("span",{className:"text-sm opacity-50"},"No models available"),F.createElement(TCd,{refreshModels:c})),'
     )
     cmd_repl = (
-        'var bDd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,customModels:d,onAddCustomModel:f,onEditCustomModel:g,showCustomModelHeader:h,bestOfNConfig:k,isModelListLoading:l}=rV(),'
+        'var bDd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,customModels:d,onAddCustomModel:f,onEditCustomModel:g,showCustomModelHeader:h,bestOfNConfig:k,isModelListLoading:l,isCloudRemote:_agCloud}=rV(),'
         '{scrollRef:m,overflow:n,onScroll:p}=HJ(),q=k?.isBestOfNEnabled??!1,r=a!==void 0&&!q,{available:t,locked:v}=F.useMemo(()=>r?ZCd(b):{available:b,locked:[]},[r,b]);'
         'if(l)return F.createElement(UCd,{refreshModels:c});'
         '/*__agHybridModelsPatch*/'
         'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649)));'
         'var _gGroups=[],_byokOpts=[];'
-        't.forEach(x=>{var _go=[];(x.options||[]).forEach(o=>{if(_isByok(o)){_byokOpts.push(o)}else{_go.push(o)}});if(_go.length>0)_gGroups.push({...x,options:_go})});'
+        't.forEach(x=>{var _go=[];(x.options||[]).forEach(o=>{if(_isByok(o)){_byokOpts.push(_agCloud?{...o,disabled:!0,tagTitle:"Local / Desktop only",tagDescription:"Custom API Key (BYOK) models run locally on Android or via Paired Remote Desktop and are unavailable on Cloud Remote."}:o)}else{_go.push(o)}});if(_go.length>0)_gGroups.push({...x,options:_go})});'
         'var w=_gGroups.length>0||_byokOpts.length>0;'
         'a=F.createElement(F.Fragment,null,'
         'F.createElement("div",{"data-testid":"model-selector-header",className:"text-sm px-2 pb-1 text-muted-foreground font-medium"},q?"Best of N Models":(_byokOpts.length>0?"Google Account":"Model")),'
@@ -831,11 +887,11 @@ def patch_hybrid_models(content):
         'F.createElement("div",{"data-testid":"model-selector-empty",className:"flex flex-col items-center gap-3 px-2 py-4"},F.createElement("span",{className:"text-sm opacity-50"},"No models available"),F.createElement(TCd,{refreshModels:c})),'
         '!q&&(_byokOpts.length>0||window.__agAiModels)&&F.createElement(F.Fragment,null,'
         'F.createElement(CO,{className:"shrink-0 !mx-0"}),'
-        'F.createElement("div",{className:"flex items-center justify-between px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground"},'
-        'F.createElement("span",null,"Custom API Key"),'
-        'F.createElement("button",{type:"button",className:"text-xs text-primary hover:underline cursor-pointer bg-transparent border-0 p-0",onClick:ev=>{ev.stopPropagation();window.__agOpenAiModelsModal?.()}},"Manage")),'
+        'F.createElement("div",{"data-testid":"byok-section-header",className:"flex items-center justify-between gap-2 px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground"},'
+        'F.createElement("span",{className:"inline-flex items-center gap-1.5 min-w-0"},"Custom API Key",_agCloud&&F.createElement("span",{"data-testid":"byok-cloud-disabled-badge",className:"text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-secondary text-muted-foreground"},"Local / Desktop only")),'
+        'F.createElement("button",{type:"button",className:"text-xs text-primary hover:underline cursor-pointer bg-transparent border-0 p-0 shrink-0",onClick:ev=>{ev.stopPropagation();window.__agOpenAiModelsModal?.()}},"Manage")),'
         '_byokOpts.length>0?F.createElement(YCd,{key:"agy-byok-section",group:{groupName:"Custom API Key",options:_byokOpts}}):'
-        'F.createElement(yO,{onClick:()=>{window.__agOpenAiModelsModal?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Configure API Key models..."))),'
+        '(_agCloud?F.createElement("div",{"data-testid":"byok-cloud-disabled-note",className:"px-2 py-1.5 text-xs text-muted-foreground opacity-75"},"Local / Desktop only \u2014 unavailable on Cloud Remote"):F.createElement(yO,{onClick:()=>{window.__agOpenAiModelsModal?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Configure API Key models...")))),'
     )
     if cmd_target in content:
         content = content.replace(cmd_target, cmd_repl, 1)
@@ -851,8 +907,8 @@ def patch_hybrid_models(content):
     else:
         print("[web-patch] WARNING: $ld pattern did not match in main.js", file=sys.stderr)
 
-    if modified and "__agHybridModelsPatch" in content:
-        print("[web-patch] Successfully patched Hybrid Custom API Key section (__agHybridModelsPatch)")
+    if modified and "__agHybridModelsPatch" in content and "__agCloudRemoteByokFilterPatch" in content:
+        print("[web-patch] Successfully patched Hybrid Custom API Key section & Cloud Remote BYOK filter (__agHybridModelsPatch / __agCloudRemoteByokFilterPatch)")
     return content, modified
 
 
@@ -928,18 +984,18 @@ def patch_hybrid_orchestrator(content):
     )
     xb_repl = (
         'var Slc=({rows:a,index:b,selected:c,defaultModelOption:d,onPick:f,defaultOption:g,submenuCollisionBoundary:h,hideThinkingEffort:k=!1,veKey:l,hybridMeta:_hm})=>{var m=rRb();(0,F.useContext)(Plc);var n=v=>{if(l!==void 0)a:switch(v){case "default":break a;case "model":break a;case "effort_level":break a;default:throw Error(`Unhandled orchestrator option kind: ${v}`);}},p=v=>v?eV(v,b)??fV(v,b)?.base:void 0,q=p(c),r=p(d),t=(0,F.useMemo)(()=>a.some(v=>v.kind==="model"?olc(v.option.iconDetails):!!pV(...Array.from(v.group.byEffort.values(),w=>w.iconDetails))),[a]),'
-        '_hideByok=!!(_hm&&!_hm.enabled),_showHyb=!!(_hm&&_hm.enabled),'
+        '_hideByok=!!(_hm&&!_hm.enabled),_showHyb=!!(_hm&&_hm.enabled),_cloudBlk=!!(_hm&&_hm.isCloudRemote),'
         '_hp=_showHyb?p(_hm.plannerOpt):void 0,_hpVal=_showHyb?_hm.plannerOpt?.value:void 0,'
         '_he=_showHyb?(_hm.executorGroupKey??p(_hm.executorOpt)):void 0,_heVal=_showHyb?_hm.executorOpt?.value:void 0,'
         '_roleTag=(isP,isE)=>isP||isE?F.createElement("span",{className:"shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded-full "+(isP?"bg-blue-500/15 text-blue-600 dark:text-blue-400":"bg-emerald-500/15 text-emerald-600 dark:text-emerald-400")},isP&&isE?"Plan+Exec":(isP?"Planner":"Executor")):null,'
         '_isB=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649))),'
         '_isBR=v=>v.kind==="model"?_isB(v.option):[...v.group.byEffort.values()].some(_isB),'
         '_gR=[],_bR=[];a.forEach(v=>{(_isBR(v)?_bR:_gR).push(v)});var _showB=!(_hideByok&&_gR.length>0);'
-        'var _rr=v=>{if(v.kind==="model"||k){var w=v.kind==="family"&&d!==void 0&&r===v.groupKey;let B=v.kind==="family"?w?d:v.group.byEffort.get(Xkc(b,k?void 0:c,v.groupKey)??v.group.efforts[0])??v.group.byEffort.get(v.group.efforts[0]):v.option;if(!B)return null;w=v.kind==="family"?v.groupKey:v.option.value;var x=v.kind==="family"?v.group.base:k?elc(v.option,b,!0):v.option.label;let _isFam=v.kind==="family",C=_isFam?q===v.groupKey:v.option.value===c?.value;v=v.kind==="family"?pV(C?c?.iconDetails:void 0,B.iconDetails,...Array.from(v.group.byEffort.values(),D=>D.iconDetails)):pV(v.option.iconDetails);let _ib=_isB(B),_isP=_showHyb&&(_isFam?_hp===w:B.value===_hpVal),_isE=_showHyb&&(_isFam?_he===w:B.value===_heVal),_rt=_roleTag(_isP,_isE),_cn=[(t?"gap-1.5!":""),((_ib||_rt)?"justify-between gap-2":"")].filter(Boolean).join(" ")||void 0;return F.createElement(yO,{key:w,"data-testid":"orchestrator-picker-row","data-model-label":x,selected:C,className:_cn,onClick:D=>{n("model",D.currentTarget);f(B);m()}},F.createElement("span",{className:"flex items-center gap-1.5 min-w-0"},F.createElement(qV,{iconDetails:v,reserveSlot:t}),F.createElement("span",{className:"truncate"},x)),(_ib||_rt)&&F.createElement("span",{className:"shrink-0 inline-flex items-center gap-1"},_rt,_ib&&F.createElement("span",{className:"text-[10px] px-1 rounded border opacity-65"},"API Key")))}var y=v.group;v=v.groupKey;w=q===v;var z=Xkc(b,c,v)??y.efforts[0];x=y.byEffort.get(z);x=pV(x?.iconDetails,...Array.from(y.byEffort.values(),B=>B.iconDetails));var A=B=>{var C=y.byEffort.get(B);return C?hV(B,b,C):B},_isP=_showHyb&&_hp===v,_isE=_showHyb&&_he===v,_rt=_roleTag(_isP,_isE);return F.createElement(FO,{key:v,title:y.base},F.createElement(GO,{selected:w,"data-testid":"orchestrator-picker-row","data-model-base":y.base,onDesktopClick:()=>{var B=y.byEffort.get(z);B&&(n("model"),f(B),m())}},F.createElement(qV,{iconDetails:x,reserveSlot:t}),F.createElement("span",{className:"truncate text-left"},y.base),F.createElement("span",{className:"shrink-0 opacity-70"},A(z)),_rt),F.createElement(xO,{side:"right",align:"start",collisionBoundary:h,className:"min-w-40"},F.createElement(AO,{value:w?z:"",onValueChange:B=>{if(B=y.byEffort.get(B))n("effort_level"),f(B),m()}},y.efforts.map(B=>F.createElement(BO,{key:B,value:B},F.createElement("span",{"data-testid":"orchestrator-picker-effort","data-effort":B},A(B)))))))};'
+        'var _rr=v=>{if(v.kind==="model"||k){var w=v.kind==="family"&&d!==void 0&&r===v.groupKey;let B=v.kind==="family"?w?d:v.group.byEffort.get(Xkc(b,k?void 0:c,v.groupKey)??v.group.efforts[0])??v.group.byEffort.get(v.group.efforts[0]):v.option;if(!B)return null;w=v.kind==="family"?v.groupKey:v.option.value;var x=v.kind==="family"?v.group.base:k?elc(v.option,b,!0):v.option.label;let _isFam=v.kind==="family",C=_isFam?q===v.groupKey:v.option.value===c?.value;v=v.kind==="family"?pV(C?c?.iconDetails:void 0,B.iconDetails,...Array.from(v.group.byEffort.values(),D=>D.iconDetails)):pV(v.option.iconDetails);let _ib=_isB(B),_cb=_cloudBlk&&_ib,_isP=_showHyb&&(_isFam?_hp===w:B.value===_hpVal),_isE=_showHyb&&(_isFam?_he===w:B.value===_heVal),_rt=_roleTag(_isP,_isE),_cn=[(t?"gap-1.5!":""),((_ib||_rt)?"justify-between gap-2":"")].filter(Boolean).join(" ")||void 0;return F.createElement(yO,{key:w,"data-testid":"orchestrator-picker-row","data-model-label":x,selected:C,disabled:_cb,className:_cn,onClick:D=>{if(_cb)return;n("model",D.currentTarget);f(B);m()}},F.createElement("span",{className:"flex items-center gap-1.5 min-w-0"},F.createElement(qV,{iconDetails:v,reserveSlot:t}),F.createElement("span",{className:"truncate"},x)),(_ib||_rt)&&F.createElement("span",{className:"shrink-0 inline-flex items-center gap-1"},_rt,_ib&&F.createElement("span",{className:"text-[10px] px-1 rounded border opacity-65"},_cb?"Local / Desktop only":"API Key")))}var y=v.group,_cbFam=_cloudBlk&&_isBR(v);v=v.groupKey;w=q===v;var z=Xkc(b,c,v)??y.efforts[0];x=y.byEffort.get(z);x=pV(x?.iconDetails,...Array.from(y.byEffort.values(),B=>B.iconDetails));var A=B=>{var C=y.byEffort.get(B);return C?hV(B,b,C):B},_isP=_showHyb&&_hp===v,_isE=_showHyb&&_he===v,_rt=_roleTag(_isP,_isE);return F.createElement(FO,{key:v,title:y.base},F.createElement(GO,{selected:w,disabled:_cbFam,"data-testid":"orchestrator-picker-row","data-model-base":y.base,onDesktopClick:()=>{if(_cbFam)return;var B=y.byEffort.get(z);B&&(n("model"),f(B),m())}},F.createElement(qV,{iconDetails:x,reserveSlot:t}),F.createElement("span",{className:"truncate text-left"},y.base),F.createElement("span",{className:"shrink-0 opacity-70"},_cbFam?"Local / Desktop only":A(z)),_rt),F.createElement(xO,{side:"right",align:"start",collisionBoundary:h,className:"min-w-40"},F.createElement(AO,{value:w?z:"",onValueChange:B=>{if(_cbFam)return;if(B=y.byEffort.get(B))n("effort_level"),f(B),m()}},y.efforts.map(B=>F.createElement(BO,{key:B,value:B},F.createElement("span",{"data-testid":"orchestrator-picker-effort","data-effort":B},A(B)))))))};'
         'return F.createElement(F.Fragment,null,'
         '_showHyb&&F.createElement("div",{className:"mx-1.5 my-1 px-2 py-1.5 rounded-md border text-[11px] leading-tight bg-emerald-500/10 border-emerald-500/30"},F.createElement("div",{className:"flex items-center justify-between gap-2 font-semibold"},F.createElement("span",null,"Hybrid Orchestrator"),F.createElement("span",{className:"text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"},"ON")),F.createElement("div",{className:"opacity-80 truncate mt-0.5"},"Planner: ",_hm.plannerLabel),F.createElement("div",{className:"opacity-80 truncate"},"Executor: ",_hm.executorLabel)),'
         'g&&F.createElement(F.Fragment,null,F.createElement(yO,{"data-testid":"orchestrator-picker-default",selected:g.selected,className:t?"gap-1.5!":void 0,onClick:v=>{n("default",v.currentTarget);g.onPick();m()}},F.createElement(qV,{iconDetails:void 0,reserveSlot:t}),F.createElement("span",{className:"truncate"},"Default (Gemini Pro)")),(_gR.length>0||(_showB&&_bR.length>0))&&F.createElement(CO,null)),'
-        '(_showB&&_bR.length>0)?F.createElement(F.Fragment,null,_gR.length>0&&F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Google Account"),_gR.map(_rr),_gR.length>0&&F.createElement(CO,null),F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Custom API Key"),_bR.map(_rr)):_gR.map(_rr))};'
+        '(_showB&&_bR.length>0)?F.createElement(F.Fragment,null,_gR.length>0&&F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},"Google Account"),_gR.map(_rr),_gR.length>0&&F.createElement(CO,null),F.createElement("div",{className:"px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground"},_cloudBlk?"Custom API Key (Local / Desktop only)":"Custom API Key"),_bR.map(_rr)):_gR.map(_rr))};'
     )
     if xb_target in content:
         content = content.replace(xb_target, xb_repl, 1)
@@ -971,12 +1027,12 @@ def patch_hybrid_orchestrator(content):
         'B!==void 0?m.get(B):void 0;B===void 0||!G||G.size<2?D.push(E):C.has(B)||(C.add(B),D.push(A&&E.disabled?G.values().next().value??E:E))}A=D}return{...z,options:t?ilc(A):A}}),[k,m,f,t,h]),y=(0,F.useMemo)(()=>x.some(z=>z.options.some(A=>!!Jlc({model:A,selectedModel:a.selectedModel,effortIndex:m,hideThinkingEffort:f,isBestOfNEnabled:h,collapseOrchestrators:t}).iconDetails))||a.showCustomModelHeader===!0&&(a.customModels??[]).some(z=>olc(z.iconDetails)),[x,h,t,m,f,a.selectedModel,a.showCustomModelHeader,\n'
         'a.customModels]);'
         '(0,F.useEffect)(()=>{var _h=()=>_setAgHybTick(z=>z+1);window.addEventListener("agy:hybrid-orch-changed",_h);return()=>window.removeEventListener("agy:hybrid-orch-changed",_h)},[]);'
-        '(0,F.useEffect)(()=>{var _br={getState:()=>{var fmt=o=>{var _gk=eV(o,m)||"",_tw=fV(o,m),_vb=Ykc(o,m),_ef=_vb&&_vb.effort?_vb.effort:"",_efL=_ef?hV(_ef,m,o):"",_def=_gk?(Xkc(m,void 0,_gk)||""):"";return{value:o.value,modelId:o.modelId||"",label:o.label||o.modelId||String(o.value),isByok:!!(o.modelId&&o.modelId.indexOf("agy-byok::")===0),tagTitle:o.tagTitle||"",disabled:!!o.disabled,groupKey:_gk,baseName:_tw?_tw.base:(_vb?_vb.name:(o.label||o.modelId||String(o.value))),effort:_ef,effortLabel:_efL,defaultEffort:_def}};return{available:!!_agOrchOpt,isOrchestratorSelected:!!jV(a.selectedModel),hybridEnabled:!!_agHybOn,savedHybrid:_agHybCfg,selectedModelLabel:a.selectedModel?.label||"",orchestratorOption:_agOrchOpt?fmt(_agOrchOpt):null,plannerValue:_agPVal,executorValue:_agEVal,effectivePlanner:_agEffP?fmt(_agEffP):null,effectiveExecutor:_agEffE?fmt(_agEffE):null,planners:_agPlanners.map(fmt),executors:_agExecutors.map(fmt)}},'
+        '(0,F.useEffect)(()=>{var _br={getState:()=>{var fmt=o=>{var _gk=eV(o,m)||"",_tw=fV(o,m),_vb=Ykc(o,m),_ef=_vb&&_vb.effort?_vb.effort:"",_efL=_ef?hV(_ef,m,o):"",_def=_gk?(Xkc(m,void 0,_gk)||""):"";return{value:o.value,modelId:o.modelId||"",label:o.label||o.modelId||String(o.value),isByok:!!(o.modelId&&o.modelId.indexOf("agy-byok::")===0),tagTitle:o.tagTitle||"",disabled:!!o.disabled,groupKey:_gk,baseName:_tw?_tw.base:(_vb?_vb.name:(o.label||o.modelId||String(o.value))),effort:_ef,effortLabel:_efL,defaultEffort:_def}};return{available:!!_agOrchOpt,isCloudRemote:!!a.isCloudRemote,isOrchestratorSelected:!!jV(a.selectedModel),hybridEnabled:!!_agHybOn,savedHybrid:_agHybCfg,selectedModelLabel:a.selectedModel?.label||"",orchestratorOption:_agOrchOpt?fmt(_agOrchOpt):null,plannerValue:_agPVal,executorValue:_agEVal,effectivePlanner:_agEffP?fmt(_agEffP):null,effectiveExecutor:_agEffE?fmt(_agEffE):null,planners:_agPlanners.map(fmt),executors:_agExecutors.map(fmt)}},'
         'setModels:async(pv,ev)=>{var st=_agMl?.getState?.();if(!st)return!1;pv=typeof pv==="number"?pv:H.Model.UNSPECIFIED;ev=typeof ev==="number"?ev:H.Model.UNSPECIFIED;if(typeof st.setPrefValues==="function"){await st.setPrefValues({orchestratorModel:pv,orchestratorExecutorModel:ev});return!0}if(typeof st.setPrefValue==="function"){await st.setPrefValue("orchestratorModel",pv);await st.setPrefValue("orchestratorExecutorModel",ev);return!0}return!1},'
         'setDefault:async()=>{var st=_agMl?.getState?.();if(!st)return!1;if(typeof st.setPrefValues==="function"){await st.setPrefValues({orchestratorModel:H.Model.UNSPECIFIED,orchestratorExecutorModel:H.Model.UNSPECIFIED});return!0}if(typeof st.setPrefValue==="function"){await st.setPrefValue("orchestratorModel",H.Model.UNSPECIFIED);await st.setPrefValue("orchestratorExecutorModel",H.Model.UNSPECIFIED);return!0}return!1},'
         'selectOrchestrator:()=>{if(_agOrchOpt&&typeof b==="function"){b(_agOrchOpt);try{a.orchestratorPick?.select?.(H.Model.UNSPECIFIED)}catch(_){}return!0}return!1},'
-        'setHybridEnabled:async(en,pv,ev)=>{var cur=null;try{var r0=localStorage.getItem("agy_hybrid_orchestrator_v1");cur=r0?JSON.parse(r0):null}catch(_){}var ok=!1;if(en){var np=typeof pv==="number"?pv:(_agPVal!==H.Model.UNSPECIFIED?_agPVal:(cur&&typeof cur.plannerValue==="number"?cur.plannerValue:0));var ne=typeof ev==="number"?ev:(_agEVal!==H.Model.UNSPECIFIED?_agEVal:(cur&&typeof cur.executorValue==="number"?cur.executorValue:0));try{localStorage.setItem("agy_hybrid_orchestrator_v1",JSON.stringify({enabled:!0,plannerValue:np,executorValue:ne}))}catch(_){}ok=await _br.setModels(np,ne);_br.selectOrchestrator()}else{var sp=_agPVal!==H.Model.UNSPECIFIED?_agPVal:(cur&&typeof cur.plannerValue==="number"?cur.plannerValue:0);var se=_agEVal!==H.Model.UNSPECIFIED?_agEVal:(cur&&typeof cur.executorValue==="number"?cur.executorValue:0);try{localStorage.setItem("agy_hybrid_orchestrator_v1",JSON.stringify({enabled:!1,plannerValue:sp,executorValue:se}))}catch(_){}ok=await _br.setDefault();if(jV(a.selectedModel)&&(a.selectedModel.modelId==="gemini-pro-orchestrator-hybrid"||a.selectedModel.tagTitle==="Hybrid")&&typeof b==="function"){var _gf=_agPlanners.find(o=>!_agIsBOpt(o))||_agPlanners[0];if(_gf)b(_gf)}}try{window.dispatchEvent(new CustomEvent("agy:hybrid-orch-changed"))}catch(_){}return ok}};window.__agOrchestratorBridge=_br;try{window.dispatchEvent(new CustomEvent("agy:orchestrator-bridge-ready"))}catch(_){}return()=>{if(window.__agOrchestratorBridge===_br)delete window.__agOrchestratorBridge}},[a.selectedModel,_agOrchOpt,_agPVal,_agEVal,_agPlanners,_agExecutors,_agEffP,_agEffE,_agHybOn,v,p,_agMl,b,m,_agHybTick]);'
-        'return F.createElement(Olc.Provider,{value:{...a,setSelectedModel:b,customModels:a.customModels??[],supportsCustomModels:a.supportsCustomModels??!1,showCustomModelHeader:a.showCustomModelHeader??!1,isModelListLoading:a.isModelListLoading??!1,hidePlanAndUsage:c,groups:x,effortIndex:m,hideThinkingEffort:f,orchestratorPlanners:q,orchestratorExecutors:r,orchestratorPlannerIndex:w,orchestratorDefaultPlanner:v,orchestratorExecutorValue:_agEVal,orchestratorExecutorOpt:_agEffE,hybridOrchEnabled:!!_agHybOn,hasModelIcons:y,bestOfNConfig:g}},d&&!c&&F.createElement(Nlc,{open:a.open}),\n'
+        'setHybridEnabled:async(en,pv,ev)=>{var cur=null;try{var r0=localStorage.getItem("agy_hybrid_orchestrator_v1");cur=r0?JSON.parse(r0):null}catch(_){}var ok=!1;if(en){var np=typeof pv==="number"?pv:(_agPVal!==H.Model.UNSPECIFIED?_agPVal:(cur&&typeof cur.plannerValue==="number"?cur.plannerValue:0));var ne=typeof ev==="number"?ev:(_agEVal!==H.Model.UNSPECIFIED?_agEVal:(cur&&typeof cur.executorValue==="number"?cur.executorValue:0));try{localStorage.setItem("agy_hybrid_orchestrator_v1",JSON.stringify({enabled:!0,plannerValue:np,executorValue:ne}))}catch(_){}ok=await _br.setModels(np,ne);_br.selectOrchestrator()}else{var sp=_agPVal!==H.Model.UNSPECIFIED?_agPVal:(cur&&typeof cur.plannerValue==="number"?cur.plannerValue:0);var se=_agEVal!==H.Model.UNSPECIFIED?_agEVal:(cur&&typeof cur.executorValue==="number"?cur.executorValue:0);try{localStorage.setItem("agy_hybrid_orchestrator_v1",JSON.stringify({enabled:!1,plannerValue:sp,executorValue:se}))}catch(_){}ok=await _br.setDefault();if(jV(a.selectedModel)&&(a.selectedModel.modelId==="gemini-pro-orchestrator-hybrid"||a.selectedModel.tagTitle==="Hybrid")&&typeof b==="function"){var _gf=_agPlanners.find(o=>!_agIsBOpt(o))||_agPlanners[0];if(_gf)b(_gf)}}try{window.dispatchEvent(new CustomEvent("agy:hybrid-orch-changed"))}catch(_){}return ok}};window.__agOrchestratorBridge=_br;try{window.dispatchEvent(new CustomEvent("agy:orchestrator-bridge-ready"))}catch(_){}return()=>{if(window.__agOrchestratorBridge===_br)delete window.__agOrchestratorBridge}},[a.selectedModel,a.isCloudRemote,_agOrchOpt,_agPVal,_agEVal,_agPlanners,_agExecutors,_agEffP,_agEffE,_agHybOn,v,p,_agMl,b,m,_agHybTick]);'
+        'return F.createElement(Olc.Provider,{value:{...a,isCloudRemote:!!a.isCloudRemote,setSelectedModel:b,customModels:a.customModels??[],supportsCustomModels:a.supportsCustomModels??!1,showCustomModelHeader:a.showCustomModelHeader??!1,isModelListLoading:a.isModelListLoading??!1,hidePlanAndUsage:c,groups:x,effortIndex:m,hideThinkingEffort:f,orchestratorPlanners:q,orchestratorExecutors:r,orchestratorPlannerIndex:w,orchestratorDefaultPlanner:v,orchestratorExecutorValue:_agEVal,orchestratorExecutorOpt:_agEffE,hybridOrchEnabled:!!_agHybOn,hasModelIcons:y,bestOfNConfig:g}},d&&!c&&F.createElement(Nlc,{open:a.open}),\n'
         'a.children)};'
     )
     if wb_target in content:
@@ -998,14 +1054,14 @@ def patch_hybrid_orchestrator(content):
 
     # 4. Update XCd Orchestrator row to reflect Hybrid ON/OFF and pass hybridMeta to Slc
     yld_ctx_target = '({model:a})=>{var {setSelectedModel:b,selectedModel:c,bestOfNConfig:d,effortIndex:f,hideThinkingEffort:g,orchestratorPlanners:h,orchestratorExecutors:k,orchestratorPlannerIndex:l,orchestratorDefaultPlanner:m,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()'
-    yld_ctx_repl = '({model:a})=>{var {setSelectedModel:b,selectedModel:c,bestOfNConfig:d,effortIndex:f,hideThinkingEffort:g,orchestratorPlanners:h,orchestratorExecutors:k,orchestratorPlannerIndex:l,orchestratorDefaultPlanner:m,orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()'
+    yld_ctx_repl = '({model:a})=>{var {setSelectedModel:b,selectedModel:c,bestOfNConfig:d,effortIndex:f,hideThinkingEffort:g,orchestratorPlanners:h,orchestratorExecutors:k,orchestratorPlannerIndex:l,orchestratorDefaultPlanner:m,orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,isCloudRemote:_agIsCloud,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()'
     yld_row_target = (
         'if(v.kind==="orchestrator"&&D){N=v.orchestratorActive;let fa=v.keptRow,ba=h.find(ha=>ha.value===z)??m;L=B?void 0:h.find(ha=>ha.value===C)??ba;V=B?"Default (Gemini Pro)":L?elc(L,l,g):"The Orchestrator\'s own planner";Z=()=>{D(A?"default":H.Model.UNSPECIFIED);b(fa)};return F.createElement(FO,{title:"Orchestrator"},F.createElement(GO,{selected:N,disabled:S,\n'
         '"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator",onDesktopClick:()=>{b(fa)}},F.createElement(qV,{iconDetails:w,reserveSlot:p}),F.createElement("span",{ref:T,className:"shrink-0 text-sm text-left"},"Orchestrator"),F.createElement("span",{"data-testid":"model-selector-orchestrator-model",className:"min-w-0 truncate opacity-70 text-sm"},V),J&&F.createElement(VCd,{modelWarning:J}),F.createElement(C4,{option:S?a:WCd})),F.createElement(xO,{side:"right",align:"start",className:"min-w-56"},\n'
         'F.createElement(Slc,{rows:E,index:l,selected:N?L:void 0,defaultOption:y?{selected:N&&B,onPick:Z}:void 0,defaultModelOption:ba,onPick:ha=>{ha=ha.value;D((y?A&&ha===ba?.value:ha===ba?.value)?H.Model.UNSPECIFIED:ha);b(fa)},submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"})))}'
     )
     yld_row_repl = (
-        'if(v.kind==="orchestrator"&&D){N=v.orchestratorActive;let fa=v.keptRow,ba=h.find(ha=>ha.value===z)??m;let _agSynth=fa.modelId==="gemini-pro-orchestrator-hybrid"||fa.tagTitle==="Hybrid";if(_agSynth&&!_agHybOn)return F.createElement(yO,{"data-testid":"model-selector-orchestrator","data-model-label":"Hybrid Orchestrator",className:"justify-between gap-2",onClick:()=>{window.__agOpenAiModelsModal?.(null,"orchestrator")}},F.createElement("span",{className:"shrink-0 text-sm text-left"},"Hybrid Orchestrator"),F.createElement("span",{className:"min-w-0 truncate opacity-60 text-xs"},"Off \u2014 tap to enable"),F.createElement(C4,{option:{tagTitle:"Off",tagDescription:"Enable Hybrid Orchestrator to pair Google Account & Custom API Key models"}}));L=B?void 0:h.find(ha=>ha.value===C)??ba;let _agPlanOpt=L??ba;let _agExecShown=_agHybOn?((_agExecVal&&_agExecVal!==H.Model.UNSPECIFIED?k.find(ha=>ha.value===_agExecVal):void 0)||_agDefExecOpt):void 0;V=_agHybOn&&_agExecShown?((_agPlanOpt?elc(_agPlanOpt,l,g):"Default")+" \u2192 "+elc(_agExecShown,f,g)):(B?"Default (Gemini Pro)":L?elc(L,l,g):"The Orchestrator\'s own planner");let _agOrchBadge=S?a:(_agHybOn?{tagTitle:"Hybrid",tagDescription:"Hybrid Orchestrator pairing Google Account & Custom API Key"}:WCd);let _agHybMeta={enabled:!!_agHybOn,plannerOpt:_agPlanOpt,executorOpt:_agExecShown,plannerLabel:_agPlanOpt?elc(_agPlanOpt,l,g):"Default (Gemini Pro)",executorLabel:_agExecShown?elc(_agExecShown,f,g):"Auto",executorGroupKey:_agExecShown?(eV(_agExecShown,f)??fV(_agExecShown,f)?.base):void 0};Z=()=>{D(A?"default":H.Model.UNSPECIFIED);b(fa)};return F.createElement(FO,{title:_agHybOn?"Hybrid Orchestrator":"Orchestrator"},F.createElement(GO,{selected:N,disabled:S,\n'
+        'if(v.kind==="orchestrator"&&D){N=v.orchestratorActive;let fa=v.keptRow,ba=h.find(ha=>ha.value===z)??m;let _agSynth=fa.modelId==="gemini-pro-orchestrator-hybrid"||fa.tagTitle==="Hybrid";if(_agSynth&&_agIsCloud)return F.createElement(yO,{"data-testid":"model-selector-orchestrator","data-model-label":"Hybrid Orchestrator",disabled:!0,className:"justify-between gap-2"},F.createElement("span",{className:"shrink-0 text-sm text-left"},"Hybrid Orchestrator"),F.createElement(C4,{option:{tagTitle:"Local / Desktop only",tagDescription:"Hybrid Orchestrator using Custom API Key models is unavailable on Cloud Remote."}}));if(_agSynth&&!_agHybOn)return F.createElement(yO,{"data-testid":"model-selector-orchestrator","data-model-label":"Hybrid Orchestrator",className:"justify-between gap-2",onClick:()=>{window.__agOpenAiModelsModal?.(null,"orchestrator")}},F.createElement("span",{className:"shrink-0 text-sm text-left"},"Hybrid Orchestrator"),F.createElement("span",{className:"min-w-0 truncate opacity-60 text-xs"},"Off \u2014 tap to enable"),F.createElement(C4,{option:{tagTitle:"Off",tagDescription:"Enable Hybrid Orchestrator to pair Google Account & Custom API Key models"}}));L=B?void 0:h.find(ha=>ha.value===C)??ba;let _agPlanOpt=L??ba;let _agExecShown=_agHybOn?((_agExecVal&&_agExecVal!==H.Model.UNSPECIFIED?k.find(ha=>ha.value===_agExecVal):void 0)||_agDefExecOpt):void 0;V=_agHybOn&&_agExecShown?((_agPlanOpt?elc(_agPlanOpt,l,g):"Default")+" \u2192 "+elc(_agExecShown,f,g)):(B?"Default (Gemini Pro)":L?elc(L,l,g):"The Orchestrator\'s own planner");let _agOrchBadge=S?a:(_agHybOn?{tagTitle:"Hybrid",tagDescription:"Hybrid Orchestrator pairing Google Account & Custom API Key"}:WCd);let _agHybMeta={enabled:!!_agHybOn,isCloudRemote:!!_agIsCloud,plannerOpt:_agPlanOpt,executorOpt:_agExecShown,plannerLabel:_agPlanOpt?elc(_agPlanOpt,l,g):"Default (Gemini Pro)",executorLabel:_agExecShown?elc(_agExecShown,f,g):"Auto",executorGroupKey:_agExecShown?(eV(_agExecShown,f)??fV(_agExecShown,f)?.base):void 0};Z=()=>{D(A?"default":H.Model.UNSPECIFIED);b(fa)};return F.createElement(FO,{title:_agHybOn?"Hybrid Orchestrator":"Orchestrator"},F.createElement(GO,{selected:N,disabled:S,\n'
         '"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator",onDesktopClick:()=>{b(fa)}},F.createElement(qV,{iconDetails:w,reserveSlot:p}),F.createElement("span",{ref:T,className:"shrink-0 text-sm text-left"},_agHybOn?"Hybrid":"Orchestrator"),F.createElement("span",{"data-testid":"model-selector-orchestrator-model",className:"min-w-0 truncate opacity-70 text-sm"},V),J&&F.createElement(VCd,{modelWarning:J}),F.createElement(C4,{option:_agOrchBadge})),F.createElement(xO,{side:"right",align:"start",className:"min-w-56"},\n'
         'F.createElement(Slc,{rows:E,index:l,selected:N?L:void 0,defaultOption:y?{selected:N&&B,onPick:Z}:void 0,defaultModelOption:ba,hybridMeta:_agHybMeta,onPick:ha=>{ha=ha.value;D((y?A&&ha===ba?.value:ha===ba?.value)?H.Model.UNSPECIFIED:ha);b(fa)},submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"}),F.createElement(CO,null),F.createElement(yO,{onClick:()=>{window.__agOpenAiModelsModal?.(null,"orchestrator")}},F.createElement("span",{className:"text-xs text-primary"},_agHybOn?"Configure / Disable Hybrid Orchestrator\u2026":"Enable Hybrid Orchestrator\u2026"))))}'
     )
@@ -1564,6 +1620,101 @@ def patch_terminal_mobile(content):
     return content, modified
 
 
+def patch_context_quota_indicator(content):
+    """Make 'Context and quota indicator' reliably render, open on touch/narrow viewports, and work in Google OAuth + BYOK modes."""
+    if "__agContextIndicatorPatch" in content:
+        print("[web-patch] Context & quota indicator patch already present in main.js")
+        return content, False
+
+    modified = False
+
+    # 1. Safe Jyd subscription via QJ(a) so new conversations (conversationId === undefined) never crash.
+    jyd_target = 'function Jyd(a){a=PJ(a);return dm(a,{selector:Eyd,equalityFn:Fyd})};'
+    jyd_repl = 'function Jyd(a){/*__agContextIndicatorPatch*/var b=QJ(a);return dm(b??NJ,{selector:Eyd,equalityFn:Fyd})};'
+
+    # 2. Render Lyd whenever contextUsageIndicatorEnabled is ON (including new chats & before 1st turn),
+    #    forwarding currentModelConfig + quotaScope (ea) for accurate Model Quota + BYOK display.
+    ehd_target = 'contextUsageIndicator:Sc&&d?F.createElement(Lyd,{conversationId:d}):void 0,'
+    ehd_repl = 'contextUsageIndicator:Sc?F.createElement(Lyd,{conversationId:d,currentModelConfig:ja,quotaScope:ea}):void 0,'
+
+    # 3. Upgrade Lyd: never disappear when enabled; add type="button", finalFocus:!1, viewport clamping,
+    #    mobile sheet "Model Quota" header, zlc.Provider scope, and BYOK model badge.
+    lyd_target = (
+        'function Lyd({conversationId:a}){a=Jyd(a);var b=Kk().get("inputComponent")?.showModelUsage===!0,'
+        '[c,d]=(0,F.useState)(!1),f=Iyd(),g=(0,F.useCallback)(k=>{k&&f();d(k)},[f]);if(!a)return null;'
+        'var h=Math.round(a.usedFraction*100);return F.createElement(aT,{open:c,onOpenChange:g,placement:"top-end"},'
+        'F.createElement(bT,{asChild:!0},F.createElement(VI,{variant:"ghost",size:"icon-lg",'
+        '"data-testid":"context-usage-indicator","aria-label":a.compactedSinceLastCall?'
+        '`Context window about ${h}% full, compacted since the last response`:`Context window ${h}% full`,\n'
+        'className:Mj("rounded-full",a.usedFraction>=.8?"text-warning":"text-muted-foreground")},'
+        'F.createElement(Myd,{fraction:a.usedFraction}))),F.createElement(cT,{className:"w-80 !p-0",scrollable:!0},'
+        'F.createElement(Nyd,{summary:a,percent:h}),b&&F.createElement("div",{className:"border-t border-border px-1 py-2"},'
+        'F.createElement(Blc,null))))}'
+    )
+    lyd_repl = (
+        'function Lyd({conversationId:a,currentModelConfig:_mc,quotaScope:_qs}){'
+        'a=Jyd(a);var b=Kk().get("inputComponent")?.showModelUsage===!0,'
+        '[c,d]=(0,F.useState)(!1),f=Iyd(),g=(0,F.useCallback)(k=>{k&&f();d(k)},[f]),'
+        '_isMobSheet=$N()||(GZb()<2&&uM()),'
+        '_isByok=!!(_mc&&((typeof _mc.modelId==="string"&&_mc.modelId.indexOf("agy-byok::")===0)||(typeof _mc.value==="number"&&_mc.value>=2500&&_mc.value<=2649))),'
+        '_frac=a?a.usedFraction:0,h=a?Math.round(a.usedFraction*100):0,'
+        '_aria=a?(a.compactedSinceLastCall?`Context window about ${h}% full, compacted since the last response`:`Context window ${h}% full`):"Context window and model quota";'
+        'return F.createElement(aT,{open:c,onOpenChange:g,placement:"top-end"},'
+        'F.createElement(bT,{asChild:!0},F.createElement(VI,{type:"button",variant:"ghost",size:"icon-lg",'
+        '"data-testid":"context-usage-indicator","aria-label":_aria,'
+        'className:Mj("rounded-full agy-ctx-indicator-btn",a&&a.usedFraction>=.8?"text-warning":"text-muted-foreground")},'
+        'F.createElement(Myd,{fraction:_frac}))),'
+        'F.createElement(cT,{className:"w-80 max-w-[calc(100vw-16px)] !p-0 agy-ctx-popover",scrollable:!0,finalFocus:!1},'
+        'a?F.createElement(Nyd,{summary:a,percent:h}):'
+        'F.createElement("div",{className:"flex flex-col gap-2 p-3 text-sm","data-testid":"context-usage-panel"},'
+        'F.createElement("div",{className:"font-medium text-muted-foreground"},"Context Window"),'
+        'F.createElement("div",{className:"flex items-center justify-between text-foreground tabular-nums"},'
+        'F.createElement("span",null,"0% used")," ",'
+        'F.createElement("span",{className:"text-muted-foreground"},"Waiting for first response")),'
+        'F.createElement("div",{className:"flex h-1.5 w-full overflow-hidden rounded-full bg-muted",role:"img","aria-label":"0% of the context window used"})),'
+        '_isByok&&F.createElement("div",{className:"px-3 pb-2"},'
+        'F.createElement("div",{"data-testid":"context-usage-byok-note"},'
+        'F.createElement("span",null,"Custom API Key"),'
+        'F.createElement("span",{className:"agy-ctx-byok-model"},_mc.label||"BYOK"))),'
+        'b&&F.createElement("div",{className:"border-t border-border px-1 py-2"},'
+        '_isMobSheet&&F.createElement("div",{"data-testid":"context-quota-mobile-header",className:"px-2 pb-1 text-sm font-medium text-muted-foreground"},"Model Quota"),'
+        'F.createElement(zlc.Provider,{value:_qs},F.createElement(Blc,null)))))}'
+    )
+
+    # 4. Adapt Popover (aT) to touch bottom sheet on narrow Desktop Mode portrait viewports (respecting disableMobileSheet).
+    at_target = 'function aT({open:a,defaultOpen:b=!1,onOpenChange:c,onOpenChangeComplete:d,placement:f="bottom-start",matchTriggerWidth:g=!1,children:h,openOnMouseDown:k=!1,modal:l,disableMobileSheet:m=!1}){var [n,p]=F.useState(b),q=a!==void 0,r=q?a:n,t=$N()&&!m,'
+    at_repl = 'function aT({open:a,defaultOpen:b=!1,onOpenChange:c,onOpenChangeComplete:d,placement:f="bottom-start",matchTriggerWidth:g=!1,children:h,openOnMouseDown:k=!1,modal:l,disableMobileSheet:m=!1}){var [n,p]=F.useState(b),q=a!==void 0,r=q?a:n,_agNarrowPop=GZb()<2,t=($N()||(_agNarrowPop&&uM()))&&!m,'
+
+    # 5. Prevent transient jetboxWriteState RPC failures from causing unhandled rejections when toggling contextUsageIndicatorEnabled.
+    vwe_target = 'async function Vwe(a,b){var c=e,d=e;try{d(await c(P$(a,{contextUsageIndicatorEnabled:b})))}finally{c()}}'
+    vwe_repl = 'async function Vwe(a,b){var c=e,d=e;try{try{d(await c(P$(a,{contextUsageIndicatorEnabled:b})))}catch(_){d()}}finally{c()}}'
+
+    if (
+        jyd_target in content
+        and ehd_target in content
+        and lyd_target in content
+        and at_target in content
+        and vwe_target in content
+    ):
+        content = (
+            content.replace(jyd_target, jyd_repl, 1)
+            .replace(ehd_target, ehd_repl, 1)
+            .replace(lyd_target, lyd_repl, 1)
+            .replace(at_target, at_repl, 1)
+            .replace(vwe_target, vwe_repl, 1)
+        )
+        modified = True
+        print("[web-patch] Successfully patched Context & quota indicator (__agContextIndicatorPatch)")
+    else:
+        print(
+            f"[web-patch] WARNING: Context & quota indicator patterns did not match "
+            f"(jyd={jyd_target in content}, ehd={ehd_target in content}, lyd={lyd_target in content}, "
+            f"aT={at_target in content}, Vwe={vwe_target in content})",
+            file=sys.stderr,
+        )
+    return content, modified
+
+
 def verify_patched_content(content):
     checks = [
         # Appearance
@@ -1672,8 +1823,11 @@ def verify_patched_content(content):
         ),
         # Terminal NOT_FOUND guard
         ("terminal_not_found", "__agTerminalNotFoundPatch" in content),
-        # Hybrid models (both cmd & locked ZCd)
+        # Hybrid models (cmd, locked ZCd, and Cloud Remote BYOK filter)
         ("hybrid_models:cmd", "__agHybridModelsPatch" in content),
+        ("hybrid_models:cloud_remote_filter", "__agCloudRemoteByokFilterPatch" in content),
+        ("hybrid_models:cloud_remote_badge", '"Local / Desktop only"' in content),
+        ("hybrid_models:cloud_remote_prop", "isCloudRemote:_agIsCloudRemote," in content),
         (
             "hybrid_models:locked_ZCd",
             'function ZCd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||jV(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)' in content,
@@ -1702,7 +1856,7 @@ def verify_patched_content(content):
         ("hybrid_orchestrator:QCd_memo", 'Z=_agHybOn?"Hybrid":"Orchestrator",' in content),
         (
             "hybrid_orchestrator:XCd_ctx",
-            "orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()" in content,
+            "orchestratorExecutorValue:_agExecVal,orchestratorExecutorOpt:_agDefExecOpt,hybridOrchEnabled:_agHybOn,isCloudRemote:_agIsCloud,orchestratorPick:n,hasModelIcons:p,contextWindow:q}=rV()" in content,
         ),
         ("hybrid_orchestrator:XCd_row", "hybridMeta:_agHybMeta," in content),
         # Side Question insert
@@ -1728,6 +1882,15 @@ def verify_patched_content(content):
             "terminal_mobile:copy_hook",
             'window.__agTerminalMobile&&typeof window.__agTerminalMobile.copyText==="function"' in content,
         ),
+        # Context & quota indicator
+        ("context_indicator:jyd", "__agContextIndicatorPatch" in content),
+        (
+            "context_indicator:ehd",
+            "contextUsageIndicator:Sc?F.createElement(Lyd,{conversationId:d,currentModelConfig:ja,quotaScope:ea}):void 0," in content,
+        ),
+        ("context_indicator:lyd", '"data-testid":"context-usage-byok-note"' in content and "agy-ctx-popover" in content),
+        ("context_indicator:aT", "_agNarrowPop=GZb()<2,t=($N()||(_agNarrowPop&&uM()))&&!m," in content),
+        ("context_indicator:vwe", "async function Vwe(a,b){var c=e,d=e;try{try{d(await c(P$(a,{contextUsageIndicatorEnabled:b})))}catch(_){d()}}finally{c()}}" in content),
         # Negative / regression guards
         ("guard:no_drag_folders", "__agDragFoldersPatch" not in content),
         ("guard:move_conversation_disabled", "moveConversationToProject:{feature:{enabled:!1}" in content),
@@ -1765,6 +1928,7 @@ def patch_main(file_path):
     content, mod20 = patch_desktop_swipe(content)
     content, mod21 = patch_settings_menu_swipe(content)
     content, mod22 = patch_terminal_mobile(content)
+    content, mod23 = patch_context_quota_indicator(content)
 
     failed = verify_patched_content(content)
     if failed:
@@ -1774,7 +1938,7 @@ def patch_main(file_path):
         )
         return False
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21, mod22)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21, mod22, mod23)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 

@@ -855,3 +855,664 @@ function waitForCoreRestart(maxWaitMs) {
     }, 900);
   });
 }
+
+// ---------------------------------------------------------------------------
+// Portable & Encrypted BYOK Profile Bundle (agy-byok-bundle-v1)
+// Interoperates byte-for-byte with tools/desktop-byok-proxy/ (PBKDF2-SHA256
+// 200k iters + AES-256-GCM 12B IV, no AAD, WebCrypto ciphertext || 16B tag).
+// ---------------------------------------------------------------------------
+
+var BYOK_BUNDLE_FORMAT = 'agy-byok-bundle-v1';
+var BYOK_BUNDLE_VERSION = 1;
+var BYOK_BUNDLE_KDF = 'PBKDF2-SHA256';
+var BYOK_BUNDLE_ITERATIONS = 200000;
+var BYOK_BUNDLE_CIPHER = 'AES-256-GCM';
+var BYOK_BUNDLE_MAX_BYTES = 2 * 1024 * 1024;
+
+function utf8ToBytes(str) {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(String(str || ''));
+  }
+  var encoded = unescape(encodeURIComponent(String(str || '')));
+  var out = new Uint8Array(encoded.length);
+  for (var i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
+  return out;
+}
+
+function bytesToUtf8(bytes) {
+  var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8', { fatal: true }).decode(arr);
+  }
+  var bin = '';
+  for (var i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return decodeURIComponent(escape(bin));
+}
+
+function bytesToBase64(bytes) {
+  var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (typeof Buffer !== 'undefined' && typeof btoa !== 'function') {
+    return Buffer.from(arr).toString('base64');
+  }
+  var chunks = [];
+  var step = 0x8000;
+  for (var i = 0; i < arr.length; i += step) {
+    chunks.push(String.fromCharCode.apply(null, arr.subarray(i, Math.min(i + step, arr.length))));
+  }
+  return btoa(chunks.join(''));
+}
+
+function base64ToBytes(b64) {
+  if (typeof b64 !== 'string' || !b64.trim()) {
+    throw new Error('Invalid base64 string');
+  }
+  var clean = b64.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || (clean.length % 4) !== 0) {
+    throw new Error('Malformed base64 encoding');
+  }
+  if (typeof Buffer !== 'undefined' && typeof atob !== 'function') {
+    return new Uint8Array(Buffer.from(clean, 'base64'));
+  }
+  var bin = atob(clean);
+  var out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function getWebCrypto() {
+  if (typeof crypto !== 'undefined' && crypto && crypto.subtle && typeof crypto.getRandomValues === 'function') {
+    return crypto;
+  }
+  if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) {
+    return globalThis.crypto;
+  }
+  return null;
+}
+
+function isPlainObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function isDangerousPropKey(key) {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function sanitizeJsonTree(val, depth) {
+  if (depth > 16) throw new Error('Bundle nesting depth exceeded');
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map(function (item) { return sanitizeJsonTree(item, depth + 1); });
+  }
+  var out = Object.create(null);
+  var keys = Object.keys(val);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (isDangerousPropKey(k)) continue;
+    out[k] = sanitizeJsonTree(val[k], depth + 1);
+  }
+  return Object.assign({}, out);
+}
+
+function validateSlotMap(rawSlotMap) {
+  if (rawSlotMap === undefined || rawSlotMap === null) {
+    return { ok: true, slotMap: {} };
+  }
+  if (!isPlainObject(rawSlotMap)) {
+    return { ok: false, error: 'Invalid slotMap: expected an object.' };
+  }
+  var clean = {};
+  var keys = Object.keys(rawSlotMap);
+  if (keys.length > 512) {
+    return { ok: false, error: 'Invalid slotMap: too many entries.' };
+  }
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (isDangerousPropKey(k) || !k || k.length > 512) {
+      return { ok: false, error: 'Invalid slotMap key.' };
+    }
+    var v = rawSlotMap[k];
+    if (typeof v !== 'number' || !isFinite(v) || Math.floor(v) !== v || v < 1500 || v > 1650) {
+      return { ok: false, error: 'Invalid slotMap value for "' + k + '": expected integer 1500..1650.' };
+    }
+    clean[k] = v;
+  }
+  return { ok: true, slotMap: clean };
+}
+
+function isValidHttpOrEmptyUrl(raw) {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw !== 'string') return false;
+  var s = raw.trim();
+  if (!s) return true;
+  if (s.length > 1024) return false;
+  return /^https?:\/\/[^\s]+$/i.test(s);
+}
+
+function validateModelsArray(models, ctxLabel) {
+  if (models === undefined || models === null) return { ok: true };
+  if (!Array.isArray(models)) {
+    return { ok: false, error: ctxLabel + ': models must be an array.' };
+  }
+  if (models.length > 500) {
+    return { ok: false, error: ctxLabel + ': too many models (max 500).' };
+  }
+  for (var i = 0; i < models.length; i++) {
+    var m = models[i];
+    if (!isPlainObject(m)) {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' must be an object.' };
+    }
+    if (typeof m.modelId !== 'string' || !m.modelId.trim() || m.modelId.length > 256) {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' has invalid modelId.' };
+    }
+    if (m.displayName !== undefined && (typeof m.displayName !== 'string' || m.displayName.length > 256)) {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' has invalid displayName.' };
+    }
+    if (m.enabled !== undefined && typeof m.enabled !== 'boolean') {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' enabled must be boolean.' };
+    }
+    if (m.supportsThinking !== undefined && typeof m.supportsThinking !== 'boolean') {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' supportsThinking must be boolean.' };
+    }
+    if (m.maxTokens !== undefined && (typeof m.maxTokens !== 'number' || !isFinite(m.maxTokens) || m.maxTokens < 0)) {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' has invalid maxTokens.' };
+    }
+    if (m.maxOutputTokens !== undefined && (typeof m.maxOutputTokens !== 'number' || !isFinite(m.maxOutputTokens) || m.maxOutputTokens < 0)) {
+      return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' has invalid maxOutputTokens.' };
+    }
+    if (m.supportedEfforts !== undefined) {
+      if (!Array.isArray(m.supportedEfforts) || m.supportedEfforts.length > 16) {
+        return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' has invalid supportedEfforts.' };
+      }
+      for (var ei = 0; ei < m.supportedEfforts.length; ei++) {
+        if (typeof m.supportedEfforts[ei] !== 'string' || m.supportedEfforts[ei].length > 32) {
+          return { ok: false, error: ctxLabel + ': model #' + (i + 1) + ' has invalid effort value.' };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function validateCustomHeadersObj(ch, ctxLabel) {
+  if (ch === undefined || ch === null) return { ok: true };
+  if (!isPlainObject(ch)) {
+    return { ok: false, error: ctxLabel + ': customHeaders must be an object.' };
+  }
+  var keys = Object.keys(ch);
+  if (keys.length > 32) {
+    return { ok: false, error: ctxLabel + ': too many customHeaders (max 32).' };
+  }
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (isDangerousPropKey(k) || !k.trim() || k.length > 128) {
+      return { ok: false, error: ctxLabel + ': invalid customHeader key.' };
+    }
+    if (typeof ch[k] !== 'string' || ch[k].length > 4096) {
+      return { ok: false, error: ctxLabel + ': customHeader "' + k + '" value must be a string.' };
+    }
+  }
+  return { ok: true };
+}
+
+function validateEndpointRecord(rec, ctxLabel, requireProviderId) {
+  if (!isPlainObject(rec)) {
+    return { ok: false, error: ctxLabel + ': must be an object.' };
+  }
+  if (requireProviderId) {
+    if (rec.providerId !== undefined && (typeof rec.providerId !== 'string' || !rec.providerId.trim() || rec.providerId.length > 64)) {
+      return { ok: false, error: ctxLabel + ': invalid providerId.' };
+    }
+  }
+  if (rec.id !== undefined && (typeof rec.id !== 'string' || rec.id.length > 128)) {
+    return { ok: false, error: ctxLabel + ': invalid id.' };
+  }
+  if (rec.name !== undefined && (typeof rec.name !== 'string' || rec.name.length > 128)) {
+    return { ok: false, error: ctxLabel + ': invalid name.' };
+  }
+  if (rec.apiKey !== undefined && (typeof rec.apiKey !== 'string' || rec.apiKey.length > 4096)) {
+    return { ok: false, error: ctxLabel + ': invalid apiKey.' };
+  }
+  if (!isValidHttpOrEmptyUrl(rec.baseUrl)) {
+    return { ok: false, error: ctxLabel + ': baseUrl must be a valid http(s) URL.' };
+  }
+  if (rec.wireProtocol !== undefined && rec.wireProtocol !== '') {
+    var wp = typeof rec.wireProtocol === 'string' ? rec.wireProtocol.trim().toLowerCase() : '';
+    if (wp !== 'openai' && wp !== 'anthropic' && wp !== 'genai') {
+      return { ok: false, error: ctxLabel + ': unsupported wireProtocol "' + rec.wireProtocol + '".' };
+    }
+  }
+  if (rec.enabled !== undefined && typeof rec.enabled !== 'boolean') {
+    return { ok: false, error: ctxLabel + ': enabled must be boolean.' };
+  }
+  var chRes = validateCustomHeadersObj(rec.customHeaders, ctxLabel);
+  if (!chRes.ok) return chRes;
+  var mRes = validateModelsArray(rec.models, ctxLabel);
+  if (!mRes.ok) return mRes;
+  return { ok: true };
+}
+
+function validateImportedAiConfig(rawCfg) {
+  if (!isPlainObject(rawCfg)) {
+    return { ok: false, error: 'Invalid config: expected a JSON object.' };
+  }
+  var cleanRaw;
+  try {
+    cleanRaw = sanitizeJsonTree(rawCfg, 0);
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : 'Invalid config structure.') };
+  }
+  var hasProfiles = Array.isArray(cleanRaw.profiles);
+  var hasProviders = isPlainObject(cleanRaw.providers);
+  if (!hasProfiles && !hasProviders) {
+    return { ok: false, error: 'Config must contain a "profiles" array or "providers" object.' };
+  }
+  if (cleanRaw.enabled !== undefined && typeof cleanRaw.enabled !== 'boolean') {
+    return { ok: false, error: 'Config "enabled" must be boolean.' };
+  }
+  if (cleanRaw.autoFailover !== undefined && typeof cleanRaw.autoFailover !== 'boolean') {
+    return { ok: false, error: 'Config "autoFailover" must be boolean.' };
+  }
+  if (cleanRaw.multiProviderMode !== undefined && typeof cleanRaw.multiProviderMode !== 'boolean') {
+    return { ok: false, error: 'Config "multiProviderMode" must be boolean.' };
+  }
+  if (cleanRaw.failoverCooldownSeconds !== undefined && (typeof cleanRaw.failoverCooldownSeconds !== 'number' || !isFinite(cleanRaw.failoverCooldownSeconds))) {
+    return { ok: false, error: 'Config "failoverCooldownSeconds" must be a number.' };
+  }
+  if (hasProfiles) {
+    if (cleanRaw.profiles.length > 100) {
+      return { ok: false, error: 'Too many profiles in bundle (max 100).' };
+    }
+    for (var i = 0; i < cleanRaw.profiles.length; i++) {
+      var pRes = validateEndpointRecord(cleanRaw.profiles[i], 'Profile #' + (i + 1), true);
+      if (!pRes.ok) return pRes;
+    }
+  }
+  if (hasProviders) {
+    var pKeys = Object.keys(cleanRaw.providers);
+    if (pKeys.length > 64) {
+      return { ok: false, error: 'Too many providers in config.' };
+    }
+    for (var j = 0; j < pKeys.length; j++) {
+      var pk = pKeys[j];
+      var pvRes = validateEndpointRecord(cleanRaw.providers[pk], 'Provider "' + pk + '"', false);
+      if (!pvRes.ok) return pvRes;
+    }
+  }
+
+  var normalized = mergeConfigs(getDefaultConfig(), cleanRaw);
+  if (!Array.isArray(normalized.profiles) || normalized.profiles.length === 0) {
+    return { ok: false, error: 'No valid BYOK profiles found in imported config.' };
+  }
+  return {
+    ok: true,
+    config: normalized,
+    profileCount: normalized.profiles.length
+  };
+}
+
+function exportByokBundle(cfg, options) {
+  var opts = options || {};
+  var passphrase = typeof opts.passphrase === 'string' ? opts.passphrase : '';
+  var normalized = mergeConfigs(getDefaultConfig(), cfg || {});
+  syncLegacyProvidersFromProfiles(normalized);
+  var exportedAt = new Date().toISOString();
+  var slotCheck = validateSlotMap(opts.slotMap);
+  var slotMap = slotCheck.ok ? slotCheck.slotMap : {};
+
+  if (!passphrase) {
+    return Promise.resolve({
+      format: BYOK_BUNDLE_FORMAT,
+      version: BYOK_BUNDLE_VERSION,
+      encrypted: false,
+      exportedAt: exportedAt,
+      config: normalized,
+      slotMap: slotMap
+    });
+  }
+
+  var wc = getWebCrypto();
+  if (!wc) {
+    return Promise.reject(new Error('WebCrypto (crypto.subtle) is not available for AES-256-GCM encryption.'));
+  }
+
+  var salt = wc.getRandomValues(new Uint8Array(16));
+  var iv = wc.getRandomValues(new Uint8Array(12));
+  var innerPayload = JSON.stringify({
+    config: normalized,
+    slotMap: slotMap
+  });
+
+  return wc.subtle.importKey(
+    'raw',
+    utf8ToBytes(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  ).then(function (keyMaterial) {
+    return wc.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: salt,
+        iterations: BYOK_BUNDLE_ITERATIONS,
+        hash: 'SHA-256'
+      },
+      keyMaterial,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt']
+    );
+  }).then(function (aesKey) {
+    return wc.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv },
+      aesKey,
+      utf8ToBytes(innerPayload)
+    );
+  }).then(function (cipherBuf) {
+    return {
+      format: BYOK_BUNDLE_FORMAT,
+      version: BYOK_BUNDLE_VERSION,
+      encrypted: true,
+      exportedAt: exportedAt,
+      kdf: BYOK_BUNDLE_KDF,
+      iterations: BYOK_BUNDLE_ITERATIONS,
+      salt: bytesToBase64(salt),
+      cipher: BYOK_BUNDLE_CIPHER,
+      iv: bytesToBase64(iv),
+      ciphertext: bytesToBase64(new Uint8Array(cipherBuf))
+    };
+  });
+}
+
+function inspectByokBundleText(rawText) {
+  var txt = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!txt) {
+    return { ok: false, empty: true, encrypted: false, error: '' };
+  }
+  if (txt.length > BYOK_BUNDLE_MAX_BYTES) {
+    return { ok: false, encrypted: false, error: 'Bundle exceeds 2 MB limit.' };
+  }
+  var parsed;
+  try {
+    parsed = JSON.parse(txt);
+  } catch (_) {
+    return { ok: false, encrypted: false, error: 'Invalid JSON syntax.' };
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, encrypted: false, error: 'Expected a JSON object.' };
+  }
+  if (parsed.format !== undefined) {
+    if (parsed.format !== BYOK_BUNDLE_FORMAT || parsed.version !== BYOK_BUNDLE_VERSION) {
+      return { ok: false, encrypted: false, error: 'Unsupported bundle format/version (expected agy-byok-bundle-v1).' };
+    }
+    if (parsed.encrypted === true) {
+      return { ok: true, encrypted: true, format: parsed.format, version: parsed.version, exportedAt: parsed.exportedAt || '' };
+    }
+    if (parsed.encrypted === false) {
+      var count = (parsed.config && Array.isArray(parsed.config.profiles)) ? parsed.config.profiles.length : 0;
+      return { ok: true, encrypted: false, format: parsed.format, version: parsed.version, profileCount: count, exportedAt: parsed.exportedAt || '' };
+    }
+    return { ok: false, encrypted: false, error: 'Bundle "encrypted" flag must be boolean.' };
+  }
+  if (Array.isArray(parsed.profiles) || isPlainObject(parsed.providers)) {
+    var rawCount = Array.isArray(parsed.profiles) ? parsed.profiles.length : 0;
+    return { ok: true, encrypted: false, format: 'raw-config', version: 1, profileCount: rawCount };
+  }
+  return { ok: false, encrypted: false, error: 'Unrecognized JSON: expected agy-byok-bundle-v1 or BYOK config.' };
+}
+
+function importByokBundle(rawInput, passphrase) {
+  var parsed;
+  if (typeof rawInput === 'string') {
+    var trimmed = rawInput.trim();
+    if (!trimmed) {
+      return Promise.resolve({ ok: false, error: 'Paste or select a BYOK bundle JSON file first.' });
+    }
+    if (trimmed.length > BYOK_BUNDLE_MAX_BYTES) {
+      return Promise.resolve({ ok: false, error: 'Bundle exceeds maximum allowed size (2 MB).' });
+    }
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (_) {
+      return Promise.resolve({ ok: false, error: 'Invalid JSON: could not parse bundle.' });
+    }
+  } else if (isPlainObject(rawInput)) {
+    parsed = rawInput;
+  } else {
+    return Promise.resolve({ ok: false, error: 'Invalid bundle input.' });
+  }
+
+  if (!isPlainObject(parsed)) {
+    return Promise.resolve({ ok: false, error: 'Invalid bundle: root value must be a JSON object.' });
+  }
+
+  if (parsed.format !== undefined) {
+    if (parsed.format !== BYOK_BUNDLE_FORMAT) {
+      return Promise.resolve({ ok: false, error: 'Unsupported bundle format "' + String(parsed.format) + '" (expected agy-byok-bundle-v1).' });
+    }
+    if (parsed.version !== BYOK_BUNDLE_VERSION) {
+      return Promise.resolve({ ok: false, error: 'Unsupported bundle version "' + String(parsed.version) + '" (expected 1).' });
+    }
+    if (parsed.encrypted === true) {
+      if (parsed.kdf !== BYOK_BUNDLE_KDF) {
+        return Promise.resolve({ ok: false, error: 'Unsupported KDF (expected PBKDF2-SHA256).' });
+      }
+      if (parsed.cipher !== BYOK_BUNDLE_CIPHER) {
+        return Promise.resolve({ ok: false, error: 'Unsupported cipher (expected AES-256-GCM).' });
+      }
+      var iters = parsed.iterations;
+      if (typeof iters !== 'number' || !isFinite(iters) || Math.floor(iters) !== iters || iters < 10000 || iters > 2000000) {
+        return Promise.resolve({ ok: false, error: 'Invalid PBKDF2 iteration count.' });
+      }
+      var saltBytes, ivBytes, ctBytes;
+      try {
+        saltBytes = base64ToBytes(parsed.salt);
+        ivBytes = base64ToBytes(parsed.iv);
+        ctBytes = base64ToBytes(parsed.ciphertext);
+      } catch (e) {
+        return Promise.resolve({ ok: false, error: 'Corrupted encrypted bundle: ' + e.message });
+      }
+      if (saltBytes.length !== 16) {
+        return Promise.resolve({ ok: false, error: 'Invalid salt length (expected 16 bytes).' });
+      }
+      if (ivBytes.length !== 12) {
+        return Promise.resolve({ ok: false, error: 'Invalid IV length (expected 12 bytes).' });
+      }
+      if (ctBytes.length < 16) {
+        return Promise.resolve({ ok: false, error: 'Invalid ciphertext (too short for AES-GCM tag).' });
+      }
+      if (typeof passphrase !== 'string' || !passphrase) {
+        return Promise.resolve({ ok: false, needsPassphrase: true, error: 'Passphrase is required to decrypt this bundle.' });
+      }
+      var wc = getWebCrypto();
+      if (!wc) {
+        return Promise.resolve({ ok: false, error: 'WebCrypto (crypto.subtle) is not available for decryption.' });
+      }
+      return wc.subtle.importKey(
+        'raw',
+        utf8ToBytes(passphrase),
+        'PBKDF2',
+        false,
+        ['deriveKey']
+      ).then(function (keyMaterial) {
+        return wc.subtle.deriveKey(
+          {
+            name: 'PBKDF2',
+            salt: saltBytes,
+            iterations: iters,
+            hash: 'SHA-256'
+          },
+          keyMaterial,
+          { name: 'AES-GCM', length: 256 },
+          false,
+          ['decrypt']
+        );
+      }).then(function (aesKey) {
+        return wc.subtle.decrypt(
+          { name: 'AES-GCM', iv: ivBytes },
+          aesKey,
+          ctBytes
+        );
+      }).then(function (plainBuf) {
+        var inner;
+        try {
+          inner = JSON.parse(bytesToUtf8(new Uint8Array(plainBuf)));
+        } catch (_) {
+          return { ok: false, error: 'Decrypted payload is not valid UTF-8 JSON.' };
+        }
+        if (!isPlainObject(inner)) {
+          return { ok: false, error: 'Decrypted payload must be a JSON object.' };
+        }
+        var rawCfg = inner.config !== undefined ? inner.config : inner;
+        if (rawCfg && rawCfg.format === BYOK_BUNDLE_FORMAT && rawCfg.encrypted === false && rawCfg.config) {
+          rawCfg = rawCfg.config;
+        }
+        var smRes = validateSlotMap(inner.slotMap);
+        if (!smRes.ok) return { ok: false, error: smRes.error };
+        var cfgRes = validateImportedAiConfig(rawCfg);
+        if (!cfgRes.ok) return { ok: false, error: cfgRes.error };
+        return {
+          ok: true,
+          encrypted: true,
+          config: cfgRes.config,
+          slotMap: smRes.slotMap,
+          profileCount: cfgRes.profileCount
+        };
+      }, function () {
+        return { ok: false, error: 'Wrong passphrase or corrupted encrypted bundle.' };
+      });
+    }
+
+    if (parsed.encrypted !== false) {
+      return Promise.resolve({ ok: false, error: 'Invalid bundle: "encrypted" must be true or false.' });
+    }
+    var plainSmRes = validateSlotMap(parsed.slotMap);
+    if (!plainSmRes.ok) {
+      return Promise.resolve({ ok: false, error: plainSmRes.error });
+    }
+    var plainCfgRes = validateImportedAiConfig(parsed.config);
+    if (!plainCfgRes.ok) {
+      return Promise.resolve({ ok: false, error: plainCfgRes.error });
+    }
+    return Promise.resolve({
+      ok: true,
+      encrypted: false,
+      config: plainCfgRes.config,
+      slotMap: plainSmRes.slotMap,
+      profileCount: plainCfgRes.profileCount
+    });
+  }
+
+  // Raw config_json_v1 fallback (for manual backup JSON)
+  var rawRes = validateImportedAiConfig(parsed);
+  if (!rawRes.ok) {
+    return Promise.resolve({ ok: false, error: rawRes.error });
+  }
+  return Promise.resolve({
+    ok: true,
+    encrypted: false,
+    config: rawRes.config,
+    slotMap: {},
+    profileCount: rawRes.profileCount
+  });
+}
+
+function mergeImportedProfilesIntoConfig(currentCfg, importedCfg, mode) {
+  var base = mergeConfigs(getDefaultConfig(), currentCfg || {});
+  var imp = mergeConfigs(getDefaultConfig(), importedCfg || {});
+  if (mode === 'merge') {
+    var existing = Array.isArray(base.profiles) ? base.profiles.slice() : [];
+    (imp.profiles || []).forEach(function (ip) {
+      if (!ip) return;
+      var matchIdx = -1;
+      for (var i = 0; i < existing.length; i++) {
+        var ep = existing[i];
+        if (!ep) continue;
+        if (ep.id === ip.id || (ep.providerId === ip.providerId && ep.name === ip.name && ep.baseUrl === ip.baseUrl)) {
+          matchIdx = i;
+          break;
+        }
+      }
+      var cloned = JSON.parse(JSON.stringify(ip));
+      if (matchIdx >= 0) {
+        existing[matchIdx] = cloned;
+      } else {
+        existing.push(cloned);
+      }
+    });
+    existing.forEach(function (p, idx) {
+      if (p) p.priority = idx;
+    });
+    base.profiles = existing;
+    base.enabled = true;
+    if (!base.activeProfileId || !existing.some(function (p) { return p && p.id === base.activeProfileId; })) {
+      var firstEn = existing.find(function (p) { return p && p.enabled !== false; }) || existing[0];
+      base.activeProfileId = firstEn ? firstEn.id : '';
+    }
+    syncLegacyProvidersFromProfiles(base);
+    return base;
+  }
+
+  imp.enabled = true;
+  (imp.profiles || []).forEach(function (p, idx) {
+    if (p) p.priority = idx;
+  });
+  syncLegacyProvidersFromProfiles(imp);
+  return imp;
+}
+
+function downloadJsonBundleFile(jsonText, filename) {
+  var safeName = String(filename || 'agy-byok-profiles.json');
+  try {
+    if (window.Android && typeof window.Android.saveBlob === 'function') {
+      var dataUrl = 'data:application/json;base64,' + bytesToBase64(utf8ToBytes(jsonText));
+      window.Android.saveBlob(getBridgeToken(), dataUrl, safeName, 'application/json');
+      return { ok: true, method: 'android-saveBlob' };
+    }
+  } catch (e) {
+    console.warn('[AGY AI Models] Android.saveBlob failed, falling back to Blob download:', e);
+  }
+  try {
+    var blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+      try { if (a.parentNode) a.parentNode.removeChild(a); } catch (_) {}
+    }, 500);
+    return { ok: true, method: 'blob-anchor' };
+  } catch (e2) {
+    return { ok: false, error: String(e2 && e2.message ? e2.message : e2) };
+  }
+}
+
+function copyBundleTextToClipboard(text) {
+  var str = String(text || '');
+  try {
+    if (window.Android && typeof window.Android.copyToClipboard === 'function') {
+      var ok = Boolean(window.Android.copyToClipboard(getBridgeToken(), str));
+      if (ok) return Promise.resolve(true);
+    }
+  } catch (_) {}
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(str).then(function () { return true; }, function () { return false; });
+  }
+  return Promise.resolve(false);
+}
+
+function readBundleTextFromClipboard() {
+  try {
+    if (window.Android && typeof window.Android.readClipboard === 'function') {
+      var val = window.Android.readClipboard(getBridgeToken());
+      return Promise.resolve(typeof val === 'string' ? val : '');
+    }
+  } catch (_) {}
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+    return navigator.clipboard.readText().then(function (t) { return String(t || ''); }, function () { return ''; });
+  }
+  return Promise.resolve('');
+}

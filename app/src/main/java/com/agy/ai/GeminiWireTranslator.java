@@ -390,17 +390,26 @@ public final class GeminiWireTranslator {
     }
 
     public static void streamOpenAiSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
-        streamOpenAiSseToCloudCode(upstream, clientOut, null);
+        streamOpenAiSseToCloudCode(upstream, clientOut, null, 0);
     }
 
     static void streamOpenAiSseToCloudCode(InputStream upstream,
                                            OutputStream clientOut,
                                            CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
+        streamOpenAiSseToCloudCode(upstream, clientOut, metrics, 0);
+    }
+
+    static void streamOpenAiSseToCloudCode(InputStream upstream,
+                                           OutputStream clientOut,
+                                           CloudCodeHybridProxy.StreamMetrics metrics,
+                                           int approxPromptTokens) throws Exception {
         writeSseHeaders(clientOut, metrics);
         Map<Integer, String> tcIds = new HashMap<>();
         Map<Integer, String> tcNames = new HashMap<>();
         Map<Integer, StringBuilder> tcArgs = new HashMap<>();
         boolean toolCallsFlushed = false;
+        boolean emittedUsage = false;
+        int approxOutputChars = 0;
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(upstream, StandardCharsets.UTF_8))) {
             String line;
@@ -410,7 +419,7 @@ public final class GeminiWireTranslator {
                 if (data.isEmpty()) continue;
                 if ("[DONE]".equals(data)) {
                     if (!toolCallsFlushed && !tcNames.isEmpty()) {
-                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, "STOP", clientOut, metrics);
+                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, "STOP", null, clientOut, metrics);
                         toolCallsFlushed = true;
                     }
                     break;
@@ -429,6 +438,7 @@ public final class GeminiWireTranslator {
                         JSONObject resp = new JSONObject();
                         resp.put("usageMetadata", openAiUsageToGemini(usage));
                         writeCloudCodeSseEvent(clientOut, resp, metrics);
+                        emittedUsage = true;
                     }
                     continue;
                 }
@@ -440,16 +450,26 @@ public final class GeminiWireTranslator {
                 if (delta != null) {
                     String reasoning = delta.optString("reasoning_content", delta.optString("reasoning", ""));
                     if (!reasoning.isEmpty()) {
+                        approxOutputChars += reasoning.length();
                         JSONObject p = new JSONObject();
                         p.put("text", reasoning);
                         p.put("thought", true);
                         writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage, metrics);
+                        if (usage != null) {
+                            emittedUsage = true;
+                            usage = null;
+                        }
                     }
                     String text = delta.optString("content", "");
                     if (!text.isEmpty()) {
+                        approxOutputChars += text.length();
                         JSONObject p = new JSONObject();
                         p.put("text", text);
                         writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, usage, metrics);
+                        if (usage != null) {
+                            emittedUsage = true;
+                            usage = null;
+                        }
                     }
                     JSONArray tcs = delta.optJSONArray("tool_calls");
                     if (tcs != null) {
@@ -465,6 +485,7 @@ public final class GeminiWireTranslator {
                                 if (!name.isEmpty()) tcNames.put(idx, name);
                                 String argFrag = fn.optString("arguments", "");
                                 if (!argFrag.isEmpty()) {
+                                    approxOutputChars += argFrag.length();
                                     StringBuilder sb = tcArgs.get(idx);
                                     if (sb == null) {
                                         sb = new StringBuilder();
@@ -480,14 +501,35 @@ public final class GeminiWireTranslator {
                 if (!finishReason.isEmpty() && !"null".equals(finishReason)) {
                     String gFinish = mapOpenAiFinishReason(finishReason);
                     if (!tcNames.isEmpty() && !toolCallsFlushed) {
-                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, clientOut, metrics);
+                        flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, usage, clientOut, metrics);
                         toolCallsFlushed = true;
+                        if (usage != null) {
+                            emittedUsage = true;
+                        }
                     } else {
                         JSONArray emptyParts = new JSONArray();
                         writeCloudCodePartsEvent(clientOut, emptyParts, gFinish, usage, metrics);
+                        if (usage != null) {
+                            emittedUsage = true;
+                        }
                     }
+                } else if (usage != null) {
+                    JSONObject resp = new JSONObject();
+                    resp.put("usageMetadata", openAiUsageToGemini(usage));
+                    writeCloudCodeSseEvent(clientOut, resp, metrics);
+                    emittedUsage = true;
                 }
             }
+        }
+        if (!emittedUsage && approxPromptTokens > 0) {
+            int estComp = approxOutputChars > 0 ? Math.max(1, (approxOutputChars + 3) / 4) : 0;
+            JSONObject fallbackUsage = new JSONObject();
+            fallbackUsage.put("prompt_tokens", approxPromptTokens);
+            fallbackUsage.put("completion_tokens", estComp);
+            fallbackUsage.put("total_tokens", approxPromptTokens + estComp);
+            JSONObject resp = new JSONObject();
+            resp.put("usageMetadata", openAiUsageToGemini(fallbackUsage));
+            writeCloudCodeSseEvent(clientOut, resp, metrics);
         }
         // Emit terminating chunk strictly on clean EOF so mid-stream upstream aborts
         // surface as unexpected EOF rather than a clean HTTP 200 completion.
@@ -498,6 +540,7 @@ public final class GeminiWireTranslator {
                                                     Map<Integer, String> tcNames,
                                                     Map<Integer, StringBuilder> tcArgs,
                                                     String finishReason,
+                                                    JSONObject openAiUsage,
                                                     OutputStream clientOut,
                                                     CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
         JSONArray parts = new JSONArray();
@@ -520,12 +563,17 @@ public final class GeminiWireTranslator {
             part.put("functionCall", fc);
             parts.put(part);
         }
-        writeCloudCodePartsEvent(clientOut, parts, finishReason, null, metrics);
+        writeCloudCodePartsEvent(clientOut, parts, finishReason, openAiUsage, metrics);
     }
 
     public static JSONObject convertOpenAiJsonToCloudCode(JSONObject openAiResp) throws Exception {
+        return convertOpenAiJsonToCloudCode(openAiResp, 0);
+    }
+
+    static JSONObject convertOpenAiJsonToCloudCode(JSONObject openAiResp, int approxPromptTokens) throws Exception {
         JSONArray parts = new JSONArray();
         String finishReason = "STOP";
+        int approxOutputChars = 0;
         JSONArray choices = openAiResp.optJSONArray("choices");
         if (choices != null && choices.length() > 0) {
             JSONObject ch = choices.optJSONObject(0);
@@ -535,6 +583,7 @@ public final class GeminiWireTranslator {
                 if (msg != null) {
                     String reasoning = msg.optString("reasoning_content", msg.optString("reasoning", ""));
                     if (!reasoning.isEmpty()) {
+                        approxOutputChars += reasoning.length();
                         JSONObject tp = new JSONObject();
                         tp.put("text", reasoning);
                         tp.put("thought", true);
@@ -542,6 +591,7 @@ public final class GeminiWireTranslator {
                     }
                     String content = msg.optString("content", "");
                     if (!content.isEmpty()) {
+                        approxOutputChars += content.length();
                         JSONObject p = new JSONObject();
                         p.put("text", content);
                         parts.put(p);
@@ -555,6 +605,7 @@ public final class GeminiWireTranslator {
                             if (fn == null) continue;
                             String name = fn.optString("name", "");
                             String rawArgs = fn.optString("arguments", "{}");
+                            approxOutputChars += rawArgs.length();
                             JSONObject argsObj;
                             try {
                                 argsObj = rawArgs.trim().isEmpty() ? new JSONObject() : new JSONObject(rawArgs);
@@ -573,7 +624,15 @@ public final class GeminiWireTranslator {
                 }
             }
         }
-        JSONObject inner = buildCloudCodeResponseObject(parts, finishReason, openAiResp.optJSONObject("usage"), false);
+        JSONObject usage = openAiResp.optJSONObject("usage");
+        if (usage == null && approxPromptTokens > 0) {
+            int estComp = approxOutputChars > 0 ? Math.max(1, (approxOutputChars + 3) / 4) : 0;
+            usage = new JSONObject();
+            usage.put("prompt_tokens", approxPromptTokens);
+            usage.put("completion_tokens", estComp);
+            usage.put("total_tokens", approxPromptTokens + estComp);
+        }
+        JSONObject inner = buildCloudCodeResponseObject(parts, finishReason, usage, false);
         JSONObject wrapper = new JSONObject();
         wrapper.put("response", inner);
         return wrapper;
@@ -789,18 +848,28 @@ public final class GeminiWireTranslator {
     }
 
     public static void streamAnthropicSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
-        streamAnthropicSseToCloudCode(upstream, clientOut, null);
+        streamAnthropicSseToCloudCode(upstream, clientOut, null, 0);
     }
 
     static void streamAnthropicSseToCloudCode(InputStream upstream,
                                               OutputStream clientOut,
                                               CloudCodeHybridProxy.StreamMetrics metrics) throws Exception {
+        streamAnthropicSseToCloudCode(upstream, clientOut, metrics, 0);
+    }
+
+    static void streamAnthropicSseToCloudCode(InputStream upstream,
+                                              OutputStream clientOut,
+                                              CloudCodeHybridProxy.StreamMetrics metrics,
+                                              int approxPromptTokens) throws Exception {
         writeSseHeaders(clientOut, metrics);
         Map<Integer, String> toolIds = new HashMap<>();
         Map<Integer, String> toolNames = new HashMap<>();
         Map<Integer, StringBuilder> toolInputJson = new HashMap<>();
         int inputTokens = 0;
+        int cacheReadTokens = 0;
         int outputTokens = 0;
+        int approxOutputChars = 0;
+        boolean emittedUsage = false;
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(upstream, StandardCharsets.UTF_8))) {
             String line;
@@ -819,7 +888,12 @@ public final class GeminiWireTranslator {
                 if ("message_start".equals(type)) {
                     JSONObject msg = ev.optJSONObject("message");
                     if (msg != null && msg.optJSONObject("usage") != null) {
-                        inputTokens = msg.optJSONObject("usage").optInt("input_tokens", 0);
+                        JSONObject u = msg.optJSONObject("usage");
+                        int baseIn = u.optInt("input_tokens", 0);
+                        int cacheCreate = u.optInt("cache_creation_input_tokens", 0);
+                        int cacheRead = u.optInt("cache_read_input_tokens", 0);
+                        inputTokens = baseIn + cacheCreate + cacheRead;
+                        cacheReadTokens = cacheRead;
                     }
                 } else if ("content_block_start".equals(type)) {
                     int idx = ev.optInt("index", 0);
@@ -837,6 +911,7 @@ public final class GeminiWireTranslator {
                     if ("thinking_delta".equals(dt)) {
                         String th = delta.optString("thinking", "");
                         if (!th.isEmpty()) {
+                            approxOutputChars += th.length();
                             JSONObject p = new JSONObject();
                             p.put("text", th);
                             p.put("thought", true);
@@ -845,6 +920,7 @@ public final class GeminiWireTranslator {
                     } else if ("text_delta".equals(dt)) {
                         String txt = delta.optString("text", "");
                         if (!txt.isEmpty()) {
+                            approxOutputChars += txt.length();
                             JSONObject p = new JSONObject();
                             p.put("text", txt);
                             writeCloudCodePartsEvent(clientOut, new JSONArray().put(p), null, null, metrics);
@@ -853,6 +929,7 @@ public final class GeminiWireTranslator {
                         String frag = delta.optString("partial_json", "");
                         StringBuilder sb = toolInputJson.get(idx);
                         if (sb != null && !frag.isEmpty()) {
+                            approxOutputChars += frag.length();
                             sb.append(frag);
                         }
                     }
@@ -881,24 +958,70 @@ public final class GeminiWireTranslator {
                     JSONObject delta = ev.optJSONObject("delta");
                     JSONObject usage = ev.optJSONObject("usage");
                     if (usage != null) {
+                        if (usage.has("input_tokens")
+                                || usage.has("cache_creation_input_tokens")
+                                || usage.has("cache_read_input_tokens")) {
+                            int deltaIn = usage.optInt("input_tokens", 0)
+                                    + usage.optInt("cache_creation_input_tokens", 0)
+                                    + usage.optInt("cache_read_input_tokens", 0);
+                            if (deltaIn > inputTokens) {
+                                inputTokens = deltaIn;
+                            }
+                            int deltaCacheRead = usage.optInt("cache_read_input_tokens", 0);
+                            if (deltaCacheRead > cacheReadTokens) {
+                                cacheReadTokens = deltaCacheRead;
+                            }
+                        }
                         outputTokens = usage.optInt("output_tokens", outputTokens);
                     }
                     String stopReason = delta != null ? delta.optString("stop_reason", "") : "";
                     if (!stopReason.isEmpty() && !"null".equals(stopReason)) {
-                        JSONObject uObj = new JSONObject();
-                        uObj.put("prompt_tokens", inputTokens);
-                        uObj.put("completion_tokens", outputTokens);
-                        uObj.put("total_tokens", inputTokens + outputTokens);
+                        int effIn = inputTokens > 0 ? inputTokens : approxPromptTokens;
+                        int effOut = outputTokens > 0
+                                ? outputTokens
+                                : (approxOutputChars > 0 ? Math.max(1, (approxOutputChars + 3) / 4) : 0);
+                        JSONObject uObj = null;
+                        if (effIn > 0 || effOut > 0) {
+                            uObj = new JSONObject();
+                            uObj.put("prompt_tokens", effIn);
+                            uObj.put("completion_tokens", effOut);
+                            uObj.put("total_tokens", effIn + effOut);
+                            if (cacheReadTokens > 0) {
+                                uObj.put("cached_content_tokens", cacheReadTokens);
+                            }
+                            emittedUsage = true;
+                        }
                         writeCloudCodePartsEvent(clientOut, new JSONArray(), mapAnthropicStopReason(stopReason), uObj, metrics);
                     }
                 }
             }
         }
+        if (!emittedUsage && (inputTokens > 0 || approxPromptTokens > 0)) {
+            int effIn = inputTokens > 0 ? inputTokens : approxPromptTokens;
+            int effOut = outputTokens > 0
+                    ? outputTokens
+                    : (approxOutputChars > 0 ? Math.max(1, (approxOutputChars + 3) / 4) : 0);
+            JSONObject uObj = new JSONObject();
+            uObj.put("prompt_tokens", effIn);
+            uObj.put("completion_tokens", effOut);
+            uObj.put("total_tokens", effIn + effOut);
+            if (cacheReadTokens > 0) {
+                uObj.put("cached_content_tokens", cacheReadTokens);
+            }
+            JSONObject resp = new JSONObject();
+            resp.put("usageMetadata", openAiUsageToGemini(uObj));
+            writeCloudCodeSseEvent(clientOut, resp, metrics);
+        }
         CloudCodeHybridProxy.writeHttpChunkTerminator(clientOut);
     }
 
     public static JSONObject convertAnthropicJsonToCloudCode(JSONObject anthResp) throws Exception {
+        return convertAnthropicJsonToCloudCode(anthResp, 0);
+    }
+
+    static JSONObject convertAnthropicJsonToCloudCode(JSONObject anthResp, int approxPromptTokens) throws Exception {
         JSONArray parts = new JSONArray();
+        int approxOutputChars = 0;
         JSONArray content = anthResp.optJSONArray("content");
         if (content != null) {
             for (int i = 0; i < content.length(); i++) {
@@ -908,6 +1031,7 @@ public final class GeminiWireTranslator {
                 if ("thinking".equals(t)) {
                     String th = b.optString("thinking", "");
                     if (!th.isEmpty()) {
+                        approxOutputChars += th.length();
                         JSONObject p = new JSONObject();
                         p.put("text", th);
                         p.put("thought", true);
@@ -916,15 +1040,18 @@ public final class GeminiWireTranslator {
                 } else if ("text".equals(t)) {
                     String txt = b.optString("text", "");
                     if (!txt.isEmpty()) {
+                        approxOutputChars += txt.length();
                         JSONObject p = new JSONObject();
                         p.put("text", txt);
                         parts.put(p);
                     }
                 } else if ("tool_use".equals(t)) {
+                    JSONObject inputObj = b.optJSONObject("input") != null ? b.optJSONObject("input") : new JSONObject();
+                    approxOutputChars += inputObj.toString().length();
                     JSONObject fc = new JSONObject();
                     fc.put("id", b.optString("id", "toolu_" + i));
                     fc.put("name", b.optString("name", ""));
-                    fc.put("args", b.optJSONObject("input") != null ? b.optJSONObject("input") : new JSONObject());
+                    fc.put("args", inputObj);
                     JSONObject p = new JSONObject();
                     p.put("functionCall", fc);
                     parts.put(p);
@@ -935,11 +1062,26 @@ public final class GeminiWireTranslator {
         JSONObject normUsage = null;
         if (usage != null) {
             normUsage = new JSONObject();
-            int inTok = usage.optInt("input_tokens", 0);
+            int baseIn = usage.optInt("input_tokens", 0);
+            int cacheCreate = usage.optInt("cache_creation_input_tokens", 0);
+            int cacheRead = usage.optInt("cache_read_input_tokens", 0);
+            int inTok = baseIn + cacheCreate + cacheRead;
+            if (inTok <= 0 && approxPromptTokens > 0) {
+                inTok = approxPromptTokens;
+            }
             int outTok = usage.optInt("output_tokens", 0);
             normUsage.put("prompt_tokens", inTok);
             normUsage.put("completion_tokens", outTok);
             normUsage.put("total_tokens", inTok + outTok);
+            if (cacheRead > 0) {
+                normUsage.put("cached_content_tokens", cacheRead);
+            }
+        } else if (approxPromptTokens > 0) {
+            int estOut = approxOutputChars > 0 ? Math.max(1, (approxOutputChars + 3) / 4) : 0;
+            normUsage = new JSONObject();
+            normUsage.put("prompt_tokens", approxPromptTokens);
+            normUsage.put("completion_tokens", estOut);
+            normUsage.put("total_tokens", approxPromptTokens + estOut);
         }
         String finish = mapAnthropicStopReason(anthResp.optString("stop_reason", "end_turn"));
         JSONObject inner = buildCloudCodeResponseObject(parts, finish, normUsage, false);
@@ -1048,6 +1190,16 @@ public final class GeminiWireTranslator {
         um.put("promptTokenCount", prompt);
         um.put("candidatesTokenCount", comp);
         um.put("totalTokenCount", total);
+        int cached = usage.optInt("cached_content_tokens", 0);
+        if (cached <= 0) {
+            JSONObject details = usage.optJSONObject("prompt_tokens_details");
+            if (details != null) {
+                cached = details.optInt("cached_tokens", 0);
+            }
+        }
+        if (cached > 0) {
+            um.put("cachedContentTokenCount", cached);
+        }
         return um;
     }
 

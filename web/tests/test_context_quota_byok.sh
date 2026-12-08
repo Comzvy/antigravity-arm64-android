@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+# Automated verification for:
+# 1. Item 3: Context & Quota Indicator (patch_main.py + context_indicator bundle + BYOK usageMetadata)
+# 2. Item 1 Opsional: Cloud Remote BYOK filtering (BACKEND_TYPE_REMOTE_AICODE=2/remote-agent)
+# 3. Item 1 Opsi 1: agy-byok-bundle-v1 PBKDF2-SHA256 + AES-256-GCM export/import, Node crypto interop,
+#    strict schema validation, and zero localStorage secret leakage.
+set -euo pipefail
+
+WEB_DIR="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+REPO_ROOT="${2:-$(cd "$WEB_DIR/.." && pwd)}"
+
+[ -f "$WEB_DIR/generated/main.js" ] || { echo "test_context_quota_byok: generated/main.js missing" >&2; exit 1; }
+[ -f "$WEB_DIR/generated/patches/context_indicator.js" ] || { echo "test_context_quota_byok: generated/patches/context_indicator.js missing" >&2; exit 1; }
+[ -f "$WEB_DIR/generated/patches/ai_models_menu.js" ] || { echo "test_context_quota_byok: generated/patches/ai_models_menu.js missing" >&2; exit 1; }
+
+# 1. Verify index.html and src.manifest load context_indicator.js after media_zoom.js
+grep -Fq 'src="./generated/patches/context_indicator.js"' "$WEB_DIR/index.html" || {
+    echo "context_indicator.js missing from web/index.html" >&2; exit 1; }
+grep -Fq 'bundle iife patches/context_indicator.js' "$WEB_DIR/src.manifest" || {
+    echo "context_indicator.js missing from web/src.manifest" >&2; exit 1; }
+
+# 2. Verify fail-closed markers in patched generated/main.js
+grep -Fq '__agContextIndicatorPatch' "$WEB_DIR/generated/main.js" || {
+    echo "__agContextIndicatorPatch missing from generated/main.js" >&2; exit 1; }
+grep -Fq '__agCloudRemoteByokFilterPatch' "$WEB_DIR/generated/main.js" || {
+    echo "__agCloudRemoteByokFilterPatch missing from generated/main.js" >&2; exit 1; }
+grep -Fq 'Local / Desktop only' "$WEB_DIR/generated/main.js" || {
+    echo "'Local / Desktop only' label missing from generated/main.js" >&2; exit 1; }
+
+# 3. Verify Java BYOK usageMetadata enhancements (when repo app/ is accessible)
+if [ -f "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" ]; then
+    grep -Fq 'cachedContentTokenCount' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
+        echo "cachedContentTokenCount missing in GeminiWireTranslator.java" >&2; exit 1; }
+    grep -Fq 'cache_read_input_tokens' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
+        echo "Anthropic cache_read_input_tokens handling missing in GeminiWireTranslator.java" >&2; exit 1; }
+    grep -Fq 'flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, usage, clientOut, metrics)' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
+        echo "OpenAI tool-call usage forwarding missing in GeminiWireTranslator.java" >&2; exit 1; }
+    grep -Fq 'int approxPromptTokens = Math.max(1, outBytes.length / 4);' "$REPO_ROOT/app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java" || {
+        echo "approxPromptTokens forwarding missing in CloudCodeHybridProxy.java" >&2; exit 1; }
+fi
+
+# 4. Fail-closed patch_main.py check for our new Context/Quota & Cloud Remote anchors
+if command -v python3 >/dev/null 2>&1; then
+    TMP_DIR="${TMPDIR:-${HOME:-.}/.tmp}"
+    mkdir -p "$TMP_DIR"
+    FAIL_TMP="$(mktemp -d "$TMP_DIR/agy-ctx-fail.XXXXXX")"
+    trap 'rm -rf "$FAIL_TMP"' EXIT
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$WEB_DIR/main.js" "$WEB_DIR/patch_main.py" "$FAIL_TMP" <<'PYEOF'
+import os, subprocess, sys, hashlib
+src_path, patcher_path, tmp_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src_path, "r", encoding="utf-8", newline="") as f:
+    raw = f.read()
+
+cases = [
+    ("ctx_jyd", "function Jyd(a){a=PJ(a);return dm(a,{selector:Eyd,equalityFn:Fyd})};",
+                "function Jyd_BROKEN(a){a=PJ(a);return dm(a,{selector:Eyd,equalityFn:Fyd})};"),
+    ("ctx_ehd", "contextUsageIndicator:Sc&&d?F.createElement(Lyd,{conversationId:d}):void 0,",
+                "contextUsageIndicator:Sc&&d?F.createElement(Lyd_BROKEN,{conversationId:d}):void 0,"),
+    ("cloud_mdd", "function mDd({placement:a,conversationId:b,fallbackConversationId:c,",
+                  "function mDd_BROKEN({placement:a,conversationId:b,fallbackConversationId:c,"),
+]
+for name, old, new in cases:
+    assert old in raw, f"Missing anchor {name}"
+    out = os.path.join(tmp_dir, f"fail_{name}.js")
+    mut = raw.replace(old, new, 1)
+    with open(out, "w", encoding="utf-8", newline="") as wf:
+        wf.write(mut)
+    pre = hashlib.sha256(mut.encode("utf-8")).hexdigest()
+    res = subprocess.run([sys.executable, "-B", patcher_path, out], capture_output=True)
+    assert res.returncode != 0, f"patch_main.py unexpectedly succeeded when {name} was broken"
+    with open(out, "rb") as rf:
+        post = hashlib.sha256(rf.read()).hexdigest()
+    assert pre == post, f"patch_main.py modified file on failure ({name})"
+PYEOF
+fi
+
+# 5. Deep behavioral tests via Node.js (Context Indicator touch/Back, Cloud Remote logic,
+#    and agy-byok-bundle-v1 WebCrypto <-> node:crypto interop + schema validation + zero localStorage leaks)
+if command -v node >/dev/null 2>&1; then
+    node - "$WEB_DIR" <<'NODE_EOF'
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const nodeCrypto = require('node:crypto');
+
+const webDir = process.argv[2];
+
+async function run() {
+  // -------------------------------------------------------------------------
+  // A. Context & Quota Indicator bundle runtime test (styles, IME tap guard, Android Back)
+  // -------------------------------------------------------------------------
+  {
+    const ctxBundle = fs.readFileSync(path.join(webDir, 'generated/patches/context_indicator.js'), 'utf8');
+    const listeners = {};
+    let appendedStyle = null;
+    let backDispatchedKey = null;
+    let prevBackCalls = 0;
+    let inputBlurred = false;
+    let buttonClicks = 0;
+    let popoverOpen = false;
+
+    const editableInput = {
+      tagName: 'DIV',
+      isContentEditable: true,
+      blur() { inputBlurred = true; doc.activeElement = null; }
+    };
+
+    const indicatorBtn = {
+      tagName: 'BUTTON',
+      disabled: false,
+      isConnected: true,
+      getAttribute(k) {
+        if (k === 'data-testid') return 'context-usage-indicator';
+        if (k === 'aria-expanded') return popoverOpen ? 'true' : 'false';
+        return null;
+      },
+      hasAttribute() { return popoverOpen; },
+      closest(sel) {
+        return sel.includes('context-usage-indicator') ? indicatorBtn : null;
+      },
+      click() {
+        buttonClicks++;
+        popoverOpen = !popoverOpen;
+      }
+    };
+
+    const doc = {
+      activeElement: editableInput,
+      documentElement: {
+        getAttribute(k) { return k === 'data-agy-kb-open' ? 'true' : null; },
+        appendChild(el) { appendedStyle = el; }
+      },
+      head: {
+        appendChild(el) { appendedStyle = el; }
+      },
+      getElementById(id) { return appendedStyle && appendedStyle.id === id ? appendedStyle : null; },
+      createElement(tag) {
+        const attrs = {};
+        return {
+          tagName: tag.toUpperCase(),
+          id: '',
+          textContent: '',
+          setAttribute(k, v) { attrs[k] = v; },
+          getAttribute(k) { return attrs[k]; }
+        };
+      },
+      addEventListener(type, fn) {
+        listeners[type] = listeners[type] || [];
+        listeners[type].push(fn);
+      },
+      querySelector(sel) {
+        if (popoverOpen && (sel.includes('context-usage-panel') || sel.includes('data-popover-popup'))) {
+          return { id: 'mock-popover' };
+        }
+        return null;
+      },
+      dispatchEvent(ev) {
+        backDispatchedKey = ev.key;
+        popoverOpen = false;
+        return true;
+      }
+    };
+
+    const sandbox = {
+      window: null,
+      document: doc,
+      KeyboardEvent: function (type, init) { this.type = type; Object.assign(this, init); },
+      setTimeout,
+      clearTimeout,
+      Date,
+      console
+    };
+    sandbox.window = sandbox;
+    sandbox.__agHandleAndroidBack = function () { prevBackCalls++; return false; };
+
+    vm.runInNewContext(ctxBundle, sandbox, { filename: 'context_indicator.js' });
+
+    assert.equal(sandbox.__agContextIndicator.__installed, true, 'context_indicator must install');
+    assert.ok(appendedStyle && appendedStyle.textContent.includes('min(320px, calc(100vw - 16px))'),
+      'viewport clamping CSS must be injected');
+    assert.ok(appendedStyle.textContent.includes('button[data-testid="context-usage-indicator"]'),
+      'indicator button visibility CSS must be injected');
+
+    // 1. mousedown while composer editable is focused must preventDefault to avoid IME collapse blur
+    let mousedownPrevented = false;
+    listeners.mousedown.forEach(fn => fn({
+      target: indicatorBtn,
+      preventDefault() { mousedownPrevented = true; }
+    }));
+    assert.equal(mousedownPrevented, true, 'mousedown must preventDefault while editor focused');
+
+    // 2. Touchstart + touchend WITHOUT trusted click (simulating IME viewport shift swallowing tap)
+    listeners.touchstart.forEach(fn => fn({
+      touches: [{ clientX: 300, clientY: 500 }],
+      target: indicatorBtn
+    }));
+    listeners.touchend.forEach(fn => fn({
+      changedTouches: [{ clientX: 301, clientY: 501 }]
+    }));
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(inputBlurred, true, 'editable input must blur on tap');
+    assert.equal(buttonClicks, 1, 'synthetic fallback click must open popover when IME ate tap');
+    assert.equal(popoverOpen, true, 'popover must be open');
+
+    // 3. Hardware Back must dismiss open Base UI popover via Escape
+    const handled = sandbox.__agHandleAndroidBack();
+    assert.equal(handled, true, 'Android Back must consume open popover');
+    assert.equal(backDispatchedKey, 'Escape', 'Android Back must dispatch Escape');
+    assert.equal(popoverOpen, false, 'popover must close on Back');
+    assert.equal(prevBackCalls, 0, 'chained back handler not called when popover consumed Back');
+
+    // 4. When popover is closed, Back falls through to previous handler
+    sandbox.__agHandleAndroidBack();
+    assert.equal(prevBackCalls, 1, 'Back must chain to previous handler when popover closed');
+
+    // 5. Normal tap where trusted click fires must NOT double-toggle with a duplicate synthetic click
+    inputBlurred = false;
+    doc.activeElement = editableInput;
+    const clicksBeforeNormal = buttonClicks;
+    listeners.touchstart.forEach(fn => fn({
+      touches: [{ clientX: 300, clientY: 500 }],
+      target: indicatorBtn
+    }));
+    listeners.touchend.forEach(fn => fn({
+      changedTouches: [{ clientX: 300, clientY: 500 }]
+    }));
+    listeners.click.forEach(fn => fn({
+      target: indicatorBtn,
+      isTrusted: true,
+      preventDefault() {},
+      stopPropagation() {}
+    }));
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(buttonClicks, clicksBeforeNormal, 'trusted click must not trigger duplicate synthetic click');
+    assert.equal(inputBlurred, true, 'trusted click must blur active editable composer');
+  }
+
+  // -------------------------------------------------------------------------
+  // B. Cloud Remote BYOK filter scope matrix verification
+  // -------------------------------------------------------------------------
+  {
+    const mainJs = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
+    // Verify exact expression exists in generated/main.js
+    const expr = '_agIsCloudRemote=q===void 0&&(r==="remote-agent"||(_agCidRes!==void 0?(_agBt===2||_agBt===3):_agDraftCloud))';
+    assert.ok(mainJs.includes(expr), 'Exact _agIsCloudRemote predicate must exist in generated/main.js');
+
+    function evalCloudRemote({ q, r, cid, bt, draftBt, draftEnv, draftOk = true, cloudEn = true }) {
+      const vZ = (a, b, c = true) => (c ? a === 2 || b?.type === 'cloud' : false);
+      const _agDraftCloud = draftOk && (vZ(draftBt, draftEnv, cloudEn) || draftBt === 2 || draftBt === 3);
+      return q === undefined && (r === 'remote-agent' || (cid !== undefined ? (bt === 2 || bt === 3) : _agDraftCloud));
+    }
+
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: 'c1', bt: 1 }), false, 'Local Android chat keeps BYOK enabled');
+    assert.equal(evalCloudRemote({ q: 'desktop-mac', r: 'desktop-mac', cid: 'c2', bt: 4 }), false, 'Paired Remote Desktop (with q) keeps BYOK enabled');
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: 'c3', bt: 4 }), false, 'Paired Remote Desktop (bt=4) keeps BYOK enabled');
+    assert.equal(evalCloudRemote({ q: undefined, r: 'remote-agent', cid: 'c4', bt: 2 }), true, 'Cloud Remote (remote-agent) disables BYOK');
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: 'c5', bt: 2 }), true, 'Cloud Remote (bt=2, no override) disables BYOK');
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: 'c6', bt: 3 }), true, 'Cloud Remote (bt=3) disables BYOK');
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: undefined, draftBt: 2 }), true, 'New Cloud Remote chat disables BYOK');
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: undefined, draftBt: 1, draftEnv: { type: 'cloud' } }), true, 'New chat with cloud env disables BYOK');
+    assert.equal(evalCloudRemote({ q: undefined, r: undefined, cid: undefined, draftBt: 1, draftEnv: { type: 'sot' } }), false, 'New local chat keeps BYOK enabled');
+    assert.equal(evalCloudRemote({ q: 'desktop-win', r: 'desktop-win', cid: undefined, draftBt: 4 }), false, 'New Paired Remote Desktop chat keeps BYOK enabled');
+  }
+
+  // -------------------------------------------------------------------------
+  // C. BYOK Profile Bundle (agy-byok-bundle-v1) WebCrypto + Node interop + Security
+  // -------------------------------------------------------------------------
+  {
+    const configSrc = fs.readFileSync(path.join(webDir, 'src/patches/ai_models_menu/config.js'), 'utf8');
+    const localStorageMap = new Map();
+    const savedBridgeCalls = [];
+    const savedBlobs = [];
+    let clipboardText = '';
+
+    const mockSandbox = {
+      window: null,
+      document: {
+        querySelectorAll() { return []; }
+      },
+      localStorage: {
+        getItem(k) { return localStorageMap.has(k) ? localStorageMap.get(k) : null; },
+        setItem(k, v) { localStorageMap.set(k, String(v)); },
+        removeItem(k) { localStorageMap.delete(k); }
+      },
+      crypto: globalThis.crypto,
+      TextEncoder,
+      TextDecoder,
+      btoa: s => Buffer.from(s, 'binary').toString('base64'),
+      atob: s => Buffer.from(s, 'base64').toString('binary'),
+      Uint8Array,
+      Promise,
+      Date,
+      JSON,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Error,
+      RegExp,
+      isNaN,
+      isFinite,
+      setTimeout,
+      clearTimeout,
+      console,
+      __AG_NATIVE_BRIDGE_TOKEN__: 'test-bridge-token',
+      Android: {
+        getAiConfig() { return '{}'; },
+        saveAiConfig(tok, jsonStr) {
+          assert.equal(tok, 'test-bridge-token');
+          savedBridgeCalls.push(jsonStr);
+          return true;
+        },
+        saveBlob(tok, dataUrl, filename, mime) {
+          assert.equal(tok, 'test-bridge-token');
+          savedBlobs.push({ dataUrl, filename, mime });
+        },
+        copyToClipboard(tok, text) {
+          assert.equal(tok, 'test-bridge-token');
+          clipboardText = text;
+          return true;
+        },
+        readClipboard(tok) {
+          assert.equal(tok, 'test-bridge-token');
+          return clipboardText;
+        }
+      }
+    };
+    mockSandbox.window = mockSandbox;
+
+    // Wrap config.js in a function returning its internal bundle helpers (mirrors IIFE scope without polluting window)
+    const harness = `(function(){\n${configSrc}\nreturn {\n` +
+      `exportByokBundle, importByokBundle, inspectByokBundleText, validateImportedAiConfig,\n` +
+      `mergeImportedProfilesIntoConfig, saveAiConfigToBridge, downloadJsonBundleFile,\n` +
+      `copyBundleTextToClipboard, readBundleTextFromClipboard, getDefaultConfig\n};})()`;
+    const api = vm.runInNewContext(harness, mockSandbox, { filename: 'ai_models_menu/config.js' });
+
+    // Build realistic multi-profile BYOK config with secrets & custom headers
+    const sampleCfg = {
+      schemaVersion: 2,
+      enabled: true,
+      activeProvider: 'multi',
+      activeProfileId: 'prof_or_1',
+      autoFailover: true,
+      failoverCooldownSeconds: 300,
+      multiProviderMode: true,
+      profiles: [
+        {
+          id: 'prof_or_1',
+          name: 'OpenRouter Main',
+          providerId: 'openrouter',
+          apiKey: 'sk-or-v1-TOPSECRET-ANDROID-KEY-9876543210',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          wireProtocol: 'openai',
+          customHeaders: { 'X-Custom-Auth': 'bearer-secret-hdr-42' },
+          models: [
+            {
+              modelId: 'anthropic/claude-sonnet-4',
+              displayName: 'Claude 4 Sonnet',
+              supportsThinking: true,
+              enabled: true,
+              maxTokens: 200000,
+              maxOutputTokens: 64000,
+              supportedEfforts: ['none', 'low', 'medium', 'high']
+            }
+          ],
+          enabled: true,
+          priority: 0
+        },
+        {
+          id: 'prof_anth_2',
+          name: 'Anthropic Backup',
+          providerId: 'anthropic',
+          apiKey: 'sk-ant-api03-BACKUP-SECRET-KEY-123456',
+          baseUrl: 'https://api.anthropic.com/v1',
+          wireProtocol: 'anthropic',
+          customHeaders: {},
+          models: [
+            {
+              modelId: 'claude-sonnet-4-5-20250929',
+              displayName: 'Claude 4.5 Sonnet',
+              supportsThinking: true,
+              enabled: true,
+              maxTokens: 200000,
+              maxOutputTokens: 64000
+            }
+          ],
+          enabled: true,
+          priority: 1
+        }
+      ]
+    };
+    const sampleSlotMap = {
+      'agy-byok::prof_or_1::anthropic/claude-sonnet-4::effort=high': 1500,
+      'agy-byok::prof_anth_2::claude-sonnet-4-5-20250929': 1501
+    };
+
+    // C1. Plaintext export & import round-trip
+    const plainBundle = await api.exportByokBundle(sampleCfg, { slotMap: sampleSlotMap });
+    assert.equal(plainBundle.format, 'agy-byok-bundle-v1');
+    assert.equal(plainBundle.version, 1);
+    assert.equal(plainBundle.encrypted, false);
+    assert.ok(!Number.isNaN(Date.parse(plainBundle.exportedAt)), 'exportedAt must be valid ISO-8601');
+    assert.deepEqual(JSON.parse(JSON.stringify(plainBundle.slotMap)), sampleSlotMap);
+    assert.equal(plainBundle.config.profiles.length, 2);
+
+    const plainJson = JSON.stringify(plainBundle);
+    const plainInsp = api.inspectByokBundleText(plainJson);
+    assert.equal(plainInsp.ok, true);
+    assert.equal(plainInsp.encrypted, false);
+    assert.equal(plainInsp.profileCount, 2);
+
+    const plainImp = await api.importByokBundle(plainJson, '');
+    assert.equal(plainImp.ok, true);
+    assert.equal(plainImp.encrypted, false);
+    assert.equal(plainImp.profileCount, 2);
+    assert.equal(plainImp.config.profiles[0].apiKey, 'sk-or-v1-TOPSECRET-ANDROID-KEY-9876543210');
+    assert.equal(plainImp.config.profiles[0].customHeaders['X-Custom-Auth'], 'bearer-secret-hdr-42');
+    assert.deepEqual(JSON.parse(JSON.stringify(plainImp.slotMap)), sampleSlotMap);
+
+    // C2. Encrypted export (WebCrypto PBKDF2-SHA256 200k + AES-256-GCM 12B IV)
+    const passphrase = 'correct-horse-battery-staple-🔐';
+    const encBundle = await api.exportByokBundle(sampleCfg, { passphrase, slotMap: sampleSlotMap });
+    assert.equal(encBundle.format, 'agy-byok-bundle-v1');
+    assert.equal(encBundle.version, 1);
+    assert.equal(encBundle.encrypted, true);
+    assert.equal(encBundle.kdf, 'PBKDF2-SHA256');
+    assert.equal(encBundle.iterations, 200000);
+    assert.equal(encBundle.cipher, 'AES-256-GCM');
+    assert.equal(Buffer.from(encBundle.salt, 'base64').length, 16, 'salt must be 16 bytes');
+    assert.equal(Buffer.from(encBundle.iv, 'base64').length, 12, 'iv must be 12 bytes');
+    assert.ok(Buffer.from(encBundle.ciphertext, 'base64').length > 16, 'ciphertext must include 16B GCM tag');
+
+    const encJson = JSON.stringify(encBundle);
+    assert.ok(!encJson.includes('TOPSECRET-ANDROID-KEY'), 'encrypted bundle must never leak API key');
+    assert.ok(!encJson.includes('bearer-secret-hdr-42'), 'encrypted bundle must never leak customHeaders');
+    assert.ok(!encJson.includes(passphrase), 'encrypted bundle must never include passphrase');
+
+    // C3. Cross-verify WebCrypto -> raw node:crypto decryption (Desktop Companion Proxy interop!)
+    {
+      const saltBuf = Buffer.from(encBundle.salt, 'base64');
+      const ivBuf = Buffer.from(encBundle.iv, 'base64');
+      const rawCtTag = Buffer.from(encBundle.ciphertext, 'base64');
+      const ctOnly = rawCtTag.subarray(0, rawCtTag.length - 16);
+      const authTag = rawCtTag.subarray(rawCtTag.length - 16);
+      const derivedKey = nodeCrypto.pbkdf2Sync(Buffer.from(passphrase, 'utf8'), saltBuf, encBundle.iterations, 32, 'sha256');
+      const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', derivedKey, ivBuf);
+      decipher.setAuthTag(authTag);
+      const decryptedStr = Buffer.concat([decipher.update(ctOnly), decipher.final()]).toString('utf8');
+      const innerObj = JSON.parse(decryptedStr);
+      assert.equal(innerObj.config.profiles[0].apiKey, 'sk-or-v1-TOPSECRET-ANDROID-KEY-9876543210');
+      assert.equal(innerObj.config.profiles[1].apiKey, 'sk-ant-api03-BACKUP-SECRET-KEY-123456');
+      assert.deepEqual(innerObj.slotMap, sampleSlotMap);
+    }
+
+    // C4. Cross-verify raw node:crypto -> WebCrypto importByokBundle decryption (Desktop -> Android!)
+    {
+      const nodeSalt = nodeCrypto.randomBytes(16);
+      const nodeIv = nodeCrypto.randomBytes(12);
+      const nodePass = 'desktop-to-android-passphrase-42';
+      const nodeKey = nodeCrypto.pbkdf2Sync(Buffer.from(nodePass, 'utf8'), nodeSalt, 200000, 32, 'sha256');
+      const cipher = nodeCrypto.createCipheriv('aes-256-gcm', nodeKey, nodeIv);
+      const innerBytes = Buffer.from(JSON.stringify({ config: sampleCfg, slotMap: sampleSlotMap }), 'utf8');
+      const ct = Buffer.concat([cipher.update(innerBytes), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const desktopBundle = {
+        format: 'agy-byok-bundle-v1',
+        version: 1,
+        encrypted: true,
+        exportedAt: new Date().toISOString(),
+        kdf: 'PBKDF2-SHA256',
+        iterations: 200000,
+        salt: nodeSalt.toString('base64'),
+        cipher: 'AES-256-GCM',
+        iv: nodeIv.toString('base64'),
+        ciphertext: Buffer.concat([ct, tag]).toString('base64')
+      };
+      const importedFromDesktop = await api.importByokBundle(JSON.stringify(desktopBundle), nodePass);
+      assert.equal(importedFromDesktop.ok, true, 'Android importer must decrypt Desktop node:crypto bundle');
+      assert.equal(importedFromDesktop.encrypted, true);
+      assert.equal(importedFromDesktop.config.profiles[0].apiKey, 'sk-or-v1-TOPSECRET-ANDROID-KEY-9876543210');
+      assert.deepEqual(JSON.parse(JSON.stringify(importedFromDesktop.slotMap)), sampleSlotMap);
+    }
+
+    // C4b. Cross-verify Desktop Companion Proxy's published interop test vector (board #33)
+    {
+      const desktopVectorJson = JSON.stringify({
+        format: 'agy-byok-bundle-v1',
+        version: 1,
+        encrypted: true,
+        exportedAt: '2026-12-08T00:00:00.000Z',
+        kdf: 'PBKDF2-SHA256',
+        iterations: 200000,
+        salt: 'AQIDBAUGBwgJCgsMDQ4PEA==',
+        cipher: 'AES-256-GCM',
+        iv: 'oaKjpKWmp6ipqqus',
+        ciphertext: '2RZMHWD3iT1S76NX4aPYUsUYucHSmK0Z3FHxS3oN1vllsjdFoSG+Qh7hUWbSkvhziBungqxOAT0EtyRisHJSeCUuEW435sYv8v7N5DyXL1bjeI3QdK5AU2Q3kC+0hVWfZ2PFiwWVu/L5r0XgcQBFPXWlecxTVCrFhmpx4B+qTQtqRI/pNtBEOK4v0TZLps2RKDRcSKvfYkJMUcJ194+VY6b2pjw1Fqkinf5KVIwjB12BVC4eYbe2By1k2luCRFfBvtFnSrgxaoAPNpAKPFXm4mPRyFIbOCC2brlTs0ZKIZ5z542crzfp5AOcutNlEoq/c5PL5d5wO4+A+qXqrKXAZAoRwnTUGBIEeJFY3M10aAKPcJQK35dX9cOIbNpXqN1eWsLQ1WlE4Xv5hnVphiwVfQYnf2GZKOhLpsj2LF4Y2RW3C+stffJBixm/3ovCgM5WacHkWIxiB6/KH6Z4gZnRvHM6b2J4YHTRpSL0wcJaCM9iVmc='
+      });
+      const vecRes = await api.importByokBundle(desktopVectorJson, 'antigravity-interop-2026');
+      assert.equal(vecRes.ok, true, `Must decrypt Desktop Companion vector: ${vecRes.error || ''}`);
+      assert.equal(vecRes.encrypted, true);
+      assert.equal(vecRes.config.profiles[0].apiKey, 'sk-interop-demo-key');
+      assert.equal(vecRes.slotMap['agy-byok::auto::gpt-4.1'], 1500);
+    }
+
+    // C5. WebCrypto round-trip + wrong passphrase + missing passphrase + tampered ciphertext rejection
+    const encInsp = api.inspectByokBundleText(encJson);
+    assert.equal(encInsp.ok, true);
+    assert.equal(encInsp.encrypted, true);
+
+    const missingPassRes = await api.importByokBundle(encJson, '');
+    assert.equal(missingPassRes.ok, false);
+    assert.equal(missingPassRes.needsPassphrase, true);
+
+    const wrongPassRes = await api.importByokBundle(encJson, 'wrong-passphrase');
+    assert.equal(wrongPassRes.ok, false);
+    assert.match(wrongPassRes.error, /Wrong passphrase/i);
+
+    const tampered = JSON.parse(encJson);
+    const ctMut = Buffer.from(tampered.ciphertext, 'base64');
+    ctMut[0] ^= 0xff;
+    tampered.ciphertext = ctMut.toString('base64');
+    const tamperRes = await api.importByokBundle(JSON.stringify(tampered), passphrase);
+    assert.equal(tamperRes.ok, false);
+
+    const okEncImp = await api.importByokBundle(encJson, passphrase);
+    assert.equal(okEncImp.ok, true);
+    assert.equal(okEncImp.config.profiles[1].name, 'Anthropic Backup');
+
+    // C6. Strict schema validation rejections
+    const badInputs = [
+      '',
+      'not json',
+      '[]',
+      JSON.stringify({ format: 'wrong-format', version: 1, encrypted: false, config: sampleCfg }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 99, encrypted: false, config: sampleCfg }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'MD5', iterations: 200000, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: true, kdf: 'PBKDF2-SHA256', iterations: 5, salt: encBundle.salt, cipher: 'AES-256-GCM', iv: encBundle.iv, ciphertext: encBundle.ciphertext }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', baseUrl: 'javascript:alert(1)', apiKey: 'k' }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: { profiles: [{ providerId: 'openai', wireProtocol: 'ftp', apiKey: 'k' }] } }),
+      JSON.stringify({ format: 'agy-byok-bundle-v1', version: 1, encrypted: false, config: sampleCfg, slotMap: { 'agy-byok::x': 9999 } }),
+    ];
+    for (const bad of badInputs) {
+      const r = await api.importByokBundle(bad, passphrase);
+      assert.equal(r.ok, false, `Must reject invalid bundle: ${bad.slice(0, 80)}`);
+    }
+
+    // Prototype pollution guard
+    const protoPolluteJson = '{"format":"agy-byok-bundle-v1","version":1,"encrypted":false,"config":{"__proto__":{"polluted":true},"profiles":[{"id":"p1","name":"Safe","providerId":"openai","apiKey":"sk-safe","baseUrl":"https://api.openai.com/v1","wireProtocol":"openai","models":[{"modelId":"gpt-4o","enabled":true}]}]}}';
+    const ppRes = await api.importByokBundle(protoPolluteJson, '');
+    assert.equal(ppRes.ok, true);
+    assert.equal(({}).polluted, undefined, 'Object.prototype must not be polluted');
+
+    // C7. Merge vs Replace behavior
+    const existingCfg = {
+      enabled: true,
+      activeProfileId: 'existing_1',
+      profiles: [{
+        id: 'existing_1',
+        name: 'Existing DeepSeek',
+        providerId: 'deepseek',
+        apiKey: 'sk-existing-ds',
+        baseUrl: 'https://api.deepseek.com/v1',
+        wireProtocol: 'openai',
+        customHeaders: {},
+        models: [{ modelId: 'deepseek-chat', enabled: true }],
+        enabled: true,
+        priority: 0
+      }]
+    };
+    const mergedCfg = api.mergeImportedProfilesIntoConfig(existingCfg, okEncImp.config, 'merge');
+    assert.equal(mergedCfg.profiles.length, 3, 'Merge must preserve existing + append imported profiles');
+    const replacedCfg = api.mergeImportedProfilesIntoConfig(existingCfg, okEncImp.config, 'replace');
+    assert.equal(replacedCfg.profiles.length, 2, 'Replace must swap to imported profiles');
+
+    // C8. Delivery helpers + ZERO localStorage secret leakage
+    const dlRes = api.downloadJsonBundleFile(encJson, 'agy-byok-test.enc.json');
+    assert.equal(dlRes.ok, true);
+    assert.equal(savedBlobs.length, 1);
+    assert.equal(savedBlobs[0].filename, 'agy-byok-test.enc.json');
+    assert.ok(savedBlobs[0].dataUrl.startsWith('data:application/json;base64,'));
+
+    assert.equal(await api.copyBundleTextToClipboard(encJson), true);
+    assert.equal(await api.readBundleTextFromClipboard(), encJson);
+
+    assert.equal(api.saveAiConfigToBridge(replacedCfg), true);
+    assert.equal(savedBridgeCalls.length, 1);
+
+    // Assert localStorage NEVER received any secret keys or custom headers
+    for (const [k, v] of localStorageMap.entries()) {
+      assert.ok(!v.includes('TOPSECRET-ANDROID-KEY'), `API key leaked into localStorage[${k}]`);
+      assert.ok(!v.includes('BACKUP-SECRET-KEY'), `Backup API key leaked into localStorage[${k}]`);
+      assert.ok(!v.includes('bearer-secret-hdr-42'), `customHeaders leaked into localStorage[${k}]`);
+      assert.ok(!v.includes(passphrase), `passphrase leaked into localStorage[${k}]`);
+    }
+  }
+}
+
+run().then(() => {
+  console.log('context_quota_byok selftest: OK');
+}).catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+NODE_EOF
+else
+    echo "test_context_quota_byok: node not found" >&2
+    exit 1
+fi

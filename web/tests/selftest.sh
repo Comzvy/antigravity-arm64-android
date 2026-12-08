@@ -2497,4 +2497,6 @@ EOF
     done
 fi
 
+bash "$TMP/web/tests/test_context_quota_byok.sh" "$TMP/web" "$ROOT"
+
 echo "web build selftest: OK"
