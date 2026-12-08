@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.os.Build;
+import android.service.notification.StatusBarNotification;
 
 /**
  * Builds, pins, and updates the persistent foreground service notification
@@ -84,6 +85,44 @@ public final class ForegroundNotification {
 
     public static void repostIfActive(Service service) {
         start(service, currentStatus);
+    }
+
+    /**
+     * Re-posts the foreground notification if it is not currently active in
+     * {@link NotificationManager#getActiveNotifications()} (e.g., after an Android 14+
+     * user swipe when {@code deleteIntent} was rate-limited).
+     */
+    public static void ensureVisible(Service service) {
+        if (service == null) {
+            return;
+        }
+        if (!isNotificationPosted(service)) {
+            start(service, currentStatus);
+        }
+    }
+
+    static boolean isNotificationPosted(Service service) {
+        if (service == null) {
+            return false;
+        }
+        try {
+            NotificationManager manager =
+                    (NotificationManager) service.getSystemService(Service.NOTIFICATION_SERVICE);
+            if (manager == null) {
+                return false;
+            }
+            StatusBarNotification[] active = manager.getActiveNotifications();
+            if (active == null) {
+                return false;
+            }
+            for (StatusBarNotification sbn : active) {
+                if (sbn != null && sbn.getId() == NOTIFICATION_ID && sbn.getTag() == null) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     public static void cancel(Service service) {
@@ -164,8 +203,14 @@ public final class ForegroundNotification {
                 .setOngoing(true)
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setLocalOnly(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC);
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            builder.setPriority(Notification.PRIORITY_DEFAULT);
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);

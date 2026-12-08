@@ -619,6 +619,7 @@ public class MainActivity extends Activity
         CoreServerService.pulseWakeLease(
                 WakeLockHolder.LEASE_FOREGROUND,
                 WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
+        CoreServerService.ensureNotificationVisible();
         if (webViewTimersSuspended && webViewHost != null) {
             webViewTimersSuspended = false;
             if (remoteSessionHost == null || !remoteSessionHost.isShowing()) {
@@ -664,6 +665,7 @@ public class MainActivity extends Activity
         CoreServerService.pulseWakeLease(
                 WakeLockHolder.LEASE_FOREGROUND,
                 WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
+        CoreServerService.ensureNotificationVisible();
         if (isVoiceModeActive()) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }

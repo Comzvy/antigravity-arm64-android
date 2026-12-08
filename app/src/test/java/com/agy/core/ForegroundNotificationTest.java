@@ -33,6 +33,10 @@ public final class ForegroundNotificationTest {
         assertEq("channel importance is IMPORTANCE_DEFAULT",
                 NotificationManager.IMPORTANCE_DEFAULT,
                 ForegroundNotification.CHANNEL_IMPORTANCE);
+        assertTrue("null service isNotificationPosted returns false safely",
+                !ForegroundNotification.isNotificationPosted(null));
+        ForegroundNotification.ensureVisible(null);
+        passed++;
     }
 
     public static void main(String[] args) {

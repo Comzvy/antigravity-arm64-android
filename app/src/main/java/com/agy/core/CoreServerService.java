@@ -362,7 +362,26 @@ public final class CoreServerService extends Service {
             }
             return START_STICKY;
         }
+        if (!destroyed && !stoppingByUser) {
+            ForegroundNotification.repostIfActive(this);
+        }
         return START_STICKY;
+    }
+
+    /** Ensures the active "Core running" status bar notification is visible while the service runs. */
+    public static void ensureNotificationVisible() {
+        final CoreServerService svc = activeService;
+        if (svc == null || svc.destroyed || svc.stoppingByUser) {
+            return;
+        }
+        svc.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!svc.destroyed && !svc.stoppingByUser) {
+                    ForegroundNotification.ensureVisible(svc);
+                }
+            }
+        });
     }
 
     public static com.agy.browser.AgentBrowserCdpRouter getBrowserCdpRouter() {
