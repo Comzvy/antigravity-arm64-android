@@ -1,9 +1,11 @@
 mod cron;
 mod json;
+mod watcher;
 
 use json::Json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -11,7 +13,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,14 +32,7 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn flock(fd: i32, operation: i32) -> i32;
-}
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_sigterm(_sig: i32) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 fn shell_quote(s: &str) -> String {
@@ -263,18 +258,30 @@ impl TasksFileLock {
     fn acquire(paths: &Paths) -> Result<Self, String> {
         fs::create_dir_all(&paths.config_dir)
             .map_err(|e| format!("failed to create config dir: {}", e))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&paths.tasks_lock_file)
-            .map_err(|e| {
-                format!(
+        // Prefer O_RDONLY when tasks.lock already exists: Linux flock(LOCK_EX) works on
+        // read-only descriptors and avoids emitting IN_CLOSE_WRITE in config_dir on drop.
+        let file = match OpenOptions::new().read(true).open(&paths.tasks_lock_file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&paths.tasks_lock_file)
+                .map_err(|err| {
+                    format!(
+                        "failed to open lock file {}: {}",
+                        paths.tasks_lock_file.display(),
+                        err
+                    )
+                })?,
+            Err(e) => {
+                return Err(format!(
                     "failed to open lock file {}: {}",
                     paths.tasks_lock_file.display(),
                     e
-                )
-            })?;
+                ));
+            }
+        };
         let fd = file.as_raw_fd();
         loop {
             let rc = unsafe { flock(fd, LOCK_EX) };
@@ -1084,7 +1091,7 @@ fn spawn_webhook_listener(
                 &format!("Authenticated local webhook receiver listening on 127.0.0.1:{}", port),
             );
             for stream in listener.incoming().flatten() {
-                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                if watcher::GLOBAL_STOP_REQUESTED.load(Ordering::SeqCst) {
                     break;
                 }
                 dispatch_webhook_conn(
@@ -1104,33 +1111,241 @@ fn spawn_webhook_listener(
     });
 }
 
-fn daemon_loop(paths: Paths) {
-    unsafe {
-        signal(15, handle_sigterm); // SIGTERM
-        signal(2, handle_sigterm); // SIGINT
+#[derive(Default)]
+struct DaemonLoopMetrics {
+    tasks_loads: AtomicUsize,
+    poll_calls: AtomicUsize,
+}
+
+fn sanitize_interval_sec(raw: Option<f64>, default_sec: f64) -> f64 {
+    match raw {
+        Some(v) if v.is_finite() && v > 0.0 => v.max(0.05),
+        _ => default_sec,
     }
+}
+
+fn collect_watch_file_targets(tasks: &[Json], tasks_file: &Path) -> Vec<String> {
+    let mut seen = HashSet::<String>::new();
+    let mut targets = Vec::new();
+    for task in tasks {
+        if !task.get_bool("enabled").unwrap_or(true) {
+            continue;
+        }
+        let Some(Json::Obj(trig)) = task.get("trigger") else {
+            continue;
+        };
+        if trig.get("type").and_then(|v| v.as_str()) != Some("watch_file") {
+            continue;
+        }
+        if let Some(p) = trig.get("path").and_then(|v| v.as_str()) {
+            if !p.is_empty() && Path::new(p) != tasks_file && seen.insert(p.to_string()) {
+                targets.push(p.to_string());
+            }
+        }
+    }
+    targets
+}
+
+fn compute_next_deadline_secs(
+    tasks: &[Json],
+    now: f64,
+    tasks_file: &Path,
+    reliably_watched_targets: &HashSet<String>,
+    watch_last_poll: &HashMap<String, f64>,
+) -> Option<f64> {
+    let mut earliest: Option<f64> = None;
+    let mut consider = |deadline: f64| {
+        if !deadline.is_finite() {
+            return;
+        }
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(deadline),
+            None => deadline,
+        });
+    };
+
+    for task in tasks {
+        if !task.get_bool("enabled").unwrap_or(true) {
+            continue;
+        }
+        let executed = task.get_bool("executed").unwrap_or(false);
+        let task_id = task.get_str("id").unwrap_or("");
+        let Some(Json::Obj(trig)) = task.get("trigger") else {
+            continue;
+        };
+        let ttype = trig.get("type").and_then(|v| v.as_str()).unwrap_or("delay");
+        match ttype {
+            "once" | "delay" => {
+                if !executed {
+                    let run_at = trig.get("run_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    consider(run_at);
+                }
+            }
+            "interval" => {
+                let interval =
+                    sanitize_interval_sec(trig.get("interval_sec").and_then(|v| v.as_f64()), 300.0);
+                let last_run = trig.get("last_run").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                consider(last_run + interval);
+            }
+            "cron" => {
+                let expr = trig.get("cron").and_then(|v| v.as_str()).unwrap_or("");
+                let last_min = trig
+                    .get("last_cron_min")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let now_i = now as i64;
+                let after_secs = now_i.max(last_min.saturating_mul(60));
+                if let Some(next_sec) = cron::next_match_unix_secs(expr, after_secs) {
+                    consider(next_sec as f64);
+                }
+            }
+            "github_pr" | "github_issue" => {
+                if trig.get("repo").and_then(|v| v.as_str()).is_some() {
+                    let interval = sanitize_interval_sec(
+                        trig.get("interval_sec").and_then(|v| v.as_f64()),
+                        180.0,
+                    );
+                    let last_check = trig
+                        .get("last_check_ts")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    consider(last_check + interval);
+                }
+            }
+            "watch_file" => {
+                let Some(target_path) = trig.get("path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let is_self_tasks_file = Path::new(target_path) == tasks_file;
+                let reliably_watched =
+                    !is_self_tasks_file && reliably_watched_targets.contains(target_path);
+                if !reliably_watched {
+                    let interval = sanitize_interval_sec(
+                        trig.get("interval_sec").and_then(|v| v.as_f64()),
+                        15.0,
+                    );
+                    let disk_last_check = trig
+                        .get("last_check_ts")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let mem_last_check = watch_last_poll.get(task_id).copied().unwrap_or(0.0);
+                    let effective_last_check = disk_last_check.max(mem_last_check);
+                    consider(effective_last_check + interval);
+                }
+            }
+            "battery" => {
+                let interval =
+                    sanitize_interval_sec(trig.get("interval_sec").and_then(|v| v.as_f64()), 300.0);
+                let last_check = trig
+                    .get("last_check_ts")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                consider(last_check + interval);
+            }
+            "webhook" => {
+                // Handled by dedicated TcpListener thread; no periodic wake required.
+            }
+            _ => {}
+        }
+    }
+
+    earliest
+}
+
+fn daemon_loop(paths: Paths) {
+    let wake = match watcher::WakeChannel::new_for_signals() {
+        Ok(w) => w,
+        Err(e) => {
+            log_msg(
+                &paths,
+                &format!("Failed initializing signal self-pipe: {}", e),
+            );
+            let _ = fs::remove_file(&paths.pid_file);
+            return;
+        }
+    };
+    run_daemon_loop(paths, wake, None);
+}
+
+fn run_daemon_loop(
+    paths: Paths,
+    wake: watcher::WakeChannel,
+    metrics: Option<&DaemonLoopMetrics>,
+) {
+    let _ = fs::create_dir_all(&paths.config_dir);
+    // Pre-create tasks.lock before arming inotify on config_dir so steady-state
+    // read-only lock acquisitions never trigger IN_CLOSE_WRITE in config_dir.
+    if !paths.tasks_lock_file.exists() {
+        let _ = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&paths.tasks_lock_file);
+    }
+
+    let mut waiter = watcher::EventWaiter::new(wake);
+    let tasks_file_name = paths
+        .tasks_file
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("tasks.json"))
+        .to_os_string();
+    let mut watch_sync = waiter
+        .inotify
+        .sync_watches(&paths.config_dir, &tasks_file_name, &[]);
+
     log_msg(&paths, "Antigravity background micro-daemon loop started (Rust).");
 
     let running = Arc::new(Mutex::new(HashSet::<String>::new()));
     let tasks_lock = Arc::new(Mutex::new(()));
     let mut webhook_ports = HashSet::<u16>::new();
+    let mut watch_last_poll = HashMap::<String, f64>::new();
+    let mut pending_fs_events = watcher::FsWakeEvents {
+        tasks_changed: true,
+        ..Default::default()
+    };
 
-    while !STOP_REQUESTED.load(Ordering::SeqCst) {
+    while !waiter.wake.is_stop_requested() {
+        if pending_fs_events.watches_need_resync || !watch_sync.config_dir_watched {
+            let _ = fs::create_dir_all(&paths.config_dir);
+        }
+
         let mut to_run = Vec::new();
         let mut github_polls: Vec<GithubPollSpec> = Vec::new();
+        let mut latest_tasks_for_deadline: Option<Vec<Json>> = None;
+        let mut load_error_backoff: Option<f64> = None;
+
         {
             let _lock = tasks_lock.lock().unwrap();
+            if let Some(m) = metrics {
+                m.tasks_loads.fetch_add(1, Ordering::Relaxed);
+            }
             let locked_tasks = TasksFileLock::acquire(&paths)
                 .and_then(|flock| load_tasks_locked(&paths, &flock).map(|t| (flock, t)));
             match locked_tasks {
                 Err(e) => {
                     log_msg(&paths, &format!("Daemon loop skipped tick: {}", e));
+                    if !e.starts_with("Corrupt ") {
+                        load_error_backoff = Some(now_secs_f64() + 5.0);
+                    }
+                    watch_sync =
+                        waiter
+                            .inotify
+                            .sync_watches(&paths.config_dir, &tasks_file_name, &[]);
                 }
                 Ok((flock, mut tasks)) => {
+                    // Sync inotify watches BEFORE evaluating check_file_watcher so no file
+                    // modification between stat() and watch registration can be lost.
+                    let watch_targets = collect_watch_file_targets(&tasks, &paths.tasks_file);
+                    watch_sync = waiter.inotify.sync_watches(
+                        &paths.config_dir,
+                        &tasks_file_name,
+                        &watch_targets,
+                    );
+
                     let now = now_secs_f64();
                     let now_i = now as i64;
                     let now_lt = cron::local_now(now_i);
                     let mut changed = false;
+                    let mut active_watch_ids = HashSet::<String>::new();
 
                     for task in &mut tasks {
                         if !task.get_bool("enabled").unwrap_or(true) {
@@ -1157,7 +1372,10 @@ fn daemon_loop(paths: Paths) {
                                         }
                                     }
                                     "interval" => {
-                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(300.0);
+                                        let interval = sanitize_interval_sec(
+                                            trig.get("interval_sec").and_then(|v| v.as_f64()),
+                                            300.0,
+                                        );
                                         let last_run = trig.get("last_run").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                         if (now - last_run) >= interval {
                                             should_run = true;
@@ -1176,7 +1394,10 @@ fn daemon_loop(paths: Paths) {
                                         }
                                     }
                                     "github_pr" | "github_issue" => {
-                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(180.0);
+                                        let interval = sanitize_interval_sec(
+                                            trig.get("interval_sec").and_then(|v| v.as_f64()),
+                                            180.0,
+                                        );
                                         let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                         if (now - last_check) >= interval {
                                             if let Some(repo) = trig.get("repo").and_then(|v| v.as_str()) {
@@ -1198,18 +1419,66 @@ fn daemon_loop(paths: Paths) {
                                         }
                                     }
                                     "watch_file" => {
-                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(15.0);
-                                        let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        if (now - last_check) >= interval {
-                                            trig.insert("last_check_ts".into(), Json::Num(now));
-                                            if check_file_watcher(&paths, trig) {
+                                        active_watch_ids.insert(task_id.clone());
+                                        let interval = sanitize_interval_sec(
+                                            trig.get("interval_sec").and_then(|v| v.as_f64()),
+                                            15.0,
+                                        );
+                                        let target_path = trig
+                                            .get("path")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let is_self_tasks_file =
+                                            Path::new(&target_path) == paths.tasks_file;
+                                        let triggered_by_fs = !is_self_tasks_file
+                                            && (pending_fs_events.all_watch_files_dirty
+                                                || pending_fs_events
+                                                    .watch_files_triggered
+                                                    .contains(&target_path));
+                                        let reliably_watched = !is_self_tasks_file
+                                            && watch_sync
+                                                .reliably_watched_targets
+                                                .contains(&target_path);
+                                        let prev_mtime = trig
+                                            .get("last_mtime")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(0.0);
+                                        let disk_last_check = trig
+                                            .get("last_check_ts")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(0.0);
+                                        let mem_last_check =
+                                            watch_last_poll.get(&task_id).copied().unwrap_or(0.0);
+                                        let effective_last_check =
+                                            disk_last_check.max(mem_last_check);
+                                        let needs_initial_seed =
+                                            prev_mtime == 0.0 && effective_last_check == 0.0;
+                                        let poll_due = !reliably_watched
+                                            && (now - effective_last_check) >= interval;
+
+                                        if triggered_by_fs || needs_initial_seed || poll_due {
+                                            let fired = check_file_watcher(&paths, trig);
+                                            let new_mtime = trig
+                                                .get("last_mtime")
+                                                .and_then(|v| v.as_f64())
+                                                .unwrap_or(0.0);
+                                            watch_last_poll.insert(task_id.clone(), now);
+                                            if fired {
                                                 should_run = true;
+                                                trig.insert("last_check_ts".into(), Json::Num(now));
+                                                changed = true;
+                                            } else if new_mtime != prev_mtime {
+                                                trig.insert("last_check_ts".into(), Json::Num(now));
+                                                changed = true;
                                             }
-                                            changed = true;
                                         }
                                     }
                                     "battery" => {
-                                        let interval = trig.get("interval_sec").and_then(|v| v.as_f64()).unwrap_or(300.0);
+                                        let interval = sanitize_interval_sec(
+                                            trig.get("interval_sec").and_then(|v| v.as_f64()),
+                                            300.0,
+                                        );
                                         let last_check = trig.get("last_check_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                         if (now - last_check) >= interval {
                                             trig.insert("last_check_ts".into(), Json::Num(now));
@@ -1248,11 +1517,14 @@ fn daemon_loop(paths: Paths) {
                         }
                     }
 
+                    watch_last_poll.retain(|id, _| active_watch_ids.contains(id));
+
                     if changed {
                         if let Err(e) = save_tasks_locked(&paths, &tasks, &flock) {
                             log_msg(&paths, &format!("Daemon loop failed saving tasks: {}", e));
                         }
                     }
+                    latest_tasks_for_deadline = Some(tasks);
                 }
             }
         }
@@ -1262,7 +1534,7 @@ fn daemon_loop(paths: Paths) {
         if !github_polls.is_empty() {
             let mut poll_results = Vec::with_capacity(github_polls.len());
             for spec in github_polls {
-                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                if waiter.wake.is_stop_requested() {
                     break;
                 }
                 let res = fetch_github_repo_items(&spec.repo, spec.endpoint, spec.token.as_deref());
@@ -1279,6 +1551,7 @@ fn daemon_loop(paths: Paths) {
                             &paths,
                             &format!("Failed updating GitHub poll state: {}", e),
                         );
+                        load_error_backoff = Some(now_secs_f64() + 5.0);
                     }
                     Ok((flock, mut tasks)) => {
                         let poll_ts = now_secs_f64();
@@ -1319,6 +1592,7 @@ fn daemon_loop(paths: Paths) {
                                 );
                             }
                         }
+                        latest_tasks_for_deadline = Some(tasks);
                     }
                 }
             }
@@ -1333,12 +1607,41 @@ fn daemon_loop(paths: Paths) {
             );
         }
 
-        for _ in 0..50 {
-            if STOP_REQUESTED.load(Ordering::SeqCst) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
+        if waiter.wake.is_stop_requested() {
+            break;
         }
+
+        let next_deadline = if let Some(backoff) = load_error_backoff {
+            Some(backoff)
+        } else if let Some(ref tasks) = latest_tasks_for_deadline {
+            compute_next_deadline_secs(
+                tasks,
+                now_secs_f64(),
+                &paths.tasks_file,
+                &watch_sync.reliably_watched_targets,
+                &watch_last_poll,
+            )
+        } else {
+            None
+        };
+
+        let poll_counter = metrics.map(|m| &m.poll_calls);
+        pending_fs_events = match waiter.wait_until(next_deadline, now_secs_f64, poll_counter) {
+            watcher::WakeReason::Stop => break,
+            watcher::WakeReason::Reload => {
+                log_msg(&paths, "Received SIGHUP; reloading tasks and watchers.");
+                watcher::FsWakeEvents {
+                    tasks_changed: true,
+                    all_watch_files_dirty: true,
+                    watches_need_resync: true,
+                    ..Default::default()
+                }
+            }
+            watcher::WakeReason::FsEvents(ev) => ev,
+            watcher::WakeReason::Deadline
+            | watcher::WakeReason::FallbackTick
+            | watcher::WakeReason::PollError => watcher::FsWakeEvents::default(),
+        };
     }
 
     let _ = fs::remove_file(&paths.pid_file);
@@ -1441,8 +1744,11 @@ fn cmd_stop(paths: &Paths) {
         kill(pid, 15); // SIGTERM
     }
     let mut alive = true;
-    for _ in 0..15 {
-        thread::sleep(Duration::from_millis(200));
+    // Check rapidly at first since the event-driven daemon exits in <10ms on SIGTERM,
+    // while keeping the full ~3s grace window before escalating to SIGKILL.
+    for attempt in 0..48 {
+        let wait_ms = if attempt < 20 { 10 } else { 100 };
+        thread::sleep(Duration::from_millis(wait_ms));
         if unsafe { kill(pid, 0) != 0 } || !is_agy_daemon_pid(pid) {
             alive = false;
             break;
@@ -1991,7 +2297,7 @@ fn main() {
         "stop" => cmd_stop(&paths),
         "restart" => {
             cmd_stop(&paths);
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(100));
             cmd_start(&paths, false);
         }
         "status" => cmd_status(&paths),
@@ -2436,6 +2742,307 @@ mod tests {
         let _ = client3.read_to_string(&mut resp3);
         srv3.join().unwrap();
         assert!(resp3.starts_with("HTTP/1.1 503"), "expected 503, got: {}", resp3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_next_deadline_is_none_when_idle_and_exact_when_scheduled() {
+        let tasks_file = Path::new("/tmp/daemon/tasks.json");
+        let reliable = HashSet::<String>::new();
+        let last_poll = HashMap::<String, f64>::new();
+        let now = 1_796_000_000.0;
+
+        // 0 tasks => None (infinite sleep)
+        assert_eq!(
+            compute_next_deadline_secs(&[], now, tasks_file, &reliable, &last_poll),
+            None
+        );
+
+        // Disabled task + executed delay task + webhook task => still None
+        let mut disabled = BTreeMap::new();
+        disabled.insert("id".into(), Json::Str("t_dis".into()));
+        disabled.insert("enabled".into(), Json::Bool(false));
+        let mut t_trig = BTreeMap::new();
+        t_trig.insert("type".into(), Json::Str("delay".into()));
+        t_trig.insert("run_at".into(), Json::Num(now + 5.0));
+        disabled.insert("trigger".into(), Json::Obj(t_trig));
+
+        let mut executed = BTreeMap::new();
+        executed.insert("id".into(), Json::Str("t_done".into()));
+        executed.insert("enabled".into(), Json::Bool(true));
+        executed.insert("executed".into(), Json::Bool(true));
+        let mut d_trig = BTreeMap::new();
+        d_trig.insert("type".into(), Json::Str("delay".into()));
+        d_trig.insert("run_at".into(), Json::Num(now + 10.0));
+        executed.insert("trigger".into(), Json::Obj(d_trig));
+
+        let mut webhook = BTreeMap::new();
+        webhook.insert("id".into(), Json::Str("t_wh".into()));
+        webhook.insert("enabled".into(), Json::Bool(true));
+        let mut wh_trig = BTreeMap::new();
+        wh_trig.insert("type".into(), Json::Str("webhook".into()));
+        wh_trig.insert("port".into(), Json::Num(45199.0));
+        webhook.insert("trigger".into(), Json::Obj(wh_trig));
+
+        assert_eq!(
+            compute_next_deadline_secs(
+                &[Json::Obj(disabled), Json::Obj(executed), Json::Obj(webhook)],
+                now,
+                tasks_file,
+                &reliable,
+                &last_poll
+            ),
+            None
+        );
+
+        // Reliably inotify-watched watch_file => None; unreliable watch_file => last_check + interval
+        let mut wf = BTreeMap::new();
+        wf.insert("id".into(), Json::Str("t_wf".into()));
+        wf.insert("enabled".into(), Json::Bool(true));
+        let mut wf_trig = BTreeMap::new();
+        wf_trig.insert("type".into(), Json::Str("watch_file".into()));
+        wf_trig.insert("path".into(), Json::Str("/tmp/watched.txt".into()));
+        wf_trig.insert("interval_sec".into(), Json::Num(30.0));
+        wf_trig.insert("last_check_ts".into(), Json::Num(now));
+        wf.insert("trigger".into(), Json::Obj(wf_trig));
+        let wf_json = Json::Obj(wf);
+
+        let mut reliable_wf = HashSet::new();
+        reliable_wf.insert("/tmp/watched.txt".to_string());
+        assert_eq!(
+            compute_next_deadline_secs(&[wf_json.clone()], now, tasks_file, &reliable_wf, &last_poll),
+            None
+        );
+        assert_eq!(
+            compute_next_deadline_secs(&[wf_json], now, tasks_file, &reliable, &last_poll),
+            Some(now + 30.0)
+        );
+
+        // Multiple timed tasks pick exact earliest deadline
+        let mut iv = BTreeMap::new();
+        iv.insert("id".into(), Json::Str("t_iv".into()));
+        iv.insert("enabled".into(), Json::Bool(true));
+        let mut iv_trig = BTreeMap::new();
+        iv_trig.insert("type".into(), Json::Str("interval".into()));
+        iv_trig.insert("interval_sec".into(), Json::Num(120.0));
+        iv_trig.insert("last_run".into(), Json::Num(now - 20.0));
+        iv.insert("trigger".into(), Json::Obj(iv_trig));
+
+        let mut dl = BTreeMap::new();
+        dl.insert("id".into(), Json::Str("t_dl".into()));
+        dl.insert("enabled".into(), Json::Bool(true));
+        let mut dl_trig = BTreeMap::new();
+        dl_trig.insert("type".into(), Json::Str("delay".into()));
+        dl_trig.insert("run_at".into(), Json::Num(now + 42.5));
+        dl.insert("trigger".into(), Json::Obj(dl_trig));
+
+        assert_eq!(
+            compute_next_deadline_secs(
+                &[Json::Obj(iv), Json::Obj(dl)],
+                now,
+                tasks_file,
+                &reliable,
+                &last_poll
+            ),
+            Some(now + 42.5)
+        );
+    }
+
+    #[test]
+    fn idle_daemon_loop_zero_tasks_does_not_spin_or_reload_tasks() {
+        let (root, paths) = make_test_paths("idle_zero_spin");
+        let (wake_chan, wake_handle) = watcher::WakeChannel::new_isolated().unwrap();
+        let metrics = Arc::new(DaemonLoopMetrics::default());
+        let metrics_c = Arc::clone(&metrics);
+        let paths_c = paths.clone();
+
+        let t = thread::spawn(move || {
+            run_daemon_loop(paths_c, wake_chan, Some(&metrics_c));
+        });
+
+        // Wait for startup tick + initial blocking poll(-1)
+        let wait_start = std::time::Instant::now();
+        while metrics.poll_calls.load(Ordering::Relaxed) < 1
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(60));
+        let loads_after_start = metrics.tasks_loads.load(Ordering::Relaxed);
+        let polls_after_start = metrics.poll_calls.load(Ordering::Relaxed);
+        assert_eq!(loads_after_start, 1, "expected exactly 1 initial tasks.json load");
+        assert!(
+            polls_after_start <= 2,
+            "expected <= 2 initial poll calls, got {}",
+            polls_after_start
+        );
+
+        // Remain idle for 600ms + write unrelated log/lock activity: must NOT spin or reload tasks.json!
+        let _ = fs::write(&paths.log_file, "unrelated log traffic\n");
+        {
+            let _flock = TasksFileLock::acquire(&paths).unwrap();
+        }
+        thread::sleep(Duration::from_millis(600));
+
+        assert_eq!(
+            metrics.tasks_loads.load(Ordering::Relaxed),
+            loads_after_start,
+            "idle daemon should NOT re-read tasks.json when 0 tasks exist"
+        );
+        assert!(
+            metrics.poll_calls.load(Ordering::Relaxed) <= polls_after_start + 2,
+            "idle daemon must not spin at 10 Hz (polls went {} -> {})",
+            polls_after_start,
+            metrics.poll_calls.load(Ordering::Relaxed)
+        );
+
+        let stop_start = std::time::Instant::now();
+        wake_handle.request_stop();
+        t.join().unwrap();
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(200),
+            "daemon stop took {:?}",
+            stop_start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modifying_tasks_json_wakes_idle_daemon_for_add_pause_and_deadline() {
+        let (root, paths) = make_test_paths("live_modify_deadline");
+        let (wake_chan, wake_handle) = watcher::WakeChannel::new_isolated().unwrap();
+        let metrics = Arc::new(DaemonLoopMetrics::default());
+        let metrics_c = Arc::clone(&metrics);
+        let paths_c = paths.clone();
+
+        let t = thread::spawn(move || {
+            run_daemon_loop(paths_c, wake_chan, Some(&metrics_c));
+        });
+
+        let start_wait = std::time::Instant::now();
+        while metrics.poll_calls.load(Ordering::Relaxed) < 1
+            && start_wait.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(50));
+        let base_loads = metrics.tasks_loads.load(Ordering::Relaxed);
+
+        // 1. Add a delayed task while daemon is sleeping indefinitely, then pause it before it runs.
+        let paused_marker = root.join("paused_should_not_exist.txt");
+        let mut paused_trig = BTreeMap::new();
+        paused_trig.insert("type".into(), Json::Str("delay".into()));
+        paused_trig.insert("run_at".into(), Json::Num(now_secs_f64() + 0.35));
+        let mut paused_task = BTreeMap::new();
+        paused_task.insert("id".into(), Json::Str("task_pause_me".into()));
+        paused_task.insert("name".into(), Json::Str("pause_me".into()));
+        paused_task.insert(
+            "command".into(),
+            Json::Str(format!(
+                "printf 'nope' > {}",
+                shell_quote(&paused_marker.to_string_lossy())
+            )),
+        );
+        paused_task.insert("enabled".into(), Json::Bool(true));
+        paused_task.insert("trigger".into(), Json::Obj(paused_trig));
+
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(paused_task.clone())], &flock).unwrap();
+        }
+        let wake_wait = std::time::Instant::now();
+        while metrics.tasks_loads.load(Ordering::Relaxed) <= base_loads
+            && wake_wait.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wake_wait.elapsed() < Duration::from_millis(500),
+            "daemon did not wake promptly on tasks.json add: {:?}",
+            wake_wait.elapsed()
+        );
+
+        let after_add_loads = metrics.tasks_loads.load(Ordering::Relaxed);
+        paused_task.insert("enabled".into(), Json::Bool(false));
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(paused_task)], &flock).unwrap();
+        }
+        let pause_wait = std::time::Instant::now();
+        while metrics.tasks_loads.load(Ordering::Relaxed) <= after_add_loads
+            && pause_wait.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            pause_wait.elapsed() < Duration::from_millis(500),
+            "daemon did not wake promptly on tasks.json pause: {:?}",
+            pause_wait.elapsed()
+        );
+        thread::sleep(Duration::from_millis(450));
+        assert!(
+            !paused_marker.exists(),
+            "paused task must not execute after being disabled"
+        );
+
+        // 2. Add a short-deadline task (250ms) and verify accurate execution on deadline.
+        let run_marker = root.join("deadline_ok.txt");
+        let mut run_trig = BTreeMap::new();
+        run_trig.insert("type".into(), Json::Str("delay".into()));
+        run_trig.insert("run_at".into(), Json::Num(now_secs_f64() + 0.25));
+        let mut run_task = BTreeMap::new();
+        run_task.insert("id".into(), Json::Str("task_deadline".into()));
+        run_task.insert("name".into(), Json::Str("deadline_job".into()));
+        run_task.insert(
+            "command".into(),
+            Json::Str(format!(
+                "printf 'deadline_ok' > {}",
+                shell_quote(&run_marker.to_string_lossy())
+            )),
+        );
+        run_task.insert("enabled".into(), Json::Bool(true));
+        run_task.insert("trigger".into(), Json::Obj(run_trig));
+
+        let sched_start = std::time::Instant::now();
+        {
+            let flock = TasksFileLock::acquire(&paths).unwrap();
+            save_tasks_locked(&paths, &[Json::Obj(run_task)], &flock).unwrap();
+        }
+        while !run_marker.is_file() && sched_start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let run_elapsed = sched_start.elapsed();
+        assert_eq!(
+            fs::read_to_string(&run_marker).unwrap(),
+            "deadline_ok",
+            "scheduled deadline task did not run"
+        );
+        assert!(
+            run_elapsed >= Duration::from_millis(180) && run_elapsed < Duration::from_millis(1500),
+            "deadline execution timing out of range: {:?}",
+            run_elapsed
+        );
+
+        // 3. Reload trigger via self-pipe wakes immediately without stopping daemon.
+        let before_reload = metrics.tasks_loads.load(Ordering::Relaxed);
+        wake_handle.request_reload();
+        let reload_wait = std::time::Instant::now();
+        while metrics.tasks_loads.load(Ordering::Relaxed) <= before_reload
+            && reload_wait.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reload_wait.elapsed() < Duration::from_millis(500),
+            "self-pipe reload did not wake daemon promptly"
+        );
+
+        let stop_start = std::time::Instant::now();
+        wake_handle.request_stop();
+        t.join().unwrap();
+        assert!(stop_start.elapsed() < Duration::from_millis(200));
 
         let _ = fs::remove_dir_all(&root);
     }

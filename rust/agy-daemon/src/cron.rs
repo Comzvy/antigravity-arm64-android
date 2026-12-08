@@ -124,9 +124,68 @@ pub fn matches_cron(expr: &str, lt: LocalTime) -> bool {
         && match_cron_field(lt.wday, fields[4], 0)
 }
 
+fn field_has_any_match(pattern: &str, min_val: i32, max_val: i32) -> bool {
+    (min_val..=max_val).any(|v| match_cron_field(v, pattern, min_val))
+}
+
+/// Computes the earliest Unix timestamp (in seconds, aligned to minute `:00`)
+/// strictly after `after_unix_secs` (starting at the next minute boundary)
+/// that matches the 5-field cron expression `expr`.
+///
+/// Returns `None` if `expr` is malformed or has no match within 4 years.
+pub fn next_match_unix_secs(expr: &str, after_unix_secs: i64) -> Option<i64> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    if !field_has_any_match(fields[0], 0, 59)
+        || !field_has_any_match(fields[1], 0, 23)
+        || !field_has_any_match(fields[2], 1, 31)
+        || !field_has_any_match(fields[3], 1, 12)
+        || !field_has_any_match(fields[4], 0, 6)
+    {
+        return None;
+    }
+
+    let start_t = (after_unix_secs.div_euclid(60) + 1) * 60;
+    let max_t = start_t.saturating_add(4 * 366 * 86_400);
+    let mut t = start_t;
+    let mut steps = 0usize;
+    const MAX_STEPS: usize = 10_000;
+
+    while t <= max_t && steps < MAX_STEPS {
+        steps += 1;
+        let lt = local_now(t);
+        if !match_cron_field(lt.mon, fields[3], 1)
+            || !match_cron_field(lt.mday, fields[2], 1)
+            || !match_cron_field(lt.wday, fields[4], 0)
+        {
+            // Advance safely toward the next day without skipping 00:xx on DST spring-forward.
+            if lt.hour < 22 {
+                let mins_to_22 = (22 - lt.hour) * 60 - lt.min;
+                t = t.saturating_add((mins_to_22.max(1) as i64) * 60);
+            } else {
+                t = t.saturating_add(((60 - lt.min).max(1) as i64) * 60);
+            }
+            continue;
+        }
+        if !match_cron_field(lt.hour, fields[1], 0) {
+            t = t.saturating_add(((60 - lt.min).max(1) as i64) * 60);
+            continue;
+        }
+        if !match_cron_field(lt.min, fields[0], 0) {
+            t = t.saturating_add(60);
+            continue;
+        }
+        return Some(t);
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{matches_cron, parse_duration, LocalTime};
+    use super::{local_now, matches_cron, next_match_unix_secs, parse_duration, LocalTime};
 
     #[test]
     fn duration_parsing() {
@@ -150,5 +209,37 @@ mod tests {
         assert!(matches_cron("*/5 3 * * 0", dt));
         assert!(matches_cron("15 1-5 29 11 *", dt));
         assert!(!matches_cron("0 3 * * *", dt));
+    }
+
+    #[test]
+    fn next_match_finds_exact_next_minute_and_rejects_invalid() {
+        let base: i64 = 1_796_000_017; // mid-minute
+        let every_min = next_match_unix_secs("* * * * *", base).unwrap();
+        assert_eq!(every_min, (base / 60 + 1) * 60);
+        assert!(matches_cron("* * * * *", local_now(every_min)));
+
+        let every_5 = next_match_unix_secs("*/5 * * * *", base).unwrap();
+        assert!(every_5 > base);
+        assert_eq!(every_5 % 60, 0);
+        let lt5 = local_now(every_5);
+        assert!(matches_cron("*/5 * * * *", lt5));
+        // Ensure no earlier matching minute was skipped
+        let mut probe = (base / 60 + 1) * 60;
+        while probe < every_5 {
+            assert!(!matches_cron("*/5 * * * *", local_now(probe)));
+            probe += 60;
+        }
+
+        // Daily cron matches cleanly
+        let daily = next_match_unix_secs("0 3 * * *", base).unwrap();
+        assert!(daily > base);
+        assert!(daily - base <= 25 * 3600);
+        let ltd = local_now(daily);
+        assert_eq!((ltd.hour, ltd.min), (3, 0));
+
+        // Malformed and impossible dates return None
+        assert_eq!(next_match_unix_secs("bad", base), None);
+        assert_eq!(next_match_unix_secs("60 * * * *", base), None);
+        assert_eq!(next_match_unix_secs("0 0 31 2 *", base), None);
     }
 }
