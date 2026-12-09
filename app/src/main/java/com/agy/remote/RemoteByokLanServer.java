@@ -668,26 +668,34 @@ public final class RemoteByokLanServer {
         return PathMatchResult.allowed(stripped);
     }
 
-    /** Rejects browser cross-origin / fetch-metadata requests before touching the proxy. */
+    /** Rejects browser cross-origin / fetch-metadata requests (key presence, even if empty). */
     static boolean hasForbiddenBrowserHeaders(Map<String, String> headers) {
         if (headers == null || headers.isEmpty()) {
             return false;
         }
         for (Map.Entry<String, String> entry : headers.entrySet()) {
             String k = entry.getKey();
-            String v = entry.getValue();
             if (k == null) {
                 continue;
             }
             String kl = k.trim().toLowerCase(Locale.US);
-            if ("origin".equals(kl) && v != null && !v.trim().isEmpty()) {
-                return true;
-            }
-            if ("sec-fetch-site".equals(kl) && v != null && !v.trim().isEmpty()) {
+            if ("origin".equals(kl) || "sec-fetch-site".equals(kl)) {
                 return true;
             }
         }
         return false;
+    }
+
+    static boolean isCorsSafelistedMediaType(String contentTypeValue) {
+        if (contentTypeValue == null) {
+            return false;
+        }
+        int semi = contentTypeValue.indexOf(';');
+        String media = (semi >= 0 ? contentTypeValue.substring(0, semi) : contentTypeValue)
+                .trim().toLowerCase(Locale.US);
+        return "text/plain".equals(media)
+                || "application/x-www-form-urlencoded".equals(media)
+                || "multipart/form-data".equals(media);
     }
 
     static boolean isForbiddenCorsContentType(String method, Map<String, String> headers) {
@@ -701,15 +709,7 @@ public final class RemoteByokLanServer {
         for (Map.Entry<String, String> entry : headers.entrySet()) {
             String k = entry.getKey();
             if (k != null && "content-type".equalsIgnoreCase(k.trim())) {
-                String v = entry.getValue();
-                if (v == null) {
-                    continue;
-                }
-                int semi = v.indexOf(';');
-                String media = (semi >= 0 ? v.substring(0, semi) : v).trim().toLowerCase(Locale.US);
-                if ("text/plain".equals(media)
-                        || "application/x-www-form-urlencoded".equals(media)
-                        || "multipart/form-data".equals(media)) {
+                if (isCorsSafelistedMediaType(entry.getValue())) {
                     return true;
                 }
             }
@@ -776,8 +776,12 @@ public final class RemoteByokLanServer {
 
             Map<String, String> headers = new LinkedHashMap<String, String>();
             long contentLength = 0L;
+            boolean sawContentLength = false;
             boolean isChunked = false;
             boolean expectContinue = false;
+            boolean sawForbiddenBrowserHeader = false;
+            boolean sawForbiddenCorsContentType = false;
+            boolean isMutatingMethod = "POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method);
             int headerCount = 0;
             String line;
             while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
@@ -795,15 +799,28 @@ public final class RemoteByokLanServer {
                 if (hName.isEmpty()) {
                     continue;
                 }
-                headers.put(hName, hVal);
                 String lowerName = hName.toLowerCase(Locale.US);
+                if ("origin".equals(lowerName) || "sec-fetch-site".equals(lowerName)) {
+                    sawForbiddenBrowserHeader = true;
+                } else if ("content-type".equals(lowerName) && isMutatingMethod
+                        && isCorsSafelistedMediaType(hVal)) {
+                    sawForbiddenCorsContentType = true;
+                }
+                headers.put(hName, hVal);
                 if ("content-length".equals(lowerName)) {
+                    long parsedCl;
                     try {
-                        contentLength = Long.parseLong(hVal);
+                        parsedCl = Long.parseLong(hVal);
                     } catch (NumberFormatException e) {
                         writeJsonError(out, 400, "Bad Request", "Invalid Content-Length");
                         return;
                     }
+                    if (sawContentLength && parsedCl != contentLength) {
+                        writeJsonError(out, 400, "Bad Request", "Conflicting Content-Length headers");
+                        return;
+                    }
+                    sawContentLength = true;
+                    contentLength = parsedCl;
                 } else if ("transfer-encoding".equals(lowerName)
                         && hVal.toLowerCase(Locale.US).contains("chunked")) {
                     isChunked = true;
@@ -813,8 +830,8 @@ public final class RemoteByokLanServer {
                 }
             }
 
-            // 1. Browser CSRF / cross-origin protection
-            if (hasForbiddenBrowserHeaders(headers)) {
+            // 1. Browser CSRF / cross-origin protection (immune to duplicate/empty header overwrite)
+            if (sawForbiddenBrowserHeader || hasForbiddenBrowserHeaders(headers)) {
                 writeJsonError(out, 403, "Forbidden", "Browser Origin and Sec-Fetch-Site headers are not permitted");
                 return;
             }
@@ -828,8 +845,8 @@ public final class RemoteByokLanServer {
                 return;
             }
 
-            // 3. Reject CORS-safelisted form/text content-types on mutating requests
-            if (isForbiddenCorsContentType(method, headers)) {
+            // 3. Reject CORS-safelisted form/text content-types on mutating requests (immune to duplicates)
+            if (sawForbiddenCorsContentType || isForbiddenCorsContentType(method, headers)) {
                 writeJsonError(out, 415, "Unsupported Media Type", "Use application/json");
                 return;
             }

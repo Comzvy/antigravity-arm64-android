@@ -14,6 +14,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -227,6 +228,34 @@ public final class RemoteByokTest {
             assertTrue("text/plain POST returns 415", rCt.startsWith("HTTP/1.1 415 "));
             assertEq("delegate not invoked on 415", 0, delegateCalls.get());
 
+            // 5b. Duplicate/empty Origin & Sec-Fetch-Site bypass attempts -> 403
+            String rDupOrigin = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:fetchAvailableModels HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nOrigin: https://evil.com\r\nOrigin: \r\n"
+                            + "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            assertTrue("duplicate Origin ending empty returns 403", rDupOrigin.startsWith("HTTP/1.1 403 "));
+            String rEmptyOrigin = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:fetchAvailableModels HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nOrigin:\r\n"
+                            + "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            assertTrue("single empty Origin returns 403", rEmptyOrigin.startsWith("HTTP/1.1 403 "));
+            String rEmptySfs = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:fetchAvailableModels HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nSec-Fetch-Site: \r\n"
+                            + "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            assertTrue("single empty Sec-Fetch-Site returns 403", rEmptySfs.startsWith("HTTP/1.1 403 "));
+            String rDupCt = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: text/plain\r\n"
+                            + "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            assertTrue("duplicate Content-Type with text/plain returns 415", rDupCt.startsWith("HTTP/1.1 415 "));
+            String rConflictCl = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: application/json\r\n"
+                            + "Content-Length: 2\r\nContent-Length: 5\r\n\r\n{}");
+            assertTrue("conflicting Content-Length returns 400", rConflictCl.startsWith("HTTP/1.1 400 "));
+            assertEq("delegate still not invoked after smuggling attempts", 0, delegateCalls.get());
+
             // 6. Valid token + JSON body -> stripped path + query preserved + Desktop Bearer intact
             String rOk = sendRawHttp(port,
                     "POST /cloudcode/" + token + "/v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\n"
@@ -377,18 +406,39 @@ public final class RemoteByokTest {
                 posixCmd + "__AGY_BYOK_ERR__:" + nonce + ":NODE_MISSING\n", nonce);
         assertTrue("parsed NODE_MISSING", missing != null && !missing.ready && "NODE_MISSING".equals(missing.code));
 
-        // Windows missing node fallback detection
+        // Windows launcher icacls :(F) + USERDOMAIN\USERNAME + path expansion char safety
+        String launcherSrc = RemoteByokCoordinator.buildLauncherScript(45169, nonce);
+        assertTrue("launcher grants :(F) for NTFS atomic rename", launcherSrc.contains(":(F)"));
+        assertFalse("launcher must NOT use :(R,W) without DELETE", launcherSrc.contains(":(R,W)"));
+        assertTrue("launcher prefers USERDOMAIN + USERNAME", launcherSrc.contains("USERDOMAIN"));
+        assertTrue("Windows rejects $ expansion char",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\$(calc)\\.antigravity", true));
+        assertTrue("Windows rejects backtick char",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a`b\\.antigravity", true));
+        assertTrue("Windows rejects % expansion char",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\%PATH%\\.antigravity", true));
+        assertFalse("Windows allows spaces and (x86)",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Program Files (x86)\\Alice Smith\\.antigravity", true));
+
+        // Windows missing node fallback detection + ConPTY 80-col line-wrap immunity
         String winCmd = RemoteByokCoordinator.buildTerminalLaunchCommand(
                 "C:\\u\\config.json", "C:\\u\\launcher.mjs", true, nonce);
+        assertTrue("Windows command locks config.json via icacls before node",
+                winCmd.contains("icacls \"C:\\u\\config.json\""));
+        assertTrue("Windows command escapes sentinel with ^ against ConPTY echo wrap",
+                winCmd.contains("__AGY_BYOK_^END_" + nonce));
         assertNull("echoed Windows command line must NOT trigger outcome",
                 RemoteByokCoordinator.parseTerminalLaunchOutcome(winCmd, nonce));
+        assertNull("ConPTY-wrapped echoed sentinel line must NOT trigger outcome",
+                RemoteByokCoordinator.parseTerminalLaunchOutcome(
+                        "cmd /c echo\r\n__AGY_BYOK_^END_" + nonce + "\r\n", nonce));
         RemoteByokCoordinator.TerminalLaunchOutcome winMissing = RemoteByokCoordinator.parseTerminalLaunchOutcome(
                 winCmd + "'node' is not recognized as an internal or external command.\r\n__AGY_BYOK_END_" + nonce + "\r\n",
                 nonce);
         assertTrue("Windows NODE_MISSING detected",
                 winMissing != null && !winMissing.ready && "NODE_MISSING".equals(winMissing.code));
 
-        // ConnectRPC 5-byte streaming frame roundtrip (split across chunks)
+        // ConnectRPC 5-byte streaming frame roundtrip (split across chunks) + EndStreamResponse error + header error
         JSONObject termMsg = new JSONObject();
         termMsg.put("output", RelayCodec.base64Encode("hello-terminal".getBytes(StandardCharsets.UTF_8)));
         byte[] framed = RemoteByokCoordinator.encodeConnectJsonFrame(
@@ -399,6 +449,51 @@ public final class RemoteByokTest {
         assertEq("completing chunk emits 1 frame", 1, frames.size());
         assertEq("extracted base64 terminal text",
                 "hello-terminal", RemoteByokCoordinator.extractTerminalOutputText(frames.get(0)));
+
+        byte[] endErrJson = "{\"error\":{\"code\":\"permission_denied\",\"message\":\"blocked by relay\"}}"
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] endFrame = new byte[5 + endErrJson.length];
+        endFrame[0] = 0x02;
+        endFrame[1] = (byte) ((endErrJson.length >>> 24) & 0xFF);
+        endFrame[2] = (byte) ((endErrJson.length >>> 16) & 0xFF);
+        endFrame[3] = (byte) ((endErrJson.length >>> 8) & 0xFF);
+        endFrame[4] = (byte) (endErrJson.length & 0xFF);
+        System.arraycopy(endErrJson, 0, endFrame, 5, endErrJson.length);
+        List<RemoteByokCoordinator.ConnectFrame> endDecoded = acc.feedFrames(endFrame);
+        assertEq("EndStreamResponse frame emitted", 1, endDecoded.size());
+        assertTrue("EndStreamResponse flagged", endDecoded.get(0).isEndStream());
+        RemoteByokCoordinator.TerminalLaunchOutcome endErr =
+                RemoteByokCoordinator.parseEndStreamErrorOutcome(endDecoded.get(0).json);
+        assertTrue("EndStreamResponse error parsed with boqBlocked",
+                endErr != null && !endErr.ready && endErr.boqBlocked);
+
+        Map<String, String> errHdrs = new HashMap<String, String>();
+        errHdrs.put("x-http-status", "403");
+        RemoteByokCoordinator.TerminalLaunchOutcome hdrErr =
+                RemoteByokCoordinator.parseStreamHeaderErrorOutcome(
+                        errHdrs, "{\"code\":\"permission_denied\",\"message\":\"forbidden\"}".getBytes(StandardCharsets.UTF_8));
+        assertTrue("Stream chunk header 403 error parsed with boqBlocked",
+                hdrErr != null && !hdrErr.ready && hdrErr.boqBlocked);
+
+        // Monotonic sessionGen invalidation on disconnect/switch
+        final AtomicReference<String> connectedRef = new AtomicReference<String>("pc-A");
+        RemoteByokCoordinator coord = new RemoteByokCoordinator(null, null,
+                new RemoteByokCoordinator.StateCallback() {
+                    @Override public String getConnectedDesktopUuid() { return connectedRef.get(); }
+                    @Override public void onByokStateChanged(String stateJson, boolean refresh) {}
+                    @Override public void onByokRequestResult(String reqId, String stateJson, boolean refresh) {}
+                });
+        try {
+            long gen0 = coord.getSessionGenerationForTest();
+            assertFalse("current gen & target valid", coord.isStaleGeneration(gen0, "pc-A"));
+            connectedRef.set("pc-B");
+            assertTrue("target mismatch is stale", coord.isStaleGeneration(gen0, "pc-A"));
+            coord.resetOnDisconnectOrSwitch("pc-A");
+            assertTrue("generation incremented on reset", coord.getSessionGenerationForTest() > gen0);
+            assertTrue("old generation is stale even if same uuid", coord.isStaleGeneration(gen0, "pc-B"));
+        } finally {
+            coord.destroy("pc-B");
+        }
 
         // Boq relay blocking detection
         assertTrue("403 detected as Boq blocked",

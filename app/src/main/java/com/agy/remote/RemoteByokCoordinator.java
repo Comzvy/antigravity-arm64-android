@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
@@ -117,14 +118,21 @@ public final class RemoteByokCoordinator {
         final String code;
         final String detail;
         final int reportedModelCount;
+        final boolean boqBlocked;
 
         TerminalLaunchOutcome(boolean ready, boolean terminalError, String code,
                               String detail, int reportedModelCount) {
+            this(ready, terminalError, code, detail, reportedModelCount, false);
+        }
+
+        TerminalLaunchOutcome(boolean ready, boolean terminalError, String code,
+                              String detail, int reportedModelCount, boolean boqBlocked) {
             this.ready = ready;
             this.terminalError = terminalError;
             this.code = code != null ? code : "";
             this.detail = detail != null ? detail : "";
             this.reportedModelCount = reportedModelCount;
+            this.boqBlocked = boqBlocked;
         }
     }
 
@@ -136,6 +144,7 @@ public final class RemoteByokCoordinator {
 
     private final Object stateLock = new Object();
     private final AtomicBoolean busyFlag = new AtomicBoolean(false);
+    private final AtomicLong sessionGen = new AtomicLong(0L);
     private volatile boolean destroyed = false;
 
     private boolean enabled = false;
@@ -211,8 +220,16 @@ public final class RemoteByokCoordinator {
         }
 
         final RemoteDesktopManager.ByokPrefs prefs = RemoteDesktopManager.getByokPrefs(appContext);
-        final String targetUuid = getConnectedDesktopUuidSafe();
+        final String targetUuid;
+        final long myGen;
         synchronized (stateLock) {
+            if (destroyed) {
+                busyFlag.set(false);
+                notifyRequestResult(reqId, buildCurrentStateJson(false, "Remote session is closed."), false);
+                return;
+            }
+            myGen = sessionGen.get();
+            targetUuid = getConnectedDesktopUuidSafe();
             status = "syncing";
             message = RemoteDesktopManager.BYOK_MODE_LAN.equals(prefs.mode)
                     ? "Starting Direct LAN bridge on Android..."
@@ -225,12 +242,12 @@ public final class RemoteByokCoordinator {
             @Override
             public void run() {
                 try {
-                    runEnableFlow(targetUuid, prefs, reqId);
+                    runEnableFlow(targetUuid, prefs, reqId, myGen);
                 } catch (Throwable t) {
                     String safeMsg = redactDiagnosticMessage(
                             t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(),
                             lanServer.getActiveToken());
-                    finishEnableFailure(reqId, "Failed to enable Android API keys: " + safeMsg, false);
+                    finishEnableFailure(reqId, "Failed to enable Android API keys: " + safeMsg, false, myGen);
                 }
             }
         });
@@ -251,6 +268,7 @@ public final class RemoteByokCoordinator {
             notifyRequestResult(reqId, buildCurrentStateJson(false, "Operation already in progress."), false);
             return;
         }
+        final long disableGen = sessionGen.incrementAndGet();
 
         final String targetUuid;
         synchronized (stateLock) {
@@ -282,21 +300,26 @@ public final class RemoteByokCoordinator {
                     errMessage = redactDiagnosticMessage(
                             t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(), "");
                 } finally {
+                    boolean stillCurrent = !destroyed && sessionGen.get() == disableGen;
                     synchronized (stateLock) {
-                        enabled = false;
-                        active = false;
-                        activeTargetUuid = "";
-                        activeRedactedUrl = "";
-                        boqBlocked = false;
-                        status = resetOk ? "idle" : "error";
-                        message = resetOk
-                                ? "Disabled. Desktop restored to default Google CloudCode."
-                                : ("Stopped local bridge, but Desktop URL reset failed: " + errMessage);
+                        if (stillCurrent) {
+                            enabled = false;
+                            active = false;
+                            activeTargetUuid = "";
+                            activeRedactedUrl = "";
+                            boqBlocked = false;
+                            status = resetOk ? "idle" : "error";
+                            message = resetOk
+                                    ? "Disabled. Desktop restored to default Google CloudCode."
+                                    : ("Stopped local bridge, but Desktop URL reset failed: " + errMessage);
+                        }
                     }
                     busyFlag.set(false);
-                    String finalState = buildCurrentStateJson(resetOk, null);
-                    notifyStateChanged(buildCurrentStateJson(true, null), true);
-                    notifyRequestResult(reqId, finalState, true);
+                    if (stillCurrent) {
+                        String finalState = buildCurrentStateJson(resetOk, null);
+                        notifyStateChanged(finalState, true);
+                        notifyRequestResult(reqId, finalState, true);
+                    }
                 }
             }
         });
@@ -345,12 +368,14 @@ public final class RemoteByokCoordinator {
      * {@code bgExecutor.shutdownNow()} never aborts the cleanup.
      */
     public void resetOnDisconnectOrSwitch(final String prevUuid) {
+        // Monotonic generation invalidates any in-flight enableAsync job immediately
+        sessionGen.incrementAndGet();
         final String targetToReset;
         final boolean shouldResetDesktop;
         synchronized (stateLock) {
             String candidate = (prevUuid != null && !prevUuid.trim().isEmpty())
                     ? prevUuid.trim() : activeTargetUuid;
-            shouldResetDesktop = active && candidate != null && !candidate.isEmpty();
+            shouldResetDesktop = (active || busyFlag.get()) && candidate != null && !candidate.isEmpty();
             targetToReset = candidate != null ? candidate : "";
             enabled = false;
             active = false;
@@ -372,6 +397,34 @@ public final class RemoteByokCoordinator {
         destroyed = true;
         resetOnDisconnectOrSwitch(prevUuid);
         workerExecutor.shutdownNow();
+    }
+
+    long getSessionGenerationForTest() {
+        return sessionGen.get();
+    }
+
+    boolean isStaleGeneration(long expectedGen, String expectedTargetUuid) {
+        if (destroyed || sessionGen.get() != expectedGen) {
+            return true;
+        }
+        if (expectedTargetUuid != null && !expectedTargetUuid.isEmpty()) {
+            String current = getConnectedDesktopUuidSafe();
+            if (!expectedTargetUuid.equals(current)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void abortStaleEnable(String requestId, String staleTargetUuid, boolean resetDesktopUrl) {
+        lanServer.stop();
+        if (resetDesktopUrl && staleTargetUuid != null && !staleTargetUuid.isEmpty() && relayClient != null) {
+            launchBoundedResetThread(staleTargetUuid);
+        }
+        busyFlag.set(false);
+        if (!destroyed && requestId != null && !requestId.isEmpty()) {
+            notifyRequestResult(requestId, buildCurrentStateJson(false, "Session changed; cancelled sync."), false);
+        }
     }
 
     private void launchBoundedResetThread(final String targetUuid) {
@@ -397,13 +450,18 @@ public final class RemoteByokCoordinator {
 
     private void runEnableFlow(String targetUuid,
                                RemoteDesktopManager.ByokPrefs prefs,
-                               String requestId) throws Exception {
+                               String requestId,
+                               long myGen) throws Exception {
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         if (targetUuid == null || targetUuid.isEmpty()) {
-            finishEnableFailure(requestId, "Not connected to a Remote Desktop session.", false);
+            finishEnableFailure(requestId, "Not connected to a Remote Desktop session.", false, myGen);
             return;
         }
         if (relayClient == null) {
-            finishEnableFailure(requestId, "Remote relay client unavailable.", false);
+            finishEnableFailure(requestId, "Remote relay client unavailable.", false, myGen);
             return;
         }
 
@@ -412,21 +470,27 @@ public final class RemoteByokCoordinator {
             finishEnableFailure(
                     requestId,
                     "No enabled Android API Key models found. Configure and enable an API key in Local Android -> Settings -> AI Models & API Keys first.",
-                    false);
+                    false,
+                    myGen);
             return;
         }
 
         if (RemoteDesktopManager.BYOK_MODE_LAN.equals(prefs.mode)) {
-            runLanEnableFlow(targetUuid, prefs, configuredModels, requestId);
+            runLanEnableFlow(targetUuid, prefs, configuredModels, requestId, myGen);
         } else {
-            runLoopbackEnableFlow(targetUuid, configuredModels, requestId);
+            runLoopbackEnableFlow(targetUuid, configuredModels, requestId, myGen);
         }
     }
 
     private void runLanEnableFlow(String targetUuid,
                                   RemoteDesktopManager.ByokPrefs prefs,
                                   int configuredModels,
-                                  String requestId) throws Exception {
+                                  String requestId,
+                                  long myGen) throws Exception {
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         String selectedHost = prefs.lanHostOverride;
         if (selectedHost == null || selectedHost.isEmpty()) {
             List<String> detected = RemoteByokLanServer.detectReachableLanIps();
@@ -440,25 +504,43 @@ public final class RemoteByokCoordinator {
             finishEnableFailure(
                     requestId,
                     "No reachable Wi-Fi, Hotspot, or Tailscale IPv4 found. Connect to the same network, enter a Host/IP override (or 127.0.0.1 with adb reverse), or switch to Desktop Loopback mode.",
-                    false);
+                    false,
+                    myGen);
             return;
         }
 
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         int port = lanServer.start();
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         String token = lanServer.getActiveToken();
         String actualUrl = RemoteByokLanServer.buildActualCloudCodeUrl(selectedHost, port, token);
         String redactedUrl = RemoteByokLanServer.buildRedactedCloudCodeUrl(selectedHost, port);
         if (actualUrl.isEmpty()) {
             lanServer.stop();
-            finishEnableFailure(requestId, "Failed to construct valid LAN bridge URL.", false);
+            finishEnableFailure(requestId, "Failed to construct valid LAN bridge URL.", false, myGen);
             return;
         }
 
-        updateSyncProgress("Pointing Desktop to Android LAN bridge (" + redactedUrl + ")...");
+        updateSyncProgress("Pointing Desktop to Android LAN bridge (" + redactedUrl + ")...", myGen);
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         RemoteRelayClient.UnaryResult setRes = callSetCloudCodeUrl(targetUuid, actualUrl, 15_000);
+        if (isStaleGeneration(myGen, targetUuid)) {
+            // If SetCloudCodeURL succeeded on a stale target, immediately restore default URL
+            abortStaleEnable(requestId, targetUuid, setRes.ok);
+            return;
+        }
         if (!setRes.ok) {
             lanServer.stop();
-            handleSetCloudCodeUrlFailure(setRes, requestId, false);
+            handleSetCloudCodeUrlFailure(setRes, requestId, false, myGen);
             return;
         }
 
@@ -467,31 +549,41 @@ public final class RemoteByokCoordinator {
                 redactedUrl,
                 "Direct LAN bridge active (" + configuredModels + " model"
                         + (configuredModels == 1 ? "" : "s") + " via " + redactedUrl + ").",
-                requestId);
+                requestId,
+                myGen);
     }
 
     private void runLoopbackEnableFlow(String targetUuid,
                                        int configuredModels,
-                                       String requestId) throws Exception {
+                                       String requestId,
+                                       long myGen) throws Exception {
         // Stop LAN server if switching from LAN -> Loopback
         lanServer.stop();
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
 
         // 1. Export Android config + slotMap inside Java ONLY (never through JS)
         byte[] configBytes = buildDesktopExportConfigBytes();
         byte[] proxyBytes = readProxyAssetBytes();
         if (proxyBytes == null || proxyBytes.length == 0) {
-            finishEnableFailure(requestId, "Bundled Desktop loopback proxy asset is missing in APK.", false);
+            finishEnableFailure(requestId, "Bundled Desktop loopback proxy asset is missing in APK.", false, myGen);
             return;
         }
 
         // 2. Discover Desktop standalone directory
-        updateSyncProgress("Querying Desktop storage directory...");
+        updateSyncProgress("Querying Desktop storage directory...", myGen);
         RemoteRelayClient.UnaryResult dirRes = relayClient.proxyCommandWithTimeout(
                 targetUuid,
                 RPC_GET_STANDALONE_DIR,
                 buildUnaryJsonHeaders(),
                 "{}".getBytes(StandardCharsets.UTF_8),
                 12_000);
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         if (!dirRes.ok) {
             boolean blocked = isBoqBlockedResult(dirRes);
             String err = redactDiagnosticMessage(
@@ -499,21 +591,22 @@ public final class RemoteByokCoordinator {
             finishEnableFailure(requestId,
                     blocked ? buildBoqBlockedMessage(false)
                             : ("Failed to query Desktop directory (GetStandaloneDir): " + err),
-                    blocked);
+                    blocked,
+                    myGen);
             return;
         }
 
         String standaloneDir = parseStandaloneDir(dirRes.payload);
         if (standaloneDir.isEmpty()) {
-            finishEnableFailure(requestId, "Desktop returned an empty standaloneDir.", false);
+            finishEnableFailure(requestId, "Desktop returned an empty standaloneDir.", false, myGen);
             return;
         }
-        if (containsControlOrQuoteInjection(standaloneDir)) {
-            finishEnableFailure(requestId, "Desktop returned an unsafe standaloneDir path.", false);
+        boolean isWindows = isWindowsPath(standaloneDir);
+        if (containsUnsafePathChars(standaloneDir, isWindows)) {
+            finishEnableFailure(requestId, "Desktop returned an unsafe standaloneDir path.", false, myGen);
             return;
         }
 
-        boolean isWindows = isWindowsPath(standaloneDir);
         String runNonce = generateHexNonce(8);
         String proxyFsPath = joinTargetPath(standaloneDir, DESKTOP_SUBDIR, DESKTOP_PROXY_FILENAME, isWindows);
         String configFsPath = joinTargetPath(standaloneDir, DESKTOP_SUBDIR, DESKTOP_CONFIG_FILENAME, isWindows);
@@ -526,38 +619,68 @@ public final class RemoteByokCoordinator {
                 .getBytes(StandardCharsets.UTF_8);
 
         // 3. Push proxy.mjs, config.json, and launcher.mjs via WriteFile
-        updateSyncProgress("Syncing loopback proxy and keys to Desktop...");
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
+        updateSyncProgress("Syncing loopback proxy and keys to Desktop...", myGen);
         RemoteRelayClient.UnaryResult wProxy = callWriteFile(targetUuid, proxyUri, proxyBytes);
         if (!wProxy.ok) {
-            handleStepRpcFailure("WriteFile(proxy.mjs)", wProxy, requestId);
+            handleStepRpcFailure("WriteFile(proxy.mjs)", wProxy, requestId, myGen);
             return;
         }
         RemoteRelayClient.UnaryResult wCfg = callWriteFile(targetUuid, configUri, configBytes);
         if (!wCfg.ok) {
-            handleStepRpcFailure("WriteFile(config.json)", wCfg, requestId);
+            handleStepRpcFailure("WriteFile(config.json)", wCfg, requestId, myGen);
             return;
         }
         RemoteRelayClient.UnaryResult wLaunch = callWriteFile(targetUuid, launcherUri, launcherBytes);
         if (!wLaunch.ok) {
-            handleStepRpcFailure("WriteFile(launcher.mjs)", wLaunch, requestId);
+            handleStepRpcFailure("WriteFile(launcher.mjs)", wLaunch, requestId, myGen);
             return;
         }
 
         // 4. Launch or live-reload 127.0.0.1:45169 via a temporary Desktop terminal
-        updateSyncProgress("Starting Desktop loopback proxy on 127.0.0.1:" + DESKTOP_LOOPBACK_PORT + "...");
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
+        updateSyncProgress("Starting Desktop loopback proxy on 127.0.0.1:" + DESKTOP_LOOPBACK_PORT + "...", myGen);
         TerminalLaunchOutcome launch = runDesktopTerminalLauncher(
                 targetUuid, configFsPath, launcherFsPath, isWindows, runNonce);
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
         if (!launch.ready) {
-            finishEnableFailure(requestId, formatTerminalLaunchError(launch), false);
+            // Do not leave API keys on Desktop when Node >= 18 is missing/unavailable
+            if ("NODE_MISSING".equals(launch.code) || "NODE_OLD".equals(launch.code)) {
+                try {
+                    callWriteFile(targetUuid, configUri, "{}\n".getBytes(StandardCharsets.UTF_8));
+                } catch (Throwable ignored) {
+                }
+            }
+            String errMsg = launch.boqBlocked
+                    ? buildBoqBlockedMessage(false)
+                    : formatTerminalLaunchError(launch);
+            finishEnableFailure(requestId, errMsg, launch.boqBlocked, myGen);
             return;
         }
 
         // 5. Switch Desktop's CloudCodeURL at runtime to http://127.0.0.1:45169/cloudcode
-        updateSyncProgress("Activating Android API keys on Desktop...");
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, false);
+            return;
+        }
+        updateSyncProgress("Activating Android API keys on Desktop...", myGen);
         RemoteRelayClient.UnaryResult setRes = callSetCloudCodeUrl(
                 targetUuid, DESKTOP_LOOPBACK_CLOUDCODE_URL, 15_000);
+        if (isStaleGeneration(myGen, targetUuid)) {
+            abortStaleEnable(requestId, targetUuid, setRes.ok);
+            return;
+        }
         if (!setRes.ok) {
-            handleSetCloudCodeUrlFailure(setRes, requestId, true);
+            handleSetCloudCodeUrlFailure(setRes, requestId, true, myGen);
             return;
         }
 
@@ -567,7 +690,8 @@ public final class RemoteByokCoordinator {
                 DESKTOP_LOOPBACK_CLOUDCODE_URL,
                 "Desktop loopback proxy active (" + finalCount + " model"
                         + (finalCount == 1 ? "" : "s") + " on 127.0.0.1:" + DESKTOP_LOOPBACK_PORT + ").",
-                requestId);
+                requestId,
+                myGen);
     }
 
     private TerminalLaunchOutcome runDesktopTerminalLauncher(final String targetUuid,
@@ -587,13 +711,13 @@ public final class RemoteByokCoordinator {
             String err = redactDiagnosticMessage(
                     createRes.errorText != null ? createRes.errorText : ("HTTP " + createRes.status), "");
             return new TerminalLaunchOutcome(false, true, "CREATE_TERMINAL_FAILED",
-                    "CreateTerminal failed: " + err, 0);
+                    "CreateTerminal failed: " + err, 0, isBoqBlockedResult(createRes));
         }
 
         final String terminalId = parseTerminalId(createRes.payload);
         if (terminalId.isEmpty()) {
             return new TerminalLaunchOutcome(false, true, "CREATE_TERMINAL_FAILED",
-                    "Desktop CreateTerminal returned empty terminalId.", 0);
+                    "Desktop CreateTerminal returned empty terminalId.", 0, false);
         }
 
         final RemoteRelayClient.CancelHandle streamCancel = new RemoteRelayClient.CancelHandle();
@@ -623,9 +747,28 @@ public final class RemoteByokCoordinator {
                             new RemoteRelayClient.StreamListener() {
                                 @Override
                                 public void onChunk(byte[] payload, Map<String, String> headers) {
-                                    List<String> frames = frameAcc.feed(payload);
-                                    for (String jsonFrame : frames) {
-                                        String text = extractTerminalOutputText(jsonFrame);
+                                    // Detect embedded non-2xx upstream status in relay chunk headers
+                                    TerminalLaunchOutcome hdrErr = parseStreamHeaderErrorOutcome(headers, payload);
+                                    if (hdrErr != null) {
+                                        outcomeRef.compareAndSet(null, hdrErr);
+                                        streamCancel.cancel();
+                                        doneLatch.countDown();
+                                        return;
+                                    }
+
+                                    List<ConnectFrame> frames = frameAcc.feedFrames(payload);
+                                    for (ConnectFrame frame : frames) {
+                                        if (frame.isEndStream()) {
+                                            TerminalLaunchOutcome endErr = parseEndStreamErrorOutcome(frame.json);
+                                            if (endErr != null) {
+                                                outcomeRef.compareAndSet(null, endErr);
+                                                streamCancel.cancel();
+                                                doneLatch.countDown();
+                                                return;
+                                            }
+                                            continue;
+                                        }
+                                        String text = extractTerminalOutputText(frame.json);
                                         if (text.isEmpty()) {
                                             continue;
                                         }
@@ -653,11 +796,13 @@ public final class RemoteByokCoordinator {
                                 @Override
                                 public void onError(int statusCode, int canonicalCode, String errorText) {
                                     if (!streamCancel.isCancelled()) {
+                                        boolean blocked = isBoqBlockedResult(
+                                                RemoteRelayClient.UnaryResult.error(statusCode, canonicalCode, errorText));
                                         outcomeRef.compareAndSet(null, new TerminalLaunchOutcome(
                                                 false, true, "STREAM_ERROR",
                                                 "Terminal output stream error (" + statusCode + "): "
                                                         + redactDiagnosticMessage(errorText, ""),
-                                                0));
+                                                0, blocked));
                                     }
                                     doneLatch.countDown();
                                 }
@@ -667,7 +812,7 @@ public final class RemoteByokCoordinator {
                     if (!streamCancel.isCancelled()) {
                         outcomeRef.compareAndSet(null, new TerminalLaunchOutcome(
                                 false, true, "STREAM_ERROR",
-                                redactDiagnosticMessage(t.getMessage(), ""), 0));
+                                redactDiagnosticMessage(t.getMessage(), ""), 0, false));
                     }
                     doneLatch.countDown();
                 }
@@ -701,7 +846,7 @@ public final class RemoteByokCoordinator {
                 String err = redactDiagnosticMessage(
                         inputRes.errorText != null ? inputRes.errorText : ("HTTP " + inputRes.status), "");
                 return new TerminalLaunchOutcome(false, true, "SEND_INPUT_FAILED",
-                        "SendTerminalInput failed: " + err, 0);
+                        "SendTerminalInput failed: " + err, 0, isBoqBlockedResult(inputRes));
             }
 
             doneLatch.await(TERMINAL_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
@@ -768,19 +913,24 @@ public final class RemoteByokCoordinator {
                 timeoutMs);
     }
 
-    private void handleStepRpcFailure(String step, RemoteRelayClient.UnaryResult res, String requestId) {
+    private void handleStepRpcFailure(String step,
+                                      RemoteRelayClient.UnaryResult res,
+                                      String requestId,
+                                      long myGen) {
         boolean blocked = isBoqBlockedResult(res);
         String err = redactDiagnosticMessage(
                 res.errorText != null ? res.errorText : ("HTTP " + res.status), "");
         finishEnableFailure(
                 requestId,
                 blocked ? buildBoqBlockedMessage(false) : (step + " failed: " + err),
-                blocked);
+                blocked,
+                myGen);
     }
 
     private void handleSetCloudCodeUrlFailure(RemoteRelayClient.UnaryResult res,
                                               String requestId,
-                                              boolean proxyAlreadyRunningOnDesktop) {
+                                              boolean proxyAlreadyRunningOnDesktop,
+                                              long myGen) {
         boolean blocked = isBoqBlockedResult(res);
         String err = redactDiagnosticMessage(
                 res.errorText != null ? res.errorText : ("HTTP " + res.status),
@@ -788,7 +938,7 @@ public final class RemoteByokCoordinator {
         String msg = blocked
                 ? buildBoqBlockedMessage(proxyAlreadyRunningOnDesktop)
                 : ("Desktop SetCloudCodeURL failed: " + err);
-        finishEnableFailure(requestId, msg, blocked);
+        finishEnableFailure(requestId, msg, blocked, myGen);
     }
 
     private static String buildBoqBlockedMessage(boolean proxyAlreadyRunningOnDesktop) {
@@ -802,8 +952,11 @@ public final class RemoteByokCoordinator {
                 + DESKTOP_LOOPBACK_CLOUDCODE_URL + " antigravity.";
     }
 
-    private void updateSyncProgress(String msg) {
+    private void updateSyncProgress(String msg, long myGen) {
         synchronized (stateLock) {
+            if (destroyed || sessionGen.get() != myGen) {
+                return;
+            }
             status = "syncing";
             message = msg != null ? msg : "";
         }
@@ -813,15 +966,26 @@ public final class RemoteByokCoordinator {
     private void finishEnableSuccess(String targetUuid,
                                      String redactedUrl,
                                      String msg,
-                                     String requestId) {
+                                     String requestId,
+                                     long myGen) {
+        boolean stale = false;
         synchronized (stateLock) {
-            enabled = true;
-            active = true;
-            activeTargetUuid = targetUuid;
-            activeRedactedUrl = redactedUrl != null ? redactedUrl : "";
-            boqBlocked = false;
-            status = "active";
-            message = msg != null ? msg : "";
+            if (destroyed || sessionGen.get() != myGen
+                    || (targetUuid != null && !targetUuid.equals(getConnectedDesktopUuidSafe()))) {
+                stale = true;
+            } else {
+                enabled = true;
+                active = true;
+                activeTargetUuid = targetUuid;
+                activeRedactedUrl = redactedUrl != null ? redactedUrl : "";
+                boqBlocked = false;
+                status = "active";
+                message = msg != null ? msg : "";
+            }
+        }
+        if (stale) {
+            abortStaleEnable(requestId, targetUuid, true);
+            return;
         }
         busyFlag.set(false);
         String stateJson = buildCurrentStateJson(true, null);
@@ -829,19 +993,28 @@ public final class RemoteByokCoordinator {
         notifyRequestResult(requestId, stateJson, true);
     }
 
-    private void finishEnableFailure(String requestId, String errMsg, boolean blocked) {
+    private void finishEnableFailure(String requestId, String errMsg, boolean blocked, long myGen) {
+        boolean stale = false;
         synchronized (stateLock) {
-            enabled = false;
-            active = false;
-            activeTargetUuid = "";
-            activeRedactedUrl = "";
-            boqBlocked = blocked;
-            status = "error";
-            message = errMsg != null ? errMsg : "Failed to enable Android API keys.";
+            if (destroyed || sessionGen.get() != myGen) {
+                stale = true;
+            } else {
+                enabled = false;
+                active = false;
+                activeTargetUuid = "";
+                activeRedactedUrl = "";
+                boqBlocked = blocked;
+                status = "error";
+                message = errMsg != null ? errMsg : "Failed to enable Android API keys.";
+            }
         }
         busyFlag.set(false);
-        notifyStateChanged(buildCurrentStateJson(true, null), false);
-        notifyRequestResult(requestId, buildCurrentStateJson(false, null), false);
+        if (stale) {
+            return;
+        }
+        String errStateJson = buildCurrentStateJson(false, null);
+        notifyStateChanged(errStateJson, false);
+        notifyRequestResult(requestId, errStateJson, false);
     }
 
     private void notifyStateChanged(String stateJson, boolean refreshUserStatus) {
@@ -1222,12 +1395,24 @@ public final class RemoteByokCoordinator {
     }
 
     static boolean containsControlOrQuoteInjection(String path) {
+        return containsUnsafePathChars(path, false);
+    }
+
+    /**
+     * Rejects control chars / double quotes on all OSes, and additionally rejects PowerShell /
+     * {@code cmd.exe} double-quoted expansion characters ({@code $}, {@code `}, {@code %}, {@code !})
+     * on Windows paths before embedding in terminal commands.
+     */
+    static boolean containsUnsafePathChars(String path, boolean windows) {
         if (path == null) {
             return true;
         }
         for (int i = 0; i < path.length(); i++) {
             char c = path.charAt(i);
             if (c < 0x20 || c == 0x7F || c == '"') {
+                return true;
+            }
+            if (windows && (c == '$' || c == '`' || c == '%' || c == '!')) {
                 return true;
             }
         }
@@ -1237,7 +1422,8 @@ public final class RemoteByokCoordinator {
     /**
      * Generates the small cross-OS Node.js launcher written to
      * {@code <standaloneDir>/agy-remote-byok/launcher.mjs} via {@code WriteFile}.
-     * Enforces {@code 0600} / {@code icacls} user-only permissions on {@code config.json},
+     * Enforces {@code 0600} / {@code icacls :(F)} user-only permissions on {@code config.json}
+     * (including NTFS DELETE permission required for atomic {@code renameSync} updates),
      * verifies Node &gt;= 18, reuses/live-reloads an existing healthy proxy on {@code 127.0.0.1:45169}
      * without respawning, or spawns {@code proxy.mjs} detached and waits for {@code /health}.
      */
@@ -1265,8 +1451,10 @@ public final class RemoteByokCoordinator {
                 + "try {\n"
                 + "  if (process.platform === 'win32') {\n"
                 + "    const user = process.env.USERNAME || '';\n"
-                + "    if (user) {\n"
-                + "      execFileSync('icacls', [configPath, '/inheritance:r', '/grant:r', user + ':(R,W)'], { stdio: 'ignore', windowsHide: true });\n"
+                + "    const domain = process.env.USERDOMAIN || '';\n"
+                + "    const principal = domain && user ? (domain + '\\\\' + user) : user;\n"
+                + "    if (principal) {\n"
+                + "      execFileSync('icacls', [configPath, '/inheritance:r', '/grant:r', principal + ':(F)'], { stdio: 'ignore', windowsHide: true });\n"
                 + "    }\n"
                 + "  } else {\n"
                 + "    fs.chmodSync(dir, 0o700);\n"
@@ -1341,7 +1529,12 @@ public final class RemoteByokCoordinator {
                                              String runNonce) {
         String safeNonce = runNonce != null ? runNonce : "0000";
         if (windows) {
-            return "node \"" + launcherFsPath + "\"\r\necho __AGY_BYOK_END_" + safeNonce + "\r\n";
+            // Works identically in cmd.exe, Windows PowerShell 5.1, and pwsh 7.
+            // cmd /c echo __AGY_BYOK_^END_<nonce> strips '^' only when executed so ConPTY
+            // 80-col line wrapping of the echoed input can NEVER trigger winEnd prematurely.
+            return "cmd /c icacls \"" + configFsPath + "\" /inheritance:r /grant:r %USERNAME%:F\r\n"
+                    + "node \"" + launcherFsPath + "\"\r\n"
+                    + "cmd /c echo __AGY_BYOK_^END_" + safeNonce + "\r\n";
         }
         String escCfg = escapePosixDoubleQuoted(configFsPath);
         String escLauncher = escapePosixDoubleQuoted(launcherFsPath);
@@ -1472,12 +1665,38 @@ public final class RemoteByokCoordinator {
         return framed;
     }
 
+    /** Represents one decoded 5-byte ConnectRPC server-streaming frame. */
+    static final class ConnectFrame {
+        final int flags;
+        final String json;
+
+        ConnectFrame(int flags, String json) {
+            this.flags = flags;
+            this.json = json != null ? json : "";
+        }
+
+        boolean isEndStream() {
+            return (flags & 0x02) != 0;
+        }
+    }
+
     /** Incrementally decodes 5-byte ConnectRPC streaming envelopes (with raw JSON fallback). */
     static final class ConnectFrameAccumulator {
         private final ByteArrayOutputStream buf = new ByteArrayOutputStream();
 
         synchronized List<String> feed(byte[] chunk) {
-            List<String> out = new ArrayList<String>();
+            List<ConnectFrame> frames = feedFrames(chunk);
+            List<String> out = new ArrayList<String>(frames.size());
+            for (ConnectFrame f : frames) {
+                if (!f.isEndStream() && !f.json.isEmpty()) {
+                    out.add(f.json);
+                }
+            }
+            return out;
+        }
+
+        synchronized List<ConnectFrame> feedFrames(byte[] chunk) {
+            List<ConnectFrame> out = new ArrayList<ConnectFrame>();
             if (chunk == null || chunk.length == 0) {
                 return out;
             }
@@ -1489,7 +1708,7 @@ public final class RemoteByokCoordinator {
                 String txt = new String(data, StandardCharsets.UTF_8).trim();
                 if (txt.endsWith("}")) {
                     buf.reset();
-                    out.add(txt);
+                    out.add(new ConnectFrame(0x00, txt));
                 }
                 return out;
             }
@@ -1509,10 +1728,10 @@ public final class RemoteByokCoordinator {
                 if (pos + 5 + frameLen > data.length) {
                     break;
                 }
-                // flags == 0x00 is normal message; 0x02 is EndStreamResponse
-                if ((flags & 0x02) == 0 && frameLen > 0) {
-                    out.add(new String(data, pos + 5, frameLen, StandardCharsets.UTF_8));
-                }
+                String payloadStr = frameLen > 0
+                        ? new String(data, pos + 5, frameLen, StandardCharsets.UTF_8) : "";
+                // Emit BOTH data frames (0x00) AND EndStreamResponse frames (0x02) so errors surface immediately
+                out.add(new ConnectFrame(flags, payloadStr));
                 pos += 5 + frameLen;
             }
             if (pos > 0) {
@@ -1522,6 +1741,75 @@ public final class RemoteByokCoordinator {
                 }
             }
             return out;
+        }
+    }
+
+    /** Inspects relay stream chunk headers for embedded non-2xx upstream HTTP errors. */
+    static TerminalLaunchOutcome parseStreamHeaderErrorOutcome(Map<String, String> headers, byte[] payload) {
+        String upstreamErrStatus = RelayCodec.extractUpstreamErrorStatus(headers);
+        if (upstreamErrStatus == null) {
+            return null;
+        }
+        int statusCode = 500;
+        try {
+            statusCode = Integer.parseInt(upstreamErrStatus);
+        } catch (NumberFormatException ignored) {
+        }
+        int canonical = RelayCodec.mapHttpStatusToCanonical(statusCode);
+        String msg = "HTTP " + statusCode;
+        if (payload != null && payload.length > 0) {
+            String raw = new String(payload, StandardCharsets.UTF_8).trim();
+            if (!raw.isEmpty()) {
+                try {
+                    JSONObject obj = new JSONObject(raw);
+                    String c = obj.optString("code", "");
+                    int cc = RelayCodec.mapConnectCodeToCanonical(c);
+                    if (cc > 0) {
+                        canonical = cc;
+                    }
+                    String m = obj.optString("message", "").trim();
+                    if (!m.isEmpty()) {
+                        msg = m;
+                    }
+                } catch (Throwable ignored) {
+                    msg = raw.length() > 200 ? raw.substring(0, 200) : raw;
+                }
+            }
+        }
+        boolean blocked = isBoqBlockedResult(RemoteRelayClient.UnaryResult.error(statusCode, canonical, msg));
+        return new TerminalLaunchOutcome(false, true, "STREAM_ERROR",
+                "Terminal output stream error (" + statusCode + "): " + redactDiagnosticMessage(msg, ""),
+                0, blocked);
+    }
+
+    /** Inspects a ConnectRPC {@code EndStreamResponse} ({@code flags & 0x02}) JSON frame for errors. */
+    static TerminalLaunchOutcome parseEndStreamErrorOutcome(String endStreamJson) {
+        if (endStreamJson == null || endStreamJson.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            JSONObject obj = new JSONObject(endStreamJson);
+            JSONObject err = obj.optJSONObject("error");
+            if (err == null) {
+                return null;
+            }
+            String codeStr = err.optString("code", "").trim();
+            String msg = err.optString("message", "").trim();
+            int canonical = RelayCodec.mapConnectCodeToCanonical(codeStr);
+            int httpStatus = 500;
+            if (canonical == 7) httpStatus = 403;
+            else if (canonical == 5) httpStatus = 404;
+            else if (canonical == 12) httpStatus = 501;
+            else if (canonical == 16) httpStatus = 401;
+            else if (canonical == 14) httpStatus = 503;
+            String detailText = !msg.isEmpty() ? msg : (!codeStr.isEmpty() ? codeStr : "Stream error");
+            boolean blocked = isBoqBlockedResult(
+                    RemoteRelayClient.UnaryResult.error(httpStatus, canonical, detailText));
+            return new TerminalLaunchOutcome(false, true, "STREAM_ERROR",
+                    "Terminal output stream error: " + redactDiagnosticMessage(detailText, ""),
+                    0, blocked);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
