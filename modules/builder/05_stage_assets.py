@@ -67,8 +67,35 @@ def stage_assets(staging_dir, no_bypass=False):
     shutil.copytree(env_src, env_dst)
     print(f"[OK] Staged env assets.")
 
+    stage_app_assets(assets_dir)
+
     print(f"[OK] Staged all assets into {assets_dir}")
     return assets_dir
+
+
+def stage_app_assets(assets_dir, app_assets_src=None):
+    src = app_assets_src or os.path.join(PROJECT_ROOT, "app", "src", "main", "assets")
+    if not os.path.isdir(src):
+        return 0
+    print(f"[*] Staging app assets from {src} -> {assets_dir}...")
+    os.makedirs(assets_dir, exist_ok=True)
+    staged_count = 0
+    for entry in sorted(os.listdir(src)):
+        if entry in ("__pycache__", ".DS_Store"):
+            continue
+        src_item = os.path.join(src, entry)
+        dst_item = os.path.join(assets_dir, entry)
+        if os.path.isdir(src_item):
+            if os.path.exists(dst_item):
+                shutil.rmtree(dst_item)
+            shutil.copytree(src_item, dst_item)
+            for _r, _d, files in os.walk(dst_item):
+                staged_count += len(files)
+        elif os.path.isfile(src_item):
+            shutil.copy2(src_item, dst_item)
+            staged_count += 1
+    print(f"[OK] Staged {staged_count} app asset file(s).")
+    return staged_count
 
 
 def main():
