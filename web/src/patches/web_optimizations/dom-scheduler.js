@@ -117,7 +117,7 @@ var STREAMING_CHUNK_TAGS = {
   PATH: 1
 };
 
-var SEL_MODEL_PICKER = '[data-testid="model-selector-panel"], [data-testid="model-selector-effort-group"]';
+var SEL_MODEL_PICKER = '[data-testid="model-selector-panel"], [data-testid="model-selector-effort-group"], [data-testid="model-selector-effort-group-row"], [data-testid="model-selector-orchestrator"], [data-testid="orchestrator-picker-row"][data-model-base]';
 var SEL_MEDIA_VIEWER = '[data-testid="media-modal"], [data-testid="zoomable-media-viewport"], [data-testid="image-file-viewer"]';
 var SEL_SETTINGS_EXPLICIT = '[data-testid="settings-sidebar"], [data-testid="settings-menu-drawer"], [data-testid="settings-nav-item-Models"], [data-testid="settings-nav-item-Appearance"], [data-testid="settings-nav-item-General"], [data-testid="settings-nav-item-App"], [data-testid="settings-nav-item-Remote"], #remote-control, #includeJetskiDefaultCustomizations';
 var SEL_SETTINGS_COLS = '[class*="flex-col"][class*="max-w-2xl"], [class*="flex-col"][class*="gap-8"]';
@@ -168,6 +168,18 @@ function hasElementChildren(el) {
   if (!el) return false;
   if (typeof el.childElementCount === 'number') return el.childElementCount > 0;
   return Boolean(el.children && el.children.length > 0);
+}
+
+function isModelPickerElement(el) {
+  if (!el || el.nodeType !== 1) return false;
+  var tid = getElemAttr(el, 'data-testid');
+  if (tid === 'model-selector-panel' ||
+      tid === 'model-selector-effort-group' ||
+      tid === 'model-selector-effort-group-row' ||
+      tid === 'model-selector-orchestrator') {
+    return true;
+  }
+  return tid === 'orchestrator-picker-row' && hasElemAttr(el, 'data-model-base');
 }
 
 function isMediaViewerElement(el) {
@@ -459,7 +471,7 @@ function classifyAncestorContext(target, doc) {
       result.kind = 'conversation-view';
       return result;
     }
-    if (tid === 'model-selector-panel' || tid === 'model-selector-effort-group') {
+    if (isModelPickerElement(cur)) {
       result.kind = 'context';
       result.contexts = { 'model-picker': true };
       return result;
@@ -536,8 +548,8 @@ function classifyAddedElement(el, insideConvView, outContexts) {
   var cls = getElemClassStr(el);
   var foundAny = false;
 
-  // 1. Model picker (exclusive when it is a model-selector popover)
-  if (tid === 'model-selector-panel' || tid === 'model-selector-effort-group') {
+  // 1. Model picker (exclusive when it is a model-selector popover or orchestrator submenu)
+  if (isModelPickerElement(el)) {
     outContexts['model-picker'] = true;
     return true;
   }

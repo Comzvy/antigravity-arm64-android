@@ -14,8 +14,9 @@ window.__agTouchModelMenu = {
       hasTouch: state.hasTouch,
       rows: state.rows,
       groups: groups,
+      nativeMobileRows: state.nativeMobileRows,
       options: options,
-      submenuOpen: options > 0,
+      submenuOpen: optionsOpen(),
       opens: state.opens
     };
   }

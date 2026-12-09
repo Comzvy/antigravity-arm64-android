@@ -14,13 +14,21 @@ var CONFIG = {
   trigger: '[data-testid="model-selector-trigger"]',
   panel: '[data-testid="model-selector-panel"]',
   effortGroup: '[data-testid="model-selector-effort-group"]',
+  effortGroupRow: '[data-testid="model-selector-effort-group-row"]',
+  orchestratorRow: '[data-testid="model-selector-orchestrator"]',
+  orchestratorFamilyRow: '[data-testid="orchestrator-picker-row"][data-model-base]',
   effortOption: '[data-testid="model-selector-effort-option"]',
+  orchestratorEffortOption: '[data-testid="orchestrator-picker-effort"]',
+  orchestratorOption: '[data-testid="orchestrator-picker-row"], [data-testid="orchestrator-picker-default"], [data-testid="orchestrator-picker-effort"]',
   modelItem: '[data-testid="model-selector-item"]',
   menuItemRole: '[role="menuitem"]',
+  mobileSheet: '[data-bottom-sheet-popup], [data-testid="bottom-sheet"]',
   // observer root
   root: '#root',
   // behaviour
-  fallbackDelayMs: 70,
-  retryDelayMs: 260,
-  reopenGuardMs: 400
+  fallbackDelayMs: 90,
+  retryDelayMs: 220,
+  reopenGuardMs: 320,
+  touchWindowMs: 500,
+  tapMoveSlopPx: 12
 };
