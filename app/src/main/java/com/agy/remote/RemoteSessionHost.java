@@ -60,6 +60,7 @@ public final class RemoteSessionHost {
     private final RemoteAuthClient authClient;
     private final RemoteRelayClient relayClient;
     private final RemoteRelayServer relayServer;
+    private final RemoteByokCoordinator byokCoordinator;
     private final String remoteBridgeToken;
     private final RemoteWorkspaceBridge workspaceBridge;
     private final ExecutorService bgExecutor = Executors.newCachedThreadPool(r -> {
@@ -105,6 +106,23 @@ public final class RemoteSessionHost {
         });
         this.relayClient = new RemoteRelayClient(this.authClient);
         this.relayServer = new RemoteRelayServer(activity, this.relayClient);
+        this.byokCoordinator = new RemoteByokCoordinator(activity, this.relayClient,
+                new RemoteByokCoordinator.StateCallback() {
+                    @Override
+                    public String getConnectedDesktopUuid() {
+                        return connectedUuid;
+                    }
+
+                    @Override
+                    public void onByokStateChanged(String stateJson, boolean triggerUserStatusRefresh) {
+                        dispatchRemoteByokStateChanged(stateJson, triggerUserStatusRefresh);
+                    }
+
+                    @Override
+                    public void onByokRequestResult(String requestId, String stateJson, boolean triggerUserStatusRefresh) {
+                        dispatchRemoteByokResult(requestId, stateJson);
+                    }
+                });
         this.remoteBridgeToken = generateHexToken(24);
         this.workspaceBridge = new RemoteWorkspaceBridge(activity, this, this.remoteBridgeToken);
     }
@@ -209,6 +227,7 @@ public final class RemoteSessionHost {
                     connectedName = fallbackName;
                     showDesktopWebView();
                     broadcastWorkspaceState();
+                    byokCoordinator.broadcastCurrentState();
                     broadcastConnectResult(true, uuid, connectedName, false, false, "");
                 }
             });
@@ -235,7 +254,12 @@ public final class RemoteSessionHost {
                             uuidOrUrl != null && uuidOrUrl.startsWith("http") ? uuidOrUrl : null);
                     RemoteDesktopManager.setLastRemoteUuid(activity, uuid);
 
-                    final boolean switchingDifferentPc = !connectedUuid.isEmpty() && !connectedUuid.equals(uuid);
+                    final String prevUuid = connectedUuid;
+                    final boolean switchingDifferentPc = !prevUuid.isEmpty() && !prevUuid.equals(uuid);
+                    if (switchingDifferentPc) {
+                        // Reset previous Desktop's CloudCodeURL & stop LAN bridge BEFORE switching target
+                        byokCoordinator.resetOnDisconnectOrSwitch(prevUuid);
+                    }
                     relayServer.cancelAllActiveStreams();
                     final int port = relayServer.start();
                     final String origin = "http://127.0.0.1:" + port;
@@ -278,6 +302,7 @@ public final class RemoteSessionHost {
                             remoteWebView.loadUrl(url);
                             broadcastWorkspaceState();
                             broadcastConnectResult(true, uuid, displayName, false, false, "");
+                            byokCoordinator.onDesktopConnected(uuid);
                         }
                     });
                 } catch (final Throwable t) {
@@ -343,8 +368,10 @@ public final class RemoteSessionHost {
         });
     }
 
-    /** Disconnects the active Desktop session, cancels streams, frees WebView RAM, and returns to Android. */
+    /** Disconnects the active Desktop session, resets Remote BYOK, cancels streams, frees WebView RAM, and returns to Android. */
     public void disconnectDesktop() {
+        final String prevUuid = connectedUuid;
+        byokCoordinator.resetOnDisconnectOrSwitch(prevUuid);
         relayServer.cancelAllActiveStreams();
         activity.runOnUiThread(new Runnable() {
             @Override
@@ -457,11 +484,72 @@ public final class RemoteSessionHost {
     }
 
     public void destroy() {
+        final String prevUuid = connectedUuid;
+        byokCoordinator.destroy(prevUuid);
         relayServer.stop();
         bgExecutor.shutdownNow();
         destroyRemoteWebViewOnly();
         remoteContainer = null;
         rootLayout = null;
+    }
+
+    public String getRemoteByokStateJson() {
+        return byokCoordinator.getStateJson();
+    }
+
+    public String saveRemoteByokPrefsJson(String prefsJson) {
+        return byokCoordinator.savePrefsJson(prefsJson);
+    }
+
+    public void enableRemoteByokAsync(String optionsJson, String requestId) {
+        byokCoordinator.enableAsync(optionsJson, requestId);
+    }
+
+    public void disableRemoteByokAsync(String requestId) {
+        byokCoordinator.disableAsync(requestId);
+    }
+
+    private void dispatchRemoteByokStateChanged(final String stateJson,
+                                                final boolean triggerUserStatusRefresh) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                WebView target = remoteWebView;
+                if (target == null) {
+                    return;
+                }
+                try {
+                    StringBuilder js = new StringBuilder();
+                    js.append("window.__onAgRemoteByokStateChanged&&window.__onAgRemoteByokStateChanged(")
+                            .append(stateJson)
+                            .append(");");
+                    if (triggerUserStatusRefresh) {
+                        js.append("window.__agUserStatusRefresh&&window.__agUserStatusRefresh();");
+                    }
+                    target.evaluateJavascript(js.toString(), null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    private void dispatchRemoteByokResult(final String requestId, final String stateJson) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                WebView target = remoteWebView;
+                if (target == null) {
+                    return;
+                }
+                try {
+                    String js = "window.__onAgRemoteByokResult&&window.__onAgRemoteByokResult("
+                            + JSONObject.quote(requestId != null ? requestId : "") + ","
+                            + stateJson + ");";
+                    target.evaluateJavascript(js, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
     }
 
     private void showDesktopWebView() {
@@ -578,6 +666,7 @@ public final class RemoteSessionHost {
             @Override
             public void onPageFinished(WebView view, String url) {
                 broadcastWorkspaceState();
+                byokCoordinator.broadcastCurrentState();
             }
         });
 

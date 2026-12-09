@@ -473,9 +473,9 @@ public final class RemoteRelayClient {
         return proxyCommandWithTimeout(targetUuid, rpcPath, reqHeaders, reqBody, UNARY_READ_TIMEOUT_MS);
     }
 
-    private UnaryResult proxyCommandWithTimeout(String targetUuid, String rpcPath,
-                                                Map<String, String> reqHeaders, byte[] reqBody,
-                                                int readTimeoutMs) {
+    UnaryResult proxyCommandWithTimeout(String targetUuid, String rpcPath,
+                                        Map<String, String> reqHeaders, byte[] reqBody,
+                                        int readTimeoutMs) {
         if (targetUuid == null || targetUuid.trim().isEmpty()) {
             return UnaryResult.error(400, 3, "Missing targetInstanceUuid");
         }

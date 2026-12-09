@@ -1257,6 +1257,56 @@ public final class HybridProxyTest {
         }
     }
 
+    private static void testStrictOAuthPassthroughContract() {
+        assertEq("canonical default CloudCode reset URL",
+                "https://daily-cloudcode-pa.googleapis.com",
+                CloudCodeHybridProxy.DEFAULT_CLOUDCODE_URL);
+
+        // When strictOAuthPassthrough == true: NEVER apply Android's switchedAccountOverrideId
+        assertEq("strict passthrough disables switched account override",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldApplySwitchedAccountOverride(true, "acct-android-1"));
+        assertEq("local mode honors switched account override",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.shouldApplySwitchedAccountOverride(false, "acct-android-1"));
+        assertEq("local mode ignores empty override",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldApplySwitchedAccountOverride(false, ""));
+
+        // When strictOAuthPassthrough == true: NEVER overwrite Desktop's Authorization header
+        assertEq("strict passthrough preserves Desktop Bearer token verbatim",
+                "Bearer ya29.desktop-token",
+                CloudCodeHybridProxy.resolveEffectiveAuthorizationHeader(
+                        "Bearer ya29.desktop-token", "ya29.android-override", true));
+        assertEq("local mode overrides incoming Bearer when override token present",
+                "Bearer ya29.android-override",
+                CloudCodeHybridProxy.resolveEffectiveAuthorizationHeader(
+                        "Bearer ya29.desktop-token", "ya29.android-override", false));
+
+        // When strictOAuthPassthrough == true: NEVER rewrite cloudaicompanionProject
+        String desktopBody = "{\"project\":\"desktop-proj-123\",\"model\":\"gemini-2.5-pro\"}";
+        assertEq("strict passthrough never rewrites project",
+                desktopBody,
+                CloudCodeHybridProxy.maybeRewriteProjectInJson(
+                        desktopBody, "android-proj-999", "/v1internal:generateContent", true));
+        String localRewritten = CloudCodeHybridProxy.maybeRewriteProjectInJson(
+                desktopBody, "android-proj-999", "/v1internal:generateContent", false);
+        assertEq("local mode still rewrites project",
+                Boolean.TRUE,
+                localRewritten.contains("android-proj-999"));
+
+        // When strictOAuthPassthrough == true: NEVER mutate ACCOUNT_CACHE on loadCodeAssist
+        assertEq("strict passthrough never caches loadCodeAssist project",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldCacheLoadCodeAssistProject(true, true, true));
+        assertEq("local mode caches loadCodeAssist project when active account present",
+                Boolean.TRUE,
+                CloudCodeHybridProxy.shouldCacheLoadCodeAssistProject(false, true, true));
+        assertEq("local mode skips cache when no active account",
+                Boolean.FALSE,
+                CloudCodeHybridProxy.shouldCacheLoadCodeAssistProject(false, true, false));
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -1272,6 +1322,7 @@ public final class HybridProxyTest {
         testDirectCloudCodeBypassGate();
         testRuntimeCloudCodeUrlTransitions();
         testSerializedTransitionAndRestartFallback();
+        testStrictOAuthPassthroughContract();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

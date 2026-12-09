@@ -18,7 +18,48 @@ public final class RemoteDesktopManager {
     private static final String PREFS_NAME = "agy_remote_desktop";
     private static final String KEY_DESKTOPS = "desktops_json";
     private static final String KEY_LAST_UUID = "last_remote_uuid";
+    private static final String KEY_BYOK_MODE = "remote_byok_mode";
+    private static final String KEY_BYOK_AUTO_SYNC = "remote_byok_auto_sync";
+    private static final String KEY_BYOK_LAN_HOST_OVERRIDE = "remote_byok_lan_host_override";
     private static final int MAX_DESKTOPS = 20;
+
+    public static final String BYOK_MODE_LOOPBACK = "loopback";
+    public static final String BYOK_MODE_LAN = "lan";
+
+    /** Immutable snapshot of persisted Remote Desktop BYOK preferences. */
+    public static final class ByokPrefs {
+        public final String mode;
+        public final boolean autoSync;
+        public final String lanHostOverride;
+
+        public ByokPrefs(String mode, boolean autoSync, String lanHostOverride) {
+            this.mode = normalizeByokMode(mode);
+            this.autoSync = autoSync;
+            String clean = RemoteByokLanServer.sanitizeLanHostOverride(lanHostOverride);
+            this.lanHostOverride = clean != null ? clean : "";
+        }
+    }
+
+    /** Result of parsing and validating incoming Remote BYOK preference updates. */
+    public static final class ByokPrefsUpdateResult {
+        public final boolean ok;
+        public final ByokPrefs prefs;
+        public final String error;
+
+        private ByokPrefsUpdateResult(boolean ok, ByokPrefs prefs, String error) {
+            this.ok = ok;
+            this.prefs = prefs;
+            this.error = error != null ? error : "";
+        }
+
+        static ByokPrefsUpdateResult success(ByokPrefs prefs) {
+            return new ByokPrefsUpdateResult(true, prefs, "");
+        }
+
+        static ByokPrefsUpdateResult failure(ByokPrefs prefs, String error) {
+            return new ByokPrefsUpdateResult(false, prefs, error);
+        }
+    }
 
     private RemoteDesktopManager() {
     }
@@ -243,5 +284,84 @@ public final class RemoteDesktopManager {
     public static synchronized String setPreferencesJson(Context ctx, String jsonStr) {
         // Native in-app mode is always enabled; keep endpoint backwards-compatible.
         return getConfigJson(ctx);
+    }
+
+    public static String normalizeByokMode(String raw) {
+        if (raw == null) {
+            return BYOK_MODE_LOOPBACK;
+        }
+        String trimmed = raw.trim().toLowerCase(java.util.Locale.US);
+        return BYOK_MODE_LAN.equals(trimmed) ? BYOK_MODE_LAN : BYOK_MODE_LOOPBACK;
+    }
+
+    public static synchronized ByokPrefs getByokPrefs(Context ctx) {
+        if (ctx == null) {
+            return new ByokPrefs(BYOK_MODE_LOOPBACK, false, "");
+        }
+        try {
+            SharedPreferences p = prefs(ctx);
+            String mode = normalizeByokMode(p.getString(KEY_BYOK_MODE, BYOK_MODE_LOOPBACK));
+            boolean autoSync = p.getBoolean(KEY_BYOK_AUTO_SYNC, false);
+            String rawHost = p.getString(KEY_BYOK_LAN_HOST_OVERRIDE, "");
+            String cleanHost = RemoteByokLanServer.sanitizeLanHostOverride(rawHost);
+            return new ByokPrefs(mode, autoSync, cleanHost != null ? cleanHost : "");
+        } catch (Throwable ignored) {
+            return new ByokPrefs(BYOK_MODE_LOOPBACK, false, "");
+        }
+    }
+
+    /**
+     * Pure-JVM testable parser & validator merging partial JSON preference updates onto {@code current}.
+     * Rejects invalid {@code lanHostOverride} values (whitespace, control chars, or URL injection).
+     */
+    public static ByokPrefsUpdateResult parseAndMergeByokPrefs(ByokPrefs current, String prefsJson) {
+        ByokPrefs base = current != null ? current : new ByokPrefs(BYOK_MODE_LOOPBACK, false, "");
+        if (prefsJson == null || prefsJson.trim().isEmpty()) {
+            return ByokPrefsUpdateResult.success(base);
+        }
+        try {
+            JSONObject obj = new JSONObject(prefsJson);
+            String mode = base.mode;
+            if (obj.has("mode") && !obj.isNull("mode")) {
+                mode = normalizeByokMode(obj.optString("mode", base.mode));
+            }
+            boolean autoSync = base.autoSync;
+            if (obj.has("autoSync") && !obj.isNull("autoSync")) {
+                autoSync = obj.optBoolean("autoSync", base.autoSync);
+            }
+            String lanHostOverride = base.lanHostOverride;
+            if (obj.has("lanHostOverride")) {
+                String rawHost = obj.isNull("lanHostOverride") ? "" : obj.optString("lanHostOverride", "");
+                String cleanHost = RemoteByokLanServer.sanitizeLanHostOverride(rawHost);
+                if (cleanHost == null) {
+                    return ByokPrefsUpdateResult.failure(
+                            base,
+                            "Invalid LAN host override. Enter an IPv4 address, IPv6 address, or hostname without spaces or URL paths.");
+                }
+                lanHostOverride = cleanHost;
+            }
+            return ByokPrefsUpdateResult.success(new ByokPrefs(mode, autoSync, lanHostOverride));
+        } catch (Throwable e) {
+            return ByokPrefsUpdateResult.failure(base, "Invalid Remote BYOK preferences JSON.");
+        }
+    }
+
+    public static synchronized ByokPrefsUpdateResult saveByokPrefsJson(Context ctx, String prefsJson) {
+        ByokPrefs current = getByokPrefs(ctx);
+        ByokPrefsUpdateResult parsed = parseAndMergeByokPrefs(current, prefsJson);
+        if (!parsed.ok) {
+            return parsed;
+        }
+        if (ctx != null) {
+            try {
+                prefs(ctx).edit()
+                        .putString(KEY_BYOK_MODE, parsed.prefs.mode)
+                        .putBoolean(KEY_BYOK_AUTO_SYNC, parsed.prefs.autoSync)
+                        .putString(KEY_BYOK_LAN_HOST_OVERRIDE, parsed.prefs.lanHostOverride)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        return parsed;
     }
 }

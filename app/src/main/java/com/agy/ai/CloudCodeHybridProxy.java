@@ -75,8 +75,9 @@ public final class CloudCodeHybridProxy {
     static final int TCP_KEEPCNT_PROBES = TcpKeepAlive.TCP_KEEPCNT_PROBES;
     /** Linux TCP_USER_TIMEOUT in milliseconds (caps unacked retransmission/probe stall at 60s). */
     static final int TCP_USER_TIMEOUT_MS = TcpKeepAlive.TCP_USER_TIMEOUT_MS;
+    public static final String DEFAULT_CLOUDCODE_URL = "https://daily-cloudcode-pa.googleapis.com";
     private static final String[] CLOUDCODE_HOSTS = new String[]{
-            "https://daily-cloudcode-pa.googleapis.com",
+            DEFAULT_CLOUDCODE_URL,
             "https://cloudcode-pa.googleapis.com"
     };
     private static final long TOKEN_REFRESH_MARGIN_MS = 60_000L;
@@ -172,10 +173,32 @@ public final class CloudCodeHybridProxy {
      */
     public static String resolveEffectiveAuthorizationHeader(String incomingAuthHeader,
                                                              String overrideAccessToken) {
-        if (overrideAccessToken != null && !overrideAccessToken.trim().isEmpty()) {
+        return resolveEffectiveAuthorizationHeader(incomingAuthHeader, overrideAccessToken, false);
+    }
+
+    /**
+     * Resolves the effective {@code Authorization} header for an upstream Google request.
+     * When {@code strictOAuthPassthrough == true} (e.g. Remote Desktop LAN bridge), Desktop's
+     * incoming {@code Authorization} header is ALWAYS preserved verbatim and Android's
+     * {@code overrideAccessToken} is never applied.
+     */
+    public static String resolveEffectiveAuthorizationHeader(String incomingAuthHeader,
+                                                             String overrideAccessToken,
+                                                             boolean strictOAuthPassthrough) {
+        if (!strictOAuthPassthrough && overrideAccessToken != null && !overrideAccessToken.trim().isEmpty()) {
             return "Bearer " + overrideAccessToken.trim();
         }
         return incomingAuthHeader != null ? incomingAuthHeader.trim() : "";
+    }
+
+    static boolean shouldApplySwitchedAccountOverride(boolean strictOAuthPassthrough, String overrideId) {
+        return !strictOAuthPassthrough && overrideId != null && !overrideId.isEmpty();
+    }
+
+    static boolean shouldCacheLoadCodeAssistProject(boolean strictOAuthPassthrough,
+                                                    boolean isLoadCodeAssist,
+                                                    boolean hasActiveAccount) {
+        return !strictOAuthPassthrough && isLoadCodeAssist && hasActiveAccount;
     }
 
     static boolean setSwitchedAccountOverrideIfCoreRunning(String accountId) {
@@ -804,6 +827,26 @@ public final class CloudCodeHybridProxy {
                               byte[] rawBody,
                               Socket clientSock,
                               OutputStream clientOut) {
+        handle(context, method, fullPath, headers, rawBody, clientSock, clientOut, false);
+    }
+
+    /**
+     * Handles a {@code /cloudcode/*} HTTP request.
+     *
+     * @param strictOAuthPassthrough When {@code true} (used by the Remote Desktop LAN bridge),
+     *                               NEVER applies Android's {@code switchedAccountOverrideId},
+     *                               NEVER replaces Desktop's {@code Authorization: Bearer} header,
+     *                               NEVER rewrites {@code cloudaicompanionProject}, and NEVER
+     *                               mutates {@link #ACCOUNT_CACHE}.
+     */
+    public static void handle(Context context,
+                              String method,
+                              String fullPath,
+                              Map<String, String> headers,
+                              byte[] rawBody,
+                              Socket clientSock,
+                              OutputStream clientOut,
+                              boolean strictOAuthPassthrough) {
         CommitTrackingOutputStream trackedOut = new CommitTrackingOutputStream(clientOut);
         final AtomicReference<HttpURLConnection> activeUpstream = new AtomicReference<>();
         final AtomicBoolean clientCancelled = new AtomicBoolean(false);
@@ -811,10 +854,11 @@ public final class CloudCodeHybridProxy {
         String subPath = fullPath != null ? fullPath : "/";
         ClientDisconnectWatcher cancelWatcher = null;
         try {
-            Context app = context.getApplicationContext();
-            subPath = fullPath.startsWith("/cloudcode")
-                    ? fullPath.substring("/cloudcode".length())
-                    : fullPath;
+            Context app = context != null && context.getApplicationContext() != null
+                    ? context.getApplicationContext() : context;
+            subPath = subPath.startsWith("/cloudcode")
+                    ? subPath.substring("/cloudcode".length())
+                    : subPath;
             subPath = stripProxyEpochPrefix(subPath);
             if (subPath.isEmpty()) {
                 subPath = "/";
@@ -857,18 +901,21 @@ public final class CloudCodeHybridProxy {
                     : "";
 
             if (subPath.startsWith("/v1internal:fetchAvailableModels")) {
-                handleFetchAvailableModels(app, method, subPath, headers, bodyStr, trackedOut, activeUpstream, clientCancelled);
+                handleFetchAvailableModels(app, method, subPath, headers, bodyStr, trackedOut,
+                        activeUpstream, clientCancelled, strictOAuthPassthrough);
                 return;
             }
 
             if (subPath.startsWith("/v1internal:streamGenerateContent")
                     || subPath.startsWith("/v1internal:generateContent")
                     || subPath.startsWith("/v1internal:countTokens")) {
-                handleModelInference(app, method, subPath, headers, bodyStr, trackedOut, activeUpstream, clientCancelled, streamMetrics);
+                handleModelInference(app, method, subPath, headers, bodyStr, trackedOut,
+                        activeUpstream, clientCancelled, streamMetrics, strictOAuthPassthrough);
                 return;
             }
 
-            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, trackedOut, activeUpstream, clientCancelled, streamMetrics);
+            forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, trackedOut,
+                    activeUpstream, clientCancelled, streamMetrics, strictOAuthPassthrough);
         } catch (Exception e) {
             if (clientCancelled.get()) {
                 logWarn("CloudCode stream cancelled by client (" + streamMetrics.formatSummary(subPath) + ")");
@@ -901,8 +948,10 @@ public final class CloudCodeHybridProxy {
                                                    String bodyStr,
                                                    OutputStream clientOut,
                                                    AtomicReference<HttpURLConnection> activeUpstream,
-                                                   AtomicBoolean clientCancelled) throws Exception {
-        UpstreamResponse resp = executeGoogleRequestWithRetry(app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
+                                                   AtomicBoolean clientCancelled,
+                                                   boolean strictOAuthPassthrough) throws Exception {
+        UpstreamResponse resp = executeGoogleRequestWithRetry(app, method, subPath, headers, bodyStr,
+                activeUpstream, clientCancelled, strictOAuthPassthrough);
         if (resp.status < 200 || resp.status >= 300) {
             writeRawResponseWithEncoding(clientOut, resp.status, resp.contentType, resp.contentEncoding, resp.bodyBytes);
             return;
@@ -918,16 +967,18 @@ public final class CloudCodeHybridProxy {
             return;
         }
 
-        injectHybridModelsIntoCatalog(app, root);
+        injectHybridModelsIntoCatalog(app, root, strictOAuthPassthrough);
         byte[] modified = root.toString().getBytes(StandardCharsets.UTF_8);
         writeRawResponse(clientOut, 200, "application/json; charset=utf-8", modified);
     }
 
-    private static void injectHybridModelsIntoCatalog(Context app, JSONObject root) {
+    private static void injectHybridModelsIntoCatalog(Context app,
+                                                      JSONObject root,
+                                                      boolean forceIncludeUsableProfiles) {
         try {
             AiModelManager.ensureHealthLoaded(app);
             JSONObject cfg = AiModelManager.getConfig(app);
-            if (!cfg.optBoolean("enabled", false)) {
+            if (!forceIncludeUsableProfiles && !cfg.optBoolean("enabled", false)) {
                 return;
             }
 
@@ -1225,7 +1276,8 @@ public final class CloudCodeHybridProxy {
                                              CommitTrackingOutputStream clientOut,
                                              AtomicReference<HttpURLConnection> activeUpstream,
                                              AtomicBoolean clientCancelled,
-                                             StreamMetrics streamMetrics) throws Exception {
+                                             StreamMetrics streamMetrics,
+                                             boolean strictOAuthPassthrough) throws Exception {
         JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
         String model = reqJson.optString("model", "").trim();
 
@@ -1255,7 +1307,8 @@ public final class CloudCodeHybridProxy {
             return;
         }
 
-        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut, activeUpstream, clientCancelled, streamMetrics);
+        forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, clientOut,
+                activeUpstream, clientCancelled, streamMetrics, strictOAuthPassthrough);
     }
 
     private static void proxyByokInference(Context app,
@@ -1720,12 +1773,13 @@ public final class CloudCodeHybridProxy {
                                                              Map<String, String> headers,
                                                              String bodyStr,
                                                              AtomicReference<HttpURLConnection> activeUpstream,
-                                                             AtomicBoolean clientCancelled) throws IOException {
-        String overrideId = switchedAccountOverrideId;
-        boolean hasOverride = overrideId != null && !overrideId.isEmpty();
+                                                             AtomicBoolean clientCancelled,
+                                                             boolean strictOAuthPassthrough) throws IOException {
+        String overrideId = strictOAuthPassthrough ? null : switchedAccountOverrideId;
+        boolean hasOverride = shouldApplySwitchedAccountOverride(strictOAuthPassthrough, overrideId);
         GoogleAccountPool.AccountEntry active = hasOverride ? GoogleAccountManager.getActiveAccountCopy(app) : null;
         String token = (hasOverride && active != null) ? resolveAccessToken(app, active, false) : "";
-        if (shouldRejectMissingOverrideToken(hasOverride, token)) {
+        if (!strictOAuthPassthrough && shouldRejectMissingOverrideToken(hasOverride, token)) {
             logWarn("Refusing upstream call without active override token (account="
                     + (active != null ? active.id : overrideId) + ") for " + subPath);
             return new UpstreamConnectionResult(null, 401, active,
@@ -1736,7 +1790,7 @@ public final class CloudCodeHybridProxy {
         if (hasOverride && active != null && projectId.isEmpty() && !subPath.contains("loadCodeAssist")) {
             projectId = resolveProjectId(app, active.id, token);
         }
-        String preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath);
+        String preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath, strictOAuthPassthrough);
 
         OpenedGoogleConn opened = openGoogleHostAndReadStatus(
                 CLOUDCODE_HOSTS[0], method, subPath, headers, preparedBody, token,
@@ -1753,7 +1807,7 @@ public final class CloudCodeHybridProxy {
             }
             if (projectId.isEmpty() && !subPath.contains("loadCodeAssist")) {
                 projectId = resolveProjectId(app, active.id, token);
-                preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath);
+                preparedBody = maybeRewriteProjectInJson(bodyStr, projectId, subPath, false);
             }
             opened = openGoogleHostAndReadStatus(
                     CLOUDCODE_HOSTS[0], method, subPath, headers, preparedBody, token,
@@ -1771,7 +1825,7 @@ public final class CloudCodeHybridProxy {
             conn = opened.conn;
             status = opened.status;
         }
-        return new UpstreamConnectionResult(conn, status, active, "");
+        return new UpstreamConnectionResult(conn, status, strictOAuthPassthrough ? null : active, "");
     }
 
     static void writeHttpChunk(OutputStream out, byte[] data, int off, int len) throws IOException {
@@ -1848,9 +1902,10 @@ public final class CloudCodeHybridProxy {
                                                 OutputStream clientOut,
                                                 AtomicReference<HttpURLConnection> activeUpstream,
                                                 AtomicBoolean clientCancelled,
-                                                StreamMetrics streamMetrics) throws Exception {
+                                                StreamMetrics streamMetrics,
+                                                boolean strictOAuthPassthrough) throws Exception {
         UpstreamConnectionResult up = openGoogleUpstream(
-                app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
+                app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled, strictOAuthPassthrough);
         if (up.conn == null) {
             writeHttpJsonError(clientOut, up.status, up.errorMessage);
             return;
@@ -1877,7 +1932,7 @@ public final class CloudCodeHybridProxy {
             }
 
             byte[] respBytes = readAllBytes(in);
-            if (isLoadCodeAssist && active != null) {
+            if (shouldCacheLoadCodeAssistProject(strictOAuthPassthrough, isLoadCodeAssist, active != null)) {
                 try {
                     byte[] plain = isGzipped(ce) ? gunzip(respBytes) : respBytes;
                     JSONObject lca = new JSONObject(new String(plain, StandardCharsets.UTF_8));
@@ -1923,9 +1978,10 @@ public final class CloudCodeHybridProxy {
                                                                     Map<String, String> headers,
                                                                     String bodyStr,
                                                                     AtomicReference<HttpURLConnection> activeUpstream,
-                                                                    AtomicBoolean clientCancelled) throws Exception {
+                                                                    AtomicBoolean clientCancelled,
+                                                                    boolean strictOAuthPassthrough) throws Exception {
         UpstreamConnectionResult up = openGoogleUpstream(
-                app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled);
+                app, method, subPath, headers, bodyStr, activeUpstream, clientCancelled, strictOAuthPassthrough);
         if (up.conn == null) {
             JSONObject err = new JSONObject();
             JSONObject inner = new JSONObject();
@@ -2075,7 +2131,15 @@ public final class CloudCodeHybridProxy {
     }
 
     static String maybeRewriteProjectInJson(String bodyStr, String activeProjectId, String subPath) {
-        if (bodyStr == null || bodyStr.isEmpty() || activeProjectId == null || activeProjectId.isEmpty()) {
+        return maybeRewriteProjectInJson(bodyStr, activeProjectId, subPath, false);
+    }
+
+    static String maybeRewriteProjectInJson(String bodyStr,
+                                            String activeProjectId,
+                                            String subPath,
+                                            boolean strictOAuthPassthrough) {
+        if (strictOAuthPassthrough || bodyStr == null || bodyStr.isEmpty()
+                || activeProjectId == null || activeProjectId.isEmpty()) {
             return bodyStr;
         }
         if (subPath != null && subPath.contains("loadCodeAssist")) {
