@@ -22,7 +22,7 @@ function install() {
     });
   } else {
     scan();
-    var root = document.querySelector(CONFIG.root) || document.body || document.documentElement;
+    var root = document.body || document.querySelector(CONFIG.root) || document.documentElement;
     if (window.MutationObserver && root) {
       state.observer = new MutationObserver(scheduleScan);
       state.observer.observe(root, { childList: true, subtree: true });
