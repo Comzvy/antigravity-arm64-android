@@ -878,6 +878,7 @@ def patch_google_accounts_hooks(content):
             + "try{window.__agGoogleAccounts?.patchUserStatus?.(m)}catch(_){}"
             + f"var _agRefreshUs=()=>{{try{{return {sync_fn}({{agentService:a,store:b,geminiModelsOnly:c,onTelemetrySettingChanged:d,isDisposed:()=>!1,onStatusUnavailable:g,ifFetchFails:\"keepStatus\"}})}}catch(_){{}}}};"
             + f"var _agHelpers={{resetCaches:()=>{{try{{{reset_calls}}}catch(_){{}}}}}};"
+            + "window.__agUserStatusRefresh=()=>{try{_agHelpers.resetCaches();return _agRefreshUs()}catch(_){}};"
             + "try{window.__agGoogleAccounts?.onUserStatus?.(m,b,a,_agRefreshUs,_agHelpers)}catch(_){}"
         )
         content = content[:us_idx] + us_repl + content[us_idx + len(us_target):]
@@ -1002,18 +1003,22 @@ def patch_hybrid_models(content):
         'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649)));'
         'var _gGroups=[],_byokOpts=[];'
         't.forEach(x=>{var _go=[];(x.options||[]).forEach(o=>{if(_isByok(o)){_byokOpts.push(_agCloud?{...o,disabled:!0,tagTitle:"Local / Desktop only",tagDescription:"Custom API Key (BYOK) models run locally on Android or via Paired Remote Desktop and are unavailable on Cloud Remote."}:o)}else{_go.push(o)}});if(_go.length>0)_gGroups.push({...x,options:_go})});'
+        'var _agRemote=!!window.__APP_CONFIG__?.isRemoteControl;'
+        'var _agCanRemoteByok=_agRemote&&!_agCloud&&typeof window.__agRemoteDesktop?.openByokSettings==="function";'
         'var u=_gGroups.length>0||_byokOpts.length>0;'
         'a=F.createElement(F.Fragment,null,'
         'F.createElement("div",{"data-testid":"model-selector-header",className:"text-sm px-2 pb-1 text-muted-foreground font-medium"},q?"Best of N Models":(_byokOpts.length>0?"Google Account":"Model")),'
         'u?(_gGroups.length>0?_gGroups.map(x=>F.createElement(oPd,{key:x.groupName,group:x})):null):'
         'F.createElement("div",{"data-testid":"model-selector-empty",className:"flex flex-col items-center gap-3 px-2 py-4"},F.createElement("span",{className:"text-sm opacity-50"},"No models available"),F.createElement(kPd,{refreshModels:c})),'
-        '!q&&(_byokOpts.length>0||window.__agAiModels)&&F.createElement(F.Fragment,null,'
+        '!q&&(_byokOpts.length>0||window.__agAiModels||_agCanRemoteByok)&&F.createElement(F.Fragment,null,'
         'F.createElement(TK,{className:"shrink-0 !mx-0"}),'
         'F.createElement("div",{"data-testid":"byok-section-header",className:"flex items-center justify-between gap-2 px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground"},'
         'F.createElement("span",{className:"inline-flex items-center gap-1.5 min-w-0"},"Custom API Key",_agCloud&&F.createElement("span",{"data-testid":"byok-cloud-disabled-badge",className:"text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-secondary text-muted-foreground"},"Local / Desktop only")),'
-        'F.createElement("button",{type:"button",className:"text-xs text-primary hover:underline cursor-pointer bg-transparent border-0 p-0 shrink-0",onClick:ev=>{ev.stopPropagation();window.__agOpenAiModelsModal?.()}},"Manage")),'
+        'F.createElement("button",{type:"button","data-testid":_agRemote?"byok-remote-manage-btn":"byok-local-manage-btn",className:"text-xs text-primary hover:underline cursor-pointer bg-transparent border-0 p-0 shrink-0",onClick:ev=>{ev.stopPropagation();(_agRemote?window.__agRemoteDesktop?.openByokSettings:window.__agOpenAiModelsModal)?.()}},_agRemote?"Android Keys":"Manage")),'
         '_byokOpts.length>0?F.createElement(oPd,{key:"agy-byok-section",group:{groupName:"Custom API Key",options:_byokOpts}}):'
-        '(_agCloud?F.createElement("div",{"data-testid":"byok-cloud-disabled-note",className:"px-2 py-1.5 text-xs text-muted-foreground opacity-75"},"Local / Desktop only \u2014 unavailable on Cloud Remote"):F.createElement(PK,{onClick:()=>{window.__agOpenAiModelsModal?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Configure API Key models...")))),'
+        '(_agCloud?F.createElement("div",{"data-testid":"byok-cloud-disabled-note",className:"px-2 py-1.5 text-xs text-muted-foreground opacity-75"},"Local / Desktop only \u2014 unavailable on Cloud Remote"):'
+        '(_agRemote?F.createElement(PK,{"data-testid":"byok-remote-enable-row",onClick:()=>{window.__agRemoteDesktop?.openByokSettings?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Use Android API Keys on Desktop...")):'
+        'F.createElement(PK,{onClick:()=>{window.__agOpenAiModelsModal?.()}},F.createElement("span",{className:"text-xs text-muted-foreground"},"+ Configure API Key models..."))))),'
     )
     if cmd_target in content:
         content = content.replace(cmd_target, cmd_repl, 1)
@@ -1903,6 +1908,7 @@ def verify_patched_content(content):
         ("google_accounts_hooks", "__agGoogleAccountsPatch" in content),
         ("google_accounts_hooks:quota_fetcher", "window.__agGoogleAccounts?.setQuotaFetcher?." in content),
         ("google_accounts_hooks:quota_summary", "window.__agGoogleAccounts?.onQuotaSummary?." in content),
+        ("google_accounts_hooks:user_status_refresh", "window.__agUserStatusRefresh=" in content),
         # Desktop portrait UX (all 10 sub-patches)
         ("desktop_portrait:sb", "__agDesktopPortraitPatch" in content),
         (
@@ -1959,6 +1965,7 @@ def verify_patched_content(content):
         ("terminal_not_found", "__agTerminalNotFoundPatch" in content),
         # Hybrid models (sPd, locked pPd, and Cloud Remote BYOK filter)
         ("hybrid_models:cmd", "__agHybridModelsPatch" in content),
+        ("hybrid_models:remote_desktop_byok", '"byok-remote-enable-row"' in content and "window.__agRemoteDesktop?.openByokSettings" in content and "+ Use Android API Keys on Desktop..." in content),
         ("hybrid_models:cloud_remote_filter", "__agCloudRemoteByokFilterPatch" in content and "_agPms=Fd()?.core.projectManagementService," in content and 'ia.modelId==="gemini-pro-orchestrator-hybrid"))||ia.tagTitle==="Hybrid"' in content),
         ("hybrid_models:cloud_remote_badge", '"Local / Desktop only"' in content),
         ("hybrid_models:cloud_remote_prop", "isCloudRemote:_agIsCloudRemote," in content),

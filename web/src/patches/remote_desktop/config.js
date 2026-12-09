@@ -17,7 +17,7 @@ function getActiveBridge() {
     return {
       kind: 'remote',
       api: window.AgyRemoteBridge,
-      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || ''
+      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || window.__AGY_REMOTE_BRIDGE_TOKEN__ || ''
     };
   }
   if (window.Android) {
@@ -31,7 +31,7 @@ function getActiveBridge() {
     return {
       kind: 'remote',
       api: window.AgyRemoteBridge,
-      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || ''
+      token: window.__AG_REMOTE_BRIDGE_TOKEN__ || window.__AGY_REMOTE_BRIDGE_TOKEN__ || ''
     };
   }
   return { kind: 'none', api: null, token: '' };

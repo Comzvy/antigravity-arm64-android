@@ -6,6 +6,60 @@
 var activeStream = null;
 var scanTimer = null;
 var activeRemoteSwipeCtrl = null;
+var activeRemoteByokUnsub = null;
+var activeByokCopyTimer = null;
+var REMOTE_BYOK_BOQ_CMD = 'CLOUD_CODE_URL=http://127.0.0.1:45169/cloudcode antigravity';
+
+function maskByokUrlForDisplay(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  var s = rawUrl.trim();
+  if (!s) return '';
+  try {
+    var u = new URL(s);
+    var p = u.pathname || '';
+    if (p.indexOf('/cloudcode/') === 0 && p.length > '/cloudcode/'.length) {
+      return u.origin + '/cloudcode/\u2022\u2022\u2022';
+    }
+    return u.origin + p;
+  } catch (_) {
+    var idx = s.indexOf('/cloudcode/');
+    if (idx !== -1 && s.length > idx + '/cloudcode/'.length) {
+      return s.slice(0, idx + '/cloudcode/'.length) + '\u2022\u2022\u2022';
+    }
+    return s;
+  }
+}
+
+function copyRemoteByokText(text) {
+  var value = String(text || '');
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(value).then(function () {
+      return true;
+    }).catch(function () {
+      return copyRemoteByokTextFallback(value);
+    });
+  }
+  return Promise.resolve(copyRemoteByokTextFallback(value));
+}
+
+function copyRemoteByokTextFallback(value) {
+  try {
+    if (!document || !document.body || typeof document.createElement !== 'function') return false;
+    var ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    if (typeof ta.select === 'function') ta.select();
+    var ok = typeof document.execCommand === 'function' ? !!document.execCommand('copy') : false;
+    if (ta.parentNode) ta.parentNode.removeChild(ta);
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
 
 function stopQrScanner() {
   if (scanTimer) {
@@ -25,6 +79,14 @@ function stopQrScanner() {
 
 function closeRemoteModal() {
   stopQrScanner();
+  if (activeRemoteByokUnsub) {
+    try { activeRemoteByokUnsub(); } catch (_) {}
+    activeRemoteByokUnsub = null;
+  }
+  if (activeByokCopyTimer) {
+    clearTimeout(activeByokCopyTimer);
+    activeByokCopyTimer = null;
+  }
   if (activeRemoteSwipeCtrl) {
     try { activeRemoteSwipeCtrl.destroy(); } catch (_) {}
     activeRemoteSwipeCtrl = null;
@@ -49,13 +111,14 @@ function sortInstancesByStatus(list) {
   });
 }
 
-function openRemoteModal(autoStartScanner) {
+function openRemoteModal(autoStartScanner, opts) {
   ensureRemoteStyles();
   closeRemoteModal();
 
   var cfg = loadRemoteConfig();
   var wsState = getWorkspaceState();
   var scannerOpen = !!autoStartScanner;
+  var focusByok = !!(opts && opts.focusByok);
   var connectingUuid = '';
   var connectError = '';
   var discoveryState = {
@@ -64,6 +127,19 @@ function openRemoteModal(autoStartScanner) {
     error: '',
     instances: []
   };
+
+  var byokSupported = typeof isRemoteByokSupported === 'function' && isRemoteByokSupported();
+  var byokState = byokSupported
+    ? getRemoteByokState()
+    : normalizeRemoteByokState({ ok: false, status: 'unavailable', message: '' });
+  var draftMode = byokState.mode === 'lan' ? 'lan' : 'loopback';
+  var draftAutoSync = !!byokState.autoSync;
+  var draftLanHost = byokState.lanHostOverride || '';
+  var localByokBusy = false;
+  var copiedBoqCmd = false;
+  var byokDidScrollFocus = false;
+  var suppressByokSelfRender = false;
+  var byokSectionHost = null;
 
   var backdrop = document.createElement('div');
   backdrop.className = 'agy-remote-backdrop';
@@ -151,6 +227,396 @@ function openRemoteModal(autoStartScanner) {
     }
   }
 
+  function buildByokStatusPill(st, busyFlag) {
+    var pill = document.createElement('span');
+    pill.setAttribute('data-testid', 'agy-remote-byok-status-pill');
+    var isSyncing = !!(busyFlag || st.busy || st.status === 'syncing' || st.status === 'enabling' || st.status === 'disabling');
+    var isErr = !isSyncing && !st.active && (st.boqBlocked || st.status === 'error' || (st.ok === false && st.status !== 'unavailable'));
+    var pillCls = isSyncing
+      ? 'agy-remote-pill-syncing'
+      : (st.active ? 'agy-remote-pill-online' : (isErr ? 'agy-remote-pill-error' : 'agy-remote-pill-offline'));
+    var dotCls = isSyncing
+      ? 'agy-remote-dot-syncing'
+      : (st.active ? 'agy-remote-dot-online' : (isErr ? 'agy-remote-dot-error' : 'agy-remote-dot-offline'));
+    pill.className = 'agy-remote-pill ' + pillCls;
+
+    var dot = document.createElement('span');
+    dot.className = 'agy-remote-dot ' + dotCls;
+    var txt = document.createElement('span');
+    if (isSyncing) {
+      txt.textContent = 'Syncing...';
+    } else if (st.active) {
+      txt.textContent = st.modelCount > 0
+        ? ('Active \u00b7 ' + st.modelCount + (st.modelCount === 1 ? ' model' : ' models'))
+        : 'Active';
+    } else if (isErr) {
+      txt.textContent = 'Error';
+    } else {
+      txt.textContent = 'Off';
+    }
+    pill.appendChild(dot);
+    pill.appendChild(txt);
+    return pill;
+  }
+
+  function renderByokSectionIntoHost() {
+    if (!byokSectionHost) return;
+    var inDesktop = isRemoteWorkspace();
+    var isBusy = !!(localByokBusy || byokState.busy || byokState.status === 'syncing' || byokState.status === 'enabling' || byokState.status === 'disabling');
+
+    byokSectionHost.textContent = '';
+
+    var hdr = document.createElement('div');
+    hdr.className = 'agy-remote-section-hdr';
+    var hdrTitle = document.createElement('span');
+    hdrTitle.textContent = 'Android API Keys (BYOK)';
+    hdr.appendChild(hdrTitle);
+    if (inDesktop && byokSupported) {
+      hdr.appendChild(buildByokStatusPill(byokState, localByokBusy));
+    }
+    byokSectionHost.appendChild(hdr);
+
+    var card = document.createElement('div');
+    card.className = 'agy-remote-byok-card' + (focusByok ? ' agy-remote-byok-card-focus' : '');
+    byokSectionHost.appendChild(card);
+
+    if (!inDesktop) {
+      var needDesk = document.createElement('div');
+      needDesk.className = 'agy-remote-hint';
+      needDesk.textContent = 'Connect to a Desktop workspace first to share your Android Custom API Keys with Desktop.';
+      card.appendChild(needDesk);
+      return;
+    }
+
+    if (!byokSupported) {
+      var oldApk = document.createElement('div');
+      oldApk.className = 'agy-remote-hint';
+      oldApk.textContent = 'Android API Keys on Remote Desktop requires a newer Antigravity Android build.';
+      card.appendChild(oldApk);
+      return;
+    }
+
+    var hasProfiles = !!(byokState.hasAndroidProfiles || byokState.modelCount > 0);
+    if (!hasProfiles) {
+      var noProf = document.createElement('div');
+      noProf.className = 'agy-remote-auth-notice';
+      noProf.setAttribute('data-testid', 'agy-remote-byok-no-profiles');
+      noProf.textContent = 'No enabled Custom API Key models configured on Android. Add and enable a key in Local Android -> Settings -> AI Models & API Keys first.';
+      card.appendChild(noProf);
+    } else {
+      var meta = document.createElement('div');
+      meta.className = 'agy-remote-byok-meta';
+      meta.setAttribute('data-testid', 'agy-remote-byok-profiles-info');
+      var countLine = document.createElement('div');
+      countLine.textContent = byokState.modelCount > 0
+        ? (byokState.modelCount + (byokState.modelCount === 1 ? ' enabled BYOK model' : ' enabled BYOK models') + ' configured on Android')
+        : 'Android Custom API Key profiles ready';
+      meta.appendChild(countLine);
+      if (byokState.active && byokState.activeUrl) {
+        var urlLine = document.createElement('div');
+        urlLine.className = 'agy-remote-byok-url';
+        urlLine.setAttribute('data-testid', 'agy-remote-byok-active-url');
+        urlLine.textContent = 'Endpoint: ' + maskByokUrlForDisplay(byokState.activeUrl);
+        meta.appendChild(urlLine);
+      }
+      card.appendChild(meta);
+    }
+
+    var modeBar = document.createElement('div');
+    modeBar.className = 'agy-remote-byok-modes';
+    modeBar.setAttribute('role', 'radiogroup');
+    modeBar.setAttribute('aria-label', 'Remote API Key bridge mode');
+
+    var loopBtn = document.createElement('button');
+    loopBtn.type = 'button';
+    loopBtn.setAttribute('role', 'radio');
+    loopBtn.setAttribute('data-byok-mode', 'loopback');
+    loopBtn.setAttribute('data-testid', 'agy-remote-byok-mode-loopback');
+    loopBtn.setAttribute('aria-checked', draftMode === 'loopback' ? 'true' : 'false');
+    loopBtn.className = 'agy-remote-byok-mode-btn' + (draftMode === 'loopback' ? ' agy-remote-byok-mode-btn-active' : '');
+    loopBtn.disabled = isBusy;
+    loopBtn.textContent = 'Desktop Loopback (5G / Any)';
+    loopBtn.addEventListener('click', function () {
+      if (isBusy || draftMode === 'loopback') return;
+      draftMode = 'loopback';
+      suppressByokSelfRender = true;
+      byokState = saveRemoteByokPrefs({
+        mode: draftMode,
+        autoSync: draftAutoSync,
+        lanHostOverride: draftLanHost
+      });
+      suppressByokSelfRender = false;
+      renderByokSectionIntoHost();
+    });
+
+    var lanBtn = document.createElement('button');
+    lanBtn.type = 'button';
+    lanBtn.setAttribute('role', 'radio');
+    lanBtn.setAttribute('data-byok-mode', 'lan');
+    lanBtn.setAttribute('data-testid', 'agy-remote-byok-mode-lan');
+    lanBtn.setAttribute('aria-checked', draftMode === 'lan' ? 'true' : 'false');
+    lanBtn.className = 'agy-remote-byok-mode-btn' + (draftMode === 'lan' ? ' agy-remote-byok-mode-btn-active' : '');
+    lanBtn.disabled = isBusy;
+    lanBtn.textContent = 'Direct LAN / Tailscale';
+    lanBtn.addEventListener('click', function () {
+      if (isBusy || draftMode === 'lan') return;
+      draftMode = 'lan';
+      suppressByokSelfRender = true;
+      byokState = saveRemoteByokPrefs({
+        mode: draftMode,
+        autoSync: draftAutoSync,
+        lanHostOverride: draftLanHost
+      });
+      suppressByokSelfRender = false;
+      renderByokSectionIntoHost();
+    });
+
+    modeBar.appendChild(loopBtn);
+    modeBar.appendChild(lanBtn);
+    card.appendChild(modeBar);
+
+    var desc = document.createElement('div');
+    desc.className = 'agy-remote-byok-desc';
+    desc.setAttribute('data-testid', 'agy-remote-byok-mode-desc');
+    desc.textContent = draftMode === 'lan'
+      ? 'Zero files on Desktop. Uses Android proxy on same Wi-Fi / Hotspot / Tailscale. Avoid public Wi-Fi.'
+      : '1-tap automatic setup on Desktop 127.0.0.1:45169. Works on 5G & public Wi-Fi (requires Node.js >= 18 on Desktop).';
+    card.appendChild(desc);
+
+    if (draftMode === 'lan') {
+      var lanBox = document.createElement('div');
+      lanBox.className = 'agy-remote-byok-lan-box';
+      lanBox.setAttribute('data-testid', 'agy-remote-byok-lan-box');
+
+      if (byokState.detectedLanIps && byokState.detectedLanIps.length > 0) {
+        var chipLbl = document.createElement('div');
+        chipLbl.className = 'agy-remote-byok-sublabel';
+        chipLbl.textContent = 'Detected Android IPs (tap to fill)';
+        lanBox.appendChild(chipLbl);
+
+        var chipWrap = document.createElement('div');
+        chipWrap.className = 'agy-remote-byok-chips';
+        byokState.detectedLanIps.forEach(function (ip) {
+          var chip = document.createElement('button');
+          chip.type = 'button';
+          chip.setAttribute('data-testid', 'agy-remote-byok-ip-chip');
+          chip.setAttribute('data-ip', ip);
+          chip.className = 'agy-remote-byok-chip' + (draftLanHost.trim() === ip ? ' agy-remote-byok-chip-active' : '');
+          chip.disabled = isBusy;
+          chip.textContent = ip;
+          chip.addEventListener('click', function () {
+            if (isBusy) return;
+            draftLanHost = ip;
+            suppressByokSelfRender = true;
+            byokState = saveRemoteByokPrefs({
+              mode: draftMode,
+              autoSync: draftAutoSync,
+              lanHostOverride: draftLanHost
+            });
+            suppressByokSelfRender = false;
+            renderByokSectionIntoHost();
+          });
+          chipWrap.appendChild(chip);
+        });
+        lanBox.appendChild(chipWrap);
+      }
+
+      var hostLbl = document.createElement('div');
+      hostLbl.className = 'agy-remote-byok-sublabel';
+      hostLbl.textContent = 'Host / IP override (optional)';
+      lanBox.appendChild(hostLbl);
+
+      var lanInput = document.createElement('input');
+      lanInput.type = 'text';
+      lanInput.className = 'agy-remote-input';
+      lanInput.setAttribute('data-testid', 'agy-remote-byok-lan-input');
+      lanInput.placeholder = 'Tailscale IP, LAN IP, or 127.0.0.1 (adb reverse)';
+      lanInput.value = draftLanHost;
+      lanInput.disabled = isBusy;
+      lanInput.addEventListener('input', function () {
+        draftLanHost = lanInput.value;
+      });
+      lanInput.addEventListener('change', function () {
+        draftLanHost = String(lanInput.value || '').trim();
+        suppressByokSelfRender = true;
+        byokState = saveRemoteByokPrefs({
+          mode: draftMode,
+          autoSync: draftAutoSync,
+          lanHostOverride: draftLanHost
+        });
+        suppressByokSelfRender = false;
+        if (byokSectionHost && typeof byokSectionHost.querySelectorAll === 'function') {
+          var chips = byokSectionHost.querySelectorAll('[data-testid="agy-remote-byok-ip-chip"]');
+          for (var ci = 0; ci < chips.length; ci++) {
+            var cIp = chips[ci].getAttribute ? chips[ci].getAttribute('data-ip') : '';
+            if (chips[ci].classList) {
+              if (cIp === draftLanHost) chips[ci].classList.add('agy-remote-byok-chip-active');
+              else chips[ci].classList.remove('agy-remote-byok-chip-active');
+            }
+          }
+        }
+      });
+      lanBox.appendChild(lanInput);
+      card.appendChild(lanBox);
+    }
+
+    var toggleRow = document.createElement('label');
+    toggleRow.className = 'agy-remote-byok-toggle-row';
+    var autoCb = document.createElement('input');
+    autoCb.type = 'checkbox';
+    autoCb.className = 'agy-remote-byok-checkbox';
+    autoCb.setAttribute('data-testid', 'agy-remote-byok-autosync');
+    autoCb.checked = !!draftAutoSync;
+    autoCb.disabled = isBusy;
+    autoCb.addEventListener('change', function () {
+      if (isBusy) return;
+      draftAutoSync = !!autoCb.checked;
+      suppressByokSelfRender = true;
+      byokState = saveRemoteByokPrefs({
+        mode: draftMode,
+        autoSync: draftAutoSync,
+        lanHostOverride: draftLanHost
+      });
+      suppressByokSelfRender = false;
+    });
+    var autoTxt = document.createElement('span');
+    autoTxt.textContent = 'Auto-enable when connecting to Desktop';
+    toggleRow.appendChild(autoCb);
+    toggleRow.appendChild(autoTxt);
+    card.appendChild(toggleRow);
+
+    var actBar = document.createElement('div');
+    actBar.className = 'agy-remote-byok-actions';
+
+    var enableBtn = document.createElement('button');
+    enableBtn.type = 'button';
+    enableBtn.className = 'agy-remote-btn agy-remote-btn-primary';
+    enableBtn.setAttribute('data-testid', 'agy-remote-byok-enable-btn');
+    enableBtn.textContent = isBusy
+      ? 'Syncing...'
+      : (byokState.active ? 'Re-sync Keys' : 'Enable on Desktop');
+    enableBtn.disabled = isBusy || !hasProfiles;
+    enableBtn.addEventListener('click', function () {
+      if (isBusy || !hasProfiles) return;
+      localByokBusy = true;
+      copiedBoqCmd = false;
+      renderByokSectionIntoHost();
+      enableRemoteByok({
+        mode: draftMode,
+        autoSync: draftAutoSync,
+        lanHostOverride: draftLanHost.trim()
+      }).then(function (res) {
+        localByokBusy = false;
+        byokState = res;
+        if (document.body.contains(backdrop)) {
+          renderByokSectionIntoHost();
+        }
+      });
+    });
+
+    var disableBtn = document.createElement('button');
+    disableBtn.type = 'button';
+    disableBtn.className = 'agy-remote-btn agy-remote-btn-danger';
+    disableBtn.setAttribute('data-testid', 'agy-remote-byok-disable-btn');
+    disableBtn.title = 'Reset Desktop to default Google CloudCode URL';
+    disableBtn.textContent = 'Disable';
+    disableBtn.disabled = isBusy || (!byokState.active && !byokState.enabled);
+    disableBtn.addEventListener('click', function () {
+      if (isBusy || (!byokState.active && !byokState.enabled)) return;
+      localByokBusy = true;
+      copiedBoqCmd = false;
+      renderByokSectionIntoHost();
+      disableRemoteByok().then(function (res) {
+        localByokBusy = false;
+        byokState = res;
+        if (document.body.contains(backdrop)) {
+          renderByokSectionIntoHost();
+        }
+      });
+    });
+
+    actBar.appendChild(enableBtn);
+    actBar.appendChild(disableBtn);
+    card.appendChild(actBar);
+
+    if (byokState.boqBlocked) {
+      var boqBox = document.createElement('div');
+      boqBox.className = 'agy-remote-byok-boq-box';
+      boqBox.setAttribute('data-testid', 'agy-remote-byok-boq-fallback');
+
+      var boqText = document.createElement('div');
+      boqText.textContent = 'Google Remote Relay blocked runtime SetCloudCodeURL. Start Desktop Antigravity with the loopback bridge command below:';
+      boqBox.appendChild(boqText);
+
+      var cmdRow = document.createElement('div');
+      cmdRow.className = 'agy-remote-byok-cmd-row';
+      var cmdCode = document.createElement('code');
+      cmdCode.className = 'agy-remote-byok-cmd';
+      cmdCode.setAttribute('data-testid', 'agy-remote-byok-boq-cmd');
+      cmdCode.textContent = REMOTE_BYOK_BOQ_CMD;
+
+      var copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'agy-remote-btn';
+      copyBtn.setAttribute('data-testid', 'agy-remote-byok-copy-cmd');
+      copyBtn.textContent = copiedBoqCmd ? 'Copied!' : 'Copy';
+      copyBtn.addEventListener('click', function () {
+        copyRemoteByokText(REMOTE_BYOK_BOQ_CMD).then(function () {
+          copiedBoqCmd = true;
+          if (activeByokCopyTimer) clearTimeout(activeByokCopyTimer);
+          if (document.body.contains(backdrop)) renderByokSectionIntoHost();
+          activeByokCopyTimer = setTimeout(function () {
+            activeByokCopyTimer = null;
+            copiedBoqCmd = false;
+            if (document.body.contains(backdrop)) renderByokSectionIntoHost();
+          }, 1800);
+        });
+      });
+
+      cmdRow.appendChild(cmdCode);
+      cmdRow.appendChild(copyBtn);
+      boqBox.appendChild(cmdRow);
+
+      if (byokState.message) {
+        var boqDetail = document.createElement('div');
+        boqDetail.className = 'agy-remote-hint';
+        boqDetail.textContent = byokState.message;
+        boqBox.appendChild(boqDetail);
+      }
+      card.appendChild(boqBox);
+    } else if (byokState.status === 'error' || (byokState.ok === false && byokState.status !== 'unavailable')) {
+      var errBox = document.createElement('div');
+      errBox.className = 'agy-remote-error-box';
+      errBox.setAttribute('data-testid', 'agy-remote-byok-error');
+      errBox.textContent = byokState.message || 'Failed to sync Android API Keys to Desktop.';
+      card.appendChild(errBox);
+    } else if (byokState.message) {
+      var infoBox = document.createElement('div');
+      infoBox.className = 'agy-remote-byok-status-msg' + (byokState.active && !isBusy ? ' agy-remote-byok-status-msg-ok' : '');
+      infoBox.setAttribute('data-testid', 'agy-remote-byok-status-msg');
+      infoBox.textContent = byokState.message;
+      card.appendChild(infoBox);
+    }
+  }
+
+  if (typeof onRemoteByokStateChange === 'function') {
+    activeRemoteByokUnsub = onRemoteByokStateChange(function (nextState) {
+      if (!document.body.contains(backdrop)) return;
+      byokState = nextState;
+      if (suppressByokSelfRender) return;
+      if (!localByokBusy) {
+        draftMode = nextState.mode === 'lan' ? 'lan' : 'loopback';
+        draftAutoSync = !!nextState.autoSync;
+        var activeEl = document.activeElement;
+        var isEditingLan = !!(activeEl && activeEl.getAttribute && activeEl.getAttribute('data-testid') === 'agy-remote-byok-lan-input');
+        if (!isEditingLan) {
+          draftLanHost = nextState.lanHostOverride || '';
+        }
+      }
+      renderByokSectionIntoHost();
+    });
+  }
+
   window.__onAgRemoteConnectResult = function (res) {
     if (!document.body.contains(backdrop)) return;
     connectingUuid = '';
@@ -181,6 +647,15 @@ function openRemoteModal(autoStartScanner) {
         liveByUuid[instItem.uuid] = instItem;
       }
     }
+
+    var prevScrollTop = body.scrollTop || 0;
+    var activeElBefore = document.activeElement;
+    var restoreLanFocus = !!(activeElBefore && activeElBefore.getAttribute
+      && activeElBefore.getAttribute('data-testid') === 'agy-remote-byok-lan-input');
+    var lanSelStart = restoreLanFocus && typeof activeElBefore.selectionStart === 'number'
+      ? activeElBefore.selectionStart : null;
+    var lanSelEnd = restoreLanFocus && typeof activeElBefore.selectionEnd === 'number'
+      ? activeElBefore.selectionEnd : null;
 
     body.innerHTML = '';
 
@@ -248,6 +723,29 @@ function openRemoteModal(autoStartScanner) {
       errBanner.className = 'agy-remote-error-box';
       errBanner.textContent = connectError;
       body.appendChild(errBanner);
+    }
+
+    // 1b. Android API Keys (BYOK) on Remote Desktop
+    if (inDesktop || focusByok) {
+      byokSectionHost = document.createElement('div');
+      byokSectionHost.className = 'agy-remote-byok-wrap';
+      byokSectionHost.setAttribute('data-testid', 'agy-remote-byok-section');
+      body.appendChild(byokSectionHost);
+      renderByokSectionIntoHost();
+      if (focusByok && !byokDidScrollFocus) {
+        byokDidScrollFocus = true;
+        var scrollTarget = byokSectionHost;
+        setTimeout(function () {
+          if (!document.body.contains(scrollTarget)) return;
+          try {
+            if (typeof scrollTarget.scrollIntoView === 'function') {
+              scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          } catch (_) {}
+        }, 0);
+      }
+    } else {
+      byokSectionHost = null;
     }
 
     // 2. Online Desktops (Auto-Discovered)
@@ -569,6 +1067,21 @@ function openRemoteModal(autoStartScanner) {
         card.appendChild(bottomLine);
         body.appendChild(card);
       });
+    }
+
+    if (prevScrollTop > 0 && !focusByok) {
+      body.scrollTop = prevScrollTop;
+    }
+    if (restoreLanFocus && byokSectionHost && typeof byokSectionHost.querySelector === 'function') {
+      var restoredLan = byokSectionHost.querySelector('[data-testid="agy-remote-byok-lan-input"]');
+      if (restoredLan && typeof restoredLan.focus === 'function') {
+        try {
+          restoredLan.focus();
+          if (lanSelStart !== null && lanSelEnd !== null && typeof restoredLan.setSelectionRange === 'function') {
+            restoredLan.setSelectionRange(lanSelStart, lanSelEnd);
+          }
+        } catch (_) {}
+      }
     }
   }
 
