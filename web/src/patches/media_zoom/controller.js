@@ -14,6 +14,7 @@ function createZoomController(opts) {
   var transformEl = opts && opts.transformEl;
   var contentEl = (opts && opts.contentEl) || transformEl;
   var keyScopeEl = (opts && opts.keyScopeEl) || stage;
+  var contextMenuScopeEl = (opts && opts.contextMenuScopeEl) || stage;
   var wheelZoomWithoutCtrl = opts && opts.wheelZoomWithoutCtrl !== undefined ? Boolean(opts.wheelZoomWithoutCtrl) : true;
   var allowMousePanFn = typeof (opts && opts.allowMousePan) === 'function' ? opts.allowMousePan : null;
   var onBackdropTap = typeof (opts && opts.onBackdropTap) === 'function' ? opts.onBackdropTap : null;
@@ -188,7 +189,41 @@ function createZoomController(opts) {
     isAnimating = false;
   }
 
+  function dismissOpenContextMenus() {
+    if (!doc || typeof doc.querySelector !== 'function') return false;
+    var popup = null;
+    try {
+      popup = doc.querySelector(MZ_CONTEXT_MENU_POPUP_SELECTOR);
+    } catch (_) {
+      popup = null;
+    }
+    if (!popup) return false;
+    try {
+      if (typeof KeyboardEvent === 'function') {
+        var esc = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          keyCode: 27,
+          which: 27,
+          bubbles: true,
+          cancelable: true
+        });
+        try { esc.__agyMzInternalDismiss = true; } catch (_) {}
+        if (typeof popup.dispatchEvent === 'function') {
+          popup.dispatchEvent(esc);
+          return true;
+        }
+        if (typeof doc.dispatchEvent === 'function') {
+          doc.dispatchEvent(esc);
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function beginInteraction() {
+    dismissOpenContextMenus();
     stopInertia();
     clearAnimation();
     if (settleTimerId) {
@@ -211,6 +246,7 @@ function createZoomController(opts) {
 
   function setState(nextScale, nextTx, nextTy, animate) {
     if (destroyed) return;
+    dismissOpenContextMenus();
     var m = measureMetrics();
     var s = mzClampZoom(nextScale);
     var clamped = mzClampPan(nextTx, nextTy, m.stageW, m.stageH, m.baseW, m.baseH, s);
@@ -404,12 +440,25 @@ function createZoomController(opts) {
     return target.parentElement || null;
   }
 
-  function isEventInsideStage(ev) {
-    if (!ev || !stage) return false;
+  function isEventInsideEl(ev, el) {
+    if (!ev || !el) return false;
     var t = getEventElement(ev.target);
     if (!t) return false;
-    if (t === stage) return true;
-    return typeof stage.contains === 'function' ? stage.contains(t) : false;
+    if (t === el) return true;
+    return typeof el.contains === 'function' ? el.contains(t) : false;
+  }
+
+  function isEventInsideStage(ev) {
+    return isEventInsideEl(ev, stage);
+  }
+
+  function isEventInsideContextMenuScope(ev) {
+    if (contextMenuScopeEl && contextMenuScopeEl.hasAttribute && contextMenuScopeEl.hasAttribute('data-closed')) {
+      return false;
+    }
+    return isEventInsideEl(ev, contextMenuScopeEl) ||
+      isEventInsideEl(ev, stage) ||
+      isEventInsideEl(ev, contentEl);
   }
 
   function isInteractiveInsideStage(target) {
@@ -432,15 +481,26 @@ function createZoomController(opts) {
     if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
   }
 
+  function onContextMenuCapture(ev) {
+    if (destroyed) return;
+    if (!isEventInsideContextMenuScope(ev)) return;
+    if (isEditableTarget(getEventElement(ev.target))) return;
+    stopEventCompletely(ev);
+  }
+
   function onTouchStart(ev) {
     if (destroyed || !ev.touches || ev.touches.length === 0) return;
     if (ev.touches.length >= 2) {
       if (ev.cancelable) ev.preventDefault();
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
       initPinch(ev.touches[0], ev.touches[1]);
       return;
     }
     if (ev.touches.length === 1) {
       if (isInteractiveInsideStage(ev.target)) return;
+      // Prevent upstream Base UI ContextMenu.Trigger (onTouchStart) from arming
+      // its 500ms touch long-press menu timer while viewing/panning/pinching.
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
       initTouchPan(ev.touches[0], true);
     }
   }
@@ -450,6 +510,7 @@ function createZoomController(opts) {
 
     if (ev.touches.length >= 2) {
       if (ev.cancelable) ev.preventDefault();
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
       if (gestureMode !== 'pinch' || !pinchStartState) {
         initPinch(ev.touches[0], ev.touches[1]);
         return;
@@ -472,6 +533,7 @@ function createZoomController(opts) {
     }
 
     if (gestureMode === 'pan' && ev.touches.length === 1) {
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
       var t = findTouchById(ev.touches, dragTouchId) || ev.touches[0];
       var dx = t.clientX - dragStartX;
       var dy = t.clientY - dragStartY;
@@ -772,15 +834,19 @@ function createZoomController(opts) {
   }
 
   // Attach listeners:
-  // Capture-phase mousedown / wheel / dblclick live on `doc` (strictly above
-  // React #root and stage) so upstream AT_TARGET wheel listeners and React
-  // #root onMouseDownCapture never double-transform before we intercept.
+  // Capture-phase contextmenu / mousedown / wheel / dblclick live on `doc`
+  // (strictly above React #root, body portals, and stage) so upstream context
+  // menus, AT_TARGET wheel listeners, and React #root capture handlers never
+  // fire before we intercept. Capture-phase touchstart/touchmove on `stage`
+  // blocks upstream Base UI ContextMenu.Trigger's 500ms touch long-press timer
+  // without forcing non-passive touch listeners across the whole document.
   var captureRoot = (doc && typeof doc.addEventListener === 'function') ? doc : stage;
-  stage.addEventListener('touchstart', onTouchStart, { passive: false });
-  stage.addEventListener('touchmove', onTouchMove, { passive: false });
+  stage.addEventListener('touchstart', onTouchStart, { passive: false, capture: true });
+  stage.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
   stage.addEventListener('touchend', onTouchEnd, { passive: false });
   stage.addEventListener('touchcancel', onTouchCancel, { passive: true });
   stage.addEventListener('click', onStageClickCapture, true);
+  captureRoot.addEventListener('contextmenu', onContextMenuCapture, true);
   captureRoot.addEventListener('mousedown', onMouseDown, true);
   captureRoot.addEventListener('dblclick', onDblClick, true);
   captureRoot.addEventListener('wheel', onWheel, { passive: false, capture: true });
@@ -824,11 +890,12 @@ function createZoomController(opts) {
       settleTimerId = 0;
     }
     try {
-      stage.removeEventListener('touchstart', onTouchStart);
-      stage.removeEventListener('touchmove', onTouchMove);
+      stage.removeEventListener('touchstart', onTouchStart, true);
+      stage.removeEventListener('touchmove', onTouchMove, true);
       stage.removeEventListener('touchend', onTouchEnd);
       stage.removeEventListener('touchcancel', onTouchCancel);
       stage.removeEventListener('click', onStageClickCapture, true);
+      captureRoot.removeEventListener('contextmenu', onContextMenuCapture, true);
       captureRoot.removeEventListener('mousedown', onMouseDown, true);
       captureRoot.removeEventListener('dblclick', onDblClick, true);
       captureRoot.removeEventListener('wheel', onWheel, true);

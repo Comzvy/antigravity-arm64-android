@@ -100,6 +100,7 @@ function enhanceMediaModal(modalEl) {
     transformEl: transformEl,
     contentEl: img,
     keyScopeEl: modalEl,
+    contextMenuScopeEl: modalEl,
     wheelZoomWithoutCtrl: true,
     onStateChange: function (st) {
       if (toolbar) toolbar.sync(st);
@@ -371,6 +372,16 @@ function installInlineTapInspector(doc) {
   var lastTouchDragMs = 0;
 
   var onTouchStart = function (ev) {
+    // Synchronously enhance a freshly mounted upstream media-modal before
+    // touchstart reaches stage/React so upstream ContextMenu.Trigger cannot
+    // arm its 500ms touch long-press timer during the scan debounce window.
+    try {
+      var tEl = ev && ev.target ? (ev.target.nodeType === 1 ? ev.target : ev.target.parentElement) : null;
+      var pendingModal = tEl ? mzSafeClosest(tEl, MZ_MODAL_SELECTOR + ':not([data-closed])') : null;
+      if (pendingModal && pendingModal.classList && !pendingModal.classList.contains('agy-mz-enhanced')) {
+        enhanceMediaModal(pendingModal);
+      }
+    } catch (_) {}
     if (!ev.touches || ev.touches.length !== 1) {
       mzInlineTouchStart = null;
       return;

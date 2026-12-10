@@ -420,6 +420,7 @@ const upstreamAnchors = [
   '"data-testid":"media-viewport-toolbar"',
   '"data-testid":"media-viewport-stage"',
   '"data-testid":"image-file-viewer"',
+  '"data-testid":"context-menu-popup"',
   'mermaid-wrapper relative my-4',
 ];
 for (const anchor of upstreamAnchors) {
@@ -465,6 +466,23 @@ assert.ok(css.includes('var(--card)') && css.includes('var(--foreground)') && cs
   'media_zoom CSS must use native Antigravity theme tokens');
 assert.ok(css.includes('touch-action: none !important;'), 'viewer stage must enforce touch-action: none');
 assert.ok(css.includes('@media (max-width: 640px)'), 'mobile viewport media query must be present');
+
+// CSS must suppress Android WebView native long-press image callout on modal, stage, overlay, and media
+function assertCssBlockContains(cssText, selector, decl) {
+  const idx = cssText.indexOf(selector + ' {');
+  assert.ok(idx >= 0, `CSS selector missing: ${selector}`);
+  const end = cssText.indexOf('}', idx);
+  assert.ok(end > idx, `CSS block unclosed for: ${selector}`);
+  const block = cssText.slice(idx, end);
+  assert.ok(block.includes(decl), `CSS block ${selector} must include ${decl}`);
+}
+assertCssBlockContains(css, '[data-testid="media-modal"].agy-mz-enhanced:not([data-closed])', '-webkit-touch-callout: none !important;');
+assertCssBlockContains(css, '[data-testid="media-modal"].agy-mz-enhanced [data-testid="media-modal-stage"]', '-webkit-touch-callout: none !important;');
+assertCssBlockContains(css, '[data-testid="media-modal"].agy-mz-enhanced [data-testid="media-modal-image"]', '-webkit-touch-callout: none !important;');
+assertCssBlockContains(css, '[data-testid="zoomable-media-viewport"].agy-mz-viewport-enhanced [data-testid="image-file-viewer"] img', '-webkit-touch-callout: none !important;');
+assertCssBlockContains(css, '.agy-mz-overlay', '-webkit-touch-callout: none !important;');
+assertCssBlockContains(css, '.agy-mz-stage', '-webkit-touch-callout: none !important;');
+assertCssBlockContains(css, '.agy-mz-media-img', '-webkit-touch-callout: none !important;');
 
 // Remote Control mode without document.head also installs cleanly
 const remoteEnv = createHarness({ isRemoteControl: true, useHead: false });
@@ -944,6 +962,20 @@ assert.strictEqual(pinMouseDown.defaultPrevented, false, 'mousedown on comment p
 const inputWheel = commentInput.dispatch('wheel', { deltaY: 40, deltaMode: 0, clientX: 120, clientY: 140 });
 assert.strictEqual(inputWheel.defaultPrevented, false, 'wheel inside comment textarea must not be hijacked');
 
+// Viewport image suppresses contextmenu, while editable comment textarea preserves native contextmenu
+let vpImgCtxBubbled = 0;
+let vpTextareaCtxBubbled = 0;
+const vpImg = vpViewer.querySelector('img');
+vpStage.addEventListener('contextmenu', () => { vpImgCtxBubbled++; });
+commentInput.addEventListener('contextmenu', () => { vpTextareaCtxBubbled++; });
+const vpImgCtx = vpImg.dispatch('contextmenu', { clientX: 140, clientY: 160 });
+assert.strictEqual(vpImgCtx.defaultPrevented, true, 'contextmenu on viewport image must be prevented');
+assert.strictEqual(vpImgCtx._immediateStopped, true, 'contextmenu on viewport image must stopImmediatePropagation');
+assert.strictEqual(vpImgCtxBubbled, 0, 'contextmenu on viewport image must not bubble to stage');
+const vpInputCtx = commentInput.dispatch('contextmenu', { clientX: 140, clientY: 160 });
+assert.strictEqual(vpInputCtx.defaultPrevented, false, 'contextmenu inside comment textarea must stay enabled');
+assert.strictEqual(vpTextareaCtxBubbled, 1, 'comment textarea contextmenu handler must run');
+
 // Unmounting image-file-viewer alone cleanly prunes viewport entry
 vpLayer.removeChild(vpViewer);
 localEnv.api.scan(localEnv.doc);
@@ -993,6 +1025,227 @@ fdoc.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
 fdoc.dispatch('touchmove', { touches: [{ clientX: 100, clientY: 240 }] });
 fdoc.dispatch('click', { button: 0, target: goodImg });
 assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'scroll drag must not open inline lightbox');
+
+// ===========================================================================
+// 7b. Context menu & touch long-press suppression (media-modal + inline lightbox)
+//     - Blocks upstream React onContextMenu / onContextMenuCapture & native WebView callout
+//     - Blocks upstream Base UI ContextMenu.Trigger 500ms touchstart long-press timer
+//     - Dismisses already-open [data-testid="context-menu-popup"] on zoom/pinch start
+//     - Preserves Copy / Download / Close & zoom toolbar controls
+//     - Preserves normal contextmenu outside modal/lightbox (prose, link, sidebar, terminal)
+//     - Leaks zero listeners on destroy/close
+// ===========================================================================
+{
+  const preWinCount = localEnv.listenerCounts.win;
+  const preDocCount = localEnv.listenerCounts.doc;
+
+  // Outside elements that must keep normal context menus intact
+  const outsideText = makeNodeIn(fdoc, prose, 'p', {}, { width: 300, height: 24 });
+  const outsideLink = makeNodeIn(fdoc, prose, 'a', { href: 'https://example.com/docs' }, { width: 120, height: 20 });
+  const outsideSidebar = makeNodeIn(fdoc, fdoc.body, 'div', { 'data-testid': 'sidebar' }, { width: 240, height: 600 });
+  const outsideTerm = makeNodeIn(fdoc, fdoc.body, 'div', { class: 'xterm' }, { width: 360, height: 220 });
+
+  let outsideTextCtx = 0;
+  let outsideLinkCtx = 0;
+  let outsideSidebarCtx = 0;
+  let outsideTermCtx = 0;
+  outsideText.addEventListener('contextmenu', () => { outsideTextCtx++; });
+  outsideLink.addEventListener('contextmenu', () => { outsideLinkCtx++; });
+  outsideSidebar.addEventListener('contextmenu', () => { outsideSidebarCtx++; });
+  outsideTerm.addEventListener('contextmenu', () => { outsideTermCtx++; });
+
+  // Simulate React 18 delegated listeners on document.body (portal container)
+  let reactBodyCtxCapture = 0;
+  let reactBodyCtxBubble = 0;
+  let reactBodyTouchStartBubble = 0;
+  const onBodyCtxCap = () => { reactBodyCtxCapture++; };
+  const onBodyCtxBub = () => { reactBodyCtxBubble++; };
+  const onBodyTouchStartBub = () => { reactBodyTouchStartBubble++; };
+  fdoc.body.addEventListener('contextmenu', onBodyCtxCap, true);
+  fdoc.body.addEventListener('contextmenu', onBodyCtxBub, false);
+  fdoc.body.addEventListener('touchstart', onBodyTouchStartBub, false);
+
+  // 7b-1: Enhanced upstream media-modal suppresses contextmenu + touchstart long-press trigger
+  const mc = mountMockMediaModal(localEnv);
+  let imgCtxBubble = 0;
+  let stageCtxBubble = 0;
+  let modalCtxBubble = 0;
+  mc.img.addEventListener('contextmenu', () => { imgCtxBubble++; });
+  mc.stage.addEventListener('contextmenu', () => { stageCtxBubble++; });
+  mc.modal.addEventListener('contextmenu', () => { modalCtxBubble++; });
+
+  localEnv.api.scan(fdoc);
+  assert.strictEqual(mc.modal.classList.contains('agy-mz-enhanced'), true);
+
+  for (const [label, target] of [['media-modal-image', mc.img], ['media-modal-stage', mc.stage], ['media-modal', mc.modal]]) {
+    const ev = target.dispatch('contextmenu', { clientX: 180, clientY: 360 });
+    assert.strictEqual(ev.defaultPrevented, true, `contextmenu on ${label} must set defaultPrevented`);
+    assert.strictEqual(ev._stopped, true, `contextmenu on ${label} must stopPropagation`);
+    assert.strictEqual(ev._immediateStopped, true, `contextmenu on ${label} must stopImmediatePropagation`);
+  }
+  assert.strictEqual(reactBodyCtxCapture, 0, 'media-modal contextmenu must be blocked before React body capture');
+  assert.strictEqual(reactBodyCtxBubble, 0, 'media-modal contextmenu must be blocked before React body bubble');
+  assert.strictEqual(imgCtxBubble, 0, 'media-modal-image contextmenu listener must not fire');
+  assert.strictEqual(stageCtxBubble, 0, 'media-modal-stage contextmenu listener must not fire');
+  assert.strictEqual(modalCtxBubble, 0, 'media-modal contextmenu listener must not fire');
+
+  // Touchstart (1-finger hold & 2-finger pinch) on media-modal-image must NOT bubble to React body (Base UI nrb 500ms timer)
+  mc.img.dispatch('touchstart', { touches: [{ identifier: 21, clientX: 160, clientY: 320, target: mc.img }] });
+  mc.img.dispatch('touchstart', {
+    touches: [
+      { identifier: 21, clientX: 120, clientY: 320, target: mc.img },
+      { identifier: 22, clientX: 240, clientY: 320, target: mc.img },
+    ],
+  });
+  mc.img.dispatch('touchmove', {
+    touches: [
+      { identifier: 21, clientX: 60, clientY: 320, target: mc.img },
+      { identifier: 22, clientX: 300, clientY: 320, target: mc.img },
+    ],
+  });
+  localEnv.advanceTime(20);
+  mc.img.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 21, clientX: 60, clientY: 320, target: mc.img }] });
+  assert.strictEqual(reactBodyTouchStartBubble, 0, 'touchstart on media-modal-image must not reach React ContextMenu.Trigger');
+
+  // Already-open upstream [data-testid="context-menu-popup"] is dismissed when pinch/zoom starts
+  const openMenuPopup = makeNodeIn(fdoc, fdoc.body, 'div', { 'data-testid': 'context-menu-popup', role: 'menu', 'data-open': '' }, { width: 180, height: 120 });
+  let popupDismissedByEsc = 0;
+  const onDocEscDismiss = (ev) => {
+    if (ev.key === 'Escape' && openMenuPopup.parentNode) {
+      popupDismissedByEsc++;
+      openMenuPopup.parentNode.removeChild(openMenuPopup);
+    }
+  };
+  fdoc.addEventListener('keydown', onDocEscDismiss);
+  mc.stage.dispatch('touchstart', {
+    touches: [
+      { identifier: 31, clientX: 140, clientY: 340, target: mc.img },
+      { identifier: 32, clientX: 220, clientY: 340, target: mc.img },
+    ],
+  });
+  assert.strictEqual(popupDismissedByEsc, 1, 'starting pinch zoom must dismiss already-open context-menu-popup');
+  assert.strictEqual(fdoc.querySelector('[data-testid="context-menu-popup"]'), null, 'context-menu-popup must be closed');
+  mc.stage.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 31, clientX: 140, clientY: 340, target: mc.img }] });
+  fdoc.removeEventListener('keydown', onDocEscDismiss);
+
+  // Header Copy / Download / Close and bottom zoom toolbar (- / % / + / Fit) stay 100% functional
+  const mcZoomIn = mc.footerBar.querySelector('[data-testid="agy-mz-zoom-in"]');
+  const mcZoomOut = mc.footerBar.querySelector('[data-testid="agy-mz-zoom-out"]');
+  const mcZoomReset = mc.footerBar.querySelector('[data-testid="agy-mz-zoom-reset"]');
+  const mcZoomFit = mc.footerBar.querySelector('[data-testid="agy-mz-zoom-fit"]');
+  mc.copyBtn.click();
+  mc.downloadBtn.click();
+  assert.strictEqual(mc.getCounts().copyClicked, 1, 'Copy button must remain functional');
+  assert.strictEqual(mc.getCounts().downloadClicked, 1, 'Download button must remain functional');
+  mcZoomReset.click();
+  assert.strictEqual(mcZoomReset.textContent, '100%');
+  mcZoomIn.click();
+  assert.notStrictEqual(mcZoomReset.textContent, '100%', '+ button must remain functional');
+  mcZoomFit.click();
+  assert.strictEqual(mcZoomReset.textContent, '100%', 'Fit button must reset cleanly');
+  mcZoomOut.click();
+  assert.strictEqual(mcZoomReset.textContent, '75%', '- button must remain functional');
+  mcZoomReset.click();
+
+  // Normal context menus OUTSIDE media-modal remain completely unaffected even while modal is mounted
+  for (const [label, el] of [['prose text', outsideText], ['link', outsideLink], ['sidebar', outsideSidebar], ['terminal', outsideTerm]]) {
+    const ev = el.dispatch('contextmenu', { clientX: 40, clientY: 40 });
+    assert.strictEqual(ev.defaultPrevented, false, `contextmenu on outside ${label} must NOT be prevented while modal is open`);
+    assert.strictEqual(ev._stopped, false, `contextmenu on outside ${label} must NOT stop propagation`);
+  }
+  assert.strictEqual(outsideTextCtx, 1, 'prose text contextmenu must still fire');
+  assert.strictEqual(outsideLinkCtx, 1, 'link contextmenu must still fire');
+  assert.strictEqual(outsideSidebarCtx, 1, 'sidebar contextmenu must still fire');
+  assert.strictEqual(outsideTermCtx, 1, 'terminal contextmenu must still fire');
+
+  // Close media-modal and verify zero listener leaks & that contextmenu on a detached modal is no longer intercepted
+  mc.closeBtn.click();
+  assert.strictEqual(mc.getCounts().closeClicked, 1, 'Close button must remain functional');
+  localEnv.api.scan(fdoc);
+  assert.strictEqual(localEnv.api.getActiveCount().modals, 0);
+  assert.strictEqual(localEnv.listenerCounts.win, preWinCount, 'media-modal close must leak zero window listeners');
+  assert.strictEqual(localEnv.listenerCounts.doc, preDocCount, 'media-modal close must leak zero document listeners');
+  assert.strictEqual(mc.stage._listeners.get('touchstart:true')?.size || 0, 0, 'stage capture touchstart listener must be removed on destroy');
+  assert.strictEqual(mc.stage._listeners.get('touchmove:true')?.size || 0, 0, 'stage capture touchmove listener must be removed on destroy');
+
+  // 7b-2: Race window guard — freshly mounted unenhanced media-modal enhances synchronously on first touchstart
+  const mcFresh = mountMockMediaModal(localEnv);
+  reactBodyTouchStartBubble = 0;
+  mcFresh.img.dispatch('touchstart', { touches: [{ identifier: 41, clientX: 160, clientY: 320, target: mcFresh.img }] });
+  assert.strictEqual(mcFresh.modal.classList.contains('agy-mz-enhanced'), true, 'touchstart inside unenhanced media-modal must enhance synchronously');
+  assert.strictEqual(reactBodyTouchStartBubble, 0, 'first touchstart during debounce window must still block React ContextMenu.Trigger');
+  mcFresh.img.dispatch('touchend', { touches: [], changedTouches: [{ identifier: 41, clientX: 160, clientY: 320, target: mcFresh.img }] });
+  mcFresh.closeBtn.click();
+  localEnv.api.scan(fdoc);
+  assert.strictEqual(localEnv.listenerCounts.doc, preDocCount, 'fresh modal teardown must leak zero document listeners');
+
+  // 7b-3: Standalone inline lightbox (.agy-mz-overlay) suppresses contextmenu & dismisses open menu without closing lightbox
+  localEnv.advanceTime(500);
+  fdoc.dispatch('click', { button: 0, target: goodImg });
+  assert.strictEqual(localEnv.api.isInlineLightboxOpen(), true, 'inline lightbox must open');
+  const lbOverlay = fdoc.querySelector('[data-testid="agy-media-zoom-lightbox"]');
+  const lbStage = lbOverlay.querySelector('[data-testid="agy-mz-lightbox-stage"]');
+  const lbImg = lbOverlay.querySelector('[data-testid="agy-mz-lightbox-image"]');
+  const lbClose = lbOverlay.querySelector('[data-testid="agy-mz-lightbox-close"]');
+  const lbZoomIn = lbOverlay.querySelector('[data-testid="agy-mz-zoom-in"]');
+  const lbZoomReset = lbOverlay.querySelector('[data-testid="agy-mz-zoom-reset"]');
+
+  reactBodyCtxCapture = 0;
+  reactBodyCtxBubble = 0;
+  let lbImgCtx = 0;
+  let lbStageCtx = 0;
+  let lbOverlayCtx = 0;
+  lbImg.addEventListener('contextmenu', () => { lbImgCtx++; });
+  lbStage.addEventListener('contextmenu', () => { lbStageCtx++; });
+  lbOverlay.addEventListener('contextmenu', () => { lbOverlayCtx++; });
+
+  for (const [label, target] of [['lightbox-image', lbImg], ['lightbox-stage', lbStage], ['lightbox-overlay', lbOverlay]]) {
+    const ev = target.dispatch('contextmenu', { clientX: 180, clientY: 340 });
+    assert.strictEqual(ev.defaultPrevented, true, `contextmenu on ${label} must set defaultPrevented`);
+    assert.strictEqual(ev._stopped, true, `contextmenu on ${label} must stopPropagation`);
+    assert.strictEqual(ev._immediateStopped, true, `contextmenu on ${label} must stopImmediatePropagation`);
+  }
+  assert.strictEqual(reactBodyCtxCapture, 0, 'inline lightbox contextmenu must not reach body capture');
+  assert.strictEqual(reactBodyCtxBubble, 0, 'inline lightbox contextmenu must not reach body bubble');
+  assert.strictEqual(lbImgCtx, 0, 'inline lightbox img bubble contextmenu must not fire');
+  assert.strictEqual(lbStageCtx, 0, 'inline lightbox stage bubble contextmenu must not fire');
+  assert.strictEqual(lbOverlayCtx, 0, 'inline lightbox overlay bubble contextmenu must not fire');
+
+  // Dismissing an already-open context-menu-popup on zoom inside inline lightbox must NOT close the inline lightbox
+  const lbOpenPopup = makeNodeIn(fdoc, fdoc.body, 'div', { 'data-testid': 'context-menu-popup', role: 'menu', 'data-open': '' }, { width: 180, height: 120 });
+  let lbPopupDismissed = 0;
+  const onLbEscDismiss = (ev) => {
+    if (ev.key === 'Escape' && lbOpenPopup.parentNode) {
+      lbPopupDismissed++;
+      lbOpenPopup.parentNode.removeChild(lbOpenPopup);
+    }
+  };
+  fdoc.addEventListener('keydown', onLbEscDismiss);
+  lbZoomIn.click();
+  assert.strictEqual(lbPopupDismissed, 1, 'zooming inside inline lightbox must dismiss open context-menu-popup');
+  assert.strictEqual(localEnv.api.isInlineLightboxOpen(), true, 'internal context-menu Escape dismiss must NOT close inline lightbox');
+  assert.notStrictEqual(lbZoomReset.textContent, '100%', 'inline lightbox zoom + button must remain functional');
+  fdoc.removeEventListener('keydown', onLbEscDismiss);
+
+  // Outside contextmenu stays unaffected while inline lightbox is open
+  const outWhileLb = outsideText.dispatch('contextmenu', { clientX: 20, clientY: 20 });
+  assert.strictEqual(outWhileLb.defaultPrevented, false, 'outside contextmenu must stay unaffected while inline lightbox is open');
+  assert.strictEqual(outsideTextCtx, 2);
+
+  // Close inline lightbox via Close button and verify zero listener leaks
+  lbClose.click();
+  assert.strictEqual(localEnv.api.isInlineLightboxOpen(), false, 'inline lightbox Close button must remain functional');
+  assert.strictEqual(localEnv.listenerCounts.win, preWinCount, 'inline lightbox close must leak zero window listeners');
+  assert.strictEqual(localEnv.listenerCounts.doc, preDocCount, 'inline lightbox close must leak zero document listeners');
+
+  // Clean up test listeners & helper nodes
+  fdoc.body.removeEventListener('contextmenu', onBodyCtxCap, true);
+  fdoc.body.removeEventListener('contextmenu', onBodyCtxBub, false);
+  fdoc.body.removeEventListener('touchstart', onBodyTouchStartBub, false);
+  for (const n of [outsideText, outsideLink, outsideSidebar, outsideTerm]) {
+    if (n.parentNode) n.parentNode.removeChild(n);
+  }
+}
 
 // ===========================================================================
 // 8. Security: URI scheme allowlist + inline SVG XSS sanitization

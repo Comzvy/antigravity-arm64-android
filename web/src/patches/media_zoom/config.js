@@ -42,6 +42,7 @@ var MZ_VIEWPORT_SELECTOR = '[data-testid="zoomable-media-viewport"]';
 var MZ_VIEWPORT_STAGE_SELECTOR = '[data-testid="media-viewport-stage"]';
 var MZ_VIEWPORT_TOOLBAR_SELECTOR = '[data-testid="media-viewport-toolbar"]';
 var MZ_VIEWPORT_CONTENT_SELECTOR = '[data-testid="image-file-viewer"]';
+var MZ_CONTEXT_MENU_POPUP_SELECTOR = '[data-testid="context-menu-popup"]:not([data-closed])';
 
 function triggerMzHaptic(type) {
   try {

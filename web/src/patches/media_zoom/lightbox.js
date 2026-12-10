@@ -203,6 +203,7 @@ function openInlineLightbox(mediaInfo, docOverride) {
     transformEl: transformLayer,
     contentEl: img,
     keyScopeEl: overlay,
+    contextMenuScopeEl: overlay,
     wheelZoomWithoutCtrl: true,
     onBackdropTap: function () {
       closeInlineLightbox();
@@ -251,6 +252,7 @@ function openInlineLightbox(mediaInfo, docOverride) {
     }
   };
   var onKeyDown = function (ev) {
+    if (ev && ev.__agyMzInternalDismiss) return;
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
