@@ -1231,6 +1231,83 @@ public final class AndroidBridge {
         return cm;
     }
 
+    /** Returns true when Android notifications are enabled and POST_NOTIFICATIONS (API 33+) is granted. */
+    @JavascriptInterface
+    public boolean hasNotificationPermission(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return false;
+        }
+        return com.agy.core.AgentNotificationManager.hasNotificationPermission(appContext);
+    }
+
+    /**
+     * Requests Android 13+ (API 33+) {@code POST_NOTIFICATIONS} runtime permission when needed.
+     * Returns {@code true} if a runtime prompt was launched (result delivered asynchronously to
+     * {@code window.__onAgNotificationPermissionResult(granted)}), or {@code false} if unavailable
+     * or already decided without launching a prompt.
+     */
+    @JavascriptInterface
+    public boolean requestNotificationPermission(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return false;
+        }
+        if (com.agy.core.AgentNotificationManager.hasNotificationPermission(appContext)) {
+            return false;
+        }
+        if (android.os.Build.VERSION.SDK_INT < 33 /* Android 13 / TIRAMISU */) {
+            return false;
+        }
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            return false;
+        }
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                act.requestPostNotificationsPermission();
+            }
+        });
+        return true;
+    }
+
+    /** Posts a desktop-style native Android agent notification (token-gated, bounded). */
+    @JavascriptInterface
+    public boolean showAgentNotification(String token, String tag, String title, String body,
+                                         boolean silent, String cascadeId) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return false;
+        }
+        return com.agy.core.AgentNotificationManager.show(
+                appContext, tag, title, body, silent, cascadeId);
+    }
+
+    /** Cancels a specific native Android agent notification by tag (token-gated). */
+    @JavascriptInterface
+    public void cancelAgentNotification(String token, String tag) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return;
+        }
+        com.agy.core.AgentNotificationManager.cancel(appContext, tag);
+    }
+
+    /** Cancels all active native Android agent notifications for {@code cascadeId} (token-gated). */
+    @JavascriptInterface
+    public void cancelAgentNotificationsForConversation(String token, String cascadeId) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return;
+        }
+        com.agy.core.AgentNotificationManager.cancelByCascadeId(appContext, cascadeId);
+    }
+
+    /** Returns true only while MainActivity is resumed and displaying the local Android workspace. */
+    @JavascriptInterface
+    public boolean isAppInForeground(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        return MainActivity.isLocalWorkspaceForeground();
+    }
+
     // Native-only helpers used while preparing the trusted app document.
     public boolean isEngineReady() {
         return engine.isReady();
