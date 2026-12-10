@@ -16,6 +16,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -30,13 +31,16 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -92,16 +96,227 @@ public final class CatalogueManager {
         return new File(context.getFilesDir(), ".gemini/antigravity-app/builtin/skills");
     }
 
+    public static File getMcpConfigFile(Context context) {
+        return McpConfigManager.getMcpConfigFile(context.getFilesDir());
+    }
+
     private static final String[] SKILL_CONTAINERS = {
             "skills", ".claude/skills", ".gemini/skills", "plugin/skills", ".agents/skills"
     };
 
+    static final String CATEGORY_GENERAL = "General";
+    private static final int MAX_CUSTOM_CATEGORY_LEN = 28;
+    private static final Pattern NON_ALNUM_PATTERN = Pattern.compile("[^a-z0-9]+");
+    private static final Pattern BLOCK_SCALAR_PATTERN = Pattern.compile("^([>|])([+-]?\\d*|\\d*[+-]?)$");
+
+    private static final Set<String> GENERIC_CATEGORY_PLACEHOLDERS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "", "custom", "installed", "plugin", "skill", "plugin skill",
+                    "built-in", "builtin", "other", "misc", "default", "uncategorized"
+            )));
+
+    private static final Map<String, String> CATEGORY_ALIASES = buildCategoryAliasMap();
+
+    private static final class CategoryRule {
+        final String category;
+        final Set<String> keywords;
+
+        CategoryRule(String category, String... words) {
+            this.category = category;
+            Set<String> set = new HashSet<>();
+            for (String w : words) {
+                set.add(w.toLowerCase(Locale.US).replace('_', '-'));
+            }
+            this.keywords = Collections.unmodifiableSet(set);
+        }
+    }
+
+    // Priority-ordered canonical category keyword rules (tie breaks by list order).
+    private static final List<CategoryRule> CATEGORY_RULES = Collections.unmodifiableList(Arrays.asList(
+            new CategoryRule("Security",
+                    "security", "audit", "auditor", "semgrep", "sast", "vuln", "vulnerability",
+                    "cve", "auth", "oauth", "better-auth", "csrf", "xss", "sqli", "crypto",
+                    "pentest", "trailofbits", "hardening", "owasp", "secret", "firewall"),
+            new CategoryRule("Testing & QA",
+                    "test", "testing", "e2e", "playwright", "vitest", "jest", "pytest",
+                    "cypress", "qa", "sentry", "bug", "bugs", "find-bugs", "crashlytics",
+                    "assertion", "mock", "fuzz", "coverage", "debug"),
+            new CategoryRule("Data & Databases",
+                    "postgres", "postgresql", "supabase", "neon", "sqlite", "mysql", "mongo",
+                    "mongodb", "redis", "prisma", "drizzle", "sql", "database", "databases",
+                    "firestore", "bigquery", "schema", "migration", "xlsx", "spreadsheet",
+                    "csv", "dataset", "datasets", "duckdb"),
+            new CategoryRule("Cloud & DevOps",
+                    "cloudflare", "vercel", "firebase", "aws", "gcp", "azure", "terraform",
+                    "packer", "hashicorp", "docker", "kubernetes", "k8s", "deploy",
+                    "deployment", "hosting", "serverless", "workers", "durable-objects",
+                    "stripe", "billing", "infra", "devops", "cloud"),
+            new CategoryRule("UI & Design",
+                    "ui", "ux", "design", "frontend", "css", "tailwind", "shadcn", "figma",
+                    "react", "nextjs", "svelte", "vue", "astro", "impeccable", "typography",
+                    "layout", "mobile", "responsive", "accessibility", "a11y", "animation",
+                    "canvas", "remotion", "krita", "drawpile", "generative_ui", "theme",
+                    "brand", "components"),
+            new CategoryRule("Web & Search",
+                    "search", "brave", "duckduckgo", "exa", "tavily", "firecrawl", "perplexity",
+                    "fetch", "scrape", "scraper", "crawler", "crawl", "browser", "seo",
+                    "http", "web", "youtube", "wikipedia", "rss", "serp"),
+            new CategoryRule("Documentation",
+                    "docs", "doc", "documentation", "context7", "deepwiki", "learn", "markdown",
+                    "obsidian", "readme", "wiki", "copywriting", "writing", "coauthoring",
+                    "guide", "manual", "reference", "openapi", "swagger", "prose"),
+            new CategoryRule("Quality & Review",
+                    "review", "antislop", "slop", "sepia", "eslint", "lint", "linter",
+                    "formatter", "prettier", "simplifier", "refactor", "clean", "hygiene",
+                    "quality", "filter", "standards", "best-practices"),
+            new CategoryRule("Optimization",
+                    "rtk", "optimize", "optimization", "performance", "perf", "profiler",
+                    "profiling", "benchmark", "cache", "caching", "token", "tokens",
+                    "context-mode", "compact", "compress", "latency", "fps"),
+            new CategoryRule("Architecture",
+                    "architect", "architecture", "api-design", "system-design", "microservice",
+                    "microservices", "ddd", "adr", "rfc", "graphql", "grpc", "rest", "rpc",
+                    "pattern", "patterns", "composition", "decoupling"),
+            new CategoryRule("Files & Local",
+                    "filesystem", "file", "files", "folder", "directory", "local", "fs",
+                    "path", "disk", "storage", "archive", "zip", "tar"),
+            new CategoryRule("Productivity",
+                    "notion", "linear", "jira", "slack", "asana", "trello", "calendar",
+                    "gmail", "email", "planning", "plan", "todo", "task", "tasks", "notes",
+                    "pdf", "docx", "pptx", "office", "slides", "workflow", "automation",
+                    "schedule", "marketing", "comms", "handoff"),
+            new CategoryRule("AI & Agents",
+                    "gemini", "claude", "anthropic", "openai", "huggingface", "transformers",
+                    "llm", "agent", "agents", "mcp", "mcp-builder", "skill-creator", "prompt",
+                    "memory", "knowledge-graph", "sequential-thinking", "thinking", "reasoning",
+                    "rag", "vector", "embedding", "model", "colab", "ai", "ml"),
+            new CategoryRule("Developer Tools",
+                    "github", "gitlab", "git", "repomix", "repo", "repository", "commit",
+                    "pr", "branch", "superpowers", "compound", "cli", "sdk", "code", "coding",
+                    "python", "fastapi", "node", "typescript", "rust", "go", "java", "kotlin",
+                    "swift", "rea", "reverse-engineer", "decompile", "ast", "lsp", "terminal",
+                    "shell", "bash"),
+            new CategoryRule("System",
+                    "antigravity", "agy", "system", "builtin", "runtime", "android", "shizuku",
+                    "rish", "daemon", "pkg", "config", "settings", "manager", "updater",
+                    "installer", "customizations")
+    ));
+
+    private static Map<String, String> buildCategoryAliasMap() {
+        Map<String, String> m = new HashMap<>();
+        String[] canonicals = {
+                "AI & Agents", "Architecture", "Cloud & DevOps", "Data & Databases",
+                "Developer Tools", "Documentation", "Files & Local", "Optimization",
+                "Productivity", "Quality & Review", "Security", "System",
+                "Testing & QA", "UI & Design", "Web & Search", CATEGORY_GENERAL
+        };
+        for (String c : canonicals) {
+            m.put(c.toLowerCase(Locale.US), c);
+            m.put(c.toLowerCase(Locale.US).replace("&", "and").replaceAll("\\s+", " "), c);
+        }
+        // UI & Design aliases
+        m.put("ui & visual", "UI & Design");
+        m.put("ui and visual", "UI & Design");
+        m.put("ui", "UI & Design");
+        m.put("ux", "UI & Design");
+        m.put("ui/ux", "UI & Design");
+        m.put("design", "UI & Design");
+        m.put("frontend", "UI & Design");
+        m.put("accessibility", "UI & Design");
+        // Quality & Review aliases
+        m.put("quality & filter", "Quality & Review");
+        m.put("quality and filter", "Quality & Review");
+        m.put("quality", "Quality & Review");
+        m.put("review", "Quality & Review");
+        m.put("code review", "Quality & Review");
+        m.put("linting", "Quality & Review");
+        // Developer Tools aliases
+        m.put("development", "Developer Tools");
+        m.put("engineering", "Developer Tools");
+        m.put("dev tools", "Developer Tools");
+        m.put("devtools", "Developer Tools");
+        m.put("coding", "Developer Tools");
+        // Data & Databases aliases
+        m.put("data", "Data & Databases");
+        m.put("database", "Data & Databases");
+        m.put("databases", "Data & Databases");
+        m.put("db", "Data & Databases");
+        // Optimization aliases
+        m.put("performance", "Optimization");
+        m.put("perf", "Optimization");
+        // Testing & QA aliases
+        m.put("testing", "Testing & QA");
+        m.put("qa", "Testing & QA");
+        m.put("test", "Testing & QA");
+        // System aliases
+        m.put("system guide", "System");
+        m.put("core", "System");
+        m.put("runtime", "System");
+        // Documentation aliases
+        m.put("copywriting", "Documentation");
+        m.put("docs", "Documentation");
+        m.put("writing", "Documentation");
+        // Cloud & DevOps aliases
+        m.put("cloud", "Cloud & DevOps");
+        m.put("devops", "Cloud & DevOps");
+        m.put("infrastructure", "Cloud & DevOps");
+        m.put("infra", "Cloud & DevOps");
+        // Security aliases
+        m.put("sec", "Security");
+        m.put("audit", "Security");
+        m.put("auth", "Security");
+        // Files & Local aliases
+        m.put("files", "Files & Local");
+        m.put("filesystem", "Files & Local");
+        m.put("local", "Files & Local");
+        // Web & Search aliases
+        m.put("web", "Web & Search");
+        m.put("search", "Web & Search");
+        m.put("browser", "Web & Search");
+        // AI & Agents aliases
+        m.put("ai", "AI & Agents");
+        m.put("agents", "AI & Agents");
+        m.put("llm", "AI & Agents");
+        m.put("ml", "AI & Agents");
+        // Architecture aliases
+        m.put("arch", "Architecture");
+        m.put("system design", "Architecture");
+        // Productivity aliases
+        m.put("workflow", "Productivity");
+        m.put("automation", "Productivity");
+        m.put("office", "Productivity");
+        return Collections.unmodifiableMap(m);
+    }
+
+    static final class SkillFrontmatter {
+        final String name;
+        final String description;
+        final String category;
+        final List<String> tags;
+
+        SkillFrontmatter(String name, String description, String category, List<String> tags) {
+            this.name = name != null ? name : "";
+            this.description = description != null ? description : "";
+            this.category = category != null ? category : "";
+            this.tags = tags != null ? Collections.unmodifiableList(tags) : Collections.<String>emptyList();
+        }
+    }
+
     public static String listInstalledJson(Context context) {
+        return listInstalledJson(context != null ? context.getFilesDir() : null);
+    }
+
+    static String listInstalledJson(File filesDir) {
         JSONObject resp = new JSONObject();
         try {
-            File pluginsDir = getPluginsDir(context);
-            File skillsDir = getSkillsDir(context);
-            File builtinDir = getBuiltinSkillsDir(context);
+            if (filesDir == null) {
+                resp.put("ok", false);
+                resp.put("error", "App files directory unavailable");
+                return resp.toString();
+            }
+            File pluginsDir = new File(filesDir, ".gemini/config/plugins");
+            File skillsDir = new File(filesDir, ".gemini/config/skills");
+            File builtinDir = new File(filesDir, ".gemini/antigravity-app/builtin/skills");
             List<String> pluginNames = listSubdirNames(pluginsDir, false);
             List<String> skillNames = listSubdirNames(skillsDir, true);
             List<String> builtinNames = listSubdirNames(builtinDir, false);
@@ -112,6 +327,7 @@ public final class CatalogueManager {
             resp.put("builtinSkills", toJsonArray(builtinNames));
             resp.put("pluginDetails", collectPluginDetails(pluginsDir, pluginNames));
             resp.put("skillDetails", collectSkillDetails(skillsDir, skillNames, builtinDir, builtinNames));
+            McpConfigManager.appendInstalledMcpFields(filesDir, resp);
         } catch (Exception e) {
             try {
                 resp.put("ok", false);
@@ -133,13 +349,17 @@ public final class CatalogueManager {
                 String displayName = "";
                 String description = "";
                 String version = "";
+                String explicitCategory = "";
+                List<String> tags = Collections.emptyList();
 
                 JSONObject manifest = readPluginManifestJson(dir);
                 if (manifest != null) {
-                    String mName = manifest.optString("name", "").trim();
-                    String mDisplay = manifest.optString("displayName", "").trim();
-                    String mDesc = manifest.optString("description", "").trim();
-                    String mVer = manifest.optString("version", "").trim();
+                    String mName = McpConfigManager.safeOptString(manifest, "name", "").trim();
+                    String mDisplay = McpConfigManager.safeOptString(manifest, "displayName", "").trim();
+                    String mDesc = McpConfigManager.safeOptString(manifest, "description", "").trim();
+                    String mVer = McpConfigManager.safeOptString(manifest, "version", "").trim();
+                    explicitCategory = McpConfigManager.safeOptString(manifest, "category", "").trim();
+                    tags = extractManifestTags(manifest);
                     if (!mName.isEmpty()) {
                         name = mName;
                     }
@@ -153,10 +373,18 @@ public final class CatalogueManager {
                         version = mVer;
                     }
                 }
+                String resolvedDisplay = !displayName.isEmpty() ? displayName : name;
+                String category = detectCategory(
+                        explicitCategory, id, name, resolvedDisplay, tags,
+                        null, null, null, null, null, description
+                );
+
                 obj.put("name", name);
-                obj.put("displayName", !displayName.isEmpty() ? displayName : name);
+                obj.put("displayName", resolvedDisplay);
                 obj.put("description", description);
                 obj.put("version", version);
+                obj.put("category", category);
+                obj.put("tags", toJsonArray(tags));
 
                 List<String> childSkills = new ArrayList<>();
                 for (String rel : SKILL_CONTAINERS) {
@@ -193,24 +421,214 @@ public final class CatalogueManager {
             try {
                 String name = id;
                 String description = "";
+                String explicitCategory = "";
+                List<String> tags = Collections.emptyList();
                 File skillMd = new File(dir, "SKILL.md");
                 if (skillMd.isFile()) {
-                    String head = readBoundedUtf8(skillMd, 2048);
-                    String[] parsed = parseSkillFrontmatter(head);
-                    if (!parsed[0].isEmpty()) {
-                        name = parsed[0];
+                    String head = readBoundedUtf8(skillMd, 8192);
+                    SkillFrontmatter parsed = parseSkillFrontmatter(head);
+                    if (!parsed.name.isEmpty()) {
+                        name = parsed.name;
                     }
-                    if (!parsed[1].isEmpty()) {
-                        description = parsed[1];
+                    if (!parsed.description.isEmpty()) {
+                        description = parsed.description;
                     }
+                    explicitCategory = parsed.category;
+                    tags = parsed.tags;
                 }
+                String category = detectCategory(
+                        explicitCategory, id, name, null, tags,
+                        null, null, null, null, null, description
+                );
                 obj.put("id", id);
                 obj.put("name", name);
                 obj.put("description", description);
                 obj.put("isBuiltin", isBuiltin);
+                obj.put("category", category);
+                obj.put("tags", toJsonArray(tags));
                 arr.put(obj);
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    static List<String> extractManifestTags(JSONObject manifest) {
+        if (manifest == null) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        appendTagsFromField(manifest, "tags", out, seen);
+        appendTagsFromField(manifest, "keywords", out, seen);
+        return out;
+    }
+
+    private static void appendTagsFromField(JSONObject obj, String field,
+                                            List<String> out, Set<String> seen) {
+        if (!obj.has(field) || obj.isNull(field)) {
+            return;
+        }
+        Object raw = obj.opt(field);
+        if (raw instanceof JSONArray) {
+            JSONArray arr = (JSONArray) raw;
+            for (int i = 0; i < arr.length(); i++) {
+                if (!arr.isNull(i) && arr.opt(i) instanceof String) {
+                    addUniqueTag(arr.optString(i, ""), out, seen);
+                }
+            }
+        } else if (raw instanceof String) {
+            String[] parts = ((String) raw).split(",");
+            for (String p : parts) {
+                addUniqueTag(p, out, seen);
+            }
+        }
+    }
+
+    private static void addUniqueTag(String rawTag, List<String> out, Set<String> seen) {
+        if (rawTag == null) {
+            return;
+        }
+        String cleaned = stripQuotes(rawTag.trim());
+        if (cleaned.isEmpty()) {
+            return;
+        }
+        String key = cleaned.toLowerCase(Locale.US);
+        if (seen.add(key)) {
+            out.add(cleaned);
+        }
+    }
+
+    /**
+     * Deterministic category resolver shared with the Web catalogue UI:
+     * 1) explicit category (ignoring generic placeholders, normalizing known aliases,
+     *    or keeping non-generic custom title-cased up to 28 chars),
+     * 2) weighted keyword scoring across canonical 15 categories with priority tie-break,
+     * 3) fallback {@code "General"}.
+     */
+    public static String detectCategory(String explicitCategory,
+                                        String id,
+                                        String name,
+                                        String displayName,
+                                        List<String> tags,
+                                        String command,
+                                        List<String> args,
+                                        String serverUrl,
+                                        String repoUrl,
+                                        String subPath,
+                                        String description) {
+        String explicit = normalizeExplicitCategory(explicitCategory);
+        if (!explicit.isEmpty()) {
+            return explicit;
+        }
+
+        Set<String> tier3 = new HashSet<>();
+        addTokensForField(tier3, id);
+        addTokensForField(tier3, name);
+        addTokensForField(tier3, displayName);
+        if (tags != null) {
+            for (String tag : tags) {
+                addTokensForField(tier3, tag);
+            }
+        }
+
+        Set<String> tier2 = new HashSet<>();
+        addTokensForField(tier2, command);
+        if (args != null) {
+            for (String arg : args) {
+                addTokensForField(tier2, arg);
+            }
+        }
+        addTokensForField(tier2, serverUrl);
+        addTokensForField(tier2, repoUrl);
+        addTokensForField(tier2, subPath);
+
+        Set<String> tier1 = new HashSet<>();
+        addTokensForField(tier1, description);
+
+        String bestCategory = CATEGORY_GENERAL;
+        int bestScore = 0;
+        for (CategoryRule rule : CATEGORY_RULES) {
+            int score = 0;
+            for (String kw : rule.keywords) {
+                if (tier3.contains(kw)) {
+                    score += 3;
+                }
+                if (tier2.contains(kw)) {
+                    score += 2;
+                }
+                if (tier1.contains(kw)) {
+                    score += 1;
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestCategory = rule.category;
+            }
+        }
+        return bestCategory;
+    }
+
+    static String normalizeExplicitCategory(String rawCategory) {
+        if (rawCategory == null) {
+            return "";
+        }
+        String collapsed = rawCategory.trim().replaceAll("\\s+", " ");
+        String lower = collapsed.toLowerCase(Locale.US);
+        if (GENERIC_CATEGORY_PLACEHOLDERS.contains(lower)) {
+            return "";
+        }
+        String mapped = CATEGORY_ALIASES.get(lower);
+        if (mapped != null) {
+            return mapped;
+        }
+        String title = toTitleCase(collapsed);
+        if (title.length() > MAX_CUSTOM_CATEGORY_LEN) {
+            title = title.substring(0, MAX_CUSTOM_CATEGORY_LEN).trim();
+        }
+        return title;
+    }
+
+    private static String toTitleCase(String input) {
+        String[] words = input.split(" ");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < words.length; i++) {
+            String w = words[i];
+            if (w.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            if ("&".equals(w) || "and".equalsIgnoreCase(w) || "of".equalsIgnoreCase(w)) {
+                sb.append("&".equals(w) ? "&" : w.toLowerCase(Locale.US));
+            } else if (w.equals(w.toUpperCase(Locale.US)) && w.length() <= 4) {
+                sb.append(w);
+            } else {
+                sb.append(Character.toUpperCase(w.charAt(0)));
+                if (w.length() > 1) {
+                    sb.append(w.substring(1).toLowerCase(Locale.US));
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void addTokensForField(Set<String> target, String value) {
+        if (value == null || value.isEmpty()) {
+            return;
+        }
+        String lower = value.toLowerCase(Locale.US);
+        String[] rawTokens = NON_ALNUM_PATTERN.split(lower);
+        String prev = null;
+        for (String tok : rawTokens) {
+            if (tok.isEmpty()) {
+                continue;
+            }
+            target.add(tok);
+            if (prev != null) {
+                target.add(prev + "-" + tok);
+            }
+            prev = tok;
         }
     }
 
@@ -234,56 +652,314 @@ public final class CatalogueManager {
     }
 
     private static String readBoundedUtf8(File file, int maxBytes) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
         byte[] buf = new byte[Math.min(maxBytes, 8192)];
-        StringBuilder sb = new StringBuilder();
         int total = 0;
         try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
             int n;
             while (total < maxBytes && (n = in.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
-                sb.append(new String(buf, 0, n, "UTF-8"));
+                baos.write(buf, 0, n);
                 total += n;
             }
         } catch (Exception ignored) {
             return "";
         }
-        return sb.toString();
+        return new String(baos.toByteArray(), Charset.forName("UTF-8"));
     }
 
-    private static String[] parseSkillFrontmatter(String head) {
+    static SkillFrontmatter parseSkillFrontmatter(String head) {
         String name = "";
         String desc = "";
+        String category = "";
+        String metaCategory = "";
+        List<String> tags = new ArrayList<>();
+        Set<String> seenTags = new HashSet<>();
+
         if (head == null || head.isEmpty()) {
-            return new String[]{name, desc};
+            return new SkillFrontmatter(name, desc, category, tags);
         }
-        String[] lines = head.split("\\r?\\n");
-        boolean inFrontmatter = false;
-        for (int i = 0; i < lines.length; i++) {
-            String trimmed = lines[i].trim();
-            if (i == 0 && "---".equals(trimmed)) {
-                inFrontmatter = true;
+        String normalized = head.charAt(0) == '\uFEFF' ? head.substring(1) : head;
+        String[] lines = normalized.split("\\r?\\n", -1);
+        if (lines.length == 0 || !"---".equals(lines[0].trim())) {
+            return new SkillFrontmatter(name, desc, category, tags);
+        }
+
+        int endLine = lines.length;
+        for (int i = 1; i < lines.length; i++) {
+            String t = lines[i].trim();
+            if ("---".equals(t) || "...".equals(t)) {
+                endLine = i;
+                break;
+            }
+        }
+
+        boolean inMetadata = false;
+        int metadataIndent = 0;
+        for (int i = 1; i < endLine; i++) {
+            String line = lines[i];
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
                 continue;
             }
-            if (inFrontmatter) {
-                if ("---".equals(trimmed)) {
-                    break;
+            int indent = countLeadingSpaces(line);
+            if (indent == 0) {
+                inMetadata = false;
+            } else if (!inMetadata || indent <= metadataIndent) {
+                continue;
+            }
+
+            int colon = trimmed.indexOf(':');
+            if (colon <= 0) {
+                continue;
+            }
+            String key = trimmed.substring(0, colon).trim().toLowerCase(Locale.US);
+            String rawVal = trimmed.substring(colon + 1).trim();
+
+            if (indent == 0 && "metadata".equals(key) && rawVal.isEmpty()) {
+                inMetadata = true;
+                metadataIndent = indent;
+                continue;
+            }
+
+            if (indent == 0 && "name".equals(key)) {
+                name = unquoteYamlScalar(rawVal);
+            } else if (indent == 0 && "description".equals(key)) {
+                int[] nextIdx = new int[]{i};
+                desc = parseYamlMultilineScalar(lines, i, endLine, indent, rawVal, nextIdx);
+                i = nextIdx[0];
+            } else if ("category".equals(key)) {
+                String parsedCat = unquoteYamlScalar(rawVal);
+                if (indent == 0) {
+                    category = parsedCat;
+                } else if (metaCategory.isEmpty()) {
+                    metaCategory = parsedCat;
                 }
-                if (trimmed.startsWith("name:")) {
-                    name = stripQuotes(trimmed.substring("name:".length()).trim());
-                } else if (trimmed.startsWith("description:")) {
-                    desc = stripQuotes(trimmed.substring("description:".length()).trim());
-                }
+            } else if ("tags".equals(key) || "keywords".equals(key)) {
+                int[] nextIdx = new int[]{i};
+                parseYamlStringList(lines, i, endLine, indent, rawVal, tags, seenTags, nextIdx);
+                i = nextIdx[0];
+            }
+        }
+
+        if (category.isEmpty() && !metaCategory.isEmpty()) {
+            category = metaCategory;
+        }
+        return new SkillFrontmatter(name, desc, category, tags);
+    }
+
+    private static int countLeadingSpaces(String line) {
+        int count = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == ' ') {
+                count++;
+            } else if (c == '\t') {
+                count += 2;
             } else {
                 break;
             }
         }
-        return new String[]{name, desc};
+        return count;
+    }
+
+    private static String parseYamlMultilineScalar(String[] lines, int startIdx, int endLine,
+                                                   int keyIndent, String rawVal, int[] outLastIdx) {
+        if (BLOCK_SCALAR_PATTERN.matcher(rawVal).matches()) {
+            boolean literal = rawVal.charAt(0) == '|';
+            List<String> blockLines = new ArrayList<>();
+            int baseIndent = -1;
+            int idx = startIdx + 1;
+            while (idx < endLine) {
+                String ln = lines[idx];
+                if (ln.trim().isEmpty()) {
+                    blockLines.add("");
+                    idx++;
+                    continue;
+                }
+                int ind = countLeadingSpaces(ln);
+                if (ind <= keyIndent) {
+                    break;
+                }
+                if (baseIndent < 0) {
+                    baseIndent = ind;
+                }
+                int strip = Math.min(baseIndent, leadingWhitespaceChars(ln));
+                blockLines.add(ln.substring(strip));
+                idx++;
+            }
+            outLastIdx[0] = idx - 1;
+            return formatYamlBlockLines(blockLines, literal);
+        }
+
+        // Plain empty value followed by indented continuation lines
+        if (rawVal.isEmpty()) {
+            List<String> cont = new ArrayList<>();
+            int idx = startIdx + 1;
+            while (idx < endLine) {
+                String ln = lines[idx];
+                String tr = ln.trim();
+                if (tr.isEmpty()) {
+                    idx++;
+                    continue;
+                }
+                if (countLeadingSpaces(ln) <= keyIndent) {
+                    break;
+                }
+                cont.add(tr);
+                idx++;
+            }
+            outLastIdx[0] = idx - 1;
+            return joinWithSpaces(cont);
+        }
+
+        // Single-line quoted value or single-line plain value possibly continuing on indented lines
+        boolean isQuoted = (rawVal.startsWith("\"") && rawVal.endsWith("\"") && rawVal.length() >= 2)
+                || (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length() >= 2);
+        if (isQuoted) {
+            return unquoteYamlScalar(rawVal);
+        }
+
+        List<String> parts = new ArrayList<>();
+        parts.add(rawVal);
+        int idx = startIdx + 1;
+        while (idx < endLine) {
+            String ln = lines[idx];
+            String tr = ln.trim();
+            if (tr.isEmpty()) {
+                break;
+            }
+            if (countLeadingSpaces(ln) <= keyIndent) {
+                break;
+            }
+            parts.add(tr);
+            idx++;
+        }
+        outLastIdx[0] = idx - 1;
+        return joinWithSpaces(parts);
+    }
+
+    private static int leadingWhitespaceChars(String line) {
+        int i = 0;
+        while (i < line.length() && (line.charAt(i) == ' ' || line.charAt(i) == '\t')) {
+            i++;
+        }
+        return i;
+    }
+
+    private static String formatYamlBlockLines(List<String> blockLines, boolean literal) {
+        int start = 0;
+        while (start < blockLines.size() && blockLines.get(start).trim().isEmpty()) {
+            start++;
+        }
+        int end = blockLines.size();
+        while (end > start && blockLines.get(end - 1).trim().isEmpty()) {
+            end--;
+        }
+        if (start >= end) {
+            return "";
+        }
+        if (literal) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = start; i < end; i++) {
+                if (i > start) {
+                    sb.append('\n');
+                }
+                sb.append(blockLines.get(i));
+            }
+            return sb.toString().trim();
+        }
+        // Folded scalar ('>' / '>-' / '>+'): join consecutive lines with spaces; blank line -> newline
+        StringBuilder sb = new StringBuilder();
+        boolean prevWasBlank = false;
+        for (int i = start; i < end; i++) {
+            String trimmed = blockLines.get(i).trim();
+            if (trimmed.isEmpty()) {
+                prevWasBlank = true;
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(prevWasBlank ? '\n' : ' ');
+            }
+            sb.append(trimmed);
+            prevWasBlank = false;
+        }
+        return sb.toString().trim();
+    }
+
+    private static String joinWithSpaces(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            sb.append(p);
+        }
+        return sb.toString().trim();
+    }
+
+    private static void parseYamlStringList(String[] lines, int startIdx, int endLine,
+                                            int keyIndent, String rawVal,
+                                            List<String> out, Set<String> seen, int[] outLastIdx) {
+        if (!rawVal.isEmpty()) {
+            String inner = rawVal;
+            if (inner.startsWith("[") && inner.endsWith("]") && inner.length() >= 2) {
+                inner = inner.substring(1, inner.length() - 1).trim();
+            }
+            if (!inner.isEmpty()) {
+                String[] parts = inner.split(",");
+                for (String p : parts) {
+                    addUniqueTag(unquoteYamlScalar(p.trim()), out, seen);
+                }
+            }
+            return;
+        }
+        // Block sequence: indented "- item" lines
+        int idx = startIdx + 1;
+        while (idx < endLine) {
+            String ln = lines[idx];
+            String tr = ln.trim();
+            if (tr.isEmpty() || tr.startsWith("#")) {
+                idx++;
+                continue;
+            }
+            int ind = countLeadingSpaces(ln);
+            if (ind < keyIndent) {
+                break;
+            }
+            if (tr.startsWith("-")) {
+                if (tr.length() == 1 || Character.isWhitespace(tr.charAt(1))) {
+                    String item = tr.length() > 1 ? tr.substring(1).trim() : "";
+                    addUniqueTag(unquoteYamlScalar(item), out, seen);
+                    idx++;
+                    continue;
+                }
+            }
+            break;
+        }
+        outLastIdx[0] = idx - 1;
+    }
+
+    private static String unquoteYamlScalar(String s) {
+        if (s == null) {
+            return "";
+        }
+        String t = s.trim();
+        if (t.length() >= 2 && t.startsWith("\"") && t.endsWith("\"")) {
+            String inner = t.substring(1, t.length() - 1);
+            return inner.replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n").trim();
+        }
+        if (t.length() >= 2 && t.startsWith("'") && t.endsWith("'")) {
+            String inner = t.substring(1, t.length() - 1);
+            return inner.replace("''", "'").trim();
+        }
+        return t;
     }
 
     private static String stripQuotes(String s) {
-        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")))) {
-            return s.substring(1, s.length() - 1).trim();
-        }
-        return s;
+        return unquoteYamlScalar(s);
     }
 
     private static List<String> listSubdirNames(File dir, boolean requireNonEmptyOrSkillMd) {
@@ -340,6 +1016,10 @@ public final class CatalogueManager {
         JSONObject out = new JSONObject();
         try {
             final JSONObject req = new JSONObject(itemJson);
+            final String kind = McpConfigManager.safeOptString(req, "kind", "").trim();
+            if ("mcp".equalsIgnoreCase(kind)) {
+                return McpConfigManager.handleMcpRequest(context != null ? context.getFilesDir() : null, req);
+            }
             final String safeId = sanitizeId(req.optString("id", ""));
             final String name = req.optString("name", safeId);
             final String description = req.optString("description", "");

@@ -1,5 +1,8 @@
 package com.agy.plugins;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -9,7 +12,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -325,12 +333,754 @@ public final class CatalogueManagerTest {
         assertTrue("completed well before timeout (elapsed=" + elapsed + "ms)", elapsed < 7500L);
     }
 
+    private static void testYamlMultilineFrontmatterAndTags() {
+        // 1. Folded multiline description: >- with trailing keys & body
+        String foldedMd = "\uFEFF---\n"
+                + "name: firebase-firestore\n"
+                + "description: >-\n"
+                + "  Design Firestore collections, indexes, and\n"
+                + "  security rules for scalable mobile apps.\n"
+                + "disable-slash-command: true\n"
+                + "category: Data & Databases\n"
+                + "tags: [firestore, \"nosql\", 'firebase']\n"
+                + "keywords: database, schema\n"
+                + "---\n"
+                + "\n"
+                + "# Body\n"
+                + "description: should-not-overwrite\n";
+        CatalogueManager.SkillFrontmatter fm1 = CatalogueManager.parseSkillFrontmatter(foldedMd);
+        assertEq("folded name", "firebase-firestore", fm1.name);
+        assertEq("folded description",
+                "Design Firestore collections, indexes, and security rules for scalable mobile apps.",
+                fm1.description);
+        assertEq("explicit category", "Data & Databases", fm1.category);
+        assertEq("merged tags+keywords count", 5, fm1.tags.size());
+        assertEq("tag 0", "firestore", fm1.tags.get(0));
+        assertEq("tag 1", "nosql", fm1.tags.get(1));
+        assertEq("tag 4", "schema", fm1.tags.get(4));
+
+        // 2. Literal multiline description: | preserving line breaks + block sequence tags
+        String literalMd = "---\n"
+                + "name: audit-context-building\n"
+                + "description: |\n"
+                + "  Line one of literal description.\n"
+                + "  Line two with details.\n"
+                + "tags:\n"
+                + "  - security\n"
+                + "  - \"audit\"\n"
+                + "  - owasp\n"
+                + "---\n";
+        CatalogueManager.SkillFrontmatter fm2 = CatalogueManager.parseSkillFrontmatter(literalMd);
+        assertEq("literal name", "audit-context-building", fm2.name);
+        assertEq("literal description",
+                "Line one of literal description.\nLine two with details.",
+                fm2.description);
+        assertEq("block sequence tags", Arrays.asList("security", "audit", "owasp"), fm2.tags);
+
+        // 3. Plain multiline continuation + nested metadata category & tags
+        String plainContMd = "---\n"
+                + "name: cloudflare-workers\n"
+                + "description: Build edge workers\n"
+                + "  with durable objects.\n"
+                + "metadata:\n"
+                + "  category: cloud\n"
+                + "  tags:\n"
+                + "    - workers\n"
+                + "    - serverless\n"
+                + "---\n";
+        CatalogueManager.SkillFrontmatter fm3 = CatalogueManager.parseSkillFrontmatter(plainContMd);
+        assertEq("plain continuation description",
+                "Build edge workers with durable objects.",
+                fm3.description);
+        assertEq("nested metadata category", "cloud", fm3.category);
+        assertEq("nested metadata tags", Arrays.asList("workers", "serverless"), fm3.tags);
+
+        // 4. Folded multi-paragraph with blank line
+        String multiParaMd = "---\n"
+                + "name: demo\n"
+                + "description: >\n"
+                + "  Para one line one\n"
+                + "  para one line two.\n"
+                + "\n"
+                + "  Para two.\n"
+                + "---\n";
+        CatalogueManager.SkillFrontmatter fm4 = CatalogueManager.parseSkillFrontmatter(multiParaMd);
+        assertEq("multi-paragraph folded",
+                "Para one line one para one line two.\nPara two.",
+                fm4.description);
+
+        // 5. Missing frontmatter returns empty safely
+        CatalogueManager.SkillFrontmatter fm5 = CatalogueManager.parseSkillFrontmatter("# Just markdown\n");
+        assertEq("no frontmatter name empty", "", fm5.name);
+        assertEq("no frontmatter desc empty", "", fm5.description);
+    }
+
+    private static void testDetectCategoryAllCanonicalAndEdgeCases() {
+        // Explicit aliases normalize to exact canonical names
+        assertEq("alias ui & visual", "UI & Design",
+                CatalogueManager.detectCategory("UI & Visual", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias accessibility", "UI & Design",
+                CatalogueManager.detectCategory("accessibility", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias quality & filter", "Quality & Review",
+                CatalogueManager.detectCategory("Quality & Filter", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias development", "Developer Tools",
+                CatalogueManager.detectCategory("development", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias engineering", "Developer Tools",
+                CatalogueManager.detectCategory("Engineering", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias data", "Data & Databases",
+                CatalogueManager.detectCategory("data", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias performance", "Optimization",
+                CatalogueManager.detectCategory("performance", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias testing", "Testing & QA",
+                CatalogueManager.detectCategory("testing", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias system guide", "System",
+                CatalogueManager.detectCategory("System Guide", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("alias copywriting", "Documentation",
+                CatalogueManager.detectCategory("copywriting", "x", null, null, null, null, null, null, null, null, null));
+
+        // Generic placeholders are ignored and fall through to keyword scoring
+        String[] generics = {
+                "", "custom", "installed", "plugin", "skill", "Plugin Skill",
+                "built-in", "builtin", "other", "misc", "default", "uncategorized"
+        };
+        for (String g : generics) {
+            assertEq("generic placeholder ignored: " + g, "Security",
+                    CatalogueManager.detectCategory(g, "semgrep-audit", null, null, null,
+                            null, null, null, null, null, null));
+        }
+
+        // Custom non-generic category is title-cased and truncated to max 28 chars
+        assertEq("custom title-cased", "Robotics & Hardware",
+                CatalogueManager.detectCategory("robotics & hardware", "x", null, null, null, null, null, null, null, null, null));
+        assertEq("custom uppercase acronym preserved", "Robotics & IOT",
+                CatalogueManager.detectCategory("robotics & IOT", "x", null, null, null, null, null, null, null, null, null));
+        String longCat = CatalogueManager.detectCategory(
+                "very long custom category label exceeding limit", "x",
+                null, null, null, null, null, null, null, null, null);
+        assertTrue("custom category max 28 chars", longCat.length() <= 28 && !longCat.isEmpty());
+
+        // All 15 canonical categories via deterministic keyword scoring
+        assertEq("cat Security", "Security",
+                CatalogueManager.detectCategory(null, "better-auth-best-practices", null, null, null,
+                        null, null, null, null, null, "OWASP hardening"));
+        assertEq("cat Testing & QA", "Testing & QA",
+                CatalogueManager.detectCategory(null, "sentry-find-bugs", null, null, null,
+                        null, null, null, null, null, "Playwright e2e tests"));
+        assertEq("cat Data & Databases", "Data & Databases",
+                CatalogueManager.detectCategory(null, "postgres", null, null, null,
+                        "npx", Arrays.asList("-y", "@modelcontextprotocol/server-postgres"), null, null, null, null));
+        assertEq("cat Cloud & DevOps", "Cloud & DevOps",
+                CatalogueManager.detectCategory(null, "vercel-deploy", null, null, null,
+                        null, null, "https://mcp.vercel.com", null, null, null));
+        assertEq("cat UI & Design", "UI & Design",
+                CatalogueManager.detectCategory(null, "generative_ui", null, null, null,
+                        null, null, null, null, null, "Interactive frontend components"));
+        assertEq("cat Web & Search", "Web & Search",
+                CatalogueManager.detectCategory(null, "brave-search", null, null, null,
+                        "npx", Arrays.asList("-y", "@modelcontextprotocol/server-brave-search"), null, null, null, null));
+        assertEq("cat Documentation", "Documentation",
+                CatalogueManager.detectCategory(null, "context7", null, null, null,
+                        null, null, "https://mcp.context7.com/mcp", null, null, "Up-to-date library docs"));
+        assertEq("cat Quality & Review", "Quality & Review",
+                CatalogueManager.detectCategory(null, "eslint", null, null, null,
+                        "npx", Arrays.asList("-y", "@eslint/mcp"), null, null, null, "Linting and hygiene"));
+        assertEq("cat Optimization", "Optimization",
+                CatalogueManager.detectCategory(null, "context-mode", null, null, null,
+                        null, null, null, null, null, "Reduce token usage and latency"));
+        assertEq("cat Architecture", "Architecture",
+                CatalogueManager.detectCategory(null, "architect-review", null, null, null,
+                        null, null, null, null, null, "Microservices API design and GraphQL patterns"));
+        assertEq("cat Files & Local", "Files & Local",
+                CatalogueManager.detectCategory(null, "filesystem", null, null, null,
+                        "npx", Arrays.asList("-y", "@modelcontextprotocol/server-filesystem", "/storage"), null, null, null, null));
+        assertEq("cat Productivity", "Productivity",
+                CatalogueManager.detectCategory(null, "notion", null, null, null,
+                        null, null, "https://mcp.notion.com/mcp", null, null, "Tasks and notes"));
+        assertEq("cat AI & Agents", "AI & Agents",
+                CatalogueManager.detectCategory(null, "sequential-thinking", null, null, null,
+                        "npx", Arrays.asList("-y", "@modelcontextprotocol/server-sequential-thinking"), null, null, null, null));
+        assertEq("cat Developer Tools", "Developer Tools",
+                CatalogueManager.detectCategory(null, "repomix", null, null, null,
+                        "npx", Arrays.asList("-y", "repomix", "--mcp"), null, null, null, "Pack repository code"));
+        assertEq("cat System", "System",
+                CatalogueManager.detectCategory(null, "agy-customizations", null, null, null,
+                        null, null, null, null, null, "Antigravity runtime settings"));
+        assertEq("fallback General", "General",
+                CatalogueManager.detectCategory(null, "xyzzy-quux", "Xyzzy", null, null,
+                        null, null, null, null, null, "Completely unrelated novelty item"));
+
+        // Weight test: tier-3 id/tags (weight 3) beats tier-1 description (weight 1)
+        assertEq("weight tier 3 beats tier 1", "Developer Tools",
+                CatalogueManager.detectCategory(null, "git-helper", null, null, Collections.singletonList("commit"),
+                        null, null, null, null, null, "security audit"));
+
+        // Priority tie-breaking test: equal score (3 vs 3) picks Security (#1) over System (#15)
+        assertEq("priority tie-break Security over System", "Security",
+                CatalogueManager.detectCategory(null, "security-daemon", null, null, null,
+                        null, null, null, null, null, null));
+    }
+
+    private static void testListInstalledJsonCategoriesTagsAndSecretRedaction() throws Exception {
+        Path root = createTempRoot();
+        try {
+            File filesDir = root.toFile();
+
+            // 1. Plugin with explicit alias category + tags + keywords
+            File p1 = new File(filesDir, ".gemini/config/plugins/my-ui-kit");
+            assertTrue("mkdir p1", p1.mkdirs());
+            Files.write(new File(p1, "plugin.json").toPath(),
+                    ("{\"name\":\"my-ui-kit\",\"displayName\":\"My UI Kit\",\"version\":\"1.2.0\","
+                            + "\"description\":\"Design system\",\"category\":\"UI & Visual\","
+                            + "\"tags\":[\"tailwind\"],\"keywords\":[\"components\",\"Tailwind\"]}")
+                            .getBytes(StandardCharsets.UTF_8));
+
+            // 2. Plugin with .claude-plugin/plugin.json and generic category -> auto-detected
+            File p2 = new File(filesDir, ".gemini/config/plugins/sentry-skills/.claude-plugin");
+            assertTrue("mkdir p2", p2.mkdirs());
+            Files.write(new File(p2, "plugin.json").toPath(),
+                    ("{\"name\":\"sentry-skills\",\"description\":\"Find bugs and monitor crashes\","
+                            + "\"category\":\"custom\"}").getBytes(StandardCharsets.UTF_8));
+
+            // 3. User skill with multiline YAML >- and block tags
+            File s1 = new File(filesDir, ".gemini/config/skills/neon-postgres");
+            assertTrue("mkdir s1", s1.mkdirs());
+            Files.write(new File(s1, "SKILL.md").toPath(),
+                    ("---\nname: neon-postgres\ndescription: >-\n  Serverless Postgres best practices\n"
+                            + "  for migrations and pooling.\ntags:\n  - postgres\n  - neon\n---\n# Neon\n")
+                            .getBytes(StandardCharsets.UTF_8));
+
+            // 4. Builtin skill with literal | description
+            File b1 = new File(filesDir, ".gemini/antigravity-app/builtin/skills/agy-customizations");
+            assertTrue("mkdir b1", b1.mkdirs());
+            Files.write(new File(b1, "SKILL.md").toPath(),
+                    ("---\nname: agy-customizations\ndescription: |\n  Guide to Antigravity settings\n"
+                            + "  and runtime customizations.\n---\n").getBytes(StandardCharsets.UTF_8));
+
+            // 5. mcp_config.json with secrets in env, headers, inline args, db URI, and query params
+            File mcpFile = McpConfigManager.getMcpConfigFile(filesDir);
+            assertTrue("mcp parent exists", mcpFile.getParentFile().isDirectory() || mcpFile.getParentFile().mkdirs());
+            String secretEnv = "ghp_SUPER_SECRET_ENV_TOKEN_999";
+            String secretHeader = "Bearer sk_SUPER_SECRET_HEADER_888";
+            String secretFlagVal = "tok_INLINE_FLAG_SECRET_777";
+            String secretSplitVal = "pwd_SPLIT_ARG_SECRET_666";
+            String secretPgPass = "pg_DB_PASS_555";
+            String secretQueryVal = "qkey_QUERY_SECRET_444";
+            String secretUserPass = "alice:url_PASS_333";
+
+            String rawMcpJson = "{\n"
+                    + "  \"mcpServers\": {\n"
+                    + "    \"postgres\": {\n"
+                    + "      \"command\": \"npx\",\n"
+                    + "      \"args\": [\n"
+                    + "        \"-y\",\n"
+                    + "        \"@modelcontextprotocol/server-postgres\",\n"
+                    + "        \"postgresql://admin:" + secretPgPass + "@db.internal:5432/prod\",\n"
+                    + "        \"--api-key=" + secretFlagVal + "\",\n"
+                    + "        \"--password\",\n"
+                    + "        \"" + secretSplitVal + "\"\n"
+                    + "      ],\n"
+                    + "      \"env\": {\n"
+                    + "        \"GITHUB_PERSONAL_ACCESS_TOKEN\": \"" + secretEnv + "\",\n"
+                    + "        \"EMPTY_VAR\": \"\"\n"
+                    + "      },\n"
+                    + "      \"disabled\": false,\n"
+                    + "      \"disabledTools\": [\"drop_table\"]\n"
+                    + "    },\n"
+                    + "    \"context7\": {\n"
+                    + "      \"serverUrl\": \"https://" + secretUserPass + "@mcp.context7.com/mcp?mode=fast&api_key=" + secretQueryVal + "\",\n"
+                    + "      \"headers\": {\n"
+                    + "        \"Authorization\": \"" + secretHeader + "\",\n"
+                    + "        \"X-Custom\": \"nonempty\"\n"
+                    + "      }\n"
+                    + "    }\n"
+                    + "  }\n"
+                    + "}\n";
+            Files.write(mcpFile.toPath(), rawMcpJson.getBytes(StandardCharsets.UTF_8));
+
+            String listedRaw = CatalogueManager.listInstalledJson(filesDir);
+
+            // Strict secret safety: NONE of the raw secrets may appear anywhere in output JSON
+            assertFalse("env secret redacted", listedRaw.contains(secretEnv));
+            assertFalse("header secret redacted", listedRaw.contains(secretHeader));
+            assertFalse("inline flag secret redacted", listedRaw.contains(secretFlagVal));
+            assertFalse("split arg secret redacted", listedRaw.contains(secretSplitVal));
+            assertFalse("postgres password redacted", listedRaw.contains(secretPgPass));
+            assertFalse("query key secret redacted", listedRaw.contains(secretQueryVal));
+            assertFalse("url userinfo secret redacted", listedRaw.contains(secretUserPass));
+
+            JSONObject listed = new JSONObject(listedRaw);
+            assertTrue("listInstalledJson ok", listed.getBoolean("ok"));
+
+            // Check plugins have category + tags
+            JSONArray pDetails = listed.getJSONArray("pluginDetails");
+            assertEq("pluginDetails length", 2, pDetails.length());
+            JSONObject uiPlugin = pDetails.getJSONObject(0);
+            assertEq("p1 id", "my-ui-kit", uiPlugin.getString("id"));
+            assertEq("p1 category normalized", "UI & Design", uiPlugin.getString("category"));
+            assertEq("p1 tags deduped", 2, uiPlugin.getJSONArray("tags").length());
+            JSONObject sentryPlugin = pDetails.getJSONObject(1);
+            assertEq("p2 auto-detected category", "Testing & QA", sentryPlugin.getString("category"));
+
+            // Check skills have fixed multiline descriptions, category, and tags
+            JSONArray sDetails = listed.getJSONArray("skillDetails");
+            assertEq("skillDetails length", 2, sDetails.length());
+            JSONObject neonSkill = sDetails.getJSONObject(0);
+            assertEq("s1 multiline desc",
+                    "Serverless Postgres best practices for migrations and pooling.",
+                    neonSkill.getString("description"));
+            assertEq("s1 category", "Data & Databases", neonSkill.getString("category"));
+            assertEq("s1 tags length", 2, neonSkill.getJSONArray("tags").length());
+            JSONObject builtinSkill = sDetails.getJSONObject(1);
+            assertTrue("b1 isBuiltin", builtinSkill.getBoolean("isBuiltin"));
+            assertEq("b1 literal desc",
+                    "Guide to Antigravity settings\nand runtime customizations.",
+                    builtinSkill.getString("description"));
+            assertEq("b1 category", "System", builtinSkill.getString("category"));
+
+            // Check sorted mcpServers and redacted mcpDetails
+            JSONArray mcpIds = listed.getJSONArray("mcpServers");
+            assertEq("mcpServers count", 2, mcpIds.length());
+            assertEq("mcpServers[0] sorted", "context7", mcpIds.getString(0));
+            assertEq("mcpServers[1] sorted", "postgres", mcpIds.getString(1));
+
+            JSONArray mcpDetails = listed.getJSONArray("mcpDetails");
+            JSONObject c7 = mcpDetails.getJSONObject(0);
+            assertEq("c7 transport", "remote", c7.getString("transport"));
+            assertEq("c7 redacted serverUrl",
+                    "https://<redacted>@mcp.context7.com/mcp?mode=fast&api_key=<redacted>",
+                    c7.getString("serverUrl"));
+            assertFalse("c7 has no raw headers object", c7.has("headers"));
+            assertEq("c7 headerKeys count", 2, c7.getJSONArray("headerKeys").length());
+            assertEq("c7 headerKeys[0]", "Authorization", c7.getJSONArray("headerKeys").getString(0));
+            assertEq("c7 headerConfiguredCount", 2, c7.getInt("headerConfiguredCount"));
+            assertEq("c7 category", "Documentation", c7.getString("category"));
+            assertTrue("c7 has tags array", c7.has("tags"));
+
+            JSONObject pg = mcpDetails.getJSONObject(1);
+            assertEq("pg transport", "stdio", pg.getString("transport"));
+            assertFalse("pg has no raw env object", pg.has("env"));
+            assertEq("pg envKeys count", 2, pg.getJSONArray("envKeys").length());
+            assertEq("pg envConfiguredCount (only non-empty)", 1, pg.getInt("envConfiguredCount"));
+            assertEq("pg disabledTools[0]", "drop_table", pg.getJSONArray("disabledTools").getString(0));
+            JSONArray pgArgs = pg.getJSONArray("args");
+            assertEq("pg arg[0] untouched", "-y", pgArgs.getString(0));
+            assertEq("pg arg[1] untouched", "@modelcontextprotocol/server-postgres", pgArgs.getString(1));
+            assertEq("pg arg[2] db URI redacted", "postgresql://<redacted>", pgArgs.getString(2));
+            assertEq("pg arg[3] inline flag redacted", "--api-key=<redacted>", pgArgs.getString(3));
+            assertEq("pg arg[4] flag kept", "--password", pgArgs.getString(4));
+            assertEq("pg arg[5] split secret redacted", "<redacted>", pgArgs.getString(5));
+            assertEq("pg category", "Data & Databases", pg.getString("category"));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private static void testMcpInstallUpdateToggleUninstallAndPreservation() throws Exception {
+        Path root = createTempRoot();
+        try {
+            File filesDir = root.toFile();
+            File mcpFile = McpConfigManager.getMcpConfigFile(filesDir);
+            assertTrue("mkdir config dir", mcpFile.getParentFile().mkdirs());
+
+            // Pre-populate mcp_config.json with top-level extra key + existing server with unknown fields
+            String seed = "{\n"
+                    + "  \"customTopLevel\": {\"version\": 7},\n"
+                    + "  \"mcpServers\": {\n"
+                    + "    \"keep-me\": {\n"
+                    + "      \"serverUrl\": \"https://mcp.exa.ai/mcp\"\n"
+                    + "    },\n"
+                    + "    \"github\": {\n"
+                    + "      \"command\": \"npx\",\n"
+                    + "      \"args\": [\"-y\", \"@modelcontextprotocol/server-github\"],\n"
+                    + "      \"env\": {\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"ghp_initial_secret\"},\n"
+                    + "      \"cwd\": \"/data/work\",\n"
+                    + "      \"disabled\": true,\n"
+                    + "      \"disabledTools\": [\"delete_repo\"],\n"
+                    + "      \"enabledTools\": [\"list_issues\"],\n"
+                    + "      \"toolConfig\": {\"timeout\": 30},\n"
+                    + "      \"oauth\": {\"clientId\": \"cid-1\"},\n"
+                    + "      \"extraUnknown\": \"must-survive\"\n"
+                    + "    }\n"
+                    + "  }\n"
+                    + "}\n";
+            Files.write(mcpFile.toPath(), seed.getBytes(StandardCharsets.UTF_8));
+
+            // 1. Reconfigure github with __AGY_KEEP_EXISTING__ env -> preserves secret + all extra fields
+            JSONObject updateGithub = new JSONObject();
+            updateGithub.put("kind", "mcp");
+            updateGithub.put("mcpAction", "install");
+            updateGithub.put("id", "github");
+            updateGithub.put("transport", "stdio");
+            updateGithub.put("command", "npx");
+            updateGithub.put("args", new JSONArray(Arrays.asList("-y", "@modelcontextprotocol/server-github")));
+            JSONObject keepEnv = new JSONObject();
+            keepEnv.put("GITHUB_PERSONAL_ACCESS_TOKEN", McpConfigManager.KEEP_EXISTING_SENTINEL);
+            keepEnv.put("NEW_EMPTY_IGNORED", "");
+            updateGithub.put("env", keepEnv);
+
+            String resp1Raw = McpConfigManager.handleMcpRequest(filesDir, updateGithub);
+            assertFalse("install response leaks no secret", resp1Raw.contains("ghp_initial_secret"));
+            JSONObject resp1 = new JSONObject(resp1Raw);
+            assertTrue("resp1 ok", resp1.getBoolean("ok"));
+            assertTrue("resp1 sync", resp1.getBoolean("sync"));
+            assertEq("resp1 kind", "mcp", resp1.getString("kind"));
+            assertEq("resp1 action", "install", resp1.getString("action"));
+            assertEq("resp1 id", "github", resp1.getString("id"));
+            assertTrue("resp1 preserves disabled=true when omitted",
+                    resp1.getJSONObject("mcp").getBoolean("disabled"));
+
+            // Verify POSIX 0600 permissions and no leftover .tmp files
+            Set<PosixFilePermission> perms = Files.getPosixFilePermissions(mcpFile.toPath());
+            assertEq("mcp_config.json mode is strictly 0600 (2 perms)", 2, perms.size());
+            assertTrue("owner read", perms.contains(PosixFilePermission.OWNER_READ));
+            assertTrue("owner write", perms.contains(PosixFilePermission.OWNER_WRITE));
+            for (String fn : mcpFile.getParentFile().list()) {
+                assertFalse("no leftover temp file: " + fn, fn.endsWith(".tmp"));
+            }
+
+            // Inspect raw disk JSON to verify secret + extra fields + top-level + other server preserved
+            JSONObject disk1 = new JSONObject(new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            assertEq("top-level customTopLevel preserved", 7,
+                    disk1.getJSONObject("customTopLevel").getInt("version"));
+            assertTrue("other server keep-me preserved",
+                    disk1.getJSONObject("mcpServers").has("keep-me"));
+            JSONObject ghDisk = disk1.getJSONObject("mcpServers").getJSONObject("github");
+            assertEq("existing env secret preserved", "ghp_initial_secret",
+                    ghDisk.getJSONObject("env").getString("GITHUB_PERSONAL_ACCESS_TOKEN"));
+            assertFalse("empty new env key not persisted",
+                    ghDisk.getJSONObject("env").has("NEW_EMPTY_IGNORED"));
+            assertEq("cwd preserved", "/data/work", ghDisk.getString("cwd"));
+            assertTrue("disabled preserved", ghDisk.getBoolean("disabled"));
+            assertEq("disabledTools preserved", "delete_repo", ghDisk.getJSONArray("disabledTools").getString(0));
+            assertEq("enabledTools preserved", "list_issues", ghDisk.getJSONArray("enabledTools").getString(0));
+            assertEq("toolConfig preserved", 30, ghDisk.getJSONObject("toolConfig").getInt("timeout"));
+            assertEq("oauth preserved", "cid-1", ghDisk.getJSONObject("oauth").getString("clientId"));
+            assertEq("extraUnknown preserved", "must-survive", ghDisk.getString("extraUnknown"));
+
+            // 2. Install postgres with secret-in-arg, then reconfigure with __AGY_KEEP_EXISTING__ in args[2]
+            JSONObject installPg = new JSONObject();
+            installPg.put("kind", "mcp");
+            installPg.put("id", "postgres");
+            installPg.put("transport", "stdio");
+            installPg.put("command", "npx");
+            installPg.put("args", new JSONArray(Arrays.asList(
+                    "-y", "@modelcontextprotocol/server-postgres", "postgres://alice:pgSecret99@db.host:5432/app")));
+            String pgRespRaw = McpConfigManager.handleMcpRequest(filesDir, installPg);
+            assertFalse("pg install response redacts db url", pgRespRaw.contains("pgSecret99"));
+            assertTrue("pg install ok", new JSONObject(pgRespRaw).getBoolean("ok"));
+
+            JSONObject reconfigPg = new JSONObject();
+            reconfigPg.put("kind", "mcp");
+            reconfigPg.put("mcpAction", "install");
+            reconfigPg.put("id", "postgres");
+            reconfigPg.put("transport", "stdio");
+            reconfigPg.put("command", "npx");
+            reconfigPg.put("args", new JSONArray(Arrays.asList(
+                    "-y", "@modelcontextprotocol/server-postgres", McpConfigManager.KEEP_EXISTING_SENTINEL)));
+            JSONObject reconfigPgResp = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, reconfigPg));
+            assertTrue("pg reconfigure with arg sentinel ok", reconfigPgResp.getBoolean("ok"));
+
+            JSONObject disk2 = new JSONObject(new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            assertEq("pg secret arg preserved on disk",
+                    "postgres://alice:pgSecret99@db.host:5432/app",
+                    disk2.getJSONObject("mcpServers").getJSONObject("postgres").getJSONArray("args").getString(2));
+
+            // Sentinel in arg when no existing arg exists MUST fail closed
+            JSONObject badSentinelArg = new JSONObject();
+            badSentinelArg.put("kind", "mcp");
+            badSentinelArg.put("id", "brand-new-pg");
+            badSentinelArg.put("transport", "stdio");
+            badSentinelArg.put("command", "npx");
+            badSentinelArg.put("args", new JSONArray(Arrays.asList("-y", McpConfigManager.KEEP_EXISTING_SENTINEL)));
+            JSONObject badSentinelResp = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, badSentinelArg));
+            assertFalse("sentinel arg without existing entry fails closed", badSentinelResp.getBoolean("ok"));
+
+            // 3. Remote server headers preservation + clearHeaderKeys
+            JSONObject installRemote = new JSONObject();
+            installRemote.put("kind", "mcp");
+            installRemote.put("id", "private-mcp");
+            installRemote.put("transport", "remote");
+            installRemote.put("serverUrl", "https://mcp.private.example/mcp");
+            JSONObject hdrs = new JSONObject();
+            hdrs.put("Authorization", "Bearer my-remote-secret");
+            hdrs.put("X-Tenant", "acme");
+            installRemote.put("headers", hdrs);
+            assertTrue("remote install ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, installRemote)).getBoolean("ok"));
+
+            JSONObject updateRemote = new JSONObject();
+            updateRemote.put("kind", "mcp");
+            updateRemote.put("id", "private-mcp");
+            updateRemote.put("transport", "remote");
+            updateRemote.put("serverUrl", "https://mcp.private.example/v2/mcp");
+            JSONObject hdrsKeep = new JSONObject();
+            hdrsKeep.put("Authorization", "");
+            updateRemote.put("headers", hdrsKeep);
+            updateRemote.put("clearHeaderKeys", new JSONArray(Collections.singletonList("X-Tenant")));
+            assertTrue("remote update ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, updateRemote)).getBoolean("ok"));
+
+            JSONObject disk3 = new JSONObject(new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            JSONObject remDisk = disk3.getJSONObject("mcpServers").getJSONObject("private-mcp");
+            assertEq("remote header preserved on blank", "Bearer my-remote-secret",
+                    remDisk.getJSONObject("headers").getString("Authorization"));
+            assertFalse("cleared header removed", remDisk.getJSONObject("headers").has("X-Tenant"));
+
+            // 4. clearEnvKeys removes existing env key
+            JSONObject clearGithubEnv = new JSONObject();
+            clearGithubEnv.put("kind", "mcp");
+            clearGithubEnv.put("id", "github");
+            clearGithubEnv.put("transport", "stdio");
+            clearGithubEnv.put("command", "npx");
+            clearGithubEnv.put("clearEnvKeys", new JSONArray(Collections.singletonList("GITHUB_PERSONAL_ACCESS_TOKEN")));
+            assertTrue("clearEnvKeys ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, clearGithubEnv)).getBoolean("ok"));
+            JSONObject disk4 = new JSONObject(new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            assertFalse("github env removed when empty after clear",
+                    disk4.getJSONObject("mcpServers").getJSONObject("github").has("env"));
+
+            // 5. Toggle preserves all fields & secrets
+            JSONObject toggleOn = new JSONObject();
+            toggleOn.put("kind", "mcp");
+            toggleOn.put("mcpAction", "toggle");
+            toggleOn.put("id", "github");
+            toggleOn.put("enabled", true);
+            JSONObject toggleResp = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, toggleOn));
+            assertTrue("toggle ok", toggleResp.getBoolean("ok"));
+            assertEq("toggle action", "toggle", toggleResp.getString("action"));
+            assertFalse("github now enabled (disabled=false)",
+                    toggleResp.getJSONObject("mcp").getBoolean("disabled"));
+
+            JSONObject disk5 = new JSONObject(new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            JSONObject ghToggled = disk5.getJSONObject("mcpServers").getJSONObject("github");
+            assertFalse("disk disabled=false", ghToggled.getBoolean("disabled"));
+            assertEq("extraUnknown survived toggle", "must-survive", ghToggled.getString("extraUnknown"));
+
+            // Toggle non-existent id fails cleanly
+            JSONObject toggleMissing = new JSONObject();
+            toggleMissing.put("kind", "mcp");
+            toggleMissing.put("mcpAction", "toggle");
+            toggleMissing.put("id", "does-not-exist");
+            toggleMissing.put("enabled", true);
+            assertFalse("toggle missing fails",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, toggleMissing)).getBoolean("ok"));
+
+            // 6. Uninstall removes target & is idempotent, preserving other servers
+            JSONObject uninst = new JSONObject();
+            uninst.put("kind", "mcp");
+            uninst.put("mcpAction", "uninstall");
+            uninst.put("id", "postgres");
+            JSONObject uninstResp = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, uninst));
+            assertTrue("uninstall ok", uninstResp.getBoolean("ok"));
+            assertEq("uninstall action", "uninstall", uninstResp.getString("action"));
+            // Second uninstall is idempotent
+            assertTrue("second uninstall idempotent",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, uninst)).getBoolean("ok"));
+
+            JSONObject disk6 = new JSONObject(new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            assertFalse("postgres removed", disk6.getJSONObject("mcpServers").has("postgres"));
+            assertTrue("github still present", disk6.getJSONObject("mcpServers").has("github"));
+            assertTrue("keep-me still present", disk6.getJSONObject("mcpServers").has("keep-me"));
+
+            // 7. Corrupt mcp_config.json fails closed on write (does not overwrite user file)
+            Files.write(mcpFile.toPath(), "{not-valid-json".getBytes(StandardCharsets.UTF_8));
+            JSONObject writeOnCorrupt = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, installPg));
+            assertFalse("corrupt config fails closed", writeOnCorrupt.getBoolean("ok"));
+            assertEq("corrupt file untouched", "{not-valid-json",
+                    new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private static void testMcpValidationSecurity() throws Exception {
+        Path root = createTempRoot();
+        try {
+            File filesDir = root.toFile();
+            File usrBin = new File(filesDir, "usr/bin");
+            File runtimeBin = new File(filesDir, "runtime/bin");
+            File outsideDir = new File(filesDir, "outside");
+            assertTrue("mkdir usrBin", usrBin.mkdirs());
+            assertTrue("mkdir runtimeBin", runtimeBin.mkdirs());
+            assertTrue("mkdir outsideDir", outsideDir.mkdirs());
+
+            File validUsrTool = new File(usrBin, "custom-mcp");
+            Files.write(validUsrTool.toPath(), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+            File validRuntimeTool = new File(runtimeBin, "rt-mcp");
+            Files.write(validRuntimeTool.toPath(), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+            File shellInUsrBin = new File(usrBin, "bash");
+            Files.write(shellInUsrBin.toPath(), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+            File outsideTool = new File(outsideDir, "evil-bin");
+            Files.write(outsideTool.toPath(), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+            Path symlinkEscape = new File(usrBin, "escape-mcp").toPath();
+            Files.createSymbolicLink(symlinkEscape, outsideTool.toPath());
+
+            // 1. ID validation
+            String[] badIds = {
+                    null, "", ".", "..", "a..b", "__proto__", "constructor", "prototype",
+                    "CONSTRUCTOR", "../evil", "a/b", "a\\b", "bad id", "bad\nid", "-flag",
+                    "_leading", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            };
+            for (String bad : badIds) {
+                assertFalse("reject bad mcp id <" + bad + ">", McpConfigManager.isValidMcpId(bad));
+            }
+            String[] goodIds = {"context7", "github-mcp-server", "my_server.v1", "A1"};
+            for (String good : goodIds) {
+                assertTrue("accept valid mcp id <" + good + ">", McpConfigManager.isValidMcpId(good));
+            }
+
+            // 2. Command validation
+            String[] allowedCmds = {
+                    "npx", "node", "python3", "python", "uvx",
+                    validUsrTool.getAbsolutePath(), validRuntimeTool.getAbsolutePath()
+            };
+            for (String okCmd : allowedCmds) {
+                assertEq("accept allowed command", okCmd,
+                        McpConfigManager.validateMcpCommand(filesDir, okCmd));
+            }
+            String[] badCmds = {
+                    "", "sh", "bash", "zsh", "curl", "rm", "/bin/sh", "/system/bin/sh",
+                    "npx; id", "npx && rm -rf /", "npx --version", "npx\nwhoami",
+                    shellInUsrBin.getAbsolutePath(),
+                    outsideTool.getAbsolutePath(),
+                    symlinkEscape.toFile().getAbsolutePath(),
+                    usrBin.getAbsolutePath() + "/../outside/evil-bin"
+            };
+            for (String badCmd : badCmds) {
+                boolean threw = false;
+                try {
+                    McpConfigManager.validateMcpCommand(filesDir, badCmd);
+                } catch (IllegalArgumentException expected) {
+                    threw = true;
+                }
+                assertTrue("reject unsafe command <" + badCmd + ">", threw);
+            }
+
+            // 3. Remote serverUrl validation
+            String[] allowedUrls = {
+                    "https://mcp.context7.com/mcp",
+                    "https://mcp.stripe.com",
+                    "http://127.0.0.1:8080/mcp",
+                    "http://localhost:3000/mcp",
+                    "http://[::1]:8080/mcp"
+            };
+            for (String okUrl : allowedUrls) {
+                assertEq("accept allowed serverUrl", okUrl,
+                        McpConfigManager.validateMcpServerUrl(okUrl));
+            }
+            String[] badUrls = {
+                    "", "   ", "http://mcp.example.com/mcp", "http://127.0.0.1.evil.com/mcp",
+                    "ftp://mcp.example.com/mcp", "file:///etc/passwd", "javascript:alert(1)",
+                    "https://user:pass@mcp.example.com/mcp",
+                    "https://mcp.example.com/mcp\r\nX-Injected: 1",
+                    "https://mcp.example.com/mcp with space"
+            };
+            for (String badUrl : badUrls) {
+                boolean threw = false;
+                try {
+                    McpConfigManager.validateMcpServerUrl(badUrl);
+                } catch (IllegalArgumentException expected) {
+                    threw = true;
+                }
+                assertTrue("reject unsafe serverUrl <" + badUrl + ">", threw);
+            }
+
+            // 4. Control chars in args, headers, env keys & prototype keys rejected via handleMcpRequest
+            JSONObject badArgReq = new JSONObject();
+            badArgReq.put("kind", "mcp");
+            badArgReq.put("id", "bad-args");
+            badArgReq.put("transport", "stdio");
+            badArgReq.put("command", "npx");
+            badArgReq.put("args", new JSONArray(Collections.singletonList("line1\nline2")));
+            assertFalse("reject newline in arg",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, badArgReq)).getBoolean("ok"));
+
+            JSONObject badEnvKeyReq = new JSONObject();
+            badEnvKeyReq.put("kind", "mcp");
+            badEnvKeyReq.put("id", "bad-env");
+            badEnvKeyReq.put("transport", "stdio");
+            badEnvKeyReq.put("command", "npx");
+            JSONObject badEnv = new JSONObject();
+            badEnv.put("__proto__", "pollute");
+            badEnvKeyReq.put("env", badEnv);
+            assertFalse("reject __proto__ env key",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, badEnvKeyReq)).getBoolean("ok"));
+
+            JSONObject badHdrValReq = new JSONObject();
+            badHdrValReq.put("kind", "mcp");
+            badHdrValReq.put("id", "bad-hdr");
+            badHdrValReq.put("transport", "remote");
+            badHdrValReq.put("serverUrl", "https://mcp.example.com/mcp");
+            JSONObject badHdr = new JSONObject();
+            badHdr.put("Authorization", "Bearer abc\r\nX-Evil: 1");
+            badHdrValReq.put("headers", badHdr);
+            assertFalse("reject CRLF in header value",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, badHdrValReq)).getBoolean("ok"));
+
+            // Too many args (>32) rejected
+            JSONObject tooManyArgs = new JSONObject();
+            tooManyArgs.put("kind", "mcp");
+            tooManyArgs.put("id", "many-args");
+            tooManyArgs.put("transport", "stdio");
+            tooManyArgs.put("command", "npx");
+            JSONArray bigArr = new JSONArray();
+            for (int i = 0; i < 33; i++) {
+                bigArr.put("a" + i);
+            }
+            tooManyArgs.put("args", bigArr);
+            assertFalse("reject >32 args",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, tooManyArgs)).getBoolean("ok"));
+
+            // Verify installAsync routes kind=mcp synchronously without invoking EventEmitter
+            final boolean[] emitterCalled = new boolean[]{false};
+            CatalogueManager.EventEmitter guardEmitter = new CatalogueManager.EventEmitter() {
+                @Override
+                public void emit(String jobId, String id, boolean isPlugin, String status,
+                                 String message, boolean done, boolean ok) {
+                    emitterCalled[0] = true;
+                }
+            };
+            String syncNullCtxResp = CatalogueManager.installAsync(
+                    null, "{\"kind\":\"mcp\",\"id\":\"context7\",\"serverUrl\":\"https://mcp.context7.com/mcp\"}",
+                    guardEmitter);
+            JSONObject syncNullObj = new JSONObject(syncNullCtxResp);
+            assertFalse("sync mcp null ctx fails cleanly", syncNullObj.getBoolean("ok"));
+            assertTrue("sync mcp returns sync=true", syncNullObj.getBoolean("sync"));
+            assertEq("sync mcp returns kind=mcp", "mcp", syncNullObj.getString("kind"));
+            assertFalse("sync mcp never invokes EventEmitter", emitterCalled[0]);
+
+            // Verify additional inline arg redaction patterns (--url=postgres://, --token -dashSecret, query fragment)
+            JSONArray extraArgs = new JSONArray(Arrays.asList(
+                    "-y",
+                    "shadcn@latest",
+                    "--url=postgres://u:p@host:5432/db",
+                    "--endpoint=https://api.example.com/mcp?v=2&token=secretTok",
+                    "--token",
+                    "-dashPrefixedSecretToken"
+            ));
+            JSONArray redactedExtra = McpConfigManager.redactArgs(extraArgs);
+            assertEq("benign npm tag untouched", "shadcn@latest", redactedExtra.getString(1));
+            assertEq("--url=postgres redacted", "--url=postgres://<redacted>", redactedExtra.getString(2));
+            assertEq("--endpoint query token redacted",
+                    "--endpoint=https://api.example.com/mcp?v=2&token=<redacted>", redactedExtra.getString(3));
+            assertEq("--token flag kept", "--token", redactedExtra.getString(4));
+            assertEq("dash-prefixed split token redacted", "<redacted>", redactedExtra.getString(5));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testPinnedRtkReleaseAndSha256();
         testDownloadUrlValidation();
         testUnzipBoundsAndTraversalProtection();
         testDeleteRecursiveIsSymlinkSafe();
         testRunBoundedWithDrainPrevents64kDeadlock();
+        testYamlMultilineFrontmatterAndTags();
+        testDetectCategoryAllCanonicalAndEdgeCases();
+        testListInstalledJsonCategoriesTagsAndSecretRedaction();
+        testMcpInstallUpdateToggleUninstallAndPreservation();
+        testMcpValidationSecurity();
         System.out.println("CatalogueManagerTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }
