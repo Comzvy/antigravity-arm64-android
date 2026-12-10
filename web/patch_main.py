@@ -1841,6 +1841,70 @@ def patch_context_quota_indicator(content):
     return content, modified
 
 
+def patch_agent_notifications(content):
+    """Enable desktop-style native Android agent notifications via WebNotificationService + real host focus."""
+    if "__agAgentNotificationsPatch" in content:
+        print("[web-patch] Agent notifications patch already present in main.js")
+        return content, False
+
+    modified = False
+
+    # 1. WebNotificationService.sendNotification: allow native Android notifications when another
+    #    conversation finishes while the app is focused (Ggb already gates via !isConversationInView)
+    #    and forward a.payload as Notification data so native click intents carry cascadeId.
+    uae_send_target = 'else if(typeof document==="undefined"||!document.hasFocus()){try{var g=new Notification(a.title,{body:a.body,silent:f,tag:a.id})}'
+    uae_send_repl = 'else if(/*__agAgentNotificationsPatch*/typeof document==="undefined"||!document.hasFocus()||!!window.__agAgentNotifications?.shouldAllowForegroundNotification?.()){try{var g=new Notification(a.title,{body:a.body,silent:f,tag:a.id,data:a.payload})}'
+
+    # 2. WebNotificationService.clearNotifications: also clear native Android shade alerts by cascadeId
+    #    so alerts posted prior to a WebView reload are dismissed when opening the conversation.
+    uae_clear_target = 'async clearNotifications(a){this.extensionApi?this.extensionApi.clearBrowserNotifications({cascadeId:a}).catch(b=>{console.error("[WebNotificationService] Failed to clear notifications:",b)}):this.isEmbedded?(a=Tze(new I9,(new rze).setCascadeId(a)),K9(a)):this.tracker.clear(a)}'
+    uae_clear_repl = 'async clearNotifications(a){this.extensionApi?this.extensionApi.clearBrowserNotifications({cascadeId:a}).catch(b=>{console.error("[WebNotificationService] Failed to clear notifications:",b)}):this.isEmbedded?(a=Tze(new I9,(new rze).setCascadeId(a)),K9(a)):(this.tracker.clear(a),window.__agAgentNotifications?.clearForConversation?.(a))}'
+
+    # 3. isConversationInView callback in Dgb dispatch: use real Android Activity foreground state
+    #    so backgrounded/locked WebViews never falsely suppress notifications when document.hasFocus() stays true.
+    dgb_inview_target = 'l||A.dispatch(Dgb(cb=>wa.notificationService.sendNotification(cb),la.product.nameShort,la.product.soundFiles,cb=>{wa.notificationService.playSound?.(cb)},cb=>{var hb;if(hb=document.visibilityState==="visible"&&document.hasFocus()){'
+    dgb_inview_repl = 'l||A.dispatch(Dgb(cb=>wa.notificationService.sendNotification(cb),la.product.nameShort,la.product.soundFiles,cb=>{wa.notificationService.playSound?.(cb)},cb=>{var hb;if(hb=window.__agAgentNotifications?.isHostForeground?window.__agAgentNotifications.isHostForeground():document.visibilityState==="visible"&&document.hasFocus()){'
+
+    # 4. Register router navigator ($he) when router j6 initializes so cold-start / post-reload
+    #    notification taps still navigate directly to /c/$cascadeId.
+    router_nav_target = 'j6=p=new Pwa({routeTree:Whe,history:q,InnerWrap:k,context:lhe,basepath:p.basepath,parseSearch:Yhe,stringifySearch:Zhe})'
+    router_nav_repl = 'j6=p=new Pwa({routeTree:Whe,history:q,InnerWrap:k,context:lhe,basepath:p.basepath,parseSearch:Yhe,stringifySearch:Zhe});window.__agAgentNotifications?.registerNavigator?.($he)'
+
+    # 5. Expose Settings -> Notifications screen and optional sound toggle in both Google OAuth and BYOK modes.
+    notif_settings_target = 'notificationsSettings:{feature:!1,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}'
+    notif_settings_repl = 'notificationsSettings:{feature:!0,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}'
+    eae_sound_target = 'function EAe(a){return ik(gk(),"enable-notifications-settings")&&(a?.getEnableSoundsForSpecialEvents()??!1)}'
+    eae_sound_repl = 'function EAe(a){return(!!window.__agAgentNotifications?.hasNativeBridge?.()||ik(gk(),"enable-notifications-settings"))&&(a?.getEnableSoundsForSpecialEvents()??!1)}'
+
+    if (
+        uae_send_target in content
+        and uae_clear_target in content
+        and dgb_inview_target in content
+        and router_nav_target in content
+        and notif_settings_target in content
+        and eae_sound_target in content
+    ):
+        content = (
+            content.replace(uae_send_target, uae_send_repl, 1)
+            .replace(uae_clear_target, uae_clear_repl, 1)
+            .replace(dgb_inview_target, dgb_inview_repl, 1)
+            .replace(router_nav_target, router_nav_repl, 1)
+            .replace(notif_settings_target, notif_settings_repl, 1)
+            .replace(eae_sound_target, eae_sound_repl, 1)
+        )
+        modified = True
+        print("[web-patch] Successfully patched Agent notifications (__agAgentNotificationsPatch)")
+    else:
+        print(
+            f"[web-patch] WARNING: Agent notifications patterns did not match "
+            f"(uae_send={uae_send_target in content}, uae_clear={uae_clear_target in content}, "
+            f"dgb_inview={dgb_inview_target in content}, router_nav={router_nav_target in content}, "
+            f"notif_settings={notif_settings_target in content}, eae_sound={eae_sound_target in content})",
+            file=sys.stderr,
+        )
+    return content, modified
+
+
 def verify_patched_content(content):
     checks = [
         # Appearance
@@ -2032,6 +2096,27 @@ def verify_patched_content(content):
         ("context_indicator:zkd", '"data-testid":"context-usage-byok-note"' in content and "agy-ctx-popover" in content),
         ("context_indicator:kS", "_agNarrowPop=d3b()<2,t=(zK()||(_agNarrowPop&&yK()))&&!m," in content),
         ("context_indicator:jMe", "async function jMe(a,b){var c=e,d=e;try{try{d(await c(N$(a,{contextUsageIndicatorEnabled:b})))}catch(_){d()}}finally{c()}}" in content),
+        # Agent notifications
+        (
+            "agent_notifications:uae_send",
+            "__agAgentNotificationsPatch" in content
+            and "shouldAllowForegroundNotification" in content
+            and "tag:a.id,data:a.payload" in content,
+        ),
+        ("agent_notifications:uae_clear", "window.__agAgentNotifications?.clearForConversation?.(a)" in content),
+        (
+            "agent_notifications:dgb_inview",
+            "window.__agAgentNotifications?.isHostForeground?window.__agAgentNotifications.isHostForeground():" in content,
+        ),
+        ("agent_notifications:router_nav", "window.__agAgentNotifications?.registerNavigator?.($he)" in content),
+        (
+            "agent_notifications:settings_screen",
+            'notificationsSettings:{feature:!0,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}' in content,
+        ),
+        (
+            "agent_notifications:eae_sound",
+            'window.__agAgentNotifications?.hasNativeBridge?.()||ik(gk(),"enable-notifications-settings")' in content,
+        ),
         # Negative / regression guards
         ("guard:no_drag_folders", "__agDragFoldersPatch" not in content),
         ("guard:move_conversation_disabled", "moveConversationToProject:{feature:{enabled:!1}" in content),
@@ -2070,6 +2155,7 @@ def patch_main(file_path):
     content, mod21 = patch_settings_menu_swipe(content)
     content, mod22 = patch_terminal_mobile(content)
     content, mod23 = patch_context_quota_indicator(content)
+    content, mod24 = patch_agent_notifications(content)
 
     failed = verify_patched_content(content)
     if failed:
@@ -2079,7 +2165,7 @@ def patch_main(file_path):
         )
         return False
 
-    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21, mod22, mod23)):
+    if any((mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16, mod17, mod18, mod19, mod20, mod21, mod22, mod23, mod24)):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 

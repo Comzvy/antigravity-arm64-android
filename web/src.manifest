@@ -128,3 +128,10 @@ bundle iife patches/context_indicator.js
 src/patches/context_indicator/styles.js
 src/patches/context_indicator/touch.js
 src/patches/context_indicator/public-api.js
+
+bundle iife patches/agent_notifications.js
+src/patches/agent_notifications/config.js
+src/patches/agent_notifications/host_state.js
+src/patches/agent_notifications/notification_polyfill.js
+src/patches/agent_notifications/click_router.js
+src/patches/agent_notifications/public-api.js

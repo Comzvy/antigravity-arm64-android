@@ -58,12 +58,14 @@ public class MainActivity extends Activity
     public static final int REQUEST_RECORD_AUDIO = 9002;
     public static final int REQUEST_VOICE_RECOGNITION = 9003;
     public static final int REQUEST_WEBVIEW_AUDIO = 9004;
+    public static final int REQUEST_POST_NOTIFICATIONS = 9005;
     private static final long SPLASH_TIMEOUT_MS = 60000;
     private static final long POLL_STARTUP_INTERVAL_MS = 50;
     private static final long POLL_READY_INTERVAL_MS = 1000;
 
     public static volatile MainActivity activeActivity;
     private static volatile boolean foregroundActive = false;
+    private static volatile boolean resumedActive = false;
 
     private ValueCallback<Uri[]> filePathCallback;
     private android.webkit.PermissionRequest pendingWebPermissionRequest;
@@ -82,7 +84,9 @@ public class MainActivity extends Activity
 
     private boolean appLoaded = false;
     private boolean activityStarted = false;
-    private boolean activityResumed = false;
+    private volatile boolean activityResumed = false;
+    private volatile String pendingNotificationTag = null;
+    private volatile String pendingNotificationCascadeId = null;
     private boolean webViewTimersSuspended = false;
     private final Object voiceStateLock = new Object();
     private volatile boolean voiceModeActive = false;
@@ -239,6 +243,7 @@ public class MainActivity extends Activity
         splash.installExitAnimation(this);
 
         splashDeadline = WakeLockHolder.monotonicNowMs() + SPLASH_TIMEOUT_MS;
+        captureNotificationIntent(getIntent());
         requestStoragePermissions();
 
         startCoreService();
@@ -284,6 +289,8 @@ public class MainActivity extends Activity
     @Override
     public void onPageFinished(String url) {
         Log.i(TAG, "onPageFinished " + SensitiveDataRedactor.safeUrl(url));
+        notifyHostForegroundState(isLocalWorkspaceForegroundInternal());
+        dispatchPendingNotificationClick();
     }
 
     /** Idempotent; called by AndroidBridge.onUiReady() on the main thread. */
@@ -291,6 +298,7 @@ public class MainActivity extends Activity
         handler.removeCallbacks(splashWatchdog);
         Log.i(TAG, "dismissSplash: fading out splashView (280ms)");
         splash.dismiss();
+        dispatchPendingNotificationClick();
     }
 
     public WebView getWebView() {
@@ -325,6 +333,7 @@ public class MainActivity extends Activity
     public void switchToLocalWorkspace() {
         if (remoteSessionHost != null) {
             remoteSessionHost.switchToLocal();
+            notifyHostForegroundState(activityResumed);
         }
     }
 
@@ -332,6 +341,7 @@ public class MainActivity extends Activity
         CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
         if (remoteSessionHost != null) {
             remoteSessionHost.disconnectDesktop();
+            notifyHostForegroundState(activityResumed);
         }
     }
 
@@ -470,6 +480,164 @@ public class MainActivity extends Activity
         return foregroundActive;
     }
 
+    /**
+     * True only while MainActivity is resumed and the local Android WebView workspace
+     * (not the Remote Desktop overlay) is actively visible to the user.
+     */
+    public static boolean isLocalWorkspaceForeground() {
+        MainActivity act = activeActivity;
+        if (!resumedActive || act == null) {
+            return false;
+        }
+        return act.isLocalWorkspaceForegroundInternal();
+    }
+
+    private boolean isLocalWorkspaceForegroundInternal() {
+        if (!activityResumed || isFinishing() || isDestroyed()) {
+            return false;
+        }
+        try {
+            return remoteSessionHost == null || !remoteSessionHost.isShowing();
+        } catch (Throwable ignored) {
+            return activityResumed;
+        }
+    }
+
+    private void notifyHostForegroundState(final boolean foreground) {
+        final WebView wv = webViewHost != null ? webViewHost.getWebView() : null;
+        if (wv == null) {
+            return;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String state = foreground ? "true" : "false";
+                    wv.evaluateJavascript(
+                            "(function(){try{window.__AG_HOST_FOREGROUND__=" + state
+                                    + ";if(window.__agAgentNotifications&&typeof window.__agAgentNotifications.setHostForeground==='function'){"
+                                    + "window.__agAgentNotifications.setHostForeground(" + state + ");}}catch(e){}})();",
+                            null);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            runOnUiThread(task);
+        }
+    }
+
+    private void captureNotificationIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String action = intent.getAction();
+        String rawCascadeId = intent.getStringExtra(
+                com.agy.core.AgentNotificationManager.EXTRA_AGENT_CASCADE_ID);
+        String rawTag = intent.getStringExtra(
+                com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_TAG);
+        boolean isAgentNotif = com.agy.core.AgentNotificationManager.ACTION_OPEN_AGENT_NOTIFICATION
+                .equals(action)
+                || (rawCascadeId != null && !rawCascadeId.trim().isEmpty())
+                || (rawTag != null && !rawTag.trim().isEmpty());
+        if (!isAgentNotif) {
+            return;
+        }
+        String safeCascadeId = com.agy.core.AgentNotificationManager.sanitizeCascadeId(rawCascadeId);
+        String safeTag = com.agy.core.AgentNotificationManager.sanitizeTag(rawTag, safeCascadeId);
+        try {
+            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_CASCADE_ID);
+            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_TAG);
+        } catch (Throwable ignored) {
+        }
+        if (safeCascadeId.isEmpty() && safeTag.isEmpty()) {
+            return;
+        }
+        pendingNotificationTag = safeTag;
+        pendingNotificationCascadeId = safeCascadeId;
+        if (remoteSessionHost != null && remoteSessionHost.isShowing()) {
+            switchToLocalWorkspace();
+        }
+        dispatchPendingNotificationClick();
+    }
+
+    private void dispatchPendingNotificationClick() {
+        final String tag = pendingNotificationTag;
+        final String cascadeId = pendingNotificationCascadeId;
+        if ((tag == null || tag.isEmpty()) && (cascadeId == null || cascadeId.isEmpty())) {
+            return;
+        }
+        if (!appLoaded || webViewHost == null || webViewHost.getWebView() == null) {
+            return;
+        }
+        final WebView wv = webViewHost.getWebView();
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String safeTagArg = org.json.JSONObject.quote(tag != null ? tag : "");
+                    String safeCascadeArg = org.json.JSONObject.quote(cascadeId != null ? cascadeId : "");
+                    String js = "(function(){try{if(typeof window.__onAgNotificationClick==='function'){"
+                            + "return window.__onAgNotificationClick(" + safeTagArg + "," + safeCascadeArg + ")?'ok':'retry';"
+                            + "}}catch(e){}return 'missing';})();";
+                    wv.evaluateJavascript(js, new ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String value) {
+                            if ("\"ok\"".equals(value)) {
+                                if ((tag == null ? pendingNotificationTag == null : tag.equals(pendingNotificationTag))
+                                        && (cascadeId == null ? pendingNotificationCascadeId == null : cascadeId.equals(pendingNotificationCascadeId))) {
+                                    pendingNotificationTag = null;
+                                    pendingNotificationCascadeId = null;
+                                }
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    /** Launches Android 13+ POST_NOTIFICATIONS runtime permission dialog or delivers current state to JS. */
+    public void requestPostNotificationsPermission() {
+        if (com.agy.core.AgentNotificationManager.hasNotificationPermission(this)) {
+            deliverNotificationPermissionResult(true);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 /* Android 13 / TIRAMISU */) {
+            try {
+                requestPermissions(
+                        new String[]{com.agy.core.AgentNotificationManager.PERMISSION_POST_NOTIFICATIONS},
+                        REQUEST_POST_NOTIFICATIONS);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "requestPostNotificationsPermission failed: " + t.getMessage());
+            }
+        }
+        deliverNotificationPermissionResult(false);
+    }
+
+    private void deliverNotificationPermissionResult(final boolean granted) {
+        final WebView wv = webViewHost != null ? webViewHost.getWebView() : null;
+        if (wv == null) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    wv.evaluateJavascript(
+                            "window.__onAgNotificationPermissionResult && window.__onAgNotificationPermissionResult("
+                                    + (granted ? "true" : "false") + ");",
+                            null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     /** Called by CoreServerService when background AI/proxy streams finish so idle WebView timers pause. */
     public static void onBackgroundStreamingIdle() {
         final MainActivity act = activeActivity;
@@ -529,6 +697,7 @@ public class MainActivity extends Activity
     protected void onDestroy() {
         activityStarted = false;
         activityResumed = false;
+        resumedActive = false;
         foregroundActive = false;
         synchronized (voiceStateLock) {
             voiceModeActive = false;
@@ -596,6 +765,7 @@ public class MainActivity extends Activity
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        captureNotificationIntent(intent);
     }
 
     @Override
@@ -634,8 +804,10 @@ public class MainActivity extends Activity
     @Override
     protected void onPause() {
         activityResumed = false;
+        resumedActive = false;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         handler.removeCallbacks(pollServer);
+        notifyHostForegroundState(false);
         if (webViewHost != null) {
             AppLifecycle.pause(webViewHost.getWebView());
         }
@@ -649,7 +821,9 @@ public class MainActivity extends Activity
     protected void onStop() {
         super.onStop();
         activityStarted = false;
+        resumedActive = false;
         foregroundActive = false;
+        notifyHostForegroundState(false);
         CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_FOREGROUND);
         maybeSuspendIdleWebView();
         com.agy.theme.LauncherIconSwitcher.onAppBackgrounded(this);
@@ -660,6 +834,7 @@ public class MainActivity extends Activity
         super.onResume();
         activityStarted = true;
         activityResumed = true;
+        resumedActive = true;
         foregroundActive = true;
         webViewTimersSuspended = false;
         activeActivity = this;
@@ -678,6 +853,8 @@ public class MainActivity extends Activity
                 AppLifecycle.resumeTimersOnly(webViewHost.getWebView());
             }
         }
+        notifyHostForegroundState(isLocalWorkspaceForegroundInternal());
+        dispatchPendingNotificationClick();
         if (remoteSessionHost != null) {
             remoteSessionHost.onResume();
         }
@@ -1018,6 +1195,15 @@ public class MainActivity extends Activity
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_POST_NOTIFICATIONS) {
+            boolean granted = com.agy.core.AgentNotificationManager.hasNotificationPermission(this);
+            if (!granted && grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                granted = true;
+            }
+            deliverNotificationPermissionResult(granted);
+            return;
+        }
         if (requestCode == com.agy.ui.download.FileDownloader.REQUEST_STORAGE_DOWNLOAD) {
             WebView wv = (webViewHost != null) ? webViewHost.getWebView() : null;
             com.agy.ui.download.FileDownloader.onPermissionResult(this, wv, requestCode, grantResults);
