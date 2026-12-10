@@ -14,9 +14,10 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ## Core & Runtime
 
 ### `com.agy.core`
-**Classes:** `CoreServerService`, `CoreLauncher`, `CoreEnvironment`, `CoreProcessSupervisor`, `CoreReadyProbe`, `OpenUrlWatcher`, `ForegroundNotification`, `WakeLockHolder`, `BatteryOptimization`
+**Classes:** `CoreServerService`, `CoreLauncher`, `CoreEnvironment`, `CoreProcessSupervisor`, `CoreReadyProbe`, `OpenUrlWatcher`, `ForegroundNotification`, `AgentNotificationManager`, `WakeLockHolder`, `BatteryOptimization`
 
 - Foreground service lifecycle (`ACTION_STOP_APP`), monochrome status bar VectorDrawable icon (`ic_stat_antigravity`, auto-tinted black/white by SystemUI) posted on `core_status_channel` (`IMPORTANCE_DEFAULT` with sound/vibration muted so Android does not hide it as a silent notification, migrating off legacy `core_channel`), orphan cleanup, certificate-pinned readiness probing, and OAuth URL interception.
+- `AgentNotificationManager`: desktop-style native Android agent notifications (`Antigravity` / `Agent finished: <conversation>` or `Agent finished`, plus action-required alerts) on dedicated channels `agent_alerts_channel` (`IMPORTANCE_HIGH`, audible/vibrate/badge) and `agent_alerts_silent_channel` (`IMPORTANCE_DEFAULT`, muted), `Notification.BigTextStyle`, deterministic per-conversation FNV-1a IDs (`300000..399999`, tag namespace `agy_agent:<tag>`) so multiple conversations stack cleanly, API 33+ `POST_NOTIFICATIONS` / `areNotificationsEnabled()` guards, strict input sanitization, and `FLAG_IMMUTABLE` `PendingIntent` routing into `MainActivity` (`onCreate`/`onNewIntent`) to navigate directly to the finished `cascadeId`.
 - Adaptive lease-based `WakeLockHolder` (`acquireLease`/`pulseLease`/`releaseLease` with bounded kernel + timer safety timeouts): holds `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_HIGH_PERF` only during active startup, foreground, AI/proxy/tunnel streaming, Voice Mode, Remote Desktop, or bounded daemon tasks, releasing immediately when idle in background.
 - Deadlock-safe `/dev/null`-redirected/drained `agy-daemon` start/stop with upgrade restart.
 - Launches glibc `libloader.so` + `liblse_compat.so` with `CoreEnvironment` child env (`HTTP_PROXY`/`http_proxy`, `HTTPS_PROXY`/`https_proxy` -> `127.0.0.1:<gwPort>`, `NO_PROXY`/`no_proxy` -> `127.0.0.1,localhost,::1`) and RAM-adaptive `GOMEMLIMIT` (`768MiB` <=4 GiB, `1024MiB` <=6 GiB, `1536MiB` <=8 GiB, `2048MiB` >8 GiB, via `ActivityManager.getMemoryInfo` + `/proc/meminfo` fallback, respecting explicit overrides).
@@ -88,7 +89,7 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.bridge`
 **Classes:** `AndroidBridge`, `UiBridge`, `ThemeBridge`, `EngineBridge`, `EngineConfigJson`
 
-- Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` requiring the native bridge token on all mutating UI and privileged calls (`openDirectoryPicker`, `setTheme`, `setThemeByUser`, `onVisualThemeChanged`, `setDesktopMode`, `performHapticFeedback`, `showToast`, `copyToClipboard`, `readClipboard`, `setTerminalContextActive`, `openLocalFile` with `AppFileProvider.isSensitivePath` filtering, Downloads, AI settings, Catalogue, Remote, and Voice APIs).
+- Token-gated (`MessageDigest.isEqual`) `@JavascriptInterface Android` requiring the native bridge token on all mutating UI and privileged calls (`openDirectoryPicker`, `setTheme`, `setThemeByUser`, `onVisualThemeChanged`, `setDesktopMode`, `performHapticFeedback`, `showToast`, `copyToClipboard`, `readClipboard`, `setTerminalContextActive`, `hasNotificationPermission`, `requestNotificationPermission`, `showAgentNotification`, `cancelAgentNotification`, `cancelAgentNotificationsForConversation`, `isAppInForeground`, `openLocalFile` with `AppFileProvider.isSensitivePath` filtering, Downloads, AI settings, Catalogue, Remote, and Voice APIs).
 - Zero-arg read-only getters: `getTheme`, `getSystemTheme`, `isDesktopMode`, `isVoiceRecognitionAvailable`.
 
 ### `com.agy.theme`
@@ -106,10 +107,11 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 - Security controls: strict `Origin` rejection (`403`), loopback `Host` validation (`403`, blocking DNS rebinding), `0600` per-boot internal adapter token (`logs/agent_browser.state`), WebView file/content access disabled (`setAllowFileAccess(false)`, `setAllowContentAccess(false)`), and strict `http://`/`https://`/`about:blank` URL allowlist across `createTabSync`, `navigateActive`, `/json/new`, `Target.createTarget`, and `Page.navigate`.
 
 ### `com.agy.plugins`
-**Classes:** `CatalogueManager`
+**Classes:** `CatalogueManager`, `McpConfigManager`
 
 - Pinned `rtk` (`v1.3.0`) ARM64 release download with fail-closed SHA-256 verification and HTTPS-only allowlisted GitHub download & redirect validation.
-- Zip-bomb bounded extraction (`100 MiB` / `4096` entries, `PathSafety` + symlink rejection), symlink-safe recursive cleanup, and pipe-deadlock-free `rtk init` draining for bundled Skills & Plugins Catalogue items.
+- Zip-bomb bounded extraction (`100 MiB` / `4096` entries, `PathSafety` + symlink rejection), symlink-safe recursive cleanup, pipe-deadlock-free `rtk init` draining, multiline YAML `SKILL.md` frontmatter + `plugin.json` tag/category parsing, and deterministic 15-category auto-detection (`detectCategory`) across installed plugins, skills, and MCP servers.
+- `McpConfigManager`: thread-safe atomic `0600` management of `~/.gemini/config/mcp_config.json` (synchronous `kind: "mcp"` `install`/`toggle`/`uninstall` through `CatalogueManager.installAsync`, strict `id`/`command`/`args`/`serverUrl`/`headers` validation, secret redaction on `listInstalledJson` across env/headers/inline args/URIs/query params, and `__AGY_KEEP_EXISTING__` secret & unknown-field preservation on updates).
 
 ### `com.agy.nativebridge`
 **Classes:** `AgyNative`

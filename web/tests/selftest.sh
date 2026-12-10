@@ -2751,5 +2751,7 @@ fi
 
 bash "$TMP/web/tests/test_context_quota_byok.sh" "$TMP/web" "$ROOT"
 bash "$TMP/web/tests/test_remote_byok.sh" "$TMP/web"
+bash "$TMP/web/tests/test_agent_notifications.sh" "$TMP/web"
+bash "$TMP/web/tests/test_catalogue.sh" "$TMP/web"
 
 echo "web build selftest: OK"
