@@ -873,7 +873,8 @@ function flushMicrotasks() {
       envKeys: ['EXTRA_SECRET'],
       headerKeys: [],
     });
-    cat.syncInstalled();
+    await cat.refreshMcpStates();
+    await flushMicrotasks();
     const cmCard = h.body.querySelector('[data-agy-mcp-id="custom-masked"]');
     assert.ok(cmCard, 'custom masked MCP card must render');
     cmCard.querySelectorAll('button').find((b) => b.textContent === 'Configure').click();
