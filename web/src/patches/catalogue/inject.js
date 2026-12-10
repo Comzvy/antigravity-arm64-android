@@ -1,5 +1,5 @@
 /**
- * patches/catalogue/inject.js - Injects Skills & Plugins Catalogue entry into Settings & Customizations UI.
+ * patches/catalogue/inject.js - Injects Skills, Plugins & MCP Catalogue entry into Settings & Customizations UI.
  */
 
 var CATALOGUE_CARD_MARKER = 'data-agy-catalogue-card';
@@ -29,7 +29,7 @@ function createCatalogueInlineCard() {
   var title = document.createElement('div');
   title.style.fontSize = 'var(--text-sm, 12px)';
   title.style.fontWeight = '600';
-  title.textContent = 'Skills & Plugins Catalogue';
+  title.textContent = 'Skills, Plugins & MCP Catalogue';
 
   var desc = document.createElement('div');
   desc.className = 'agy-cat-desc';
@@ -52,7 +52,7 @@ function createCatalogueInlineCard() {
   var plugBtn = document.createElement('button');
   plugBtn.type = 'button';
   plugBtn.className = 'agy-cat-btn';
-  plugBtn.textContent = 'Browse Plugins';
+  plugBtn.textContent = 'Plugins';
   plugBtn.addEventListener('click', function () {
     openCatalogueModal('plugins');
   });
@@ -60,23 +60,32 @@ function createCatalogueInlineCard() {
   var skillBtn = document.createElement('button');
   skillBtn.type = 'button';
   skillBtn.className = 'agy-cat-btn';
-  skillBtn.textContent = 'Browse Skills';
+  skillBtn.textContent = 'Skills';
   skillBtn.addEventListener('click', function () {
     openCatalogueModal('skills');
+  });
+
+  var mcpBtn = document.createElement('button');
+  mcpBtn.type = 'button';
+  mcpBtn.className = 'agy-cat-btn';
+  mcpBtn.textContent = 'MCP';
+  mcpBtn.addEventListener('click', function () {
+    openCatalogueModal('mcp');
   });
 
   btns.appendChild(instBtn);
   btns.appendChild(plugBtn);
   btns.appendChild(skillBtn);
+  btns.appendChild(mcpBtn);
 
   function updateCounts(force) {
     if (!force && !card.isConnected && card.parentNode === null) return;
     try {
       var s = buildSyncedCatalogueState();
-      desc.textContent = s.counts.installedPlugins + ' plugins · ' + s.counts.installedSkills + ' skills installed — synced with Installed tab.';
+      desc.textContent = s.counts.installedPlugins + ' plugins · ' + s.counts.installedSkills + ' skills · ' + s.counts.installedMcps + ' MCP installed — synced with Installed tab.';
       instBtn.textContent = 'Installed (' + s.counts.totalInstalled + ')';
     } catch (_) {
-      desc.textContent = CATALOGUE_PLUGINS.length + ' plugins · ' + CATALOGUE_SKILLS.length + ' skills — RTK, Anti-Slop, Superpowers, Impeccable, Context Mode, and more.';
+      desc.textContent = CATALOGUE_PLUGINS.length + ' plugins · ' + CATALOGUE_SKILLS.length + ' skills · ' + CATALOGUE_MCPS.length + ' MCP servers — RTK, Anti-Slop, Impeccable, Context7, and more.';
       instBtn.textContent = 'Installed';
     }
   }
@@ -156,13 +165,13 @@ function injectSettingsNavItems() {
 
       var sideSpan = sideBtn.querySelector('span');
       if (sideSpan) {
-        sideSpan.textContent = 'Skills & Plugins';
+        sideSpan.textContent = 'Skills, Plugins & MCP';
         if (sideSpan.classList) {
           sideSpan.classList.remove('text-foreground');
           sideSpan.classList.add('text-secondary-foreground');
         }
       } else {
-        sideBtn.textContent = 'Skills & Plugins';
+        sideBtn.textContent = 'Skills, Plugins & MCP';
       }
 
       sideBtn.addEventListener('click', function (ev) {
@@ -191,9 +200,9 @@ function injectSettingsNavItems() {
 
       var mobSpan = clonedBtn.querySelector('span');
       if (mobSpan) {
-        mobSpan.textContent = 'Skills & Plugins';
+        mobSpan.textContent = 'Skills, Plugins & MCP';
       } else {
-        clonedBtn.textContent = 'Skills & Plugins';
+        clonedBtn.textContent = 'Skills, Plugins & MCP';
       }
 
       clonedBtn.addEventListener('click', function (ev) {

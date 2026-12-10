@@ -1,5 +1,5 @@
 /**
- * patches/catalogue/modal.js - Interactive Skills & Plugins Catalogue modal UI.
+ * patches/catalogue/modal.js - Interactive Skills, Plugins & MCP Catalogue modal UI.
  */
 
 function validateCatalogueSubPath(rawSubPath) {
@@ -130,6 +130,12 @@ var catalogueJobsInFlight = {};
 var catalogueChangesMade = false;
 var catalogueStatus = { type: '', message: '' };
 
+function clearElementChildren(el) {
+  while (el && el.firstChild) {
+    el.removeChild(el.firstChild);
+  }
+}
+
 function installCatalogueEventListener() {
   if (window.__agCatalogueEventHooked) return;
   window.__agCatalogueEventHooked = true;
@@ -160,6 +166,7 @@ function installCatalogueEventListener() {
 }
 
 function closeCatalogueModal() {
+  clearMcpPollTimers();
   if (typeof activeCatalogueCleanup === 'function') {
     try { activeCatalogueCleanup(); } catch (_) {}
   }
@@ -171,15 +178,161 @@ function closeCatalogueModal() {
   activeCatalogueRender = null;
 }
 
+function getMcpEditableVariables(item) {
+  if (item.variables && item.variables.length > 0) {
+    return item.variables;
+  }
+  var derived = [];
+  var i;
+  if (Array.isArray(item.envKeys)) {
+    for (i = 0; i < item.envKeys.length; i++) {
+      derived.push({
+        name: item.envKeys[i],
+        target: 'env',
+        label: item.envKeys[i],
+        placeholder: '',
+        required: false,
+        isSecret: true
+      });
+    }
+  }
+  if (Array.isArray(item.headerKeys)) {
+    for (i = 0; i < item.headerKeys.length; i++) {
+      derived.push({
+        name: item.headerKeys[i],
+        target: 'header',
+        label: item.headerKeys[i] + ' header',
+        placeholder: '',
+        required: false,
+        isSecret: true
+      });
+    }
+  }
+  return derived;
+}
+
+function buildMcpPayloadFromForm(item, draftValues) {
+  var isReconfigure = Boolean(item.isInstalled && item.isDiskConfigured);
+  var vars = getMcpEditableVariables(item);
+  var transport = item.transport || (item.serverUrl ? 'remote' : 'stdio');
+  var spec = {
+    id: item.id,
+    transport: transport
+  };
+
+  if (transport === 'remote') {
+    spec.serverUrl = item.serverUrl;
+    var headers = {};
+    for (var h = 0; h < vars.length; h++) {
+      var hv = vars[h];
+      if (hv.target !== 'header') continue;
+      var rawH = String(draftValues[hv.name] || '').trim();
+      if (!rawH) {
+        if (isReconfigure && item.headerKeys && item.headerKeys.indexOf(hv.name) !== -1) {
+          headers[hv.name] = MCP_KEEP_EXISTING_SENTINEL;
+        } else if (hv.required) {
+          return { ok: false, error: (hv.label || hv.name) + ' is required.' };
+        }
+      } else {
+        headers[hv.name] = rawH;
+      }
+    }
+    if (Object.keys(headers).length > 0) {
+      spec.headers = headers;
+    }
+    return { ok: true, spec: spec };
+  }
+
+  spec.command = item.command || 'npx';
+  var baseTemplateArgs = (item.templateArgs && item.templateArgs.length > 0)
+    ? item.templateArgs.slice()
+    : (Array.isArray(item.args) ? item.args.slice() : []);
+  var resolvedArgs = [];
+  var env = {};
+
+  var argVarByName = {};
+  for (var v = 0; v < vars.length; v++) {
+    if (vars[v].target === 'arg') {
+      argVarByName[vars[v].name] = vars[v];
+    }
+  }
+
+  for (var a = 0; a < baseTemplateArgs.length; a++) {
+    var argToken = String(baseTemplateArgs[a]);
+    var phMatch = argToken.match(/^\$\{([A-Za-z0-9_]+)\}$/);
+    if (phMatch && argVarByName[phMatch[1]]) {
+      var av = argVarByName[phMatch[1]];
+      var rawArgVal = String(draftValues[av.name] !== undefined ? draftValues[av.name] : '').trim();
+      if (!rawArgVal) {
+        if (isReconfigure && av.isSecret) {
+          resolvedArgs.push(MCP_KEEP_EXISTING_SENTINEL);
+        } else if (av.defaultValue) {
+          resolvedArgs.push(String(av.defaultValue));
+        } else if (av.required) {
+          return { ok: false, error: (av.label || av.name) + ' is required.' };
+        }
+      } else {
+        resolvedArgs.push(rawArgVal);
+      }
+    } else if (isReconfigure && (argToken === '***' || argToken.indexOf('***') !== -1 || argToken.indexOf('<redacted>') !== -1)) {
+      resolvedArgs.push(MCP_KEEP_EXISTING_SENTINEL);
+    } else {
+      resolvedArgs.push(argToken);
+    }
+  }
+  spec.args = resolvedArgs;
+
+  for (var e = 0; e < vars.length; e++) {
+    var ev = vars[e];
+    if (ev.target !== 'env') continue;
+    var rawEnvVal = String(draftValues[ev.name] !== undefined ? draftValues[ev.name] : '').trim();
+    if (!rawEnvVal) {
+      if (isReconfigure && (ev.isSecret || (item.envKeys && item.envKeys.indexOf(ev.name) !== -1))) {
+        env[ev.name] = MCP_KEEP_EXISTING_SENTINEL;
+      } else if (ev.defaultValue) {
+        env[ev.name] = String(ev.defaultValue);
+      } else if (ev.required) {
+        return { ok: false, error: (ev.label || ev.name) + ' is required.' };
+      }
+    } else {
+      env[ev.name] = rawEnvVal;
+    }
+  }
+  if (Object.keys(env).length > 0) {
+    spec.env = env;
+  }
+
+  return { ok: true, spec: spec };
+}
+
 function openCatalogueModal(initialTab) {
   ensureCatalogueStyles();
   installCatalogueEventListener();
   closeCatalogueModal();
 
-  var activeTab = initialTab === 'skills' ? 'skills' : (initialTab === 'installed' ? 'installed' : 'plugins');
-  var selectedCategory = 'All';
+  var activeTab = 'plugins';
+  if (initialTab === 'skills' || initialTab === 'installed' || initialTab === 'mcp' || initialTab === 'plugins') {
+    activeTab = initialTab;
+  }
+  var selectedFilterKey = 'all';
   var searchQuery = '';
   var customRepoUrl = '';
+
+  // MCP inline & custom form state (preserved across background re-renders)
+  var openMcpConfigId = '';
+  var mcpFormDrafts = {};
+  var showCustomMcpForm = false;
+  var customMcpDraft = {
+    transport: 'remote',
+    id: '',
+    serverUrl: '',
+    headerName: '',
+    headerValue: '',
+    npxPackage: '',
+    npxArgs: '',
+    envName: '',
+    envValue: ''
+  };
 
   var swipeCtrl = null;
   var backdrop = document.createElement('div');
@@ -194,7 +347,7 @@ function openCatalogueModal(initialTab) {
   var modal = document.createElement('div');
   modal.className = 'agy-cat-modal';
   modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-label', 'Skills & Plugins Catalogue');
+  modal.setAttribute('aria-label', 'Skills, Plugins & MCP Catalogue');
 
   var handle = document.createElement('div');
   handle.className = 'agy-sheet-handle';
@@ -258,8 +411,715 @@ function openCatalogueModal(initialTab) {
   if (initialStore && typeof initialStore.refresh === 'function') {
     try { initialStore.refresh(); } catch (_) {}
   }
+  fetchLiveMcpStates();
+
+  function initMcpDraft(item) {
+    if (!mcpFormDrafts[item.id]) {
+      var draft = {};
+      var vars = getMcpEditableVariables(item);
+      var templateArgs = (item.templateArgs && item.templateArgs.length > 0) ? item.templateArgs : [];
+      for (var i = 0; i < vars.length; i++) {
+        var v = vars[i];
+        if (item.isInstalled && v.isSecret) {
+          draft[v.name] = '';
+        } else if (item.isInstalled && v.target === 'arg' && templateArgs.length > 0 && Array.isArray(item.args)) {
+          var existingVal = '';
+          for (var a = 0; a < templateArgs.length; a++) {
+            if (templateArgs[a] === '${' + v.name + '}' && item.args[a]) {
+              existingVal = String(item.args[a]);
+              break;
+            }
+          }
+          draft[v.name] = existingVal || v.defaultValue || '';
+        } else {
+          draft[v.name] = v.defaultValue || '';
+        }
+      }
+      mcpFormDrafts[item.id] = draft;
+    }
+    return mcpFormDrafts[item.id];
+  }
+
+  function handleMcpInstallSubmit(item, spec, isReconfigure) {
+    var jobKey = 'mcp:' + item.id;
+    catalogueJobsInFlight[jobKey] = true;
+    catalogueStatus = { type: 'info', message: (isReconfigure ? 'Updating ' : 'Installing ') + item.name + '...' };
+    render();
+
+    var bridgeRes = installMcpViaBridge(spec);
+    if (!bridgeRes || !bridgeRes.ok) {
+      delete catalogueJobsInFlight[jobKey];
+      catalogueStatus = { type: 'err', message: (bridgeRes && bridgeRes.error) || ('Failed configuring ' + item.name) };
+      render();
+      return;
+    }
+
+    openMcpConfigId = '';
+    delete mcpFormDrafts[item.id];
+
+    refreshLiveMcpServers(spec.id).then(function (rpcRes) {
+      delete catalogueJobsInFlight[jobKey];
+      if (!rpcRes || !rpcRes.liveSynced) {
+        catalogueChangesMade = true;
+        catalogueStatus = {
+          type: 'ok',
+          message: item.name + ' saved to mcp_config.json. Tap Reload Core to connect.'
+        };
+      } else if (item.auth === 'oauth' && !item.hasAuthToken) {
+        catalogueStatus = {
+          type: 'ok',
+          message: item.name + ' installed. Open Installed tab to complete OAuth sign-in.'
+        };
+      } else {
+        catalogueStatus = {
+          type: 'ok',
+          message: item.name + (isReconfigure ? ' updated and refreshed.' : ' installed and synced live.')
+        };
+      }
+      render();
+    });
+  }
+
+  function renderMcpCard(item, store) {
+    var key = 'mcp:' + item.id;
+    var isBusy = Boolean(catalogueJobsInFlight[key]);
+    var isInstalled = Boolean(item.isInstalled);
+    var editableVars = getMcpEditableVariables(item);
+    var hasConfigFields = editableVars.length > 0;
+    var isFormOpen = openMcpConfigId === item.id;
+
+    var card = document.createElement('div');
+    card.className = 'agy-cat-card';
+    card.setAttribute('data-agy-mcp-id', item.id);
+
+    var top = document.createElement('div');
+    top.className = 'agy-cat-card-top';
+
+    var info = document.createElement('div');
+    info.style.flex = '1 1 200px';
+    info.style.minWidth = '0';
+
+    var nameRow = document.createElement('div');
+    nameRow.className = 'agy-cat-name-row';
+
+    var nameEl = document.createElement('span');
+    nameEl.className = 'agy-cat-name';
+    nameEl.textContent = item.displayName || item.name;
+    nameRow.appendChild(nameEl);
+
+    if (item.category) {
+      var catPill = document.createElement('span');
+      catPill.className = 'agy-cat-pill';
+      catPill.textContent = item.category;
+      nameRow.appendChild(catPill);
+    }
+
+    var transportPill = document.createElement('span');
+    transportPill.className = 'agy-cat-pill transport';
+    transportPill.textContent = item.transport === 'remote' ? 'Remote' : (item.command === 'npx' ? 'Local npx' : 'Local');
+    nameRow.appendChild(transportPill);
+
+    if (!isInstalled && item.auth === 'oauth') {
+      var oauthPill = document.createElement('span');
+      oauthPill.className = 'agy-cat-pill';
+      oauthPill.textContent = 'OAuth';
+      nameRow.appendChild(oauthPill);
+    } else if (!isInstalled && item.auth === 'vars') {
+      var varPill = document.createElement('span');
+      varPill.className = 'agy-cat-pill';
+      varPill.textContent = 'Config';
+      nameRow.appendChild(varPill);
+    }
+
+    if (item.viaPlugin) {
+      var viaBtn = document.createElement('button');
+      viaBtn.type = 'button';
+      viaBtn.className = 'agy-cat-pill plugin-link';
+      viaBtn.textContent = 'Via plugin: ' + item.viaPlugin;
+      viaBtn.addEventListener('click', function () {
+        if (store && typeof store.navigateToPlugin === 'function') {
+          closeCatalogueModal();
+          store.navigateToPlugin(item.viaPlugin);
+        } else {
+          activeTab = 'plugins';
+          selectedFilterKey = 'all';
+          searchQuery = item.viaPlugin;
+          render();
+        }
+      });
+      nameRow.appendChild(viaBtn);
+    } else if (isInstalled) {
+      var stPill = document.createElement('span');
+      if (item.forceDisabled) {
+        stPill.className = 'agy-cat-pill error';
+        stPill.textContent = 'Blocked';
+      } else if (item.disabled) {
+        stPill.className = 'agy-cat-pill disabled';
+        stPill.textContent = 'Disabled';
+      } else if (item.needsAuth) {
+        stPill.className = 'agy-cat-pill disabled';
+        stPill.textContent = 'Needs sign-in';
+      } else if (item.liveStatus === 'ready') {
+        stPill.className = 'agy-cat-pill installed';
+        stPill.textContent = item.toolCount > 0 ? ('Ready · ' + item.toolCount + ' tools') : 'Ready';
+      } else if (item.liveStatus === 'pending') {
+        stPill.className = 'agy-cat-pill disabled';
+        stPill.textContent = 'Connecting...';
+      } else if (item.liveStatus === 'error') {
+        stPill.className = 'agy-cat-pill error';
+        stPill.textContent = 'Error';
+      } else {
+        stPill.className = 'agy-cat-pill installed';
+        stPill.textContent = 'Installed';
+      }
+      nameRow.appendChild(stPill);
+    }
+
+    info.appendChild(nameRow);
+
+    var actions = document.createElement('div');
+    actions.className = 'agy-cat-row';
+
+    if (isInstalled && item.needsAuth) {
+      var signInBtn = document.createElement('button');
+      signInBtn.type = 'button';
+      signInBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+      signInBtn.textContent = 'Sign in -> Installed';
+      signInBtn.addEventListener('click', function () {
+        if (store && typeof store.navigateToInstalled === 'function') {
+          closeCatalogueModal();
+          store.navigateToInstalled();
+        } else {
+          catalogueStatus = { type: 'info', message: 'Open Customizations -> Installed to sign in to ' + item.name + '.' };
+          render();
+        }
+      });
+      actions.appendChild(signInBtn);
+    }
+
+    if (isInstalled && item.isDiskConfigured) {
+      if (!item.forceDisabled) {
+        var toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'agy-cat-btn';
+        toggleBtn.disabled = isBusy;
+        toggleBtn.textContent = item.disabled ? 'Enable' : 'Disable';
+        toggleBtn.addEventListener('click', function () {
+          var nextEnabled = Boolean(item.disabled);
+          catalogueJobsInFlight[key] = true;
+          catalogueStatus = { type: 'info', message: (nextEnabled ? 'Enabling ' : 'Disabling ') + item.name + '...' };
+          render();
+          var bRes = toggleMcpViaBridge(item.id, nextEnabled);
+          if (!bRes || !bRes.ok) {
+            delete catalogueJobsInFlight[key];
+            catalogueStatus = { type: 'err', message: (bRes && bRes.error) || ('Failed toggling ' + item.name) };
+            render();
+            return;
+          }
+          toggleLiveMcpServer(item.id, nextEnabled).then(function (rpcRes) {
+            delete catalogueJobsInFlight[key];
+            if (!rpcRes || !rpcRes.liveSynced) {
+              catalogueChangesMade = true;
+              catalogueStatus = { type: 'ok', message: item.name + (nextEnabled ? ' enabled' : ' disabled') + ' on disk. Tap Reload Core to apply.' };
+            } else {
+              catalogueStatus = { type: 'ok', message: item.name + (nextEnabled ? ' enabled.' : ' disabled.') };
+            }
+            render();
+          });
+        });
+        actions.appendChild(toggleBtn);
+      }
+
+      if (hasConfigFields) {
+        var cfgBtn = document.createElement('button');
+        cfgBtn.type = 'button';
+        cfgBtn.className = 'agy-cat-btn';
+        cfgBtn.disabled = isBusy;
+        cfgBtn.textContent = isFormOpen ? 'Close' : 'Configure';
+        cfgBtn.addEventListener('click', function () {
+          if (isFormOpen) {
+            openMcpConfigId = '';
+          } else {
+            openMcpConfigId = item.id;
+            initMcpDraft(item);
+          }
+          render();
+        });
+        actions.appendChild(cfgBtn);
+      }
+
+      var rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'agy-cat-btn agy-cat-btn-danger';
+      rmBtn.disabled = isBusy;
+      rmBtn.textContent = 'Remove';
+      rmBtn.addEventListener('click', function () {
+        catalogueJobsInFlight[key] = true;
+        catalogueStatus = { type: 'info', message: 'Removing ' + item.name + '...' };
+        render();
+        var bRes = uninstallMcpViaBridge(item.id);
+        if (!bRes || !bRes.ok) {
+          delete catalogueJobsInFlight[key];
+          catalogueStatus = { type: 'err', message: (bRes && bRes.error) || ('Failed removing ' + item.name) };
+          render();
+          return;
+        }
+        if (openMcpConfigId === item.id) openMcpConfigId = '';
+        delete mcpFormDrafts[item.id];
+        refreshLiveMcpServers(item.id).then(function (rpcRes) {
+          delete catalogueJobsInFlight[key];
+          if (!rpcRes || !rpcRes.liveSynced) {
+            catalogueChangesMade = true;
+            catalogueStatus = { type: 'ok', message: 'Removed ' + item.name + ' from mcp_config.json. Tap Reload Core to apply.' };
+          } else {
+            catalogueStatus = { type: 'ok', message: 'Removed ' + item.name + '.' };
+          }
+          render();
+        });
+      });
+      actions.appendChild(rmBtn);
+    } else if (isInstalled && item.viaPlugin) {
+      var activeVia = document.createElement('span');
+      activeVia.className = 'agy-cat-pill installed';
+      activeVia.textContent = 'Active via plugin';
+      actions.appendChild(activeVia);
+    } else if (!isInstalled) {
+      if (hasConfigFields) {
+        var openCfgBtn = document.createElement('button');
+        openCfgBtn.type = 'button';
+        openCfgBtn.className = 'agy-cat-btn ' + (isFormOpen ? '' : 'agy-cat-btn-primary');
+        openCfgBtn.disabled = isBusy;
+        openCfgBtn.textContent = isFormOpen ? 'Cancel' : 'Configure';
+        openCfgBtn.addEventListener('click', function () {
+          if (isFormOpen) {
+            openMcpConfigId = '';
+          } else {
+            openMcpConfigId = item.id;
+            initMcpDraft(item);
+          }
+          render();
+        });
+        actions.appendChild(openCfgBtn);
+      } else {
+        var instMcpBtn = document.createElement('button');
+        instMcpBtn.type = 'button';
+        instMcpBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+        instMcpBtn.disabled = isBusy;
+        instMcpBtn.textContent = isBusy ? 'Installing...' : 'Install';
+        instMcpBtn.addEventListener('click', function () {
+          var spec = item.transport === 'remote'
+            ? { id: item.id, transport: 'remote', serverUrl: item.serverUrl }
+            : { id: item.id, transport: 'stdio', command: item.command || 'npx', args: (item.args || []).slice() };
+          handleMcpInstallSubmit(item, spec, false);
+        });
+        actions.appendChild(instMcpBtn);
+      }
+    }
+
+    top.appendChild(info);
+    top.appendChild(actions);
+    card.appendChild(top);
+
+    if (item.description) {
+      var desc = document.createElement('div');
+      desc.className = 'agy-cat-desc';
+      desc.textContent = item.description;
+      card.appendChild(desc);
+    }
+
+    if (item.liveError && !item.disabled && !item.needsAuth) {
+      var errEl = document.createElement('div');
+      errEl.className = 'agy-cat-error-text';
+      var errMsg = item.liveError.length > 220 ? (item.liveError.slice(0, 217) + '...') : item.liveError;
+      errEl.textContent = 'Error: ' + errMsg;
+      card.appendChild(errEl);
+    }
+
+    var metaText = '';
+    if (item.transport === 'remote' && item.serverUrl) {
+      metaText = item.serverUrl;
+    } else if (item.command) {
+      metaText = item.command + (item.args && item.args.length > 0 ? (' ' + item.args.join(' ')) : '');
+    }
+    if (metaText) {
+      var metaEl = document.createElement('div');
+      metaEl.className = 'agy-cat-meta';
+      metaEl.textContent = metaText;
+      card.appendChild(metaEl);
+    }
+
+    if (isInstalled && ((item.envKeys && item.envKeys.length > 0) || (item.headerKeys && item.headerKeys.length > 0))) {
+      var secMeta = document.createElement('div');
+      secMeta.className = 'agy-cat-hint';
+      var parts = [];
+      if (item.envKeys && item.envKeys.length > 0) {
+        parts.push('Env: ' + item.envKeys.join(', '));
+      }
+      if (item.headerKeys && item.headerKeys.length > 0) {
+        parts.push('Headers: ' + item.headerKeys.join(', '));
+      }
+      secMeta.textContent = 'Configured ' + parts.join(' · ');
+      card.appendChild(secMeta);
+    }
+
+    // Inline variable / secret configuration form
+    if (isFormOpen && hasConfigFields) {
+      var draft = initMcpDraft(item);
+      var form = document.createElement('div');
+      form.className = 'agy-cat-form';
+      form.setAttribute('data-agy-mcp-config-form', item.id);
+
+      var isReconfig = Boolean(item.isInstalled && item.isDiskConfigured);
+      editableVars.forEach(function (v) {
+        var field = document.createElement('div');
+        field.className = 'agy-cat-field';
+
+        var lbl = document.createElement('label');
+        lbl.className = 'agy-cat-label';
+        lbl.textContent = (v.label || v.name) + (v.required && !isReconfig ? ' *' : '');
+        field.appendChild(lbl);
+
+        var inp = document.createElement('input');
+        inp.type = v.isSecret ? 'password' : 'text';
+        inp.className = 'agy-cat-input';
+        inp.autocomplete = 'off';
+        inp.setAttribute('data-agy-mcp-var', v.name);
+        inp.setAttribute('data-agy-focus-id', 'mcp-var:' + item.id + ':' + v.name);
+        if (isReconfig && v.isSecret) {
+          inp.placeholder = 'Configured — leave blank to keep';
+        } else {
+          inp.placeholder = v.placeholder || v.defaultValue || '';
+        }
+        inp.value = draft[v.name] || '';
+        inp.addEventListener('input', function (ev) {
+          draft[v.name] = ev.target.value || '';
+        });
+        field.appendChild(inp);
+
+        if (isReconfig && v.isSecret) {
+          var hint = document.createElement('div');
+          hint.className = 'agy-cat-hint';
+          hint.textContent = 'Configured — leave blank to keep existing secret.';
+          field.appendChild(hint);
+        }
+        form.appendChild(field);
+      });
+
+      var formBtns = document.createElement('div');
+      formBtns.className = 'agy-cat-row';
+
+      var saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+      saveBtn.disabled = isBusy;
+      saveBtn.textContent = isReconfig ? 'Save Changes' : 'Save & Install';
+      saveBtn.addEventListener('click', function () {
+        var built = buildMcpPayloadFromForm(item, draft);
+        if (!built.ok) {
+          catalogueStatus = { type: 'err', message: built.error || 'Missing required MCP fields.' };
+          render();
+          return;
+        }
+        handleMcpInstallSubmit(item, built.spec, isReconfig);
+      });
+
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'agy-cat-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', function () {
+        openMcpConfigId = '';
+        render();
+      });
+
+      formBtns.appendChild(saveBtn);
+      formBtns.appendChild(cancelBtn);
+      form.appendChild(formBtns);
+      card.appendChild(form);
+    }
+
+    return card;
+  }
+
+  function renderCustomMcpForm() {
+    var form = document.createElement('div');
+    form.className = 'agy-cat-form';
+    form.setAttribute('data-agy-custom-mcp-form', '1');
+
+    var topRow = document.createElement('div');
+    topRow.className = 'agy-cat-row';
+    topRow.style.justifyContent = 'space-between';
+
+    var formTitle = document.createElement('span');
+    formTitle.className = 'agy-cat-label';
+    formTitle.textContent = 'Add Custom MCP Server';
+
+    var seg = document.createElement('div');
+    seg.className = 'agy-cat-seg';
+
+    var btnRemote = document.createElement('button');
+    btnRemote.type = 'button';
+    btnRemote.className = 'agy-cat-seg-btn' + (customMcpDraft.transport === 'remote' ? ' active' : '');
+    btnRemote.textContent = 'Remote URL';
+    btnRemote.addEventListener('click', function () {
+      customMcpDraft.transport = 'remote';
+      render();
+    });
+
+    var btnLocal = document.createElement('button');
+    btnLocal.type = 'button';
+    btnLocal.className = 'agy-cat-seg-btn' + (customMcpDraft.transport === 'stdio' ? ' active' : '');
+    btnLocal.textContent = 'Local npx';
+    btnLocal.addEventListener('click', function () {
+      customMcpDraft.transport = 'stdio';
+      render();
+    });
+
+    seg.appendChild(btnRemote);
+    seg.appendChild(btnLocal);
+    topRow.appendChild(formTitle);
+    topRow.appendChild(seg);
+    form.appendChild(topRow);
+
+    if (customMcpDraft.transport === 'remote') {
+      var urlField = document.createElement('div');
+      urlField.className = 'agy-cat-field';
+      var urlLbl = document.createElement('label');
+      urlLbl.className = 'agy-cat-label';
+      urlLbl.textContent = 'Server URL (HTTPS) *';
+      var urlInp = document.createElement('input');
+      urlInp.type = 'text';
+      urlInp.className = 'agy-cat-input';
+      urlInp.placeholder = 'https://mcp.example.com/mcp';
+      urlInp.value = customMcpDraft.serverUrl;
+      urlInp.setAttribute('data-agy-custom-mcp-url', '1');
+      urlInp.setAttribute('data-agy-focus-id', 'custom-mcp:serverUrl');
+      urlInp.addEventListener('input', function (e) { customMcpDraft.serverUrl = e.target.value || ''; });
+      urlField.appendChild(urlLbl);
+      urlField.appendChild(urlInp);
+      form.appendChild(urlField);
+
+      var idFieldR = document.createElement('div');
+      idFieldR.className = 'agy-cat-field';
+      var idLblR = document.createElement('label');
+      idLblR.className = 'agy-cat-label';
+      idLblR.textContent = 'Server ID (optional)';
+      var idInpR = document.createElement('input');
+      idInpR.type = 'text';
+      idInpR.className = 'agy-cat-input';
+      idInpR.placeholder = 'Auto-derived from hostname (e.g. example)';
+      idInpR.value = customMcpDraft.id;
+      idInpR.setAttribute('data-agy-custom-mcp-id', '1');
+      idInpR.setAttribute('data-agy-focus-id', 'custom-mcp:id');
+      idInpR.addEventListener('input', function (e) { customMcpDraft.id = e.target.value || ''; });
+      idFieldR.appendChild(idLblR);
+      idFieldR.appendChild(idInpR);
+      form.appendChild(idFieldR);
+
+      var hdrRow = document.createElement('div');
+      hdrRow.className = 'agy-cat-row';
+      var hNameInp = document.createElement('input');
+      hNameInp.type = 'text';
+      hNameInp.className = 'agy-cat-input';
+      hNameInp.placeholder = 'Optional Header (e.g. Authorization)';
+      hNameInp.value = customMcpDraft.headerName;
+      hNameInp.setAttribute('data-agy-focus-id', 'custom-mcp:headerName');
+      hNameInp.addEventListener('input', function (e) { customMcpDraft.headerName = e.target.value || ''; });
+
+      var hValInp = document.createElement('input');
+      hValInp.type = 'password';
+      hValInp.className = 'agy-cat-input';
+      hValInp.autocomplete = 'off';
+      hValInp.placeholder = 'Optional Header Value (secret)';
+      hValInp.value = customMcpDraft.headerValue;
+      hValInp.setAttribute('data-agy-focus-id', 'custom-mcp:headerValue');
+      hValInp.addEventListener('input', function (e) { customMcpDraft.headerValue = e.target.value || ''; });
+
+      hdrRow.appendChild(hNameInp);
+      hdrRow.appendChild(hValInp);
+      form.appendChild(hdrRow);
+    } else {
+      var pkgField = document.createElement('div');
+      pkgField.className = 'agy-cat-field';
+      var pkgLbl = document.createElement('label');
+      pkgLbl.className = 'agy-cat-label';
+      pkgLbl.textContent = 'npm Package (run via npx -y) *';
+      var pkgInp = document.createElement('input');
+      pkgInp.type = 'text';
+      pkgInp.className = 'agy-cat-input';
+      pkgInp.placeholder = '@scope/mcp-server or my-mcp@latest';
+      pkgInp.value = customMcpDraft.npxPackage;
+      pkgInp.setAttribute('data-agy-custom-mcp-pkg', '1');
+      pkgInp.setAttribute('data-agy-focus-id', 'custom-mcp:npxPackage');
+      pkgInp.addEventListener('input', function (e) { customMcpDraft.npxPackage = e.target.value || ''; });
+      pkgField.appendChild(pkgLbl);
+      pkgField.appendChild(pkgInp);
+      form.appendChild(pkgField);
+
+      var argsField = document.createElement('div');
+      argsField.className = 'agy-cat-field';
+      var argsLbl = document.createElement('label');
+      argsLbl.className = 'agy-cat-label';
+      argsLbl.textContent = 'Extra CLI Args (optional, space-separated)';
+      var argsInp = document.createElement('input');
+      argsInp.type = 'text';
+      argsInp.className = 'agy-cat-input';
+      argsInp.placeholder = 'e.g. --mcp /storage/emulated/0/Documents';
+      argsInp.value = customMcpDraft.npxArgs;
+      argsInp.setAttribute('data-agy-focus-id', 'custom-mcp:npxArgs');
+      argsInp.addEventListener('input', function (e) { customMcpDraft.npxArgs = e.target.value || ''; });
+      argsField.appendChild(argsLbl);
+      argsField.appendChild(argsInp);
+      form.appendChild(argsField);
+
+      var idFieldL = document.createElement('div');
+      idFieldL.className = 'agy-cat-field';
+      var idLblL = document.createElement('label');
+      idLblL.className = 'agy-cat-label';
+      idLblL.textContent = 'Server ID (optional)';
+      var idInpL = document.createElement('input');
+      idInpL.type = 'text';
+      idInpL.className = 'agy-cat-input';
+      idInpL.placeholder = 'Auto-derived from package name';
+      idInpL.value = customMcpDraft.id;
+      idInpL.setAttribute('data-agy-custom-mcp-id', '1');
+      idInpL.setAttribute('data-agy-focus-id', 'custom-mcp:id');
+      idInpL.addEventListener('input', function (e) { customMcpDraft.id = e.target.value || ''; });
+      idFieldL.appendChild(idLblL);
+      idFieldL.appendChild(idInpL);
+      form.appendChild(idFieldL);
+
+      var envRow = document.createElement('div');
+      envRow.className = 'agy-cat-row';
+      var eNameInp = document.createElement('input');
+      eNameInp.type = 'text';
+      eNameInp.className = 'agy-cat-input';
+      eNameInp.placeholder = 'Optional Env Var (e.g. API_KEY)';
+      eNameInp.value = customMcpDraft.envName;
+      eNameInp.setAttribute('data-agy-focus-id', 'custom-mcp:envName');
+      eNameInp.addEventListener('input', function (e) { customMcpDraft.envName = e.target.value || ''; });
+
+      var eValInp = document.createElement('input');
+      eValInp.type = 'password';
+      eValInp.className = 'agy-cat-input';
+      eValInp.autocomplete = 'off';
+      eValInp.placeholder = 'Optional Env Value (secret)';
+      eValInp.value = customMcpDraft.envValue;
+      eValInp.setAttribute('data-agy-focus-id', 'custom-mcp:envValue');
+      eValInp.addEventListener('input', function (e) { customMcpDraft.envValue = e.target.value || ''; });
+
+      envRow.appendChild(eNameInp);
+      envRow.appendChild(eValInp);
+      form.appendChild(envRow);
+    }
+
+    var btnRow = document.createElement('div');
+    btnRow.className = 'agy-cat-row';
+
+    var addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'agy-cat-btn agy-cat-btn-primary';
+    addBtn.textContent = 'Add MCP Server';
+    addBtn.addEventListener('click', function () {
+      var spec;
+      var derivedId = customMcpDraft.id.trim();
+      if (customMcpDraft.transport === 'remote') {
+        var uCheck = validateCatalogueMcpUrl(customMcpDraft.serverUrl);
+        if (!uCheck.ok) {
+          catalogueStatus = { type: 'err', message: uCheck.error };
+          render();
+          return;
+        }
+        if (!derivedId) derivedId = deriveMcpIdFromSource('remote', uCheck.url);
+        spec = { id: derivedId, transport: 'remote', serverUrl: uCheck.url };
+        var hKey = customMcpDraft.headerName.trim();
+        var hVal = customMcpDraft.headerValue;
+        if (hKey) {
+          spec.headers = {};
+          spec.headers[hKey] = hVal;
+        }
+      } else {
+        var pkgCheck = validateCustomNpxPackage(customMcpDraft.npxPackage);
+        if (!pkgCheck.ok) {
+          catalogueStatus = { type: 'err', message: pkgCheck.error };
+          render();
+          return;
+        }
+        if (!derivedId) derivedId = deriveMcpIdFromSource('stdio', pkgCheck.pkg);
+        var args = ['-y', pkgCheck.pkg];
+        var extraRaw = customMcpDraft.npxArgs.trim();
+        if (extraRaw) {
+          var parts = extraRaw.split(/\s+/).filter(Boolean);
+          for (var p = 0; p < parts.length; p++) args.push(parts[p]);
+        }
+        spec = { id: derivedId, transport: 'stdio', command: 'npx', args: args };
+        var eKey = customMcpDraft.envName.trim();
+        var eVal = customMcpDraft.envValue;
+        if (eKey) {
+          spec.env = {};
+          spec.env[eKey] = eVal;
+        }
+      }
+
+      var fullCheck = validateCatalogueMcpConfig(spec);
+      if (!fullCheck.ok) {
+        catalogueStatus = { type: 'err', message: fullCheck.error };
+        render();
+        return;
+      }
+
+      var bRes = installMcpViaBridge(spec);
+      if (!bRes || !bRes.ok) {
+        catalogueStatus = { type: 'err', message: (bRes && bRes.error) || 'Failed adding custom MCP server.' };
+        render();
+        return;
+      }
+
+      showCustomMcpForm = false;
+      customMcpDraft = {
+        transport: customMcpDraft.transport,
+        id: '',
+        serverUrl: '',
+        headerName: '',
+        headerValue: '',
+        npxPackage: '',
+        npxArgs: '',
+        envName: '',
+        envValue: ''
+      };
+      catalogueStatus = { type: 'info', message: 'Connecting ' + spec.id + '...' };
+      render();
+      refreshLiveMcpServers(spec.id).then(function (rpcRes) {
+        if (!rpcRes || !rpcRes.liveSynced) {
+          catalogueChangesMade = true;
+          catalogueStatus = { type: 'ok', message: spec.id + ' added to mcp_config.json. Tap Reload Core to connect.' };
+        } else {
+          catalogueStatus = { type: 'ok', message: 'Added custom MCP server ' + spec.id + '.' };
+        }
+        render();
+      });
+    });
+
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'agy-cat-btn';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', function () {
+      showCustomMcpForm = false;
+      render();
+    });
+
+    btnRow.appendChild(addBtn);
+    btnRow.appendChild(cancelBtn);
+    form.appendChild(btnRow);
+    return form;
+  }
 
   function renderItemCard(item, store) {
+    if (item.isMcp) {
+      return renderMcpCard(item, store);
+    }
+
     var key = (item.isPlugin ? 'plugin:' : 'skill:') + item.id;
     var isBusy = Boolean(catalogueJobsInFlight[key]);
     var isInstalled = Boolean(item.isInstalled);
@@ -307,7 +1167,7 @@ function openCatalogueModal(initialTab) {
             store.navigateToPlugin(item.viaPluginId);
           } else {
             activeTab = 'plugins';
-            selectedCategory = 'All';
+            selectedFilterKey = 'all';
             searchQuery = item.viaPluginId || item.viaPlugin;
             render();
           }
@@ -490,61 +1350,68 @@ function openCatalogueModal(initialTab) {
   function render() {
     var bodyEl = modal.querySelector('.agy-cat-body');
     var prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+    var activeFocusId = '';
+    var activeSelStart = null;
+    var activeSelEnd = null;
+    try {
+      var ae = document.activeElement;
+      if (ae && typeof ae.getAttribute === 'function' && (!modal.contains || modal.contains(ae))) {
+        var fid = ae.getAttribute('data-agy-focus-id');
+        if (fid && /^[a-zA-Z0-9_.:-]+$/.test(fid)) {
+          activeFocusId = fid;
+          if (typeof ae.selectionStart === 'number') activeSelStart = ae.selectionStart;
+          if (typeof ae.selectionEnd === 'number') activeSelEnd = ae.selectionEnd;
+        }
+      }
+    } catch (_) {}
 
     var store = getCustomizationsStore();
     var synced = buildSyncedCatalogueState();
     var items;
     if (activeTab === 'installed') {
-      items = synced.installedPlugins.concat(synced.installedSkills);
+      items = synced.installedPlugins.concat(synced.installedSkills, synced.installedMcps);
     } else if (activeTab === 'plugins') {
       items = synced.plugins;
-    } else {
+    } else if (activeTab === 'skills') {
       items = synced.skills;
+    } else {
+      items = synced.mcps;
     }
 
-    var categories = ['All'];
-    var catMap = { All: true };
-    if (activeTab === 'installed') {
-      ['Plugins', 'Skills', 'Plugin Skills', 'Built-in'].forEach(function (c) {
-        catMap[c] = true;
-        categories.push(c);
-      });
-    } else {
-      catMap.Installed = true;
-      categories.push('Installed');
-      if (activeTab === 'skills') {
-        catMap['Plugin Skills'] = true;
-        categories.push('Plugin Skills');
+    var filterChips = buildCatalogueFilterChips(activeTab, items);
+    var hasSelectedChip = false;
+    for (var fc = 0; fc < filterChips.length; fc++) {
+      if (filterChips[fc].key === selectedFilterKey) {
+        hasSelectedChip = true;
+        break;
       }
-      items.forEach(function (it) {
-        if (it.category && !catMap[it.category]) {
-          catMap[it.category] = true;
-          categories.push(it.category);
-        }
-      });
     }
-    if (!catMap[selectedCategory]) {
-      selectedCategory = 'All';
+    if (!hasSelectedChip) {
+      selectedFilterKey = 'all';
     }
 
     var qLower = searchQuery.trim().toLowerCase();
     var filtered = items.filter(function (it) {
-      if (selectedCategory === 'Installed' && !it.isInstalled) return false;
-      else if (selectedCategory === 'Plugins' && !it.isPlugin) return false;
-      else if (selectedCategory === 'Skills' && it.isPlugin) return false;
-      else if (selectedCategory === 'Plugin Skills' && (it.isPlugin || !it.viaPlugin)) return false;
-      else if (selectedCategory === 'Built-in' && !it.isBuiltin) return false;
-      else if (selectedCategory !== 'All' && selectedCategory !== 'Installed' && selectedCategory !== 'Plugins' && selectedCategory !== 'Skills' && selectedCategory !== 'Plugin Skills' && selectedCategory !== 'Built-in' && it.category !== selectedCategory) {
-        return false;
-      }
+      if (!matchesCatalogueFilter(it, selectedFilterKey)) return false;
       if (qLower) {
-        var hay = ((it.displayName || '') + ' ' + it.name + ' ' + it.id + ' ' + (it.category || '') + ' ' + (it.viaPlugin || '') + ' ' + (it.description || '')).toLowerCase();
+        var hay = (
+          (it.displayName || '') + ' ' +
+          (it.name || '') + ' ' +
+          (it.id || '') + ' ' +
+          (it.category || '') + ' ' +
+          (it.viaPlugin || '') + ' ' +
+          (it.transport || '') + ' ' +
+          (it.serverUrl || '') + ' ' +
+          (it.command || '') + ' ' +
+          (Array.isArray(it.args) ? it.args.join(' ') : '') + ' ' +
+          (it.description || '')
+        ).toLowerCase();
         if (hay.indexOf(qLower) === -1) return false;
       }
       return true;
     });
 
-    shell.innerHTML = '';
+    clearElementChildren(shell);
 
     // Header
     var header = document.createElement('div');
@@ -554,12 +1421,12 @@ function openCatalogueModal(initialTab) {
     titleWrap.style.flex = '1';
     var h2 = document.createElement('h2');
     h2.className = 'agy-cat-title';
-    h2.textContent = 'Skills & Plugins Catalogue';
+    h2.textContent = 'Skills, Plugins & MCP Catalogue';
     var sub = document.createElement('div');
     sub.className = 'agy-cat-subtitle';
-    sub.textContent = synced.hasLiveStore
-      ? 'Synced with Customizations -> Installed (' + synced.counts.installedPlugins + ' plugins, ' + synced.counts.installedSkills + ' skills)'
-      : 'Install community plugins, quality filters, and agent skills directly into ~/.gemini/config';
+    sub.textContent = (synced.hasLiveStore || synced.hasLiveMcpStates)
+      ? 'Synced with Customizations -> Installed (' + synced.counts.installedPlugins + ' plugins, ' + synced.counts.installedSkills + ' skills, ' + synced.counts.installedMcps + ' MCP)'
+      : 'Install community plugins, agent skills, and MCP servers directly into ~/.gemini/config';
     titleWrap.appendChild(h2);
     titleWrap.appendChild(sub);
 
@@ -570,43 +1437,33 @@ function openCatalogueModal(initialTab) {
     var body = document.createElement('div');
     body.className = 'agy-cat-body';
 
-    // Tabs
+    // Tabs (4 tabs: Installed, Plugins, Skills, MCP)
     var tabs = document.createElement('div');
     tabs.className = 'agy-cat-tabs';
 
-    var tabInstalled = document.createElement('button');
-    tabInstalled.type = 'button';
-    tabInstalled.className = 'agy-cat-tab' + (activeTab === 'installed' ? ' active' : '');
-    tabInstalled.textContent = 'Installed (' + synced.counts.totalInstalled + ')';
-    tabInstalled.addEventListener('click', function () {
-      activeTab = 'installed';
-      selectedCategory = 'All';
-      render();
+    var tabDefs = [
+      { id: 'installed', label: 'Installed (' + synced.counts.totalInstalled + ')' },
+      { id: 'plugins', label: 'Plugins (' + synced.plugins.length + ')' },
+      { id: 'skills', label: 'Skills (' + synced.skills.length + ')' },
+      { id: 'mcp', label: 'MCP (' + synced.mcps.length + ')' }
+    ];
+    tabDefs.forEach(function (td) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'agy-cat-tab' + (activeTab === td.id ? ' active' : '');
+      btn.setAttribute('data-agy-cat-tab', td.id);
+      btn.textContent = td.label;
+      btn.addEventListener('click', function () {
+        activeTab = td.id;
+        selectedFilterKey = 'all';
+        openMcpConfigId = '';
+        if (td.id === 'mcp' || td.id === 'installed') {
+          fetchLiveMcpStates();
+        }
+        render();
+      });
+      tabs.appendChild(btn);
     });
-
-    var tabPlugins = document.createElement('button');
-    tabPlugins.type = 'button';
-    tabPlugins.className = 'agy-cat-tab' + (activeTab === 'plugins' ? ' active' : '');
-    tabPlugins.textContent = 'Plugins (' + synced.plugins.length + ')';
-    tabPlugins.addEventListener('click', function () {
-      activeTab = 'plugins';
-      selectedCategory = 'All';
-      render();
-    });
-
-    var tabSkills = document.createElement('button');
-    tabSkills.type = 'button';
-    tabSkills.className = 'agy-cat-tab' + (activeTab === 'skills' ? ' active' : '');
-    tabSkills.textContent = 'Skills (' + synced.skills.length + ')';
-    tabSkills.addEventListener('click', function () {
-      activeTab = 'skills';
-      selectedCategory = 'All';
-      render();
-    });
-
-    tabs.appendChild(tabInstalled);
-    tabs.appendChild(tabPlugins);
-    tabs.appendChild(tabSkills);
     body.appendChild(tabs);
 
     if (catalogueStatus.message) {
@@ -622,14 +1479,17 @@ function openCatalogueModal(initialTab) {
     var searchInput = document.createElement('input');
     searchInput.type = 'text';
     searchInput.className = 'agy-cat-input';
-    searchInput.placeholder = 'Search ' + activeTab + ' by name, plugin, category, or description...';
+    searchInput.placeholder = activeTab === 'mcp'
+      ? 'Search MCP servers by name, category, URL, or package...'
+      : ('Search ' + activeTab + ' by name, plugin, category, or description...');
     searchInput.value = searchQuery;
     searchInput.setAttribute('data-agy-cat-search', '1');
+    searchInput.setAttribute('data-agy-focus-id', 'search');
     searchInput.addEventListener('input', function (e) {
       searchQuery = e.target.value || '';
       render();
       var refocused = modal.querySelector('[data-agy-cat-search]');
-      if (refocused) {
+      if (refocused && typeof refocused.focus === 'function') {
         refocused.focus();
         try { refocused.setSelectionRange(searchQuery.length, searchQuery.length); } catch (_) {}
       }
@@ -637,7 +1497,7 @@ function openCatalogueModal(initialTab) {
     searchRow.appendChild(searchInput);
     body.appendChild(searchRow);
 
-    if (activeTab !== 'installed') {
+    if (activeTab === 'plugins' || activeTab === 'skills') {
       // Custom GitHub URL install row
       var customRow = document.createElement('div');
       customRow.className = 'agy-cat-row';
@@ -647,6 +1507,7 @@ function openCatalogueModal(initialTab) {
       urlInput.className = 'agy-cat-input';
       urlInput.placeholder = 'GitHub repo URL...';
       urlInput.value = customRepoUrl;
+      urlInput.setAttribute('data-agy-focus-id', 'custom-url');
       urlInput.addEventListener('input', function (e) {
         customRepoUrl = e.target.value || '';
       });
@@ -661,11 +1522,17 @@ function openCatalogueModal(initialTab) {
           render();
           return;
         }
+        var detectedCat = detectCatalogueCategory({
+          id: check.id,
+          name: check.name,
+          repoUrl: check.url,
+          subPath: check.subPath
+        });
         var res = installCatalogueItemViaBridge({
           id: check.id,
           name: check.name,
           description: 'Custom ' + (activeTab === 'plugins' ? 'plugin' : 'skill') + ' from ' + check.url,
-          category: 'Custom',
+          category: detectedCat,
           isPlugin: activeTab === 'plugins',
           repoUrl: check.url,
           subPath: check.subPath
@@ -683,18 +1550,58 @@ function openCatalogueModal(initialTab) {
       customRow.appendChild(urlInput);
       customRow.appendChild(urlBtn);
       body.appendChild(customRow);
+    } else if (activeTab === 'mcp') {
+      var mcpCtrlRow = document.createElement('div');
+      mcpCtrlRow.className = 'agy-cat-row';
+      mcpCtrlRow.style.justifyContent = 'space-between';
+
+      var addCustomMcpBtn = document.createElement('button');
+      addCustomMcpBtn.type = 'button';
+      addCustomMcpBtn.className = 'agy-cat-btn ' + (showCustomMcpForm ? '' : 'agy-cat-btn-primary');
+      addCustomMcpBtn.setAttribute('data-agy-toggle-custom-mcp', '1');
+      addCustomMcpBtn.textContent = showCustomMcpForm ? 'Hide Custom MCP Form' : '+ Custom MCP';
+      addCustomMcpBtn.addEventListener('click', function () {
+        showCustomMcpForm = !showCustomMcpForm;
+        render();
+      });
+
+      var refreshMcpBtn = document.createElement('button');
+      refreshMcpBtn.type = 'button';
+      refreshMcpBtn.className = 'agy-cat-btn';
+      refreshMcpBtn.textContent = 'Sync Live Status';
+      refreshMcpBtn.addEventListener('click', function () {
+        catalogueStatus = { type: 'info', message: 'Refreshing live MCP server states...' };
+        render();
+        fetchLiveMcpStates().then(function (r) {
+          if (r && r.ok) {
+            catalogueStatus = { type: 'ok', message: 'Synced ' + r.states.length + ' live MCP server state(s).' };
+          } else {
+            catalogueStatus = { type: 'info', message: 'Showing saved mcp_config.json entries (Core RPC unavailable).' };
+          }
+          render();
+        });
+      });
+
+      mcpCtrlRow.appendChild(addCustomMcpBtn);
+      mcpCtrlRow.appendChild(refreshMcpBtn);
+      body.appendChild(mcpCtrlRow);
+
+      if (showCustomMcpForm) {
+        body.appendChild(renderCustomMcpForm());
+      }
     }
 
-    // Category filter chips
+    // Dynamic typed filter chips (only non-empty chips)
     var chips = document.createElement('div');
     chips.className = 'agy-cat-chips';
-    categories.forEach(function (cat) {
+    filterChips.forEach(function (fcObj) {
       var chip = document.createElement('button');
       chip.type = 'button';
-      chip.className = 'agy-cat-chip' + (selectedCategory === cat ? ' active' : '');
-      chip.textContent = cat;
+      chip.className = 'agy-cat-chip' + (selectedFilterKey === fcObj.key ? ' active' : '');
+      chip.setAttribute('data-agy-filter-key', fcObj.key);
+      chip.textContent = fcObj.label + ' (' + fcObj.count + ')';
       chip.addEventListener('click', function () {
-        selectedCategory = cat;
+        selectedFilterKey = fcObj.key;
         render();
       });
       chips.appendChild(chip);
@@ -710,12 +1617,13 @@ function openCatalogueModal(initialTab) {
       empty.style.padding = '16px 0';
       empty.style.textAlign = 'center';
       empty.textContent = activeTab === 'installed'
-        ? 'No installed plugins or skills match your filter.'
-        : 'No ' + activeTab + ' match your search.';
+        ? 'No installed plugins, skills, or MCP servers match your filter.'
+        : (activeTab === 'mcp' ? 'No MCP servers match your filter.' : ('No ' + activeTab + ' match your search.'));
       list.appendChild(empty);
     } else if (activeTab === 'installed') {
       var instPlugins = filtered.filter(function (it) { return it.isPlugin; });
-      var instSkills = filtered.filter(function (it) { return !it.isPlugin; });
+      var instSkills = filtered.filter(function (it) { return !it.isPlugin && !it.isMcp; });
+      var instMcps = filtered.filter(function (it) { return it.isMcp; });
       if (instPlugins.length > 0) {
         var pHdr = document.createElement('div');
         pHdr.className = 'agy-cat-section-label';
@@ -729,6 +1637,13 @@ function openCatalogueModal(initialTab) {
         sHdr.textContent = 'Skills (' + instSkills.length + ')';
         list.appendChild(sHdr);
         instSkills.forEach(function (it) { list.appendChild(renderItemCard(it, store)); });
+      }
+      if (instMcps.length > 0) {
+        var mHdr = document.createElement('div');
+        mHdr.className = 'agy-cat-section-label';
+        mHdr.textContent = 'MCP Servers (' + instMcps.length + ')';
+        list.appendChild(mHdr);
+        instMcps.forEach(function (it) { list.appendChild(renderMcpCard(it, store)); });
       }
     } else {
       filtered.forEach(function (item) {
@@ -747,7 +1662,7 @@ function openCatalogueModal(initialTab) {
 
     var countHint = document.createElement('div');
     countHint.className = 'agy-cat-subtitle';
-    countHint.textContent = 'Synced: ' + synced.counts.installedPlugins + ' plugin(s), ' + synced.counts.installedSkills + ' skill(s)';
+    countHint.textContent = 'Synced: ' + synced.counts.installedPlugins + ' plugin(s), ' + synced.counts.installedSkills + ' skill(s), ' + synced.counts.installedMcps + ' MCP';
 
     var footerBtns = document.createElement('div');
     footerBtns.className = 'agy-cat-row';
@@ -772,7 +1687,7 @@ function openCatalogueModal(initialTab) {
       reloadBtn.addEventListener('click', function () {
         if (restartCoreViaBridge()) {
           catalogueChangesMade = false;
-          catalogueStatus = { type: 'ok', message: 'Core Engine restarting to index updated skills & plugins...' };
+          catalogueStatus = { type: 'ok', message: 'Core Engine restarting to index updated skills, plugins & MCP...' };
           render();
         }
       });
@@ -782,6 +1697,18 @@ function openCatalogueModal(initialTab) {
     footer.appendChild(countHint);
     footer.appendChild(footerBtns);
     shell.appendChild(footer);
+
+    if (activeFocusId) {
+      try {
+        var restoreEl = modal.querySelector('[data-agy-focus-id="' + activeFocusId + '"]');
+        if (restoreEl && typeof restoreEl.focus === 'function') {
+          restoreEl.focus();
+          if (activeSelStart !== null && typeof restoreEl.setSelectionRange === 'function') {
+            restoreEl.setSelectionRange(activeSelStart, activeSelEnd !== null ? activeSelEnd : activeSelStart);
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   activeCatalogueRender = render;
