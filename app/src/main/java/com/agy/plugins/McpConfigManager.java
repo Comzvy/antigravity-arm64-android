@@ -108,10 +108,10 @@ final class McpConfigManager {
             "(?i)(postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?|mssql|sqlserver)://[^\\s\"']+");
 
     private static final Pattern URI_USERINFO_PATTERN = Pattern.compile(
-            "(?i)^([a-z][a-z0-9+.-]*://)([^/@\\s]+)@(.*)$");
+            "(?i)^([a-z][a-z0-9+.-]*://)([^/?#\\s]+)@(.*)$");
 
     private static final Pattern EMBEDDED_URI_USERINFO_PATTERN = Pattern.compile(
-            "(?i)([a-z][a-z0-9+.-]*://)([^/@\\s]+)@");
+            "(?i)([a-z][a-z0-9+.-]*://)([^/?#\\s]+)@");
 
     private static final Pattern AUTH_HEADER_PATTERN = Pattern.compile(
             "(?i)^((?:proxy-)?authorization\\s*:\\s*)(.+)$");
@@ -261,10 +261,11 @@ final class McpConfigManager {
                     "header"
             );
 
-            // Clean stdio-only keys if converting from stdio -> remote; preserve extra/unknown fields.
+            // Clean stdio-only & legacy url keys; preserve extra/unknown fields.
             updated.remove("command");
             updated.remove("args");
             updated.remove("env");
+            updated.remove("url");
             updated.put("serverUrl", serverUrl);
             if (mergedHeaders.length() > 0) {
                 updated.put("headers", mergedHeaders);
@@ -286,8 +287,9 @@ final class McpConfigManager {
                     "env"
             );
 
-            // Clean remote-only keys if converting from remote -> stdio; preserve extra/unknown fields.
+            // Clean remote-only & legacy url keys if converting from remote -> stdio; preserve extra/unknown fields.
             updated.remove("serverUrl");
+            updated.remove("url");
             updated.remove("headers");
             updated.put("command", command);
             if (mergedArgs != null) {
@@ -779,8 +781,7 @@ final class McpConfigManager {
         if (URI_USERINFO_PATTERN.matcher(arg).matches()) {
             return redactServerUrl(arg);
         }
-        if (arg.startsWith("https://") || arg.startsWith("http://")
-                || arg.startsWith("wss://") || arg.startsWith("ws://")) {
+        if (startsWithWebSchemeIgnoreCase(arg)) {
             return redactServerUrl(arg);
         }
         if (arg.startsWith("-")) {
@@ -790,8 +791,7 @@ final class McpConfigManager {
                 String rhs = arg.substring(eq + 1);
                 if (DATABASE_URI_PATTERN.matcher(rhs).matches()
                         || URI_USERINFO_PATTERN.matcher(rhs).matches()
-                        || rhs.startsWith("https://") || rhs.startsWith("http://")
-                        || rhs.startsWith("wss://") || rhs.startsWith("ws://")) {
+                        || startsWithWebSchemeIgnoreCase(rhs)) {
                     return prefix + redactServerUrl(rhs);
                 }
             }
@@ -807,6 +807,16 @@ final class McpConfigManager {
             result = BEARER_TOKEN_PATTERN.matcher(result).replaceAll("$1" + REDACTED_PLACEHOLDER);
         }
         return result;
+    }
+
+    private static boolean startsWithWebSchemeIgnoreCase(String s) {
+        if (s == null) {
+            return false;
+        }
+        return s.regionMatches(true, 0, "https://", 0, 8)
+                || s.regionMatches(true, 0, "http://", 0, 7)
+                || s.regionMatches(true, 0, "wss://", 0, 6)
+                || s.regionMatches(true, 0, "ws://", 0, 5);
     }
 
     static String redactServerUrl(String rawUrl) {

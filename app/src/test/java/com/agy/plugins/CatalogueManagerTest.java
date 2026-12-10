@@ -1049,14 +1049,19 @@ public final class CatalogueManagerTest {
             assertEq("sync mcp returns kind=mcp", "mcp", syncNullObj.getString("kind"));
             assertFalse("sync mcp never invokes EventEmitter", emitterCalled[0]);
 
-            // Verify additional inline arg redaction patterns (--url=postgres://, --token -dashSecret, query fragment)
+            // Verify additional inline arg redaction patterns (--url=postgres://, --token -dashSecret,
+            // uppercase schemes, query email '@', and password containing '@')
             JSONArray extraArgs = new JSONArray(Arrays.asList(
                     "-y",
                     "shadcn@latest",
                     "--url=postgres://u:p@host:5432/db",
                     "--endpoint=https://api.example.com/mcp?v=2&token=secretTok",
                     "--token",
-                    "-dashPrefixedSecretToken"
+                    "-dashPrefixedSecretToken",
+                    "HTTPS://api.example.com/mcp?api_key=UPPER_SECRET&mode=fast",
+                    "--endpoint=HTTPS://api.example.com/mcp?token=UPPER_FLAG_SECRET",
+                    "https://mcp.example.com?email=alice@example.com",
+                    "https://user:p@ss@host.example.com/mcp?api_key=k1"
             ));
             JSONArray redactedExtra = McpConfigManager.redactArgs(extraArgs);
             assertEq("benign npm tag untouched", "shadcn@latest", redactedExtra.getString(1));
@@ -1065,6 +1070,61 @@ public final class CatalogueManagerTest {
                     "--endpoint=https://api.example.com/mcp?v=2&token=<redacted>", redactedExtra.getString(3));
             assertEq("--token flag kept", "--token", redactedExtra.getString(4));
             assertEq("dash-prefixed split token redacted", "<redacted>", redactedExtra.getString(5));
+            assertEq("uppercase HTTPS scheme query secret redacted",
+                    "HTTPS://api.example.com/mcp?api_key=<redacted>&mode=fast", redactedExtra.getString(6));
+            assertEq("uppercase --endpoint=HTTPS scheme token redacted",
+                    "--endpoint=HTTPS://api.example.com/mcp?token=<redacted>", redactedExtra.getString(7));
+            assertEq("query email @ not over-matched as userinfo",
+                    "https://mcp.example.com?email=alice@example.com", redactedExtra.getString(8));
+            assertEq("password containing @ fully redacted",
+                    "https://<redacted>@host.example.com/mcp?api_key=<redacted>", redactedExtra.getString(9));
+            assertFalse("no partial @-password leak", redactedExtra.getString(9).contains("ss"));
+
+            // Verify stale legacy "url" key is removed on remote update and remote->stdio conversion
+            File legacyMcpFile = McpConfigManager.getMcpConfigFile(filesDir);
+            assertTrue("legacy parent exists",
+                    legacyMcpFile.getParentFile().isDirectory() || legacyMcpFile.getParentFile().mkdirs());
+            Files.write(legacyMcpFile.toPath(),
+                    ("{\"mcpServers\":{\"legacy-remote\":{\"url\":\"https://old.example.com/mcp\","
+                            + "\"disabledTools\":[\"t1\"]}}}").getBytes(StandardCharsets.UTF_8));
+            JSONObject updateLegacyRemote = new JSONObject();
+            updateLegacyRemote.put("kind", "mcp");
+            updateLegacyRemote.put("id", "legacy-remote");
+            updateLegacyRemote.put("transport", "remote");
+            updateLegacyRemote.put("serverUrl", "https://new.example.com/mcp");
+            assertTrue("update legacy remote ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, updateLegacyRemote)).getBoolean("ok"));
+            JSONObject diskAfterRemote = new JSONObject(
+                    new String(Files.readAllBytes(legacyMcpFile.toPath()), StandardCharsets.UTF_8));
+            JSONObject updatedLegacyRemote = diskAfterRemote.getJSONObject("mcpServers").getJSONObject("legacy-remote");
+            assertFalse("stale legacy url removed on remote update", updatedLegacyRemote.has("url"));
+            assertEq("new serverUrl set", "https://new.example.com/mcp", updatedLegacyRemote.getString("serverUrl"));
+            assertEq("disabledTools preserved on legacy update", "t1",
+                    updatedLegacyRemote.getJSONArray("disabledTools").getString(0));
+
+            // Re-seed legacy url and convert remote -> stdio
+            Files.write(legacyMcpFile.toPath(),
+                    ("{\"mcpServers\":{\"legacy-to-stdio\":{\"url\":\"https://old.example.com/mcp\","
+                            + "\"disabledTools\":[\"t2\"]}}}").getBytes(StandardCharsets.UTF_8));
+            JSONObject convertToStdio = new JSONObject();
+            convertToStdio.put("kind", "mcp");
+            convertToStdio.put("id", "legacy-to-stdio");
+            convertToStdio.put("transport", "stdio");
+            convertToStdio.put("command", "npx");
+            convertToStdio.put("args", new JSONArray(Arrays.asList("-y", "repomix", "--mcp")));
+            JSONObject convResp = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, convertToStdio));
+            assertTrue("convert legacy remote->stdio ok", convResp.getBoolean("ok"));
+            assertEq("converted detail reports stdio transport", "stdio",
+                    convResp.getJSONObject("mcp").getString("transport"));
+            assertEq("converted detail serverUrl empty", "",
+                    convResp.getJSONObject("mcp").getString("serverUrl"));
+            JSONObject diskAfterStdio = new JSONObject(
+                    new String(Files.readAllBytes(legacyMcpFile.toPath()), StandardCharsets.UTF_8));
+            JSONObject convertedDisk = diskAfterStdio.getJSONObject("mcpServers").getJSONObject("legacy-to-stdio");
+            assertFalse("stale legacy url removed on remote->stdio conversion", convertedDisk.has("url"));
+            assertFalse("serverUrl absent on stdio", convertedDisk.has("serverUrl"));
+            assertEq("disabledTools preserved on conversion", "t2",
+                    convertedDisk.getJSONArray("disabledTools").getString(0));
         } finally {
             deleteTree(root);
         }
