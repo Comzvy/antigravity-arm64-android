@@ -2,6 +2,19 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.40.2
+
+App release `v2.40.2` (`versionCode 46`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.2` directly.
+
+- **Local LLM (`llama-server`) Tool-Schema Compatibility Fix:** Hardened `GeminiWireTranslator.normalizeSchemaTypes` to coerce Gemini proto int64/number schema constraints (`maxItems`, `minItems`, `maxLength`, `minLength`, `maxProperties`, `minProperties`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`) from strings to native JSON numbers, drop non-standard proto keywords (`nullable`, `propertyOrdering`, proto scalar `format` values) while preserving standard formats (e.g. `date-time`) and property names under `properties`/`$defs`/`definitions`, fixing HTTP 400 `maxItems must be a non-negative integer` template parser failures on local GGUF models (e.g. Qwen3 1.7B).
+- **Local HF RAM Compatibility Badge Alignment:** Aligned the JavaScript `normalizeCompatibility` fallback in `web/src/patches/ai_models_menu/local_hf.js` with native Java RAM estimation (`round(mb * 1.25) + 512`, `too_large > 78%`, `tight > 58% or > available`) so downloaded local models display consistent `Tight RAM` / `Too Large` badges across both Downloaded and Gallery lists.
+- **Regression Tests:** Added schema-coercion coverage in `GeminiWireTranslatorTest` and RAM-badge alignment assertions in `web/tests/test_local_hf_ui.sh`.
+
+---
+
+<details>
+<summary><strong>Earlier Releases (v2.40.1 – v2.33.0)</strong></summary>
+
 ## v2.40.1
 
 App release `v2.40.1` (`versionCode 45`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.1` directly.
@@ -35,9 +48,6 @@ App release `v2.40.1` (`versionCode 45`, upstream `language_server` `v2.40.0`). 
 </details>
 
 ---
-
-<details>
-<summary><strong>Earlier Releases (v2.40.0 – v2.33.0)</strong></summary>
 
 ## v2.40.0
 
