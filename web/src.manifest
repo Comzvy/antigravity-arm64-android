@@ -62,6 +62,7 @@ src/patches/startup_ready/public-api.js
 bundle iife patches/ai_models_menu.js
 src/patches/ai_models_menu/config.js
 src/patches/ai_models_menu/styles.js
+src/patches/ai_models_menu/local_hf.js
 src/patches/ai_models_menu/modal.js
 src/patches/ai_models_menu/inject.js
 src/patches/ai_models_menu/mcp_plugins_fallback.js

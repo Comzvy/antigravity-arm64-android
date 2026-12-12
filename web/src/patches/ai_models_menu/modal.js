@@ -410,6 +410,8 @@ function openAiModelsModal(initialProvider, initialTab) {
   var activeTab = 'profiles';
   if (initialTab === 'orchestrator') {
     activeTab = 'orchestrator';
+  } else if (initialTab === 'local') {
+    activeTab = 'local';
   } else if (initialTab === 'edit' || (initialProvider && PROVIDER_META[initialProvider])) {
     activeTab = 'edit';
   }
@@ -484,6 +486,39 @@ function openAiModelsModal(initialProvider, initialTab) {
   });
 
   function onOrchBridgeReady() {
+    if (activeTab === 'local') {
+      footerHint.textContent = 'On-device GGUF via llama.cpp';
+      footer.appendChild(footerHint);
+
+      var localFooterBtns = document.createElement('div');
+      localFooterBtns.className = 'agy-ai-row';
+      localFooterBtns.style.width = 'auto';
+
+      var refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'agy-ai-btn';
+      refreshBtn.setAttribute('data-agy-hf-refresh', '1');
+      refreshBtn.textContent = 'Refresh';
+      refreshBtn.addEventListener('click', function () {
+        if (typeof refreshLocalHfTab === 'function') {
+          refreshLocalHfTab();
+        }
+      });
+      localFooterBtns.appendChild(refreshBtn);
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+      closeBtn.setAttribute('data-agy-hf-close', '1');
+      closeBtn.textContent = 'Close';
+      closeBtn.addEventListener('click', dismissSheet);
+      localFooterBtns.appendChild(closeBtn);
+
+      footer.appendChild(localFooterBtns);
+      shell.appendChild(footer);
+      return;
+    }
+
     if (activeTab === 'orchestrator') {
       render();
     }
@@ -524,6 +559,9 @@ function openAiModelsModal(initialProvider, initialTab) {
     clearInterval(cdTimer);
     window.removeEventListener('agy:orchestrator-bridge-ready', onOrchBridgeReady);
     window.removeEventListener('agy:hybrid-orch-changed', onOrchBridgeReady);
+    if (typeof cleanupLocalHfTab === 'function') {
+      cleanupLocalHfTab();
+    }
     if (swipeCtrl && typeof swipeCtrl.destroy === 'function') {
       swipeCtrl.destroy();
     }
@@ -820,7 +858,8 @@ function openAiModelsModal(initialProvider, initialTab) {
     var tabDefs = [
       { id: 'profiles', label: 'Profiles (' + cfg.profiles.length + ')' },
       { id: 'edit', label: 'Edit Profile' },
-      { id: 'orchestrator', label: 'Orchestrator' }
+      { id: 'orchestrator', label: 'Orchestrator' },
+      { id: 'local', label: 'Local HF' }
     ];
 
     tabDefs.forEach(function (td) {
@@ -2983,6 +3022,39 @@ function openAiModelsModal(initialProvider, initialTab) {
     var footerHint = document.createElement('div');
     footerHint.className = 'agy-ai-hint';
 
+    if (activeTab === 'local') {
+      footerHint.textContent = 'On-device GGUF via llama.cpp';
+      footer.appendChild(footerHint);
+
+      var localFooterBtns = document.createElement('div');
+      localFooterBtns.className = 'agy-ai-row';
+      localFooterBtns.style.width = 'auto';
+
+      var refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'agy-ai-btn';
+      refreshBtn.setAttribute('data-agy-hf-refresh', '1');
+      refreshBtn.textContent = 'Refresh';
+      refreshBtn.addEventListener('click', function () {
+        if (typeof refreshLocalHfTab === 'function') {
+          refreshLocalHfTab();
+        }
+      });
+      localFooterBtns.appendChild(refreshBtn);
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+      closeBtn.setAttribute('data-agy-hf-close', '1');
+      closeBtn.textContent = 'Close';
+      closeBtn.addEventListener('click', dismissSheet);
+      localFooterBtns.appendChild(closeBtn);
+
+      footer.appendChild(localFooterBtns);
+      shell.appendChild(footer);
+      return;
+    }
+
     if (activeTab === 'orchestrator') {
       var bridge = window.__agOrchestratorBridge;
       var oState = (bridge && typeof bridge.getState === 'function') ? bridge.getState() : null;
@@ -3045,6 +3117,13 @@ function openAiModelsModal(initialProvider, initialTab) {
       renderProfilesTab(body);
     } else if (activeTab === 'edit') {
       renderEditProfileTab(body);
+    } else if (activeTab === 'local') {
+      renderLocalHfTab(body, {
+        isOpen: function () { return Boolean(activeModalEl && document.body.contains(backdrop)); },
+        isActiveTab: function () { return activeTab === 'local'; },
+        render: render,
+        close: dismissSheet
+      });
     } else {
       renderOrchestratorTab(body);
     }
