@@ -506,6 +506,9 @@ export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
     if (a === 169 && b === 254) {
       throw new Error(`Refusing blocked link-local/IMDS upstream address "${rawHost}"`);
     }
+    if (a === 100 && b === 100 && c === 100 && d === 200) {
+      throw new Error(`Refusing blocked cloud metadata/IMDS upstream address "${rawHost}"`);
+    }
     if (a === 127 || (a === 0 && b === 0 && c === 0 && d === 0)) {
       isLoopback = true;
     }
@@ -529,7 +532,11 @@ export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
       ) {
         throw new Error(`Refusing blocked cloud metadata IPv6 upstream address "${rawHost}"`);
       }
-      // IPv4-mapped IPv6 ::ffff:0:0/96
+      // Embedded IPv4 in IPv6:
+      // - IPv4-mapped ::ffff:0:0/96
+      // - IPv4-translated ::ffff:0:0:0/96
+      // - IPv4-compatible ::a.b.c.d (excluding :: and ::1)
+      // - NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
       const isIpv4Mapped =
         groups[0] === 0 &&
         groups[1] === 0 &&
@@ -537,13 +544,38 @@ export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
         groups[3] === 0 &&
         groups[4] === 0 &&
         groups[5] === 0xffff;
-      if (isIpv4Mapped) {
+      const isIpv4Translated =
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0xffff &&
+        groups[5] === 0;
+      const isIpv4Compatible =
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0 &&
+        !(groups[6] === 0 && (groups[7] === 0 || groups[7] === 1));
+      const isNat64 =
+        groups[0] === 0x0064 &&
+        groups[1] === 0xff9b &&
+        (groups[2] === 0 || groups[2] === 1) &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0;
+      if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible || isNat64) {
         const a = (groups[6] >> 8) & 0xff;
         const b = groups[6] & 0xff;
         const c = (groups[7] >> 8) & 0xff;
         const d = groups[7] & 0xff;
         if (a === 169 && b === 254) {
           throw new Error(`Refusing blocked link-local/IMDS IPv4-mapped upstream address "${rawHost}"`);
+        }
+        if (a === 100 && b === 100 && c === 100 && d === 200) {
+          throw new Error(`Refusing blocked cloud metadata/IMDS IPv4-mapped upstream address "${rawHost}"`);
         }
         if (a === 127 || (a === 0 && b === 0 && c === 0 && d === 0)) {
           isLoopback = true;

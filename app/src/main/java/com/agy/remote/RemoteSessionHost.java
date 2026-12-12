@@ -519,14 +519,9 @@ public final class RemoteSessionHost {
                     return;
                 }
                 try {
-                    StringBuilder js = new StringBuilder();
-                    js.append("window.__onAgRemoteByokStateChanged&&window.__onAgRemoteByokStateChanged(")
-                            .append(stateJson)
-                            .append(");");
-                    if (triggerUserStatusRefresh) {
-                        js.append("window.__agUserStatusRefresh&&window.__agUserStatusRefresh();");
-                    }
-                    target.evaluateJavascript(js.toString(), null);
+                    String js = "window.__onAgRemoteByokStateChanged&&window.__onAgRemoteByokStateChanged("
+                            + stateJson + "," + (triggerUserStatusRefresh ? "true" : "false") + ");";
+                    target.evaluateJavascript(js, null);
                 } catch (Throwable ignored) {
                 }
             }

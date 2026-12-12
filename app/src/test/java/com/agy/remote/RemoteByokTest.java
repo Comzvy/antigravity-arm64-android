@@ -406,25 +406,61 @@ public final class RemoteByokTest {
                 posixCmd + "__AGY_BYOK_ERR__:" + nonce + ":NODE_MISSING\n", nonce);
         assertTrue("parsed NODE_MISSING", missing != null && !missing.ready && "NODE_MISSING".equals(missing.code));
 
-        // Windows launcher icacls :(F) + USERDOMAIN\USERNAME + path expansion char safety
+        // Windows launcher icacls :(OI)(CI)(F) on dir + :(F) on config.json + USERDOMAIN\USERNAME + pid validation
         String launcherSrc = RemoteByokCoordinator.buildLauncherScript(45169, nonce);
+        assertTrue("launcher grants :(OI)(CI)(F) on parent dir", launcherSrc.contains(":(OI)(CI)(F)"));
         assertTrue("launcher grants :(F) for NTFS atomic rename", launcherSrc.contains(":(F)"));
         assertFalse("launcher must NOT use :(R,W) without DELETE", launcherSrc.contains(":(R,W)"));
         assertTrue("launcher prefers USERDOMAIN + USERNAME", launcherSrc.contains("USERDOMAIN"));
+        assertTrue("launcher supports --init-only pre-hardening", launcherSrc.contains("--init-only"));
+        assertTrue("launcher validates existing.pid against proxy.pid and !== process.pid",
+                launcherSrc.contains("pidFromFile === existing.pid") && launcherSrc.contains("existing.pid !== process.pid"));
         assertTrue("Windows rejects $ expansion char",
                 RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\$(calc)\\.antigravity", true));
         assertTrue("Windows rejects backtick char",
                 RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a`b\\.antigravity", true));
         assertTrue("Windows rejects % expansion char",
                 RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\%PATH%\\.antigravity", true));
-        assertFalse("Windows allows spaces and (x86)",
-                RemoteByokCoordinator.containsUnsafePathChars("C:\\Program Files (x86)\\Alice Smith\\.antigravity", true));
+        assertTrue("Windows rejects & metachar",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a&calc\\.antigravity", true));
+        assertTrue("Windows rejects | metachar",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a|b\\.antigravity", true));
+        assertTrue("Windows rejects < > ^ ; ( ) ' ! metachars",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a<b", true)
+                        && RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a>b", true)
+                        && RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a^b", true)
+                        && RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a;b", true)
+                        && RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a(b)", true)
+                        && RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a'b", true)
+                        && RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\a!b", true));
+        assertTrue("POSIX rejects ! and shell metachars",
+                RemoteByokCoordinator.containsUnsafePathChars("/home/alice!/agy", false)
+                        && RemoteByokCoordinator.containsUnsafePathChars("/home/a&b/agy", false)
+                        && RemoteByokCoordinator.containsUnsafePathChars("/home/a'b/agy", false));
+        assertFalse("Windows allows normal spaces",
+                RemoteByokCoordinator.containsUnsafePathChars("C:\\Users\\Alice Smith\\.antigravity", true));
+        assertFalse("POSIX allows normal spaces",
+                RemoteByokCoordinator.containsUnsafePathChars("/Users/Alice Smith/.antigravity", false));
+
+        // Pre-flight init command locks directory before config.json is ever pushed
+        String winInitCmd = RemoteByokCoordinator.buildTerminalInitCommand(
+                "C:\\u\\agy-remote-byok", "C:\\u\\agy-remote-byok\\launcher.mjs", true, nonce);
+        assertTrue("Windows init command locks parent dir with quoted %USERNAME%:(OI)(CI)(F)",
+                winInitCmd.contains("icacls \"C:\\u\\agy-remote-byok\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)(F)\""));
+        assertTrue("Windows init command invokes launcher --init-only",
+                winInitCmd.contains("--init-only --nonce " + nonce));
+        String posixInitCmd = RemoteByokCoordinator.buildTerminalInitCommand(
+                "/home/u/agy-remote-byok", "/home/u/agy-remote-byok/launcher.mjs", false, nonce);
+        assertTrue("POSIX init command chmods dir 700 and single-quotes args",
+                posixInitCmd.contains("chmod 700") && posixInitCmd.contains("'/home/u/agy-remote-byok'"));
 
         // Windows missing node fallback detection + ConPTY 80-col line-wrap immunity
         String winCmd = RemoteByokCoordinator.buildTerminalLaunchCommand(
                 "C:\\u\\config.json", "C:\\u\\launcher.mjs", true, nonce);
-        assertTrue("Windows command locks config.json via icacls before node",
-                winCmd.contains("icacls \"C:\\u\\config.json\""));
+        assertTrue("Windows command locks config.json via quoted %USERNAME%:F icacls before node",
+                winCmd.contains("icacls \"C:\\u\\config.json\" /inheritance:r /grant:r \"%USERNAME%:F\""));
+        assertTrue("POSIX launch command single-quotes paths (immune to ! histexpand)",
+                posixCmd.contains("'/home/u/agy-remote-byok/config.json' '/home/u/agy-remote-byok/launcher.mjs'"));
         assertTrue("Windows command escapes sentinel with ^ against ConPTY echo wrap",
                 winCmd.contains("__AGY_BYOK_^END_" + nonce));
         assertNull("echoed Windows command line must NOT trigger outcome",
@@ -548,13 +584,239 @@ public final class RemoteByokTest {
                 4, RemoteByokCoordinator.countActiveByokModelsFromConfig(cfg, null, System.currentTimeMillis()));
     }
 
+    private static void testLanServerHardeningAndLimits() throws Exception {
+        // Local interface bind address resolution
+        InetAddress lo = RemoteByokLanServer.resolveLocalBindAddress("127.0.0.1");
+        assertTrue("127.0.0.1 resolves to loopback InetAddress", lo != null && lo.isLoopbackAddress());
+        InetAddress lh = RemoteByokLanServer.resolveLocalBindAddress("localhost");
+        assertTrue("localhost resolves to loopback InetAddress", lh != null && lh.isLoopbackAddress());
+        assertNull("non-local hostname falls back to null (0.0.0.0)",
+                RemoteByokLanServer.resolveLocalBindAddress("pixel-9.tailnet.ts.net"));
+
+        final AtomicInteger delegateCalls = new AtomicInteger(0);
+        RemoteByokLanServer server = new RemoteByokLanServer(
+                InetAddress.getByName("127.0.0.1"),
+                new RemoteByokLanServer.RequestDelegate() {
+                    @Override
+                    public void handle(String method, String strippedPath, Map<String, String> headers,
+                                       byte[] bodyBytes, Socket clientSock, OutputStream clientOut) throws IOException {
+                        delegateCalls.incrementAndGet();
+                        byte[] ok = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+                        String wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                + ok.length + "\r\nConnection: close\r\n\r\n";
+                        clientOut.write(wire.getBytes(StandardCharsets.US_ASCII));
+                        clientOut.write(ok);
+                        clientOut.flush();
+                    }
+                });
+        server.setPreAuthHeaderDeadlineMsForTest(350);
+
+        try {
+            int port = server.start();
+            String token = server.getActiveToken();
+
+            // 1. Fixed Content-Length > MAX_BODY_BYTES -> 413
+            long overMax = (long) RemoteByokLanServer.MAX_BODY_BYTES + 1L;
+            String rFixed413 = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: application/json\r\n"
+                            + "Content-Length: " + overMax + "\r\n\r\n");
+            assertTrue("fixed Content-Length > MAX_BODY_BYTES returns 413", rFixed413.startsWith("HTTP/1.1 413 "));
+
+            // 2. Chunked body > MAX_BODY_BYTES -> 413
+            String rChunk413 = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: application/json\r\n"
+                            + "Transfer-Encoding: chunked\r\n\r\n4000001\r\n");
+            assertTrue("chunked body > MAX_BODY_BYTES returns 413", rChunk413.startsWith("HTTP/1.1 413 "));
+
+            // 3. Chunk-size 64-bit signed-long overflow (total=1 + 0x7fffffffffffffffL) -> 413 (not NegativeArraySizeException)
+            String rChunkOverflow = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: application/json\r\n"
+                            + "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n7fffffffffffffff\r\n");
+            assertTrue("chunk-size signed-long overflow returns 413", rChunkOverflow.startsWith("HTTP/1.1 413 "));
+
+            // 4. Negative chunk size -> 400
+            String rNegChunk = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: application/json\r\n"
+                            + "Transfer-Encoding: chunked\r\n\r\n-5\r\n");
+            assertTrue("negative chunk size returns 400", rNegChunk.startsWith("HTTP/1.1 400 "));
+
+            // 5. Unbounded chunked trailers (> MAX_HEADERS) -> 400
+            StringBuilder trailerReq = new StringBuilder();
+            trailerReq.append("POST /cloudcode/").append(token).append("/v1internal:generateContent HTTP/1.1\r\n")
+                    .append("Host: 127.0.0.1:").append(port).append("\r\n")
+                    .append("Content-Type: application/json\r\n")
+                    .append("Transfer-Encoding: chunked\r\n\r\n")
+                    .append("0\r\n");
+            for (int i = 0; i < 135; i++) {
+                trailerReq.append("X-Trailer-").append(i).append(": val\r\n");
+            }
+            trailerReq.append("\r\n");
+            String rTrailers = sendRawHttp(port, trailerReq.toString());
+            assertTrue("excessive chunked trailers return 400", rTrailers.startsWith("HTTP/1.1 400 "));
+
+            // 6. Simultaneous Content-Length + Transfer-Encoding: chunked -> 400
+            String rClTe = sendRawHttp(port,
+                    "POST /cloudcode/" + token + "/v1internal:generateContent HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1:" + port + "\r\nContent-Type: application/json\r\n"
+                            + "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+            assertTrue("simultaneous CL + TE returns 400", rClTe.startsWith("HTTP/1.1 400 "));
+
+            // 7. Too many headers (> MAX_HEADERS) -> 431
+            StringBuilder hdrReq = new StringBuilder();
+            hdrReq.append("POST /cloudcode/").append(token).append("/v1internal:generateContent HTTP/1.1\r\n");
+            for (int i = 0; i < 135; i++) {
+                hdrReq.append("X-Hdr-").append(i).append(": v\r\n");
+            }
+            hdrReq.append("\r\n");
+            String r431 = sendRawHttp(port, hdrReq.toString());
+            assertTrue("too many headers returns 431", r431.startsWith("HTTP/1.1 431 "));
+            assertEq("delegate never invoked on malformed/oversized requests", 0, delegateCalls.get());
+
+            // 8. Slowloris total pre-auth header deadline drops dribbling client
+            long t0 = System.nanoTime();
+            try (Socket slow = new Socket("127.0.0.1", port)) {
+                slow.setSoTimeout(2000);
+                OutputStream os = slow.getOutputStream();
+                InputStream is = slow.getInputStream();
+                os.write("POST /cloudcode/".getBytes(StandardCharsets.US_ASCII));
+                os.flush();
+                boolean dropped = false;
+                for (int i = 0; i < 15; i++) {
+                    Thread.sleep(60L);
+                    try {
+                        os.write('a');
+                        os.flush();
+                    } catch (IOException writeClosed) {
+                        dropped = true;
+                        break;
+                    }
+                    if (is.available() > 0 && is.read() == -1) {
+                        dropped = true;
+                        break;
+                    }
+                }
+                if (!dropped) {
+                    // Wait for server EOF after deadline
+                    int r = -1;
+                    try {
+                        r = is.read();
+                    } catch (IOException ignored) {
+                    }
+                    dropped = (r == -1);
+                }
+                long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                assertTrue("slowloris client dropped by absolute pre-auth deadline", dropped);
+                assertTrue("slowloris dropped well within bounded window (<2500ms)", elapsedMs < 2500L);
+            }
+
+            // 9. Bounded concurrency pool & clean stop() under active sockets
+            server.setPreAuthHeaderDeadlineMsForTest(5_000);
+            java.util.List<Socket> held = new java.util.ArrayList<Socket>();
+            try {
+                for (int i = 0; i < RemoteByokLanServer.MAX_CONCURRENT_CONNECTIONS + 6; i++) {
+                    Socket s = new Socket("127.0.0.1", port);
+                    s.setSoTimeout(500);
+                    held.add(s);
+                }
+                // Extra sockets beyond MAX_CONCURRENT_CONNECTIONS must be rejected/closed quickly
+                Thread.sleep(120L);
+                int closedByServer = 0;
+                for (Socket s : held) {
+                    try {
+                        if (s.getInputStream().read() == -1) {
+                            closedByServer++;
+                        }
+                    } catch (java.net.SocketTimeoutException stillOpen) {
+                        // One of the <= MAX_CONCURRENT_CONNECTIONS active sockets
+                    } catch (IOException resetByServer) {
+                        closedByServer++;
+                    }
+                }
+                assertTrue("saturation rejected excess connections (" + closedByServer + ")", closedByServer >= 1);
+
+                // Calling stop() while sockets are active must terminate cleanly without hanging
+                long stopStart = System.nanoTime();
+                server.stop();
+                long stopMs = (System.nanoTime() - stopStart) / 1_000_000L;
+                assertFalse("server not running after stop()", server.isRunning());
+                assertTrue("stop() completed promptly (<2000ms)", stopMs < 2000L);
+            } finally {
+                for (Socket s : held) {
+                    try { s.close(); } catch (Throwable ignored) {}
+                }
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void testCoordinatorLifecycleAndFailureCleanup() throws Exception {
+        final AtomicReference<String> connectedRef = new AtomicReference<String>("pc-A");
+        final AtomicReference<String> lastResult = new AtomicReference<String>("");
+        RemoteByokLanServer injectedLan = new RemoteByokLanServer(
+                InetAddress.getByName("127.0.0.1"),
+                new RemoteByokLanServer.RequestDelegate() {
+                    @Override
+                    public void handle(String method, String strippedPath, Map<String, String> headers,
+                                       byte[] bodyBytes, Socket clientSock, OutputStream clientOut) {
+                    }
+                });
+        RemoteByokCoordinator coord = new RemoteByokCoordinator(
+                null,
+                null,
+                new RemoteByokCoordinator.StateCallback() {
+                    @Override public String getConnectedDesktopUuid() { return connectedRef.get(); }
+                    @Override public void onByokStateChanged(String stateJson, boolean refresh) {}
+                    @Override public void onByokRequestResult(String reqId, String stateJson, boolean refresh) {
+                        lastResult.set(stateJson);
+                    }
+                },
+                injectedLan);
+        try {
+            // 1. finishEnableFailure() must stop an already-started lanServer so no bridge leaks
+            int port = injectedLan.start();
+            assertTrue("lanServer started before failure", injectedLan.isRunning() && port > 0);
+            String tok = injectedLan.getActiveToken();
+            assertFalse("token non-empty while running", tok.isEmpty());
+            long gen = coord.getSessionGenerationForTest();
+            coord.finishEnableFailure("req-fail", "Simulated exception after start()", false, gen, 0L);
+            assertFalse("finishEnableFailure stopped lanServer", injectedLan.isRunning());
+            assertFalse("busy flag cleared after failure", coord.isBusyForTest());
+
+            // 2. resetOnDisconnectOrSwitch() stops lanServer and clears busy state for Desktop B
+            injectedLan.start();
+            assertTrue("lanServer restarted", injectedLan.isRunning());
+            connectedRef.set("pc-B");
+            coord.resetOnDisconnectOrSwitch("pc-A");
+            assertFalse("resetOnDisconnectOrSwitch stopped lanServer", injectedLan.isRunning());
+            assertFalse("resetOnDisconnectOrSwitch cleared busy state", coord.isBusyForTest());
+            assertTrue("sessionGen advanced on switch", coord.getSessionGenerationForTest() > gen);
+
+            // 3. destroy() followed by enableAsync / disableAsync never throws or wedges busy state
+            coord.destroy("pc-B");
+            coord.enableAsync(null, "req-after-destroy");
+            assertFalse("busy remains false after enableAsync on destroyed coordinator", coord.isBusyForTest());
+            assertTrue("enableAsync after destroy reports closed session", lastResult.get().contains("\"ok\":false"));
+            coord.disableAsync("req-dis-after-destroy");
+            assertFalse("busy remains false after disableAsync on destroyed coordinator", coord.isBusyForTest());
+        } finally {
+            coord.destroy("pc-B");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testResetUrlConstantAndStrictOAuthPublicContract();
         testLanServerHostValidationAndIpPrioritization();
         testLanServerLiveSecurityAndDelegation();
+        testLanServerHardeningAndLimits();
         testRemoteDesktopManagerByokPrefs();
         testRemoteWorkspaceBridgeTokenGatingAndSecretRedaction();
         testUriBuilderTerminalHelpersAndBoqDetection();
+        testCoordinatorLifecycleAndFailureCleanup();
         System.out.println("PASS: RemoteByokTest (" + passed + " assertions)");
     }
 }

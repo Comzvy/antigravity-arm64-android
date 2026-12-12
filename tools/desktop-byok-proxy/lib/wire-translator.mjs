@@ -6,7 +6,7 @@
  */
 
 import { StringDecoder } from 'node:string_decoder';
-import { normalizeEffortValue } from './profile-store.mjs';
+import { isDangerousPropKey, normalizeEffortValue } from './profile-store.mjs';
 
 export const MAX_SSE_LINE_BYTES = 16 * 1024 * 1024;
 const VISION_IMAGE_FLAT_TOKENS = 258;
@@ -139,20 +139,29 @@ export function normalizeJsonSchemaType(rawType) {
   }
 }
 
-export function normalizeSchemaTypes(node) {
+export const MAX_SCHEMA_NESTING_DEPTH = 32;
+
+export function normalizeSchemaTypes(node, depth = 0) {
+  if (depth > MAX_SCHEMA_NESTING_DEPTH) {
+    // Bail out gracefully on adversarial/recursive tool schemas instead of blowing the stack
+    // or recursing without bound on a self-referential object graph.
+    throw new Error(`Tool schema nesting depth exceeded ${MAX_SCHEMA_NESTING_DEPTH}`);
+  }
   if (Array.isArray(node)) {
-    return node.map((item) => normalizeSchemaTypes(item));
+    return node.map((item) => normalizeSchemaTypes(item, depth + 1));
   }
   if (isPlainObject(node)) {
     const dst = {};
     for (const [k, v] of Object.entries(node)) {
+      // Never copy prototype-polluting keys out of an upstream/client schema.
+      if (isDangerousPropKey(k)) continue;
       if (k === 'type' && typeof v === 'string') {
         dst[k] = normalizeJsonSchemaType(v);
       } else if (k === 'nullable') {
         // Omit Gemini-specific nullable flag when forwarding to strict OpenAI/Anthropic schemas
         continue;
       } else {
-        dst[k] = normalizeSchemaTypes(v);
+        dst[k] = normalizeSchemaTypes(v, depth + 1);
       }
     }
     return dst;

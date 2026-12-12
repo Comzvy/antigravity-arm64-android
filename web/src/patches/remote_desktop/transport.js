@@ -683,10 +683,10 @@ if (typeof window !== 'undefined') {
     }
   };
 
-  window.__onAgRemoteByokStateChanged = function (stateObj) {
+  window.__onAgRemoteByokStateChanged = function (stateObj, forceRefresh) {
     applyRemoteByokStateUpdate(stateObj, {
       allowRefresh: true,
-      fromExplicitResult: false,
+      fromExplicitResult: !!forceRefresh,
       notify: true
     });
   };

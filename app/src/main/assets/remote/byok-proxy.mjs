@@ -16,6 +16,7 @@
  * - Ignores `SIGHUP` so closing the setup terminal never kills the background proxy; clean PID/SIGINT/SIGTERM exit
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -41,7 +42,7 @@ export const BYOK_PLACEHOLDER_MAX = 1650;
 export const BYOK_ORCHESTRATOR_SLOT = 1650;
 export const BYOK_ORCHESTRATOR_MODEL_ID = 'gemini-pro-orchestrator-hybrid';
 export const BYOK_SETUP_ERROR =
-  'No API key configured yet. Import your Android BYOK bundle (`node cli.mjs import <bundle.json>`) to enable Custom API Key models.';
+  'No API key configured yet. Enable Remote BYOK from the Antigravity Android app (Remote Desktop -> BYOK -> Enable) so the proxy receives its config.json and API keys automatically.';
 
 export const CANONICAL_EFFORT_ORDER = Object.freeze([
   'none',
@@ -532,6 +533,9 @@ export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
     if (a === 169 && b === 254) {
       throw new Error(`Refusing blocked link-local/IMDS upstream address "${rawHost}"`);
     }
+    if (a === 100 && b === 100 && c === 100 && d === 200) {
+      throw new Error(`Refusing blocked cloud metadata/IMDS upstream address "${rawHost}"`);
+    }
     if (a === 127 || (a === 0 && b === 0 && c === 0 && d === 0)) {
       isLoopback = true;
     }
@@ -555,7 +559,11 @@ export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
       ) {
         throw new Error(`Refusing blocked cloud metadata IPv6 upstream address "${rawHost}"`);
       }
-      // IPv4-mapped IPv6 ::ffff:0:0/96
+      // Embedded IPv4 in IPv6:
+      // - IPv4-mapped ::ffff:0:0/96
+      // - IPv4-translated ::ffff:0:0:0/96
+      // - IPv4-compatible ::a.b.c.d (excluding :: and ::1)
+      // - NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
       const isIpv4Mapped =
         groups[0] === 0 &&
         groups[1] === 0 &&
@@ -563,13 +571,38 @@ export function validateUpstreamUrl(rawUrl, { selfPort = 0 } = {}) {
         groups[3] === 0 &&
         groups[4] === 0 &&
         groups[5] === 0xffff;
-      if (isIpv4Mapped) {
+      const isIpv4Translated =
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0xffff &&
+        groups[5] === 0;
+      const isIpv4Compatible =
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0 &&
+        !(groups[6] === 0 && (groups[7] === 0 || groups[7] === 1));
+      const isNat64 =
+        groups[0] === 0x0064 &&
+        groups[1] === 0xff9b &&
+        (groups[2] === 0 || groups[2] === 1) &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0;
+      if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible || isNat64) {
         const a = (groups[6] >> 8) & 0xff;
         const b = groups[6] & 0xff;
         const c = (groups[7] >> 8) & 0xff;
         const d = groups[7] & 0xff;
         if (a === 169 && b === 254) {
           throw new Error(`Refusing blocked link-local/IMDS IPv4-mapped upstream address "${rawHost}"`);
+        }
+        if (a === 100 && b === 100 && c === 100 && d === 200) {
+          throw new Error(`Refusing blocked cloud metadata/IMDS IPv4-mapped upstream address "${rawHost}"`);
         }
         if (a === 127 || (a === 0 && b === 0 && c === 0 && d === 0)) {
           isLoopback = true;
@@ -2070,20 +2103,29 @@ export function normalizeJsonSchemaType(rawType) {
   }
 }
 
-export function normalizeSchemaTypes(node) {
+export const MAX_SCHEMA_NESTING_DEPTH = 32;
+
+export function normalizeSchemaTypes(node, depth = 0) {
+  if (depth > MAX_SCHEMA_NESTING_DEPTH) {
+    // Bail out gracefully on adversarial/recursive tool schemas instead of blowing the stack
+    // or recursing without bound on a self-referential object graph.
+    throw new Error(`Tool schema nesting depth exceeded ${MAX_SCHEMA_NESTING_DEPTH}`);
+  }
   if (Array.isArray(node)) {
-    return node.map((item) => normalizeSchemaTypes(item));
+    return node.map((item) => normalizeSchemaTypes(item, depth + 1));
   }
   if (isPlainObject(node)) {
     const dst = {};
     for (const [k, v] of Object.entries(node)) {
+      // Never copy prototype-polluting keys out of an upstream/client schema.
+      if (isDangerousPropKey(k)) continue;
       if (k === 'type' && typeof v === 'string') {
         dst[k] = normalizeJsonSchemaType(v);
       } else if (k === 'nullable') {
         // Omit Gemini-specific nullable flag when forwarding to strict OpenAI/Anthropic schemas
         continue;
       } else {
-        dst[k] = normalizeSchemaTypes(v);
+        dst[k] = normalizeSchemaTypes(v, depth + 1);
       }
     }
     return dst;
@@ -3264,6 +3306,66 @@ function enforcePosixMode(targetPath, mode) {
   }
 }
 
+const WINDOWS_SECRET_DIR_BASENAMES = new Set(['agy-remote-byok', 'agy-desktop-byok']);
+
+/**
+ * Resolves the ACL principal for the current interactive user, e.g. `DOMAIN\\user`.
+ * Returned as a single argv token so usernames containing spaces can never be re-split.
+ */
+export function windowsAclPrincipal() {
+  if (process.platform !== 'win32') return '';
+  const user = process.env.USERNAME || '';
+  const domain = process.env.USERDOMAIN || '';
+  if (!user) return '';
+  return domain ? `${domain}\\${user}` : user;
+}
+
+/**
+ * Applies a user-only NTFS DACL via `icacls` BEFORE secrets are written, so that a
+ * subsequent atomic `renameSync` (which replaces the destination inode and therefore
+ * drops any previously restricted ACL) cannot leave the file world-readable.
+ *
+ * - Directories get `(OI)(CI)(F)` so files created/renamed inside inherit owner-only access.
+ * - Files get `(F)`.
+ *
+ * `execFileSync` with an argv array is used deliberately (never `cmd /c`, never a shell
+ * string) so paths/principals containing spaces or `& | < > ^ ( ) ; ' !` are not interpreted
+ * by `cmd.exe`. Every failure is swallowed: non-Windows hosts and ACL-less filesystems
+ * (FAT/exFAT/network shares) must keep working exactly as before.
+ */
+export function enforceWindowsUserOnlyAcl(targetPath, { directory = false } = {}) {
+  if (process.platform !== 'win32' || !targetPath) return false;
+  const principal = windowsAclPrincipal();
+  if (!principal) return false;
+  try {
+    execFileSync(
+      'icacls',
+      [
+        targetPath,
+        '/inheritance:r',
+        '/grant:r',
+        directory ? `${principal}:(OI)(CI)(F)` : `${principal}:(F)`,
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 15000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Directory hardening: `0700` on POSIX, user-only inherited DACL on win32. */
+function hardenSecretDir(dir) {
+  enforcePosixMode(dir, 0o700);
+  enforceWindowsUserOnlyAcl(dir, { directory: true });
+}
+
+/** File hardening: `0600` on POSIX, user-only DACL on win32. */
+function hardenSecretFile(filePath) {
+  enforcePosixMode(filePath, 0o600);
+  enforceWindowsUserOnlyAcl(filePath, { directory: false });
+}
+
 function ensureParentDir(dir) {
   const firstCreated = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (firstCreated) {
@@ -3276,10 +3378,11 @@ function ensureParentDir(dir) {
       if (parent === cur) break;
       cur = parent;
     }
+    enforceWindowsUserOnlyAcl(dir, { directory: true });
   } else {
     const base = path.basename(path.resolve(dir));
-    if (base === 'agy-remote-byok' || base === 'agy-desktop-byok') {
-      enforcePosixMode(dir, 0o700);
+    if (WINDOWS_SECRET_DIR_BASENAMES.has(base)) {
+      hardenSecretDir(dir);
     }
   }
 }
@@ -3370,10 +3473,13 @@ export function saveStoredState(filePath, { config, slotMap = {} }) {
   try {
     fs.writeFileSync(tmpPath, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     createdTmp = true;
-    enforcePosixMode(tmpPath, 0o600);
+    // Harden the TEMP file before the rename: on win32 the rename replaces the destination
+    // inode so any ACL previously applied to `resolved` (or inherited from the directory)
+    // is discarded — the tmp file must already carry the owner-only DACL.
+    hardenSecretFile(tmpPath);
     fs.renameSync(tmpPath, resolved);
     createdTmp = false;
-    enforcePosixMode(resolved, 0o600);
+    hardenSecretFile(resolved);
   } catch (err) {
     if (createdTmp) {
       try {
@@ -4649,8 +4755,32 @@ export function createHybridProxyServer(options = {}) {
       const status = upstreamRes.statusCode || 502;
       const ce = upstreamRes.headers['content-encoding'];
       if (status < 200 || status >= 300) {
-        const rawErr = await readStreamToBuffer(upstreamRes, MAX_ERROR_BODY_BYTES);
-        const errBody = decodeEncodedBuffer(rawErr, ce, MAX_ERROR_BODY_BYTES).toString('utf8');
+        let rawErr = Buffer.alloc(0);
+        let errBody = '';
+        try {
+          rawErr = await readStreamToBuffer(upstreamRes, MAX_ERROR_BODY_BYTES);
+          errBody = decodeEncodedBuffer(rawErr, ce, MAX_ERROR_BODY_BYTES).toString('utf8');
+        } catch (errReadOrDecode) {
+          if (signal && signal.aborted) {
+            throw errReadOrDecode;
+          }
+          const fallbackMsg = redactSecrets(
+            errReadOrDecode && errReadOrDecode.message
+              ? errReadOrDecode.message
+              : 'Failed to decode upstream error body',
+            activeSecrets,
+          );
+          if (rawErr.length > 0 && !normalizeContentEncoding(ce)) {
+            errBody = rawErr.subarray(0, Math.min(rawErr.length, 4096)).toString('utf8');
+          } else {
+            errBody = JSON.stringify({
+              error: {
+                code: status,
+                message: `Upstream HTTP ${status} (${fallbackMsg})`,
+              },
+            });
+          }
+        }
         const retryAfter = upstreamRes.headers['retry-after'] || '';
         const decision = classifyHttpFailure(
           status,

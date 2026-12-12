@@ -9,6 +9,7 @@
  * - Inner plaintext JSON: `{"config": <config_json_v1_obj>, "slotMap": <optional_obj>}`
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -392,6 +393,8 @@ export function getDefaultConfigPath() {
   return path.join(baseDir, 'agy-desktop-byok', 'config.json');
 }
 
+const WINDOWS_SECRET_DIR_BASENAMES = new Set(['agy-remote-byok', 'agy-desktop-byok']);
+
 function enforcePosixMode(targetPath, mode) {
   if (process.platform === 'win32') return;
   try {
@@ -399,6 +402,48 @@ function enforcePosixMode(targetPath, mode) {
   } catch {
     // Ignore on filesystems that do not support POSIX chmod (e.g. FUSE/vfat)
   }
+}
+
+/**
+ * Resolves the ACL principal for the current interactive user (`DOMAIN\\user` or `user`).
+ * Passed as a single argv element to `execFileSync('icacls', ...)` so spaces in usernames work.
+ */
+export function windowsAclPrincipal() {
+  if (process.platform !== 'win32') return '';
+  const user = process.env.USERNAME || '';
+  const domain = process.env.USERDOMAIN || '';
+  if (!user) return '';
+  return domain ? `${domain}\\${user}` : user;
+}
+
+/**
+ * Applies a user-only NTFS DACL via `icacls` (no `cmd /c`, no shell string).
+ * Directories receive `(OI)(CI)(F)` inheritance; files receive `(F)`.
+ */
+export function enforceWindowsUserOnlyAcl(targetPath, { directory = false } = {}) {
+  if (process.platform !== 'win32' || !targetPath) return false;
+  const principal = windowsAclPrincipal();
+  if (!principal) return false;
+  try {
+    execFileSync(
+      'icacls',
+      [
+        targetPath,
+        '/inheritance:r',
+        '/grant:r',
+        directory ? `${principal}:(OI)(CI)(F)` : `${principal}:(F)`,
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 15000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hardenSecretFile(filePath) {
+  enforcePosixMode(filePath, 0o600);
+  enforceWindowsUserOnlyAcl(filePath, { directory: false });
 }
 
 function ensureParentDir(dir, { chmodDedicated = false } = {}) {
@@ -414,8 +459,10 @@ function ensureParentDir(dir, { chmodDedicated = false } = {}) {
       if (parent === cur) break;
       cur = parent;
     }
-  } else if (chmodDedicated && path.basename(path.resolve(dir)) === 'agy-desktop-byok') {
+    enforceWindowsUserOnlyAcl(dir, { directory: true });
+  } else if (chmodDedicated && WINDOWS_SECRET_DIR_BASENAMES.has(path.basename(path.resolve(dir)))) {
     enforcePosixMode(dir, 0o700);
+    enforceWindowsUserOnlyAcl(dir, { directory: true });
   }
 }
 
@@ -427,10 +474,12 @@ function writeAtomicSecretText(resolved, data, { chmodDedicated = false } = {}) 
   try {
     fs.writeFileSync(tmpPath, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     createdTmp = true;
-    enforcePosixMode(tmpPath, 0o600);
+    // Harden temp file BEFORE renameSync: on win32 rename replaces the destination inode
+    // and drops any previous ACL on `resolved`.
+    hardenSecretFile(tmpPath);
     fs.renameSync(tmpPath, resolved);
     createdTmp = false;
-    enforcePosixMode(resolved, 0o600);
+    hardenSecretFile(resolved);
   } catch (err) {
     if (createdTmp) {
       try {

@@ -764,6 +764,31 @@ async function run() {
     assert.strictEqual(doc.querySelector('[data-testid="agy-remote-byok-enable-btn"]'), enableBtnBefore,
       'LAN input change must not tear down Enable button mid-tap');
 
+    // Invalid lanHostOverride on lanInput change MUST render the error box (not swallow under suppressByokSelfRender)
+    const origSavePrefs = sandbox.AgyRemoteBridge.saveRemoteByokPrefs;
+    sandbox.AgyRemoteBridge.saveRemoteByokPrefs = (tok, json) => {
+      const p = JSON.parse(json);
+      if (p.lanHostOverride && p.lanHostOverride.includes('://')) {
+        return JSON.stringify({ ...bridgeState, ok: false, status: 'error', message: 'Invalid host/IP override (no URL scheme allowed).' });
+      }
+      return origSavePrefs(tok, json);
+    };
+    lanInput.value = 'http://192.168.1.5';
+    lanInput.dispatchEvent({ type: 'input' });
+    lanInput.dispatchEvent({ type: 'change' });
+    const lanErrBox = doc.querySelector('[data-testid="agy-remote-byok-error"]');
+    assert.ok(lanErrBox, 'Invalid lanHostOverride must render error box');
+    assert.ok(lanErrBox.textContent.includes('Invalid host/IP override'), 'Error box must display validation message');
+    // Entering a valid host clears the error box cleanly
+    const lanInputAfterErr = doc.querySelector('[data-testid="agy-remote-byok-lan-input"]');
+    lanInputAfterErr.value = '127.0.0.1';
+    lanInputAfterErr.dispatchEvent({ type: 'input' });
+    lanInputAfterErr.dispatchEvent({ type: 'change' });
+    assert.equal(doc.querySelector('[data-testid="agy-remote-byok-error"]'), null,
+      'Valid lanHostOverride after error must clear error box');
+    sandbox.AgyRemoteBridge.saveRemoteByokPrefs = origSavePrefs;
+    const enableBtnAfterErr = doc.querySelector('[data-testid="agy-remote-byok-enable-btn"]');
+
     // Toggle Auto-enable
     const autoCb = doc.querySelector('[data-testid="agy-remote-byok-autosync"]');
     autoCb.checked = true;
@@ -771,7 +796,7 @@ async function run() {
     assert.equal(lastSavedPrefs.autoSync, true);
 
     // Click Enable on Desktop -> Syncing... -> Active with LAN token URL (masked in DOM!) + Switcher badge!
-    enableBtnBefore.click();
+    enableBtnAfterErr.click();
     assert.deepEqual(JSON.parse(JSON.stringify(lastEnableOptions)), { mode: 'lan', autoSync: true, lanHostOverride: '127.0.0.1' });
     assert.equal(doc.querySelector('[data-testid="agy-remote-byok-status-pill"]').textContent, 'Syncing...');
 
@@ -878,6 +903,53 @@ async function run() {
     assert.equal(doc.querySelector('[data-testid="agy-remote-byok-section"]'), null,
       'Local Android openModal() must not clutter modal with Remote BYOK section');
     sandbox.__agRemoteDesktop.closeModal();
+  }
+
+  // -------------------------------------------------------------------------
+  // F. Timeout fallbacks (enableRemoteByok / disableRemoteByok) & single __agUserStatusRefresh
+  // -------------------------------------------------------------------------
+  {
+    const timers = [];
+    let refreshCalls = 0;
+    const sandbox = {
+      window: null,
+      __AG_REMOTE_BRIDGE_TOKEN__: 'tok-timeout-test',
+      __agUserStatusRefresh: () => { refreshCalls++; },
+      AgyRemoteBridge: {
+        getRemoteByokState: () => JSON.stringify({ ok: true, enabled: false, active: false, busy: false, mode: 'loopback', status: 'idle', message: '' }),
+        enableRemoteByokAsync: () => { /* intentionally never invokes callback */ },
+        disableRemoteByokAsync: () => { /* intentionally never invokes callback */ },
+      },
+      setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+      clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+      Date, JSON, Object, Array, Promise, Number, String, Boolean, isFinite, Math, console
+    };
+    sandbox.window = sandbox;
+    vm.runInNewContext(transportSrc + '\nthis.__exports = { enableRemoteByok, disableRemoteByok };', sandbox, { filename: 'transport_timeout.js' });
+
+    // Enable timeout fallback resolves cleanly with error state
+    const enPromise = sandbox.__exports.enableRemoteByok({ mode: 'loopback' });
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 45000);
+    timers[0].fn();
+    const enRes = await enPromise;
+    assert.equal(enRes.ok, false);
+    assert.ok(enRes.message.includes('Timed out enabling'));
+
+    // Disable timeout fallback resolves cleanly with error state
+    const disPromise = sandbox.__exports.disableRemoteByok();
+    assert.equal(timers.length, 2);
+    assert.equal(timers[1].ms, 20000);
+    timers[1].fn();
+    const disRes = await disPromise;
+    assert.equal(disRes.ok, false);
+    assert.ok(disRes.message.includes('Timed out disabling'));
+
+    // Back-to-back __onAgRemoteByokStateChanged(state, true) + __onAgRemoteByokResult(reqId, state) fires refresh ONCE
+    const activeState = { ok: true, enabled: true, active: true, busy: false, mode: 'loopback', activeUrl: 'http://127.0.0.1:45169/cloudcode', modelCount: 2, status: 'active', message: 'Active' };
+    sandbox.__onAgRemoteByokStateChanged(activeState, true);
+    sandbox.__onAgRemoteByokResult('req-dedup', activeState);
+    assert.equal(refreshCalls, 1, 'StateChanged(forceRefresh=true) + Result back-to-back must trigger __agUserStatusRefresh exactly once');
   }
 
   console.log('test_remote_byok: ALL CHECKS PASSED');

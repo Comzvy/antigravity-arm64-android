@@ -1307,6 +1307,92 @@ public final class HybridProxyTest {
                 CloudCodeHybridProxy.shouldCacheLoadCodeAssistProject(false, true, false));
     }
 
+    private static byte[] gzipBytes(byte[] plain) throws Exception {
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gos = new java.util.zip.GZIPOutputStream(baos)) {
+            gos.write(plain);
+        }
+        return baos.toByteArray();
+    }
+
+    private static void testGunzipDecompressionBombCapAndHttp413() throws Exception {
+        // 1. Small gzip payload within limit succeeds
+        byte[] smallPlain = "{\"hello\":\"world\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] smallGz = gzipBytes(smallPlain);
+        assertEq("gunzip within cap matches plaintext",
+                "{\"hello\":\"world\"}",
+                new String(CloudCodeHybridProxy.gunzip(smallGz, 1024), java.nio.charset.StandardCharsets.UTF_8));
+
+        // 2. Compressed zeros exceeding cap throws DecompressedPayloadTooLargeException
+        byte[] zeros16k = new byte[16 * 1024];
+        byte[] gz16k = gzipBytes(zeros16k);
+        boolean threwCap = false;
+        try {
+            CloudCodeHybridProxy.gunzip(gz16k, 4096);
+        } catch (CloudCodeHybridProxy.DecompressedPayloadTooLargeException expected) {
+            threwCap = true;
+        }
+        assertEq("gunzip exceeding maxBytes throws DecompressedPayloadTooLargeException", Boolean.TRUE, threwCap);
+
+        // 3. End-to-end handle(..., strictOAuthPassthrough=true) maps > MAX_DECOMPRESSED_BYTES gzip bomb to HTTP 413
+        java.io.ByteArrayOutputStream gzBombOut = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gos = new java.util.zip.GZIPOutputStream(gzBombOut)) {
+            byte[] block = new byte[64 * 1024];
+            int totalToWrite = CloudCodeHybridProxy.MAX_DECOMPRESSED_BYTES + 8192;
+            int written = 0;
+            while (written < totalToWrite) {
+                int chunk = Math.min(block.length, totalToWrite - written);
+                gos.write(block, 0, chunk);
+                written += chunk;
+            }
+        }
+        byte[] gzBomb = gzBombOut.toByteArray();
+        assertEq("gzip bomb compressed size is tiny (<256 KiB)", Boolean.TRUE, gzBomb.length < 256 * 1024);
+
+        java.util.Map<String, String> hdrs = new java.util.HashMap<String, String>();
+        hdrs.put("Content-Type", "application/json");
+        hdrs.put("Content-Encoding", "gzip");
+        java.io.ByteArrayOutputStream httpResp = new java.io.ByteArrayOutputStream();
+        CloudCodeHybridProxy.handle(null, "POST", "/v1internal:generateContent", hdrs, gzBomb, null, httpResp, true);
+        String respStr = new String(httpResp.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("handle(..., true) returns HTTP 413 for gzip bomb",
+                Boolean.TRUE,
+                respStr.startsWith("HTTP/1.1 413 "));
+        assertEq("413 body contains code 413", Boolean.TRUE, respStr.contains("\"code\":413"));
+    }
+
+    private static void testStrictOAuthOrchestratorStateIsolation() {
+        // Save prior state and verify complete isolation between local (false) and strict LAN (true)
+        CloudCodeHybridProxy.setOrchestratorStateForTest(false, false, "gemini-local-fallback");
+        CloudCodeHybridProxy.setOrchestratorStateForTest(true, true, "gemini-strict-fallback");
+
+        assertEq("local mode routes gemini-pro-orchestrator to local fallback when no native orchestrator",
+                "gemini-local-fallback",
+                CloudCodeHybridProxy.resolveEffectiveOrchestratorModel("gemini-pro-orchestrator", false));
+        assertEq("strict LAN mode keeps native gemini-pro-orchestrator unaffected by local state",
+                "gemini-pro-orchestrator",
+                CloudCodeHybridProxy.resolveEffectiveOrchestratorModel("gemini-pro-orchestrator", true));
+        assertEq("local mode routes hybrid orchestrator to local fallback",
+                "gemini-local-fallback",
+                CloudCodeHybridProxy.resolveEffectiveOrchestratorModel("gemini-pro-orchestrator-hybrid", false));
+        assertEq("strict LAN mode routes hybrid orchestrator to strict fallback",
+                "gemini-strict-fallback",
+                CloudCodeHybridProxy.resolveEffectiveOrchestratorModel("gemini-pro-orchestrator-hybrid", true));
+
+        // Mutating strict LAN state must never affect local state
+        CloudCodeHybridProxy.setOrchestratorStateForTest(true, false, "agy-byok::lan::gpt-4.1");
+        assertEq("local fallback unchanged after strict LAN mutation",
+                "gemini-local-fallback",
+                CloudCodeHybridProxy.getOrchestratorStateForTest(false).syntheticOrchestratorFallbackModel);
+        assertEq("strict LAN fallback updated independently",
+                "agy-byok::lan::gpt-4.1",
+                CloudCodeHybridProxy.resolveEffectiveOrchestratorModel("gemini-pro-orchestrator", true));
+
+        // Reset test state cleanly
+        CloudCodeHybridProxy.setOrchestratorStateForTest(false, false, null);
+        CloudCodeHybridProxy.setOrchestratorStateForTest(true, false, null);
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -1323,6 +1409,8 @@ public final class HybridProxyTest {
         testRuntimeCloudCodeUrlTransitions();
         testSerializedTransitionAndRestartFallback();
         testStrictOAuthPassthroughContract();
+        testGunzipDecompressionBombCapAndHttp413();
+        testStrictOAuthOrchestratorStateIsolation();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

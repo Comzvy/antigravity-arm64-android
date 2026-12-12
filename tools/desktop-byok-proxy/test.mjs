@@ -12,7 +12,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 import {
@@ -82,6 +82,7 @@ import {
   validateIncomingRequestSecurity,
 } from './lib/proxy-server.mjs';
 import {
+  MAX_SCHEMA_NESTING_DEPTH,
   applyGenAiThinkingEffort,
   convertAnthropicJsonToCloudCode,
   convertOpenAiJsonToCloudCode,
@@ -2348,6 +2349,130 @@ async function run() {
     assert.ok(ps1Src.includes('function ConvertTo-Win32Arg'), 'start-desktop.ps1 must Win32-quote Start-Process args');
     assert.ok(!ps1Src.includes('-ArgumentList $NodeArgs'), 'start-desktop.ps1 must not pass raw unquoted $NodeArgs array to Start-Process');
     assert.ok(ps1Src.includes('if ($env:LOCALAPPDATA)') && ps1Src.includes('if ($env:ProgramFiles)'), 'start-desktop.ps1 must null-check env vars before Join-Path');
+  });
+
+  await test('v2.40.0 hardening: SSRF IPv6/Alibaba IMDS, schema depth & proto-pollution, malformed gzip error body, Win32 ACL helpers & byok-proxy.mjs parity', async () => {
+    const shippedProxyPath = path.resolve(__dirname, '../../app/src/main/assets/remote/byok-proxy.mjs');
+    const shipped = await import(pathToFileURL(shippedProxyPath).href);
+
+    // 1. Stale `cli.mjs import` copy removed from shipped byok-proxy.mjs
+    assert.ok(!shipped.BYOK_SETUP_ERROR.includes('cli.mjs import'), 'shipped BYOK_SETUP_ERROR must not mention cli.mjs import');
+
+    // 2. SSRF URL validation parity (Alibaba 100.100.100.200, ::169.254.169.254, IPv4-mapped/NAT64 loopback & IMDS)
+    for (const [label, fn] of [
+      ['desktop-lib', validateUpstreamUrl],
+      ['byok-proxy.mjs', shipped.validateUpstreamUrl],
+    ]) {
+      assert.throws(() => fn('http://100.100.100.200/latest/meta-data/'), /blocked/i, `${label}: Alibaba IMDS`);
+      assert.throws(() => fn('http://[::169.254.169.254]/latest/meta-data/'), /blocked/i, `${label}: ::169.254.169.254`);
+      assert.throws(() => fn('http://[::ffff:100.100.100.200]/latest'), /blocked/i, `${label}: ::ffff:100.100.100.200`);
+      assert.throws(() => fn('http://[::ffff:0:169.254.169.254]/'), /blocked/i, `${label}: IPv4-translated IMDS`);
+      assert.throws(() => fn('http://[64:ff9b::169.254.169.254]/'), /blocked/i, `${label}: NAT64 IMDS`);
+      assert.throws(() => fn('http://[::ffff:127.0.0.1]:45169/v1', { selfPort: 45169 }), /self-proxy/i, `${label}: IPv4-mapped loopback selfPort`);
+      assert.throws(() => fn('http://[::127.0.0.1]:45169/v1', { selfPort: 45169 }), /self-proxy/i, `${label}: IPv4-compatible loopback selfPort`);
+    }
+
+    // 3. normalizeSchemaTypes strips dangerous proto keys & enforces MAX_SCHEMA_NESTING_DEPTH
+    for (const [label, fn, maxDepth] of [
+      ['desktop-lib', normalizeSchemaTypes, MAX_SCHEMA_NESTING_DEPTH],
+      ['byok-proxy.mjs', shipped.normalizeSchemaTypes, shipped.MAX_SCHEMA_NESTING_DEPTH],
+    ]) {
+      const poisoned = JSON.parse('{"type":"OBJECT","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"properties":{"ok":{"type":"STRING"}}}');
+      const cleaned = fn(poisoned);
+      assert.equal(cleaned.type, 'object', `${label}: normalizes type`);
+      assert.equal(Object.prototype.hasOwnProperty.call(cleaned, '__proto__'), false, `${label}: strips __proto__`);
+      assert.equal(Object.prototype.hasOwnProperty.call(cleaned, 'constructor'), false, `${label}: strips constructor`);
+      assert.equal(Object.prototype.hasOwnProperty.call(cleaned, 'prototype'), false, `${label}: strips prototype`);
+      assert.equal(({}).polluted, undefined, `${label}: Object.prototype unpolluted`);
+
+      let deep = { type: 'STRING' };
+      for (let i = 0; i <= maxDepth + 2; i++) {
+        deep = { type: 'OBJECT', properties: { child: deep } };
+      }
+      assert.throws(() => fn(deep), /nesting depth exceeded/i, `${label}: rejects excessive schema nesting`);
+    }
+
+    // 4. Malformed gzip upstream HTTP 400 error body must NOT be misclassified as network failover / 502
+    let backupCalled = 0;
+    const mockBadGzip400 = await startMockServer(async (req, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+      res.end(Buffer.from('not-valid-gzip-bytes!!!', 'utf8'));
+    });
+    const mockBackup = await startMockServer(async (req, res) => {
+      backupCalled++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'backup' } }] }));
+    });
+    try {
+      for (const [label, factory] of [
+        ['desktop-lib', createHybridProxyServer],
+        ['byok-proxy.mjs', shipped.createHybridProxyServer],
+      ]) {
+        backupCalled = 0;
+        const p = factory({
+          host: '127.0.0.1',
+          port: 0,
+          logger: { info: () => {}, warn: () => {} },
+          initialConfig: {
+            schemaVersion: 2,
+            enabled: true,
+            multiProviderMode: true,
+            activeProfileId: 'p_bad',
+            autoFailover: true,
+            profiles: [
+              {
+                id: 'p_bad',
+                name: 'Primary BadGzip400',
+                providerId: 'openai',
+                apiKey: 'sk-bad-gzip-secret-12345',
+                baseUrl: `${mockBadGzip400.url}/v1`,
+                wireProtocol: 'openai',
+                enabled: true,
+                priority: 0,
+                models: [{ modelId: 'gpt-4.1', enabled: true }],
+              },
+              {
+                id: 'p_bak',
+                name: 'Backup',
+                providerId: 'openai',
+                apiKey: 'sk-bak-secret-12345',
+                baseUrl: `${mockBackup.url}/v1`,
+                wireProtocol: 'openai',
+                enabled: true,
+                priority: 1,
+                models: [{ modelId: 'gpt-4.1', enabled: true }],
+              },
+            ],
+          },
+        });
+        const info = await p.start();
+        try {
+          const res = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: 'agy-byok::p_bad::gpt-4.1',
+              request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+            }),
+          });
+          assert.equal(res.status, 400, `${label}: malformed gzip HTTP 400 must stay HTTP 400 (not 502 failover)`);
+          assert.equal(backupCalled, 0, `${label}: malformed gzip HTTP 400 must not trigger network failover to backup`);
+          assert.ok(!res.text.includes('sk-bad-gzip-secret-12345'), `${label}: error response must never leak API key`);
+        } finally {
+          await p.stop();
+        }
+      }
+    } finally {
+      await mockBadGzip400.close();
+      await mockBackup.close();
+    }
+
+    // 5. Win32 ACL helpers exported cleanly in shipped byok-proxy.mjs
+    assert.equal(typeof shipped.enforceWindowsUserOnlyAcl, 'function');
+    assert.equal(typeof shipped.windowsAclPrincipal, 'function');
+    if (process.platform !== 'win32') {
+      assert.equal(shipped.enforceWindowsUserOnlyAcl('/tmp/nonexistent', { directory: true }), false);
+    }
   });
 
   console.log(`\nALL ${passed} TESTS PASSED!`);

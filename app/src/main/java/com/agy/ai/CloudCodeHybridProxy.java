@@ -82,6 +82,12 @@ public final class CloudCodeHybridProxy {
     };
     private static final long TOKEN_REFRESH_MARGIN_MS = 60_000L;
     private static final long PROJECT_CACHE_TTL_MS = 10 * 60_000L;
+    /**
+     * Hard cap on decompressed (gunzipped) upstream/request body bytes, mirroring the shipped
+     * {@code byok-proxy.mjs} {@code maxOutputLength} semantics. Prevents a tiny hostile gzip body
+     * (e.g. ~64 KiB of zero bytes) from expanding into an unbounded heap allocation.
+     */
+    static final int MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
     private static final ConcurrentHashMap<String, CachedAccountAuth> ACCOUNT_CACHE =
             new ConcurrentHashMap<>();
@@ -90,8 +96,23 @@ public final class CloudCodeHybridProxy {
     private static final AtomicInteger PROXY_EPOCH = new AtomicInteger(0);
     private static volatile String switchedAccountOverrideId = null;
     private static volatile boolean coreRoutedThroughProxy = false;
-    private static volatile String syntheticOrchestratorFallbackModel = null;
-    private static volatile boolean hasNativeEnabledOrchestrator = false;
+    /**
+     * Orchestrator routing state is kept per request mode. Local sessions (core routed through the
+     * Android proxy) and strict-OAuth-passthrough sessions (Remote Desktop LAN bridge) each have
+     * their own slot, so a catalog fetched on one path can never corrupt the other's routing.
+     */
+    private static final OrchestratorRoutingState LOCAL_ORCHESTRATOR_STATE = new OrchestratorRoutingState();
+    private static final OrchestratorRoutingState STRICT_ORCHESTRATOR_STATE = new OrchestratorRoutingState();
+
+    /** Per-mode orchestrator catalog facts (see {@link #orchestratorStateFor(boolean)}). */
+    static final class OrchestratorRoutingState {
+        volatile boolean hasNativeEnabledOrchestrator = false;
+        volatile String syntheticOrchestratorFallbackModel = null;
+    }
+
+    private static OrchestratorRoutingState orchestratorStateFor(boolean strictOAuthPassthrough) {
+        return strictOAuthPassthrough ? STRICT_ORCHESTRATOR_STATE : LOCAL_ORCHESTRATOR_STATE;
+    }
 
     private static boolean isOrchestratorModelKey(String k) {
         return "gemini-pro-coordinator".equals(k)
@@ -916,6 +937,15 @@ public final class CloudCodeHybridProxy {
 
             forwardToGoogleUpstream(app, method, subPath, headers, bodyStr, true, trackedOut,
                     activeUpstream, clientCancelled, streamMetrics, strictOAuthPassthrough);
+        } catch (DecompressedPayloadTooLargeException ptl) {
+            if (!trackedOut.isCommitted()) {
+                logWarn("CloudCode proxy payload too large (" + streamMetrics.formatSummary(subPath) + "): "
+                        + ptl.getMessage());
+                try {
+                    writeHttpJsonError(trackedOut, 413, ptl.getMessage());
+                } catch (Exception ignored) {
+                }
+            }
         } catch (Exception e) {
             if (clientCancelled.get()) {
                 logWarn("CloudCode stream cancelled by client (" + streamMetrics.formatSummary(subPath) + ")");
@@ -973,12 +1003,15 @@ public final class CloudCodeHybridProxy {
     }
 
     private static void injectHybridModelsIntoCatalog(Context app,
-                                                      JSONObject root,
-                                                      boolean forceIncludeUsableProfiles) {
+                                                     JSONObject root,
+                                                     boolean strictOAuthPassthrough) {
+        final OrchestratorRoutingState orchState = orchestratorStateFor(strictOAuthPassthrough);
         try {
             AiModelManager.ensureHealthLoaded(app);
             JSONObject cfg = AiModelManager.getConfig(app);
-            if (!forceIncludeUsableProfiles && !cfg.optBoolean("enabled", false)) {
+            // In strict OAuth passthrough (Remote Desktop LAN) the Desktop UI must always see the
+            // Android BYOK models, regardless of this device's local `enabled` flag.
+            if (!strictOAuthPassthrough && !cfg.optBoolean("enabled", false)) {
                 return;
             }
 
@@ -1039,7 +1072,7 @@ public final class CloudCodeHybridProxy {
                     }
                 }
             }
-            hasNativeEnabledOrchestrator = hasEnabledOrchestrator;
+            orchState.hasNativeEnabledOrchestrator = hasEnabledOrchestrator;
 
             boolean multiMode = cfg.optBoolean("multiProviderMode", false)
                     || "multi".equals(cfg.optString("activeProvider", ""));
@@ -1163,7 +1196,7 @@ public final class CloudCodeHybridProxy {
             }
 
             if (injectedIds.isEmpty()) {
-                syntheticOrchestratorFallbackModel = null;
+                orchState.syntheticOrchestratorFallbackModel = null;
                 return;
             }
 
@@ -1184,11 +1217,11 @@ public final class CloudCodeHybridProxy {
                 );
                 modelsObj.put(orchKey, orchInfo);
                 injectedIds.add(0, orchKey);
-                syntheticOrchestratorFallbackModel = (firstEnabledGoogleModelId != null && !firstEnabledGoogleModelId.isEmpty())
+                orchState.syntheticOrchestratorFallbackModel = (firstEnabledGoogleModelId != null && !firstEnabledGoogleModelId.isEmpty())
                         ? firstEnabledGoogleModelId
                         : firstByokKey;
             } else {
-                syntheticOrchestratorFallbackModel = null;
+                orchState.syntheticOrchestratorFallbackModel = null;
             }
 
             // Append injected model IDs into agentModelSorts[0].groups[0].modelIds so UI renders them
@@ -1268,6 +1301,33 @@ public final class CloudCodeHybridProxy {
         return info;
     }
 
+    static String resolveEffectiveOrchestratorModel(String model, boolean strictOAuthPassthrough) {
+        if (model == null) {
+            return "";
+        }
+        OrchestratorRoutingState orchState = orchestratorStateFor(strictOAuthPassthrough);
+        if ("gemini-pro-orchestrator-hybrid".equals(model)
+                || (!orchState.hasNativeEnabledOrchestrator && "gemini-pro-orchestrator".equals(model))) {
+            String fallback = orchState.syntheticOrchestratorFallbackModel;
+            if (fallback != null && !fallback.isEmpty()) {
+                return fallback;
+            }
+        }
+        return model;
+    }
+
+    static void setOrchestratorStateForTest(boolean strictOAuthPassthrough,
+                                            boolean hasNativeEnabled,
+                                            String fallbackModel) {
+        OrchestratorRoutingState orchState = orchestratorStateFor(strictOAuthPassthrough);
+        orchState.hasNativeEnabledOrchestrator = hasNativeEnabled;
+        orchState.syntheticOrchestratorFallbackModel = fallbackModel;
+    }
+
+    static OrchestratorRoutingState getOrchestratorStateForTest(boolean strictOAuthPassthrough) {
+        return orchestratorStateFor(strictOAuthPassthrough);
+    }
+
     private static void handleModelInference(Context app,
                                              String method,
                                              String subPath,
@@ -1279,18 +1339,11 @@ public final class CloudCodeHybridProxy {
                                              StreamMetrics streamMetrics,
                                              boolean strictOAuthPassthrough) throws Exception {
         JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
-        String model = reqJson.optString("model", "").trim();
-
-        if ("gemini-pro-orchestrator-hybrid".equals(model)
-                || (!hasNativeEnabledOrchestrator && "gemini-pro-orchestrator".equals(model))) {
-            String fallback = syntheticOrchestratorFallbackModel;
-            if (fallback != null && !fallback.isEmpty()) {
-                model = fallback;
-                if (!model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
-                    reqJson.put("model", model);
-                    bodyStr = reqJson.toString();
-                }
-            }
+        String originalModel = reqJson.optString("model", "").trim();
+        String model = resolveEffectiveOrchestratorModel(originalModel, strictOAuthPassthrough);
+        if (!model.equals(originalModel) && !model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
+            reqJson.put("model", model);
+            bodyStr = reqJson.toString();
         }
 
         if (model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
@@ -1745,6 +1798,7 @@ public final class CloudCodeHybridProxy {
             final Map<String, String> headers,
             final String bodyStr,
             final String accessToken,
+            final boolean strictOAuthPassthrough,
             final AtomicReference<HttpURLConnection> activeUpstream,
             final AtomicBoolean clientCancelled) throws IOException {
         return openWithPreHeaderRetry(new UpstreamAttemptOpener<OpenedGoogleConn>() {
@@ -1752,7 +1806,7 @@ public final class CloudCodeHybridProxy {
             public OpenedGoogleConn open(boolean forceFreshConnection) throws IOException {
                 HttpURLConnection c = openGoogleConnectionToHost(
                         host, method, subPath, headers, bodyStr, accessToken,
-                        forceFreshConnection, activeUpstream, clientCancelled);
+                        strictOAuthPassthrough, forceFreshConnection, activeUpstream, clientCancelled);
                 try {
                     int code = c.getResponseCode();
                     return new OpenedGoogleConn(c, code);
@@ -1794,7 +1848,7 @@ public final class CloudCodeHybridProxy {
 
         OpenedGoogleConn opened = openGoogleHostAndReadStatus(
                 CLOUDCODE_HOSTS[0], method, subPath, headers, preparedBody, token,
-                activeUpstream, clientCancelled);
+                strictOAuthPassthrough, activeUpstream, clientCancelled);
         HttpURLConnection conn = opened.conn;
         int status = opened.status;
         if (status == 401 && hasOverride && active != null) {
@@ -1811,7 +1865,7 @@ public final class CloudCodeHybridProxy {
             }
             opened = openGoogleHostAndReadStatus(
                     CLOUDCODE_HOSTS[0], method, subPath, headers, preparedBody, token,
-                    activeUpstream, clientCancelled);
+                    strictOAuthPassthrough, activeUpstream, clientCancelled);
             conn = opened.conn;
             status = opened.status;
         }
@@ -1821,7 +1875,7 @@ public final class CloudCodeHybridProxy {
             conn.disconnect();
             opened = openGoogleHostAndReadStatus(
                     CLOUDCODE_HOSTS[1], method, subPath, headers, preparedBody, token,
-                    activeUpstream, clientCancelled);
+                    strictOAuthPassthrough, activeUpstream, clientCancelled);
             conn = opened.conn;
             status = opened.status;
         }
@@ -2013,7 +2067,7 @@ public final class CloudCodeHybridProxy {
                                                           String bodyStr,
                                                           String accessToken) throws IOException {
         return openGoogleConnectionToHost(
-                CLOUDCODE_HOSTS[0], method, subPath, headers, bodyStr, accessToken, false, null, null);
+                CLOUDCODE_HOSTS[0], method, subPath, headers, bodyStr, accessToken, false, false, null, null);
     }
 
     private static HttpURLConnection openGoogleConnectionToHost(String host,
@@ -2023,7 +2077,7 @@ public final class CloudCodeHybridProxy {
                                                                 String bodyStr,
                                                                 String accessToken) throws IOException {
         return openGoogleConnectionToHost(
-                host, method, subPath, headers, bodyStr, accessToken, false, null, null);
+                host, method, subPath, headers, bodyStr, accessToken, false, false, null, null);
     }
 
     private static HttpURLConnection openGoogleConnectionToHost(String host,
@@ -2032,6 +2086,7 @@ public final class CloudCodeHybridProxy {
                                                                 Map<String, String> headers,
                                                                 String bodyStr,
                                                                 String accessToken,
+                                                                boolean strictOAuthPassthrough,
                                                                 boolean forceClose,
                                                                 AtomicReference<HttpURLConnection> activeUpstream,
                                                                 AtomicBoolean clientCancelled) throws IOException {
@@ -2073,7 +2128,7 @@ public final class CloudCodeHybridProxy {
                 conn.setRequestProperty(k, e.getValue());
             }
         }
-        String effectiveAuth = resolveEffectiveAuthorizationHeader(incomingAuth, accessToken);
+        String effectiveAuth = resolveEffectiveAuthorizationHeader(incomingAuth, accessToken, strictOAuthPassthrough);
         if (!effectiveAuth.isEmpty()) {
             conn.setRequestProperty("Authorization", effectiveAuth);
         }
@@ -2274,13 +2329,33 @@ public final class CloudCodeHybridProxy {
         return contentEncoding != null && contentEncoding.toLowerCase(Locale.US).contains("gzip");
     }
 
-    private static byte[] gunzip(byte[] compressed) throws IOException {
+    static final class DecompressedPayloadTooLargeException extends IOException {
+        DecompressedPayloadTooLargeException(String message) {
+            super(message);
+        }
+    }
+
+    static byte[] gunzip(byte[] compressed) throws IOException {
+        return gunzip(compressed, MAX_DECOMPRESSED_BYTES);
+    }
+
+    static byte[] gunzip(byte[] compressed, int maxBytes) throws IOException {
+        if (compressed == null || compressed.length == 0) {
+            return new byte[0];
+        }
+        int limit = maxBytes > 0 ? maxBytes : MAX_DECOMPRESSED_BYTES;
         try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(compressed));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[4096];
+            int total = 0;
             int n;
             while ((n = gis.read(buf)) != -1) {
+                if (n > limit - total) {
+                    throw new DecompressedPayloadTooLargeException(
+                            "Decompressed payload exceeds maximum size (" + limit + " bytes)");
+                }
                 out.write(buf, 0, n);
+                total += n;
             }
             return out.toByteArray();
         }
@@ -2310,7 +2385,10 @@ public final class CloudCodeHybridProxy {
                                                      String contentEncoding, byte[] body) throws IOException {
         String ct = (contentType == null || contentType.isEmpty()) ? "application/json; charset=utf-8" : contentType;
         byte[] payload = body != null ? body : new byte[0];
-        String hdr = "HTTP/1.1 " + status + " " + (status >= 200 && status < 300 ? "OK" : "Error") + "\r\n"
+        String reason = (status >= 200 && status < 300)
+                ? "OK"
+                : (status == 413 ? "Payload Too Large" : "Error");
+        String hdr = "HTTP/1.1 " + status + " " + reason + "\r\n"
                 + "Content-Type: " + ct + "\r\n"
                 + (contentEncoding != null && !contentEncoding.isEmpty()
                         ? ("Content-Encoding: " + contentEncoding + "\r\n") : "")

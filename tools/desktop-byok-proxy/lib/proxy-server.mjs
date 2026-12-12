@@ -1288,8 +1288,32 @@ export function createHybridProxyServer(options = {}) {
       const status = upstreamRes.statusCode || 502;
       const ce = upstreamRes.headers['content-encoding'];
       if (status < 200 || status >= 300) {
-        const rawErr = await readStreamToBuffer(upstreamRes, MAX_ERROR_BODY_BYTES);
-        const errBody = decodeEncodedBuffer(rawErr, ce, MAX_ERROR_BODY_BYTES).toString('utf8');
+        let rawErr = Buffer.alloc(0);
+        let errBody = '';
+        try {
+          rawErr = await readStreamToBuffer(upstreamRes, MAX_ERROR_BODY_BYTES);
+          errBody = decodeEncodedBuffer(rawErr, ce, MAX_ERROR_BODY_BYTES).toString('utf8');
+        } catch (errReadOrDecode) {
+          if (signal && signal.aborted) {
+            throw errReadOrDecode;
+          }
+          const fallbackMsg = redactSecrets(
+            errReadOrDecode && errReadOrDecode.message
+              ? errReadOrDecode.message
+              : 'Failed to decode upstream error body',
+            activeSecrets,
+          );
+          if (rawErr.length > 0 && !normalizeContentEncoding(ce)) {
+            errBody = rawErr.subarray(0, Math.min(rawErr.length, 4096)).toString('utf8');
+          } else {
+            errBody = JSON.stringify({
+              error: {
+                code: status,
+                message: `Upstream HTTP ${status} (${fallbackMsg})`,
+              },
+            });
+          }
+        }
         const retryAfter = upstreamRes.headers['retry-after'] || '';
         const decision = classifyHttpFailure(
           status,

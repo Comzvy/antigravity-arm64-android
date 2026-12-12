@@ -18,6 +18,7 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -33,8 +34,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Isolated opt-in LAN / Hotspot / Tailscale CloudCode BYOK bridge server (Mode B).
@@ -59,11 +63,22 @@ public final class RemoteByokLanServer {
 
     private static final String TAG = "RemoteByokLanServer";
     private static final int TOKEN_BYTE_LENGTH = 32;
-    private static final int HEADER_READ_TIMEOUT_MS = 15_000;
     private static final int BODY_READ_TIMEOUT_MS = 180_000;
+    /**
+     * Absolute (not per-{@code read()}) wall-clock deadline for receiving the complete pre-auth
+     * request header block. A slowloris client that dribbles one byte at a time is disconnected
+     * once this elapses, regardless of how many individual socket reads it stretches out.
+     */
+    static final int DEFAULT_PREAUTH_HEADER_DEADLINE_MS = 15_000;
     private static final int MAX_HEADER_LINE_BYTES = 16 * 1024;
     private static final int MAX_HEADERS = 128;
     static final int MAX_BODY_BYTES = 64 * 1024 * 1024;
+    /**
+     * Hard upper bound on concurrently served connections. The listener may be reachable on the
+     * LAN before the per-session path token is validated, so an unbounded cached pool would let
+     * any peer exhaust Android's thread budget. Extra connections beyond this are closed immediately.
+     */
+    static final int MAX_CONCURRENT_CONNECTIONS = 24;
     private static final int CLIENT_BUFFER_BYTES = 8192;
 
     /** Internal delegate hook for unit testing without live Google/BYOK upstreams. */
@@ -111,17 +126,19 @@ public final class RemoteByokLanServer {
     }
 
     private final Context appContext;
-    private final InetAddress bindAddress;
+    private volatile InetAddress bindAddress;
+    private volatile InetAddress activeBindAddress;
     private final RequestDelegate delegate;
     private final Set<Socket> activeSockets =
             Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
 
-    private ServerSocket serverSocket;
-    private Thread acceptThread;
-    private ExecutorService connExecutor;
+    private volatile ServerSocket serverSocket;
+    private volatile Thread acceptThread;
+    private volatile ExecutorService connExecutor;
     private volatile boolean running = false;
     private volatile int boundPort = 0;
     private volatile String activeToken = "";
+    private volatile int preAuthHeaderDeadlineMs = DEFAULT_PREAUTH_HEADER_DEADLINE_MS;
 
     public RemoteByokLanServer(Context context) {
         this.appContext = context != null && context.getApplicationContext() != null
@@ -154,37 +171,147 @@ public final class RemoteByokLanServer {
     }
 
     /**
+     * Pins the listener to a specific local interface address (loopback for {@code adb reverse},
+     * or the exact Wi-Fi / Hotspot / Tailscale address the user selected) instead of binding the
+     * {@code 0.0.0.0} wildcard. Passing {@code null} restores wildcard binding.
+     */
+    public synchronized void setBindAddress(InetAddress address) {
+        this.bindAddress = address;
+    }
+
+    public synchronized InetAddress getBindAddress() {
+        return this.bindAddress;
+    }
+
+    /**
+     * Resolves {@code selectedHost} to a local {@link InetAddress} when it refers to loopback
+     * ({@code 127.0.0.0/8}, {@code ::1}, {@code localhost}) or an IP literal currently assigned to
+     * an active local network interface (such as Tailscale {@code 100.64.0.0/10} or Wi-Fi LAN).
+     * Returns {@code null} (meaning {@code 0.0.0.0} wildcard fallback) for non-local hostnames or
+     * external/NAT addresses that cannot be bound locally.
+     */
+    public static InetAddress resolveLocalBindAddress(String selectedHost) {
+        String clean = sanitizeLanHostOverride(selectedHost);
+        if (clean == null || clean.isEmpty()) {
+            return null;
+        }
+        try {
+            if ("localhost".equalsIgnoreCase(clean)) {
+                return InetAddress.getLoopbackAddress();
+            }
+            if (isValidIpv4(clean)) {
+                int[] octets = parseIpv4Octets(clean);
+                if (octets != null && octets[0] == 127) {
+                    return InetAddress.getByName(clean);
+                }
+                return findLocalInterfaceAddress(clean);
+            }
+            if (isValidIpv6Literal(clean)) {
+                InetAddress parsed = InetAddress.getByName(clean);
+                if (parsed.isLoopbackAddress()) {
+                    return parsed;
+                }
+                return findLocalInterfaceAddress(parsed.getHostAddress());
+            }
+        } catch (Throwable ignored) {
+        }
+        // Non-local hostname -> fall back to 0.0.0.0 wildcard
+        return null;
+    }
+
+    private static InetAddress findLocalInterfaceAddress(String canonicalIp) {
+        if (canonicalIp == null || canonicalIp.isEmpty()) {
+            return null;
+        }
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (nif == null) {
+                    continue;
+                }
+                try {
+                    if (!nif.isUp()) {
+                        continue;
+                    }
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr == null) {
+                        continue;
+                    }
+                    String host = addr.getHostAddress();
+                    if (host == null) {
+                        continue;
+                    }
+                    int pct = host.indexOf('%');
+                    if (pct >= 0) {
+                        host = host.substring(0, pct);
+                    }
+                    if (canonicalIp.equalsIgnoreCase(host)) {
+                        return addr;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Package-private: shortens the pre-auth header deadline for fast, deterministic tests. */
+    void setPreAuthHeaderDeadlineMsForTest(int ms) {
+        this.preAuthHeaderDeadlineMs = ms > 0 ? ms : DEFAULT_PREAUTH_HEADER_DEADLINE_MS;
+    }
+
+    /**
      * Starts the isolated LAN bridge listener on an ephemeral port with a freshly generated
      * 32-byte (64-hex) per-session path token. Idempotent while already running.
      */
     public synchronized int start() throws IOException {
-        if (running && boundPort > 0 && serverSocket != null && !serverSocket.isClosed()
+        InetAddress target = bindAddress;
+        boolean sameBind = (target == null)
+                ? (activeBindAddress == null)
+                : target.equals(activeBindAddress);
+        ServerSocket existing = serverSocket;
+        if (running && boundPort > 0 && existing != null && !existing.isClosed()
                 && activeToken != null && !activeToken.isEmpty()) {
-            return boundPort;
+            if (sameBind) {
+                return boundPort;
+            }
+            stop();
         }
 
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
-        if (bindAddress != null) {
-            ss.bind(new InetSocketAddress(bindAddress, 0), 32);
+        if (target != null) {
+            ss.bind(new InetSocketAddress(target, 0), 32);
         } else {
             ss.bind(new InetSocketAddress(0), 32);
         }
 
         final String sessionToken = generateHexToken(TOKEN_BYTE_LENGTH);
         this.serverSocket = ss;
+        this.activeBindAddress = target;
         this.boundPort = ss.getLocalPort();
         this.activeToken = sessionToken;
         this.running = true;
 
-        this.connExecutor = Executors.newCachedThreadPool(new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable r) {
-                Thread t = new Thread(r, "AgyRemoteByokLanConn");
-                t.setDaemon(true);
-                return t;
-            }
-        });
+        // Bounded cached pool: threads are created on demand up to the cap and expire when idle,
+        // but a pre-auth connection flood can never exceed MAX_CONCURRENT_CONNECTIONS threads.
+        this.connExecutor = new ThreadPoolExecutor(
+                0, MAX_CONCURRENT_CONNECTIONS, 30L, TimeUnit.SECONDS,
+                new SynchronousQueue<Runnable>(),
+                new ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "AgyRemoteByokLanConn");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                });
 
         final ServerSocket acceptSock = ss;
         this.acceptThread = new Thread(new Runnable() {
@@ -205,6 +332,7 @@ public final class RemoteByokLanServer {
         running = false;
         boundPort = 0;
         activeToken = "";
+        activeBindAddress = null;
 
         ServerSocket ss = serverSocket;
         serverSocket = null;
@@ -233,8 +361,26 @@ public final class RemoteByokLanServer {
         }
     }
 
+    /**
+     * Stops the server only if its currently active token matches {@code expectedToken}.
+     * Prevents a stale/cancelled worker thread from stopping a newer session's LAN listener.
+     */
+    synchronized void stopIfTokenMatches(String expectedToken) {
+        if (expectedToken == null || expectedToken.isEmpty()) {
+            return;
+        }
+        String cur = activeToken;
+        if (cur != null && !cur.isEmpty()
+                && MessageDigest.isEqual(
+                        cur.getBytes(StandardCharsets.UTF_8),
+                        expectedToken.getBytes(StandardCharsets.UTF_8))) {
+            stop();
+        }
+    }
+
     public boolean isRunning() {
-        return running && boundPort > 0 && serverSocket != null && !serverSocket.isClosed();
+        ServerSocket ss = serverSocket;
+        return running && boundPort > 0 && ss != null && !ss.isClosed();
     }
 
     public int getPort() {
@@ -722,37 +868,60 @@ public final class RemoteByokLanServer {
             try {
                 final Socket client = ss.accept();
                 if (!running) {
-                    try {
-                        client.close();
-                    } catch (Throwable ignored) {
-                    }
+                    closeQuietly(client);
                     break;
                 }
                 ExecutorService exec = connExecutor;
                 if (exec == null || exec.isShutdown()) {
-                    try {
-                        client.close();
-                    } catch (Throwable ignored) {
-                    }
+                    closeQuietly(client);
                     break;
                 }
                 activeSockets.add(client);
-                exec.submit(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            handleClient(client);
-                        } finally {
-                            activeSockets.remove(client);
+                try {
+                    exec.submit(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                handleClient(client);
+                            } finally {
+                                activeSockets.remove(client);
+                            }
+                        }
+                    });
+                } catch (RejectedExecutionException saturated) {
+                    // Pool is at MAX_CONCURRENT_CONNECTIONS (pre-auth flood) or was shut down by
+                    // stop() between the isShutdown() check and submit(): drop this connection and
+                    // keep accepting rather than leaking the socket or killing the accept loop.
+                    activeSockets.remove(client);
+                    closeQuietly(client);
+                    if (exec.isShutdown() || !running) {
+                        ExecutorService cur = connExecutor;
+                        if (cur == null || cur.isShutdown()) {
+                            break;
                         }
                     }
-                });
+                }
             } catch (IOException e) {
                 if (running) {
                     logWarn("LAN bridge accept error: " + e.getMessage());
                 }
                 break;
+            } catch (Throwable t) {
+                // Never let one bad accept kill the listener.
+                if (running) {
+                    logWarn("LAN bridge accept unexpected error: " + t.getMessage());
+                }
             }
+        }
+    }
+
+    private static void closeQuietly(Socket client) {
+        if (client == null) {
+            return;
+        }
+        try {
+            client.close();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -761,8 +930,11 @@ public final class RemoteByokLanServer {
              BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), CLIENT_BUFFER_BYTES);
              OutputStream out = sock.getOutputStream()) {
 
-            sock.setSoTimeout(HEADER_READ_TIMEOUT_MS);
-            String reqLine = readHeaderLine(in);
+            int deadlineMs = preAuthHeaderDeadlineMs;
+            sock.setSoTimeout(Math.max(1, deadlineMs));
+            final long headerDeadlineNanos = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(deadlineMs);
+            String reqLine = readHeaderLine(sock, in, headerDeadlineNanos);
             if (reqLine == null || reqLine.isEmpty()) {
                 return;
             }
@@ -777,6 +949,7 @@ public final class RemoteByokLanServer {
             Map<String, String> headers = new LinkedHashMap<String, String>();
             long contentLength = 0L;
             boolean sawContentLength = false;
+            boolean sawTransferEncoding = false;
             boolean isChunked = false;
             boolean expectContinue = false;
             boolean sawForbiddenBrowserHeader = false;
@@ -784,7 +957,7 @@ public final class RemoteByokLanServer {
             boolean isMutatingMethod = "POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method);
             int headerCount = 0;
             String line;
-            while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
+            while ((line = readHeaderLine(sock, in, headerDeadlineNanos)) != null && !line.isEmpty()) {
                 headerCount++;
                 if (headerCount > MAX_HEADERS) {
                     writeJsonError(out, 431, "Request Header Fields Too Large", "Too many headers");
@@ -821,9 +994,11 @@ public final class RemoteByokLanServer {
                     }
                     sawContentLength = true;
                     contentLength = parsedCl;
-                } else if ("transfer-encoding".equals(lowerName)
-                        && hVal.toLowerCase(Locale.US).contains("chunked")) {
-                    isChunked = true;
+                } else if ("transfer-encoding".equals(lowerName)) {
+                    sawTransferEncoding = true;
+                    if (hVal.toLowerCase(Locale.US).contains("chunked")) {
+                        isChunked = true;
+                    }
                 } else if ("expect".equals(lowerName)
                         && hVal.toLowerCase(Locale.US).contains("100-continue")) {
                     expectContinue = true;
@@ -833,6 +1008,13 @@ public final class RemoteByokLanServer {
             // 1. Browser CSRF / cross-origin protection (immune to duplicate/empty header overwrite)
             if (sawForbiddenBrowserHeader || hasForbiddenBrowserHeaders(headers)) {
                 writeJsonError(out, 403, "Forbidden", "Browser Origin and Sec-Fetch-Site headers are not permitted");
+                return;
+            }
+
+            // 1b. Request smuggling (RFC 9112 §6.3): Content-Length + Transfer-Encoding is ambiguous
+            if (sawTransferEncoding && sawContentLength) {
+                writeJsonError(out, 400, "Bad Request",
+                        "Content-Length and Transfer-Encoding must not be combined");
                 return;
             }
 
@@ -880,6 +1062,9 @@ public final class RemoteByokLanServer {
             if (delegate != null) {
                 delegate.handle(method, match.strippedPath, headers, bodyBytes, sock, out);
             }
+        } catch (SocketTimeoutException slowLoris) {
+            // Pre-auth header deadline exceeded: drop the connection silently.
+            logWarn("LAN bridge dropped slow/incomplete client before authentication");
         } catch (Throwable t) {
             logWarn("LAN bridge client error: " + t.getMessage());
         }
@@ -892,10 +1077,35 @@ public final class RemoteByokLanServer {
     }
 
     private static String readHeaderLine(InputStream in) throws IOException {
+        return readHeaderLine(null, in, Long.MAX_VALUE);
+    }
+
+    /**
+     * Reads one CRLF/LF-terminated line. When {@code deadlineNanos} is finite, updates the socket's
+     * {@code SO_TIMEOUT} to the remaining wall-clock budget before any blocking network read and
+     * throws {@link SocketTimeoutException} once the deadline passes, defeating byte-by-byte
+     * slowloris clients.
+     */
+    private static String readHeaderLine(Socket sock, InputStream in, long deadlineNanos) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
         int b;
         int prev = -1;
-        while ((b = in.read()) != -1) {
+        while (true) {
+            if (deadlineNanos != Long.MAX_VALUE) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    throw new SocketTimeoutException("Absolute header deadline exceeded");
+                }
+                if (sock != null && in.available() == 0) {
+                    int remainingMs = (int) Math.min(Integer.MAX_VALUE,
+                            Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L));
+                    sock.setSoTimeout(remainingMs);
+                }
+            }
+            b = in.read();
+            if (b == -1) {
+                break;
+            }
             if (b == '\n') {
                 byte[] arr = baos.toByteArray();
                 int len = arr.length;
@@ -941,14 +1151,19 @@ public final class RemoteByokLanServer {
                     throw new IOException("Negative chunk size");
                 }
                 if (chunkSizeLong == 0L) {
-                    // Consume optional trailer lines until blank line
+                    // Consume optional trailer lines until blank line (bounded like headers)
                     String trailer;
+                    int trailerCount = 0;
                     while ((trailer = readHeaderLine(in)) != null && !trailer.isEmpty()) {
-                        // skip trailers
+                        trailerCount++;
+                        if (trailerCount > MAX_HEADERS) {
+                            throw new IOException("Too many chunked trailer fields");
+                        }
                     }
                     break;
                 }
-                if (total + chunkSizeLong > MAX_BODY_BYTES) {
+                // Comparison form that cannot overflow: MAX_BODY_BYTES - total is always >= 0 here
+                if (chunkSizeLong > MAX_BODY_BYTES - total) {
                     throw new PayloadTooLargeException("Chunked payload exceeds maximum size");
                 }
                 int chunkSize = (int) chunkSizeLong;

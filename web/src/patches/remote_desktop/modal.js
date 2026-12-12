@@ -445,6 +445,10 @@ function openRemoteModal(autoStartScanner, opts) {
           lanHostOverride: draftLanHost
         });
         suppressByokSelfRender = false;
+        if (byokState && byokState.ok === false) {
+          if (document.body.contains(backdrop)) renderByokSectionIntoHost();
+          return;
+        }
         if (byokSectionHost && typeof byokSectionHost.querySelectorAll === 'function') {
           var chips = byokSectionHost.querySelectorAll('[data-testid="agy-remote-byok-ip-chip"]');
           for (var ci = 0; ci < chips.length; ci++) {
@@ -453,6 +457,12 @@ function openRemoteModal(autoStartScanner, opts) {
               if (cIp === draftLanHost) chips[ci].classList.add('agy-remote-byok-chip-active');
               else chips[ci].classList.remove('agy-remote-byok-chip-active');
             }
+          }
+        }
+        if (byokSectionHost && typeof byokSectionHost.querySelector === 'function') {
+          var prevErr = byokSectionHost.querySelector('[data-testid="agy-remote-byok-error"]');
+          if (prevErr && prevErr.parentNode) {
+            prevErr.parentNode.removeChild(prevErr);
           }
         }
       });
@@ -478,6 +488,9 @@ function openRemoteModal(autoStartScanner, opts) {
         lanHostOverride: draftLanHost
       });
       suppressByokSelfRender = false;
+      if (byokState && byokState.ok === false && document.body.contains(backdrop)) {
+        renderByokSectionIntoHost();
+      }
     });
     var autoTxt = document.createElement('span');
     autoTxt.textContent = 'Auto-enable when connecting to Desktop';
