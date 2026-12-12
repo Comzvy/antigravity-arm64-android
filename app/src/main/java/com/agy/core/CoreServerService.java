@@ -158,6 +158,16 @@ public final class CoreServerService extends Service {
                     public boolean ensureLoaded(android.content.Context ctx, String modelId, int timeoutMs) {
                         return com.agy.ai.local.LocalLlmManager.ensureModelLoadedForRequest(ctx, modelId, timeoutMs);
                     }
+
+                    @Override
+                    public void beginRequest() {
+                        com.agy.ai.local.LocalLlmManager.beginRequest();
+                    }
+
+                    @Override
+                    public void endRequest() {
+                        com.agy.ai.local.LocalLlmManager.endRequest();
+                    }
                 });
     }
 

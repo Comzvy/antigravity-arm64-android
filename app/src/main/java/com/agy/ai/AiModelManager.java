@@ -1102,7 +1102,7 @@ public final class AiModelManager {
             JSONArray discovered = new JSONArray();
             boolean isLoopback = isLoopbackBaseUrl(cleanUrl);
             long liveServerCtx = (!isGenAi && !isAnthropic && isLoopback)
-                    ? fetchLlamaServerPropsContext(cleanUrl) : 0L;
+                    ? fetchLlamaServerPropsContext(cleanUrl, key) : 0L;
             String trimmedBody = body != null ? body.trim() : "";
             if (trimmedBody.startsWith("[")) {
                 JSONArray rawArr = new JSONArray(trimmedBody);
@@ -1227,16 +1227,21 @@ public final class AiModelManager {
         if (baseUrl == null) return false;
         String trimmed = baseUrl.trim();
         if (trimmed.isEmpty()) return false;
+        String candidate = trimmed.contains("://") ? trimmed : ("http://" + trimmed);
         try {
-            String host = new URL(trimmed).getHost();
+            URL u = new URL(candidate);
+            String proto = u.getProtocol();
+            if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
+                return false;
+            }
+            String host = u.getHost();
             if (host != null) {
                 String h = host.trim().toLowerCase(java.util.Locale.US);
                 return "127.0.0.1".equals(h) || "localhost".equals(h) || "[::1]".equals(h) || "::1".equals(h);
             }
         } catch (Exception ignored) {
         }
-        String lower = trimmed.toLowerCase(java.util.Locale.US);
-        return lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]");
+        return false;
     }
 
     private static String extractOriginUrl(String baseUrl) {
@@ -1249,10 +1254,22 @@ public final class AiModelManager {
         }
     }
 
-    private static boolean inferLoopbackVisionModel(String modelId) {
+    static boolean inferLoopbackVisionModel(String modelId) {
         if (modelId == null || modelId.isEmpty()) return false;
         String lower = modelId.toLowerCase(java.util.Locale.US);
-        return lower.contains("vl")
+        // Tiny Gemma 3 variants (270M/1B) are text-only.
+        if (lower.contains("gemma-3-1b") || lower.contains("gemma-3-270m")) {
+            return false;
+        }
+        boolean hasVlToken = lower.equals("vl")
+                || lower.contains("-vl")
+                || lower.contains("_vl")
+                || lower.contains("/vl")
+                || lower.startsWith("vl-")
+                || lower.startsWith("vl_")
+                || lower.contains("internvl")
+                || lower.contains("glm-4v");
+        return hasVlToken
                 || lower.contains("vision")
                 || lower.contains("llava")
                 || lower.contains("minicpm-v")
@@ -1262,6 +1279,10 @@ public final class AiModelManager {
     }
 
     static long fetchLlamaServerPropsContext(String baseUrl) {
+        return fetchLlamaServerPropsContext(baseUrl, null);
+    }
+
+    static long fetchLlamaServerPropsContext(String baseUrl, String apiKey) {
         if (!isLoopbackBaseUrl(baseUrl)) return 0L;
         HttpURLConnection conn = null;
         try {
@@ -1272,9 +1293,12 @@ public final class AiModelManager {
             conn.setReadTimeout(3000);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+            if (apiKey != null && !apiKey.trim().isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + apiKey.trim());
+            }
             int status = conn.getResponseCode();
             if (status < 200 || status >= 300) return 0L;
-            String body = readStreamToString(conn.getInputStream());
+            String body = readStreamToString(conn.getInputStream(), 1024 * 1024);
             if (body == null || body.trim().isEmpty()) return 0L;
             JSONObject obj = new JSONObject(body);
             JSONObject dgs = obj.optJSONObject("default_generation_settings");
@@ -1286,6 +1310,15 @@ public final class AiModelManager {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    private static long firstPositiveLong(JSONObject obj, String... keys) {
+        if (obj == null || keys == null) return 0L;
+        for (String k : keys) {
+            long v = obj.optLong(k, 0L);
+            if (v > 0L) return v;
+        }
+        return 0L;
     }
 
     private static void parseOpenAiOrAnthropicModelArray(JSONArray arr, JSONArray discovered,
@@ -1353,12 +1386,15 @@ public final class AiModelManager {
             } else if (meta != null && meta.optLong("n_ctx_train", 0L) > 0L) {
                 maxTokens = meta.optLong("n_ctx_train", 0L);
             } else {
-                maxTokens = item.optLong("context_length",
-                        item.optLong("max_context_length",
-                                item.optLong("max_input_tokens", item.optLong("maxTokens", defaultCtx))));
+                maxTokens = firstPositiveLong(item,
+                        "context_length", "max_context_length", "max_input_tokens", "maxTokens");
             }
-            long maxOut = item.optLong("max_output_tokens",
-                    item.optLong("max_completion_tokens", item.optLong("maxOutputTokens", defaultOut)));
+            long effectiveMaxTokens = maxTokens > 0L ? maxTokens : defaultCtx;
+            long loopbackDefaultOut = Math.min(4096L, Math.max(512L, effectiveMaxTokens / 2L));
+            long fallbackOut = isLoopback ? loopbackDefaultOut : defaultOut;
+            long rawMaxOut = firstPositiveLong(item,
+                    "max_output_tokens", "max_completion_tokens", "maxOutputTokens");
+            long effectiveMaxOut = Math.min(rawMaxOut > 0L ? rawMaxOut : fallbackOut, effectiveMaxTokens);
 
             boolean supportsImages;
             if (item.has("supportsImages")) {
@@ -1379,8 +1415,8 @@ public final class AiModelManager {
             mObj.put("supportsThinking", thinking);
             mObj.put("supportsImages", supportsImages);
             mObj.put("enabled", i < 15); // enable first 15 by default so catalog isn't flooded
-            mObj.put("maxTokens", maxTokens > 0 ? maxTokens : defaultCtx);
-            mObj.put("maxOutputTokens", maxOut > 0 ? maxOut : defaultOut);
+            mObj.put("maxTokens", effectiveMaxTokens);
+            mObj.put("maxOutputTokens", effectiveMaxOut);
             JSONArray effortsArr = new JSONArray();
             for (String ef : efforts) {
                 effortsArr.put(ef);
@@ -1489,7 +1525,14 @@ public final class AiModelManager {
                     hConn.setReadTimeout(5000);
                     hConn.setRequestProperty("Accept", "application/json");
                     hConn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+                    if (apiKey != null && !apiKey.trim().isEmpty()) {
+                        hConn.setRequestProperty("Authorization", "Bearer " + apiKey.trim());
+                    }
                     if (hConn.getResponseCode() == 200) {
+                        try (InputStream ignoredIn = hConn.getInputStream()) {
+                            // Drain/close cleanly for keep-alive hygiene.
+                        } catch (Exception ignored) {
+                        }
                         res.put("ok", true);
                         res.put("verifiedViaProbe", true);
                         res.put("models", new JSONArray());
@@ -1748,7 +1791,7 @@ public final class AiModelManager {
                 if ("anthropic".equals(cand.wireProtocol)) {
                     res = attemptAnthropicChatViaOpenAi(cand, actualModelId, attemptReq, cooldownMs, trackedOut);
                 } else {
-                    res = attemptOpenAiChat(cand, attemptReq, cooldownMs, trackedOut);
+                    res = attemptOpenAiChat(context, cand, attemptReq, cooldownMs, trackedOut);
                 }
 
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
@@ -1808,8 +1851,40 @@ public final class AiModelManager {
                                            JSONObject reqJson,
                                            long cooldownMs,
                                            CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
+        return attemptOpenAiChat(null, cand, reqJson, cooldownMs, clientOut);
+    }
+
+    static AttemptResult attemptOpenAiChat(Context app,
+                                           AiProfileStore.ProfileSpec cand,
+                                           JSONObject reqJson,
+                                           long cooldownMs,
+                                           CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
+        boolean isManagedLocal = cand.rawJson != null && cand.rawJson.optBoolean("managedLocalLlm", false);
+        CloudCodeHybridProxy.LocalModelLoader activeLoader = isManagedLocal
+                ? CloudCodeHybridProxy.getLocalModelLoader() : null;
+        boolean requestGuardActive = false;
         try {
+            String actualModelId = reqJson.optString("model", "");
+            if (activeLoader != null) {
+                activeLoader.beginRequest();
+                requestGuardActive = true;
+                if (!activeLoader.ensureLoaded(app, actualModelId, 90000)) {
+                    String errBody = CloudCodeHybridProxy.buildLoaderFailureErrorJson(actualModelId);
+                    return AttemptResult.retryable(
+                            AiProfileHealth.classifyHttpFailure(503, errBody, null, cooldownMs),
+                            503,
+                            errBody);
+                }
+            }
+            if (!CloudCodeHybridProxy.resolveModelSupportsImages(cand, actualModelId)) {
+                GeminiWireTranslator.stripUnsupportedMediaForTextOnlyModel(reqJson);
+            }
+            CloudCodeHybridProxy.clampLocalMaxTokens(reqJson, cand, actualModelId);
+            if (cand.rawJson != null && cand.rawJson.optBoolean("compactLocalPrompt", false)) {
+                GeminiWireTranslator.compactOpenAiRequestForLocal(
+                        reqJson, cand.rawJson.optInt("maxLocalTools", 24));
+            }
             String targetEndpoint = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, cand.wireProtocol);
             byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
             boolean isStream = reqJson.optBoolean("stream", false);
@@ -1880,6 +1955,12 @@ public final class AiModelManager {
         } finally {
             if (conn != null) {
                 conn.disconnect();
+            }
+            if (requestGuardActive) {
+                try {
+                    activeLoader.endRequest();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -3468,13 +3549,25 @@ public final class AiModelManager {
                 || lower.contains("text-embedding") || lower.contains("aqa");
     }
 
+    private static final int MAX_STREAM_READ_BYTES = 16 * 1024 * 1024;
+
     private static String readStreamToString(InputStream in) throws Exception {
+        return readStreamToString(in, MAX_STREAM_READ_BYTES);
+    }
+
+    private static String readStreamToString(InputStream in, int maxBytes) throws Exception {
         if (in == null) return "";
+        int limit = maxBytes > 0 ? maxBytes : MAX_STREAM_READ_BYTES;
         try (InputStream is = in; ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             byte[] buf = new byte[4096];
+            int total = 0;
             int n;
             while ((n = is.read(buf)) != -1) {
+                if (n > limit - total) {
+                    throw new java.io.IOException("Response body exceeds maximum size (" + limit + " bytes)");
+                }
                 baos.write(buf, 0, n);
+                total += n;
             }
             return baos.toString("UTF-8");
         }

@@ -1483,6 +1483,283 @@ public final class HybridProxyTest {
         assertEq("loader hook cleared", Boolean.TRUE, CloudCodeHybridProxy.getLocalModelLoader() == null);
     }
 
+    private static void testLocalModelLoaderRequestGuardAndErrorJsonEscaping() throws Exception {
+        // 1. JSON escaping of hostile actualModelId (quotes, backslashes, newlines, braces)
+        String hostileModelId = "qwen\"2.5\\bad\n{\"injected\":true}";
+        String errJsonStr = CloudCodeHybridProxy.buildLoaderFailureErrorJson(hostileModelId);
+        org.json.JSONObject parsedErr = new org.json.JSONObject(errJsonStr);
+        assertEq("escaped loader error has exactly 1 key", 1, parsedErr.length());
+        assertEq("escaped loader error preserves exact modelId",
+                "Local model loader failed to load " + hostileModelId,
+                parsedErr.getString("error"));
+
+        // 2. End-to-end CloudCodeHybridProxy.executeByokAttempt request guards across
+        //    non-stream success, SSE stream success, load failure, loader exception, and upstream 500
+        final java.util.concurrent.atomic.AtomicInteger beginCount = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger endCount = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger inFlightDuringEnsure = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger inFlightDuringUpstream = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicReference<String> lastCapturedReqBody = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicInteger serverMode = new java.util.concurrent.atomic.AtomicInteger(0);
+        // mode 0 = non-stream 200 JSON, 1 = stream 200 SSE, 2 = upstream HTTP 500
+
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))) {
+            final int port = ss.getLocalPort();
+            Thread serverThread = new Thread(() -> {
+                for (int handled = 0; handled < 4; handled++) {
+                    try (java.net.Socket s = ss.accept()) {
+                        inFlightDuringUpstream.set(inFlight.get());
+                        java.io.InputStream in = s.getInputStream();
+                        java.io.ByteArrayOutputStream hdrBuf = new java.io.ByteArrayOutputStream();
+                        int contentLen = 0;
+                        int prev3 = 0, prev2 = 0, prev1 = 0, b;
+                        while ((b = in.read()) != -1) {
+                            hdrBuf.write(b);
+                            if (prev3 == '\r' && prev2 == '\n' && prev1 == '\r' && b == '\n') break;
+                            prev3 = prev2;
+                            prev2 = prev1;
+                            prev1 = b;
+                        }
+                        String hdrs = new String(hdrBuf.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                        for (String line : hdrs.split("\r\n")) {
+                            if (line.toLowerCase(java.util.Locale.US).startsWith("content-length:")) {
+                                contentLen = Integer.parseInt(line.substring("content-length:".length()).trim());
+                            }
+                        }
+                        byte[] reqBodyBytes = new byte[contentLen];
+                        int read = 0;
+                        while (read < contentLen) {
+                            int n = in.read(reqBodyBytes, read, contentLen - read);
+                            if (n < 0) break;
+                            read += n;
+                        }
+                        lastCapturedReqBody.set(new String(reqBodyBytes, java.nio.charset.StandardCharsets.UTF_8));
+
+                        java.io.OutputStream out = s.getOutputStream();
+                        int mode = serverMode.get();
+                        if (mode == 0) {
+                            byte[] body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}"
+                                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + body.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.write(body);
+                        } else if (mode == 1) {
+                            byte[] body = ("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
+                                    + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                                    + "data: [DONE]\n\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                    + body.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.write(body);
+                        } else {
+                            byte[] body = "{\"error\":\"upstream boom\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            out.write(("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + body.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.write(body);
+                        }
+                        out.flush();
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            org.json.JSONObject rawProfile = new org.json.JSONObject()
+                    .put("id", "local-test")
+                    .put("name", "Local Test")
+                    .put("provider", "custom")
+                    .put("wireProtocol", "openai")
+                    .put("baseUrl", "http://127.0.0.1:" + port + "/v1")
+                    .put("apiKey", "")
+                    .put("managedLocalLlm", true)
+                    .put("models", new org.json.JSONArray().put(new org.json.JSONObject()
+                            .put("modelId", "qwen-text-only")
+                            .put("supportsImages", false)
+                            .put("maxTokens", 4096L)
+                            .put("maxOutputTokens", 2048L)));
+            AiProfileStore.ProfileSpec localSpec = new AiProfileStore.ProfileSpec(
+                    "local-test", "Local Test", "custom", "",
+                    "http://127.0.0.1:" + port + "/v1", "openai", true, 0, false,
+                    java.util.Collections.singletonList("qwen-text-only"),
+                    java.util.Collections.singletonList("qwen-text-only"),
+                    java.util.Collections.<String>emptyList(), rawProfile);
+
+            final boolean[] shouldLoadSucceed = new boolean[]{true};
+            final boolean[] shouldLoaderThrow = new boolean[]{false};
+            CloudCodeHybridProxy.setLocalModelLoader(new CloudCodeHybridProxy.LocalModelLoader() {
+                @Override
+                public boolean ensureLoaded(android.content.Context context, String modelId, int timeoutMs) {
+                    inFlightDuringEnsure.set(inFlight.get());
+                    if (shouldLoaderThrow[0]) {
+                        throw new RuntimeException("simulated loader crash");
+                    }
+                    return shouldLoadSucceed[0];
+                }
+
+                @Override
+                public void beginRequest() {
+                    beginCount.incrementAndGet();
+                    inFlight.incrementAndGet();
+                }
+
+                @Override
+                public void endRequest() {
+                    endCount.incrementAndGet();
+                    inFlight.decrementAndGet();
+                }
+            });
+
+            try {
+                // Case A: Non-stream success + text-only image stripping + max_tokens clamping
+                org.json.JSONObject geminiReqWithImg = new org.json.JSONObject()
+                        .put("contents", new org.json.JSONArray().put(new org.json.JSONObject()
+                                .put("role", "user")
+                                .put("parts", new org.json.JSONArray()
+                                        .put(new org.json.JSONObject().put("text", "Analyze"))
+                                        .put(new org.json.JSONObject().put("inlineData", new org.json.JSONObject()
+                                                .put("mimeType", "image/png").put("data", "SECRET_BASE64"))))))
+                        .put("generationConfig", new org.json.JSONObject().put("maxOutputTokens", 65536));
+                serverMode.set(0);
+                CloudCodeHybridProxy.ByokAttemptResult r1 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, localSpec, "qwen-text-only", "", geminiReqWithImg, false, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(new java.io.ByteArrayOutputStream()),
+                        null, null, null);
+                assertEq("non-stream local attempt succeeded", CloudCodeHybridProxy.AttemptOutcome.SUCCEEDED, r1.outcome);
+                assertEq("inFlight=1 during ensureLoaded", 1, inFlightDuringEnsure.get());
+                assertEq("inFlight=1 during upstream request", 1, inFlightDuringUpstream.get());
+                assertEq("balanced begin/end after non-stream success", 1, beginCount.get());
+                assertEq("endCount=1 after non-stream success", 1, endCount.get());
+                assertEq("inFlight returns to 0", 0, inFlight.get());
+                org.json.JSONObject sentReq = new org.json.JSONObject(lastCapturedReqBody.get());
+                assertEq("local max_tokens clamped to 2048", 2048, sentReq.getInt("max_tokens"));
+                String sentContent = sentReq.getJSONArray("messages").getJSONObject(0).getString("content");
+                assertEq("text-only local strips base64 payload", Boolean.FALSE, sentContent.contains("SECRET_BASE64"));
+                assertEq("text-only local keeps omitted-image note", Boolean.TRUE, sentContent.contains("Image omitted"));
+
+                // Case B: Streaming SSE success
+                serverMode.set(1);
+                java.io.ByteArrayOutputStream sseClientOut = new java.io.ByteArrayOutputStream();
+                CloudCodeHybridProxy.ByokAttemptResult r2 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, localSpec, "qwen-text-only", "", new org.json.JSONObject()
+                                .put("contents", new org.json.JSONArray().put(new org.json.JSONObject()
+                                        .put("role", "user").put("parts", new org.json.JSONArray()
+                                                .put(new org.json.JSONObject().put("text", "hi"))))),
+                        true, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(sseClientOut),
+                        null, null, null);
+                assertEq("stream local attempt succeeded", CloudCodeHybridProxy.AttemptOutcome.SUCCEEDED, r2.outcome);
+                assertEq("inFlight=1 during SSE stream", 1, inFlightDuringUpstream.get());
+                assertEq("beginCount=2 after stream success", 2, beginCount.get());
+                assertEq("endCount=2 after stream success", 2, endCount.get());
+                assertEq("inFlight=0 after stream success", 0, inFlight.get());
+
+                // Case C: Load failure with hostile actualModelId (escapes JSON + balances guard)
+                shouldLoadSucceed[0] = false;
+                CloudCodeHybridProxy.ByokAttemptResult r3 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, localSpec, hostileModelId, "", new org.json.JSONObject(),
+                        false, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(new java.io.ByteArrayOutputStream()),
+                        null, null, null);
+                assertEq("load failure returns 503", 503, r3.httpStatus);
+                assertEq("load failure parses as valid JSON",
+                        "Local model loader failed to load " + hostileModelId,
+                        new org.json.JSONObject(r3.errorBody).getString("error"));
+                assertEq("beginCount=3 after load failure", 3, beginCount.get());
+                assertEq("endCount=3 after load failure", 3, endCount.get());
+                assertEq("inFlight=0 after load failure", 0, inFlight.get());
+
+                // Case D: Loader throws exception (still balances endRequest!)
+                shouldLoaderThrow[0] = true;
+                CloudCodeHybridProxy.ByokAttemptResult r4 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, localSpec, "qwen-text-only", "", new org.json.JSONObject(),
+                        false, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(new java.io.ByteArrayOutputStream()),
+                        null, null, null);
+                assertEq("loader throw returns retryable", CloudCodeHybridProxy.AttemptOutcome.FAILOVER_RETRYABLE, r4.outcome);
+                assertEq("beginCount=4 after loader throw", 4, beginCount.get());
+                assertEq("endCount=4 after loader throw", 4, endCount.get());
+                assertEq("inFlight=0 after loader throw", 0, inFlight.get());
+
+                // Case E: Upstream HTTP 500 error (balances endRequest)
+                shouldLoaderThrow[0] = false;
+                shouldLoadSucceed[0] = true;
+                serverMode.set(2);
+                CloudCodeHybridProxy.ByokAttemptResult r5 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, localSpec, "qwen-text-only", "", new org.json.JSONObject()
+                                .put("contents", new org.json.JSONArray().put(new org.json.JSONObject()
+                                        .put("role", "user").put("parts", new org.json.JSONArray()
+                                                .put(new org.json.JSONObject().put("text", "boom"))))),
+                        false, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(new java.io.ByteArrayOutputStream()),
+                        null, null, null);
+                assertEq("upstream 500 status captured", 500, r5.httpStatus);
+                assertEq("beginCount=5 after upstream 500", 5, beginCount.get());
+                assertEq("endCount=5 after upstream 500", 5, endCount.get());
+                assertEq("inFlight=0 after upstream 500", 0, inFlight.get());
+
+                // Case F: AiModelManager.attemptOpenAiChat also guards managed local LLM requests
+                serverMode.set(0);
+                org.json.JSONObject oaiReq = new org.json.JSONObject()
+                        .put("model", "qwen-text-only")
+                        .put("messages", new org.json.JSONArray().put(new org.json.JSONObject()
+                                .put("role", "user").put("content", "ping")));
+                AiModelManager.AttemptResult r6 = AiModelManager.attemptOpenAiChat(
+                        null, localSpec, oaiReq, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(new java.io.ByteArrayOutputStream()));
+                assertEq("attemptOpenAiChat local succeeded", AiModelManager.AttemptOutcome.SUCCEEDED, r6.outcome);
+                assertEq("beginCount=6 after attemptOpenAiChat", 6, beginCount.get());
+                assertEq("endCount=6 after attemptOpenAiChat", 6, endCount.get());
+                assertEq("inFlight=0 after attemptOpenAiChat", 0, inFlight.get());
+            } finally {
+                CloudCodeHybridProxy.setLocalModelLoader(null);
+            }
+        }
+    }
+
+    private static void testHardenedLoopbackUrlVisionAndContextClamping() throws Exception {
+        assertEq("reject ftp://localhost", Boolean.FALSE,
+                AiModelManager.isLoopbackBaseUrl("ftp://localhost/v1"));
+        assertEq("reject invalid://localhost.evil.com", Boolean.FALSE,
+                AiModelManager.isLoopbackBaseUrl("invalid://localhost.evil.com/v1"));
+        assertEq("reject localhost.evil.com", Boolean.FALSE,
+                AiModelManager.isLoopbackBaseUrl("http://localhost.evil.com/v1"));
+        assertEq("reject crafted query loopback", Boolean.FALSE,
+                AiModelManager.isLoopbackBaseUrl("foo://evil.com/://127.0.0.1"));
+        assertEq("accept bare host:port loopback", Boolean.TRUE,
+                AiModelManager.isLoopbackBaseUrl("127.0.0.1:8080/v1"));
+
+        assertEq("vllm-llama-3-8b is not vision", Boolean.FALSE,
+                AiModelManager.inferLoopbackVisionModel("vllm-llama-3-8b"));
+        assertEq("gemma-3-1b-it is not vision", Boolean.FALSE,
+                AiModelManager.inferLoopbackVisionModel("gemma-3-1b-it"));
+        assertEq("gemma-3-4b-it is vision", Boolean.TRUE,
+                AiModelManager.inferLoopbackVisionModel("gemma-3-4b-it"));
+        assertEq("internvl2-8b is vision", Boolean.TRUE,
+                AiModelManager.inferLoopbackVisionModel("internvl2-8b"));
+
+        // Zero context_length falls through to max_context_length; loopback maxOutputTokens clamped <= maxTokens
+        org.json.JSONArray arr = new org.json.JSONArray()
+                .put(new org.json.JSONObject().put("id", "local-small").put("n_ctx", 4096L))
+                .put(new org.json.JSONObject().put("id", "cloud-zero-ctx")
+                        .put("context_length", 0L)
+                        .put("max_context_length", 16384L)
+                        .put("max_output_tokens", 32768L));
+        org.json.JSONArray discoveredLocal = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(arr, discoveredLocal, false, true, 0L);
+        assertEq("loopback n_ctx=4096 maxTokens", 4096L, discoveredLocal.getJSONObject(0).getLong("maxTokens"));
+        assertEq("loopback maxOutputTokens <= maxTokens", Boolean.TRUE,
+                discoveredLocal.getJSONObject(0).getLong("maxOutputTokens") <= 4096L);
+        assertEq("zero context_length falls through to max_context_length", 16384L,
+                discoveredLocal.getJSONObject(1).getLong("maxTokens"));
+        assertEq("maxOutputTokens clamped to effective maxTokens", 16384L,
+                discoveredLocal.getJSONObject(1).getLong("maxOutputTokens"));
+
+        org.json.JSONObject clampedCat = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "Small", "MODEL_PLACEHOLDER_M203", false, false, 4096L, 16384L, "Local", false);
+        assertEq("catalog maxOutputTokens clamped <= maxTokens", 4096L, clampedCat.getLong("maxOutputTokens"));
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -1504,6 +1781,8 @@ public final class HybridProxyTest {
         testLocalModelCatalogEntryAndThinkingBudget();
         testLoopbackContextDetectionAndModelParsing();
         testLocalModelLoaderHook();
+        testLocalModelLoaderRequestGuardAndErrorJsonEscaping();
+        testHardenedLoopbackUrlVisionAndContextClamping();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

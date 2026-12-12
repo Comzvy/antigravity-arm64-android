@@ -61,6 +61,12 @@ public final class CloudCodeHybridProxy {
 
     public interface LocalModelLoader {
         boolean ensureLoaded(Context context, String modelId, int timeoutMs);
+
+        default void beginRequest() {
+        }
+
+        default void endRequest() {
+        }
     }
 
     private static volatile LocalModelLoader localModelLoader;
@@ -1173,7 +1179,8 @@ public final class CloudCodeHybridProxy {
                     boolean supportsThinking = m.optBoolean("supportsThinking", false);
                     boolean supportsImages = m.optBoolean("supportsImages", !isLocalProfile);
                     long maxTokens = m.optLong("maxTokens", isLocalProfile ? 8192L : 128000L);
-                    long maxOut = m.optLong("maxOutputTokens", 16384L);
+                    long defaultMaxOut = isLocalProfile ? Math.min(4096L, Math.max(512L, maxTokens / 2L)) : 16384L;
+                    long maxOut = m.optLong("maxOutputTokens", defaultMaxOut);
 
                     List<String> efforts = extractCanonicalEfforts(m);
                     int remainingSlots = maxByokSlots - pending.size();
@@ -1303,6 +1310,8 @@ public final class CloudCodeHybridProxy {
                                              String tagTitle,
                                              boolean disabled) throws Exception {
         long effectiveMaxTokens = maxTokens > 0 ? maxTokens : 128000L;
+        long rawMaxOut = maxOutputTokens > 0 ? maxOutputTokens : 16384L;
+        long effectiveMaxOut = Math.min(rawMaxOut, effectiveMaxTokens);
         JSONObject info = new JSONObject();
         info.put("displayName", displayName);
         info.put("model", modelEnumName);
@@ -1315,7 +1324,7 @@ public final class CloudCodeHybridProxy {
             info.put("disabled", true);
         }
         info.put("maxTokens", effectiveMaxTokens);
-        info.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 16384L);
+        info.put("maxOutputTokens", effectiveMaxOut);
         if (supportsThinking) {
             info.put("thinkingBudget", Math.min(16384L, Math.max(1024L, effectiveMaxTokens / 4L)));
         }
@@ -1541,11 +1550,11 @@ public final class CloudCodeHybridProxy {
         t.start();
     }
 
-    private enum AttemptOutcome {
+    enum AttemptOutcome {
         SUCCEEDED, FAILOVER_RETRYABLE, TERMINAL_ERROR, COMMITTED_ERROR
     }
 
-    private static final class ByokAttemptResult {
+    static final class ByokAttemptResult {
         final AttemptOutcome outcome;
         final AiProfileHealth.FailureDecision decision;
         final int httpStatus;
@@ -1598,19 +1607,90 @@ public final class CloudCodeHybridProxy {
         return null;
     }
 
-    private static ByokAttemptResult executeByokAttempt(Context app,
-                                                      AiProfileStore.ProfileSpec cand,
-                                                      String actualModelId,
-                                                      String effectiveEffort,
-                                                      JSONObject innerGeminiReq,
-                                                      boolean isStream,
-                                                      long cooldownMs,
-                                                      CommitTrackingOutputStream clientOut,
-                                                      AtomicReference<HttpURLConnection> activeUpstream,
-                                                      AtomicBoolean clientCancelled,
-                                                      StreamMetrics streamMetrics) {
-        HttpURLConnection conn = null;
+    static String buildLoaderFailureErrorJson(String modelId) {
+        String safeModelId = modelId != null ? modelId : "";
         try {
+            return new JSONObject()
+                    .put("error", "Local model loader failed to load " + safeModelId)
+                    .toString();
+        } catch (Exception e) {
+            return "{\"error\":\"Local model loader failed to load model\"}";
+        }
+    }
+
+    private static JSONObject findModelEntry(AiProfileStore.ProfileSpec spec, String modelId) {
+        if (spec == null || spec.rawJson == null || modelId == null || modelId.isEmpty()) {
+            return null;
+        }
+        JSONArray mArr = spec.rawJson.optJSONArray("models");
+        if (mArr == null) {
+            return null;
+        }
+        for (int i = 0; i < mArr.length(); i++) {
+            JSONObject m = mArr.optJSONObject(i);
+            if (m != null && modelId.equalsIgnoreCase(m.optString("modelId", "").trim())) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    static boolean resolveModelSupportsImages(AiProfileStore.ProfileSpec spec, String modelId) {
+        boolean isLocalProfile = spec != null && (AiModelManager.isLoopbackBaseUrl(spec.baseUrl)
+                || (spec.rawJson != null && spec.rawJson.optBoolean("managedLocalLlm", false)));
+        JSONObject m = findModelEntry(spec, modelId);
+        if (m != null && m.has("supportsImages")) {
+            return m.optBoolean("supportsImages", !isLocalProfile);
+        }
+        return !isLocalProfile;
+    }
+
+    static void clampLocalMaxTokens(JSONObject oaiReq, AiProfileStore.ProfileSpec spec, String modelId) {
+        if (oaiReq == null || !oaiReq.has("max_tokens") || spec == null) {
+            return;
+        }
+        boolean isLocalProfile = AiModelManager.isLoopbackBaseUrl(spec.baseUrl)
+                || (spec.rawJson != null && spec.rawJson.optBoolean("managedLocalLlm", false));
+        if (!isLocalProfile) {
+            return;
+        }
+        int requested = oaiReq.optInt("max_tokens", 0);
+        if (requested <= 0) {
+            return;
+        }
+        JSONObject m = findModelEntry(spec, modelId);
+        long ctx = m != null ? m.optLong("maxTokens", 8192L) : 8192L;
+        if (ctx <= 0L) ctx = 8192L;
+        long maxOut = m != null ? m.optLong("maxOutputTokens", 0L) : 0L;
+        long cap = (maxOut > 0L) ? Math.min(maxOut, ctx) : ctx;
+        if (cap > 0L && requested > cap) {
+            try {
+                oaiReq.put("max_tokens", (int) Math.min(Integer.MAX_VALUE, cap));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    static ByokAttemptResult executeByokAttempt(Context app,
+                                                AiProfileStore.ProfileSpec cand,
+                                                String actualModelId,
+                                                String effectiveEffort,
+                                                JSONObject innerGeminiReq,
+                                                boolean isStream,
+                                                long cooldownMs,
+                                                CommitTrackingOutputStream clientOut,
+                                                AtomicReference<HttpURLConnection> activeUpstream,
+                                                AtomicBoolean clientCancelled,
+                                                StreamMetrics streamMetrics) {
+        HttpURLConnection conn = null;
+        boolean isManagedLocal = cand.rawJson != null && cand.rawJson.optBoolean("managedLocalLlm", false);
+        LocalModelLoader activeLoader = isManagedLocal ? localModelLoader : null;
+        boolean requestGuardActive = false;
+        try {
+            if (activeLoader != null) {
+                activeLoader.beginRequest();
+                requestGuardActive = true;
+            }
             String proto = cand.wireProtocol;
             String targetUrl;
             JSONObject outboundReq;
@@ -1659,22 +1739,23 @@ public final class CloudCodeHybridProxy {
                 outboundReq = anthReq;
                 outBytes = anthReq.toString().getBytes(StandardCharsets.UTF_8);
             } else {
-                if (cand.rawJson != null && cand.rawJson.optBoolean("managedLocalLlm", false)) {
-                    LocalModelLoader loader = localModelLoader;
-                    if (loader != null && !loader.ensureLoaded(app, actualModelId, 90000)) {
-                        String errBody = "{\"error\":\"Local model loader failed to load " + actualModelId + "\"}";
-                        return new ByokAttemptResult(
-                                AttemptOutcome.FAILOVER_RETRYABLE,
-                                AiProfileHealth.classifyHttpFailure(503, errBody, null, cooldownMs),
-                                503,
-                                "application/json; charset=utf-8",
-                                errBody);
-                    }
+                if (activeLoader != null && !activeLoader.ensureLoaded(app, actualModelId, 90000)) {
+                    String errBody = buildLoaderFailureErrorJson(actualModelId);
+                    return new ByokAttemptResult(
+                            AttemptOutcome.FAILOVER_RETRYABLE,
+                            AiProfileHealth.classifyHttpFailure(503, errBody, null, cooldownMs),
+                            503,
+                            "application/json; charset=utf-8",
+                            errBody);
                 }
                 targetUrl = AiModelManager.resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, proto);
                 JSONObject oaiReq = GeminiWireTranslator.geminiToOpenAiRequest(
                         innerGeminiReq, actualModelId, isStream, effectiveEffort, cand.providerId);
                 GeminiWireTranslator.sanitizeOpenAiMessages(oaiReq);
+                if (!resolveModelSupportsImages(cand, actualModelId)) {
+                    GeminiWireTranslator.stripUnsupportedMediaForTextOnlyModel(oaiReq);
+                }
+                clampLocalMaxTokens(oaiReq, cand, actualModelId);
                 if (cand.rawJson != null && cand.rawJson.optBoolean("compactLocalPrompt", false)) {
                     GeminiWireTranslator.compactOpenAiRequestForLocal(
                             oaiReq, cand.rawJson.optInt("maxLocalTools", 24));
@@ -1810,6 +1891,12 @@ public final class CloudCodeHybridProxy {
                 activeUpstream.compareAndSet(conn, null);
             }
             if (conn != null) conn.disconnect();
+            if (requestGuardActive) {
+                try {
+                    activeLoader.endRequest();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -2420,9 +2507,15 @@ public final class CloudCodeHybridProxy {
         if (in == null) return new byte[0];
         try (InputStream is = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[4096];
+            int total = 0;
             int n;
             while ((n = is.read(buf)) != -1) {
+                if (n > MAX_DECOMPRESSED_BYTES - total) {
+                    throw new IOException("Upstream response body exceeds maximum size ("
+                            + MAX_DECOMPRESSED_BYTES + " bytes)");
+                }
                 out.write(buf, 0, n);
+                total += n;
             }
             return out.toByteArray();
         }

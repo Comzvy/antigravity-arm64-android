@@ -525,6 +525,177 @@ public final class GeminiWireTranslatorTest {
         JSONObject reqMin = new JSONObject().put("tools", tools);
         GeminiWireTranslator.compactOpenAiRequestForLocal(reqMin, 3);
         assertEq("maxTools min clamped to 8", 8, reqMin.getJSONArray("tools").length());
+
+        // Forced tool_choice function is preserved even when non-priority and past cap
+        JSONArray toolsWithForced = new JSONArray();
+        for (int i = 0; i < 15; i++) {
+            toolsWithForced.put(new JSONObject().put("type", "function").put("function", new JSONObject()
+                    .put("name", "read_file_" + i).put("description", "prio")));
+        }
+        toolsWithForced.put(new JSONObject().put("type", "function").put("function", new JSONObject()
+                .put("name", "my_special_tool").put("description", "forced")));
+        JSONObject reqForced = new JSONObject()
+                .put("tools", toolsWithForced)
+                .put("tool_choice", new JSONObject().put("type", "function")
+                        .put("function", new JSONObject().put("name", "my_special_tool")));
+        GeminiWireTranslator.compactOpenAiRequestForLocal(reqForced, 8);
+        JSONArray outForced = reqForced.getJSONArray("tools");
+        assertEq("forced tool_choice cap respected", 8, outForced.length());
+        assertEq("forced tool_choice retained at index 0", "my_special_tool",
+                outForced.getJSONObject(0).getJSONObject("function").getString("name"));
+    }
+
+    private static void testStrictToolArgsRejectsTrailingGarbageAndNonObjects() throws Exception {
+        assertTrue("trailing garbage rejected",
+                GeminiWireTranslator.parseStrictToolArgs("{\"a\":1} trailing") == null);
+        assertTrue("concatenated objects rejected",
+                GeminiWireTranslator.parseStrictToolArgs("{\"a\":1}{\"b\":2}") == null);
+        assertTrue("json array rejected",
+                GeminiWireTranslator.parseStrictToolArgs("[1,2,3]") == null);
+        assertTrue("json string rejected",
+                GeminiWireTranslator.parseStrictToolArgs("\"hello\"") == null);
+        JSONObject ok = GeminiWireTranslator.parseStrictToolArgs("  {\"a\":1}  ");
+        assertTrue("valid object with whitespace accepted", ok != null && ok.getInt("a") == 1);
+    }
+
+    private static void testExplicitFrIdDequeuesPendingAndNullResponseAndFileData() throws Exception {
+        JSONObject req = new JSONObject()
+                .put("contents", new JSONArray()
+                        .put(new JSONObject().put("role", "model").put("parts", new JSONArray()
+                                .put(new JSONObject().put("functionCall", new JSONObject()
+                                        .put("name", "read_file").put("id", "call_1")
+                                        .put("args", new JSONObject().put("path", "a"))))
+                                .put(new JSONObject().put("functionCall", new JSONObject()
+                                        .put("name", "read_file").put("id", "call_2")
+                                        .put("args", new JSONObject().put("path", "b"))))))
+                        .put(new JSONObject().put("role", "user").put("parts", new JSONArray()
+                                .put(new JSONObject().put("functionResponse", new JSONObject()
+                                        .put("name", "read_file").put("id", "call_1")
+                                        .put("response", JSONObject.NULL)))
+                                .put(new JSONObject().put("functionResponse", new JSONObject()
+                                        .put("name", "read_file")
+                                        .put("response", new JSONObject().put("ok", true))))
+                                .put(new JSONObject().put("fileData", new JSONObject()
+                                        .put("mimeType", "application/pdf")
+                                        .put("fileUri", "gs://bucket/doc.pdf"))))));
+        JSONObject oai = GeminiWireTranslator.geminiToOpenAiRequest(req, "m", false, null, "custom");
+        JSONArray msgs = oai.getJSONArray("messages");
+        assertEq("explicit call_1 matched", "call_1", msgs.getJSONObject(1).getString("tool_call_id"));
+        assertEq("null response becomes {} not 'null'", "{}", msgs.getJSONObject(1).getString("content"));
+        assertEq("id-less second response gets call_2 not duplicate call_1",
+                "call_2", msgs.getJSONObject(2).getString("tool_call_id"));
+        assertTrue("fileData emitted as text note",
+                msgs.getJSONObject(3).getString("content").contains("application/pdf"));
+    }
+
+    private static void testStripUnsupportedMediaForTextOnlyModel() throws Exception {
+        JSONObject req = new JSONObject().put("messages", new JSONArray()
+                .put(new JSONObject().put("role", "user").put("content", new JSONArray()
+                        .put(new JSONObject().put("type", "text").put("text", "Describe this"))
+                        .put(new JSONObject().put("type", "image_url").put("image_url",
+                                new JSONObject().put("url", "data:image/png;base64,AAAA")))))
+                .put(new JSONObject().put("role", "user").put("content", new JSONArray()
+                        .put(new JSONObject().put("type", "image_url").put("image_url",
+                                new JSONObject().put("url", "data:image/jpeg;base64,BBBB")))))
+                .put(new JSONObject().put("role", "user").put("content", "Plain text stays intact")));
+        GeminiWireTranslator.stripUnsupportedMediaForTextOnlyModel(req);
+        JSONArray msgs = req.getJSONArray("messages");
+        assertTrue("mixed text+image collapsed to String", msgs.getJSONObject(0).get("content") instanceof String);
+        String c0 = msgs.getJSONObject(0).getString("content");
+        assertTrue("mixed message keeps text", c0.contains("Describe this"));
+        assertTrue("mixed message notes omitted image", c0.contains("Image omitted"));
+        assertFalse("mixed message strips base64 payload", c0.contains("AAAA"));
+        assertTrue("image-only collapsed to non-empty String", msgs.getJSONObject(1).get("content") instanceof String);
+        assertTrue("image-only has placeholder", msgs.getJSONObject(1).getString("content").contains("Image omitted"));
+        assertEq("plain text unchanged", "Plain text stays intact", msgs.getJSONObject(2).getString("content"));
+    }
+
+    private static void testSanitizeOpenAiMessagesNullAndObjectArgsHardening() throws Exception {
+        JSONObject req = new JSONObject().put("messages", new JSONArray()
+                .put(new JSONObject().put("role", "assistant").put("content", JSONObject.NULL)
+                        .put("tool_calls", new JSONArray()
+                                .put(new JSONObject().put("id", JSONObject.NULL).put("type", "function")
+                                        .put("function", new JSONObject().put("name", "f1")
+                                                .put("arguments", new JSONObject().put("k", "v"))))
+                                .put(new JSONObject().put("id", "c_bad").put("type", "function")
+                                        .put("function", new JSONObject().put("name", "f2")
+                                                .put("arguments", "{\"x\":1} garbage")))))
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", JSONObject.NULL).put("content", "drop")));
+        GeminiWireTranslator.sanitizeOpenAiMessages(req);
+        JSONArray msgs = req.getJSONArray("messages");
+        JSONObject asst = msgs.getJSONObject(0);
+        assertEq("assistant null content normalized to empty string", "", asst.getString("content"));
+        JSONArray tcs = asst.getJSONArray("tool_calls");
+        String genId = tcs.getJSONObject(0).getString("id");
+        assertFalse("null tc id never becomes literal 'null'", "null".equals(genId) || genId.isEmpty());
+        assertTrue("JSONObject args normalized to String", tcs.getJSONObject(0).getJSONObject("function").get("arguments") instanceof String);
+        assertEq("trailing garbage args repaired to {}", "{}", tcs.getJSONObject(1).getJSONObject("function").getString("arguments"));
+        // 1 assistant + 2 synthetic tool outputs (null tool_call_id orphan dropped)
+        assertEq("orphan null tool dropped and 2 synthetics added", 3, msgs.length());
+        assertEq("synthetic for generated id", genId, msgs.getJSONObject(1).getString("tool_call_id"));
+        assertEq("synthetic for c_bad", "c_bad", msgs.getJSONObject(2).getString("tool_call_id"));
+    }
+
+    private static void testOpenAiSseErrorChunkedNameAndOverflowGuards() throws Exception {
+        // 1. Mid-stream OpenAI SSE error throws IOException and does not emit clean chunk terminator
+        String errSse = "data: {\"error\":{\"type\":\"exceed_context_size_error\",\"message\":\"context full\"}}\n\n";
+        ByteArrayOutputStream errOut = new ByteArrayOutputStream();
+        boolean threw = false;
+        try {
+            GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                    new ByteArrayInputStream(errSse.getBytes(StandardCharsets.UTF_8)), errOut, null, 10);
+        } catch (java.io.IOException ioe) {
+            threw = ioe.getMessage() != null && ioe.getMessage().contains("exceed_context_size_error");
+        }
+        assertTrue("OpenAI SSE error throws IOException with detail", threw);
+        assertFalse("OpenAI SSE error omits clean 0-chunk terminator",
+                new String(errOut.toByteArray(), StandardCharsets.UTF_8).endsWith("0\r\n\r\n"));
+
+        // 2. UTF-8 BOM + chunked tool name + repeated tool name
+        String chunkedSse = "\uFEFFdata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"p\\\":\"}},{\"index\":1,\"id\":\"tc_2\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"\\\"a\\\"}\"}},{\"index\":1,\"function\":{\"name\":\"grep\",\"arguments\":\"\\\"hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ByteArrayOutputStream chunkOut = new ByteArrayOutputStream();
+        GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                new ByteArrayInputStream(chunkedSse.getBytes(StandardCharsets.UTF_8)), chunkOut, null, 10);
+        List<JSONObject> events = extractSseResponses(new String(chunkOut.toByteArray(), StandardCharsets.UTF_8));
+        JSONArray parts = events.get(0).getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts");
+        assertEq("chunked tool name concatenated", "read_file",
+                parts.getJSONObject(0).getJSONObject("functionCall").getString("name"));
+        assertEq("repeated tool name not duplicated", "grep",
+                parts.getJSONObject(1).getJSONObject("functionCall").getString("name"));
+
+        // 3. Tool-call arguments overflow (> MAX_TOOL_ARGS_CHARS) skipped cleanly without OOM
+        StringBuilder hugeFrag = new StringBuilder();
+        for (int i = 0; i < 65536; i++) hugeFrag.append('a');
+        String fragJson = hugeFrag.toString();
+        StringBuilder overflowSse = new StringBuilder();
+        overflowSse.append("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_big\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"s\\\":\\\"\"}}]}}]}\n\n");
+        for (int k = 0; k < 18; k++) {
+            overflowSse.append("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"").append(fragJson).append("\"}}]}}]}\n\n");
+        }
+        overflowSse.append("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+        ByteArrayOutputStream ovOut = new ByteArrayOutputStream();
+        GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                new ByteArrayInputStream(overflowSse.toString().getBytes(StandardCharsets.UTF_8)), ovOut, null, 10);
+        List<JSONObject> ovEvents = extractSseResponses(new String(ovOut.toByteArray(), StandardCharsets.UTF_8));
+        JSONObject ovPart = ovEvents.get(0).getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts").getJSONObject(0);
+        assertFalse("overflowed tool call omits functionCall", ovPart.has("functionCall"));
+        assertTrue("overflowed tool call emits size limit note",
+                ovPart.getString("text").contains("exceeded size limit"));
+
+        // 4. Non-stream skips empty-name tool call
+        JSONObject emptyNameResp = new JSONObject().put("choices", new JSONArray().put(new JSONObject()
+                .put("finish_reason", "tool_calls")
+                .put("message", new JSONObject().put("tool_calls", new JSONArray()
+                        .put(new JSONObject().put("id", "tc0").put("function",
+                                new JSONObject().put("name", "   ").put("arguments", "{}")))))));
+        JSONObject emptyCc = GeminiWireTranslator.convertOpenAiJsonToCloudCode(emptyNameResp);
+        assertEq("empty-name tool call skipped in non-stream", 0,
+                emptyCc.getJSONObject("response").getJSONArray("candidates").getJSONObject(0)
+                        .getJSONObject("content").getJSONArray("parts").length());
     }
 
     public static void main(String[] args) throws Exception {
@@ -538,6 +709,11 @@ public final class GeminiWireTranslatorTest {
         testToolConfigAndResponseSchemaForwarding();
         testSanitizeOpenAiMessages();
         testCompactOpenAiRequestForLocal();
+        testStrictToolArgsRejectsTrailingGarbageAndNonObjects();
+        testExplicitFrIdDequeuesPendingAndNullResponseAndFileData();
+        testStripUnsupportedMediaForTextOnlyModel();
+        testSanitizeOpenAiMessagesNullAndObjectArgsHardening();
+        testOpenAiSseErrorChunkedNameAndOverflowGuards();
         System.out.println("GeminiWireTranslatorTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }
