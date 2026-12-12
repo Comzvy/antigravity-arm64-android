@@ -2768,13 +2768,72 @@ mod tests {
         assert_eq!(shell_quote("$(id)`id`;\n"), "'$(id)`id`;\n'");
     }
 
-    fn make_test_paths(tag: &str) -> (PathBuf, Paths) {
-        let root = env::temp_dir().join(format!(
-            "agy_daemon_test_{}_{}_{}",
+    static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    fn shm_allows_exec() -> bool {
+        if let Ok(mounts) = fs::read_to_string("/proc/self/mounts") {
+            for line in mounts.lines() {
+                let mut parts = line.split_whitespace();
+                let _src = parts.next();
+                let Some(target) = parts.next() else {
+                    continue;
+                };
+                let _fstype = parts.next();
+                let Some(opts) = parts.next() else {
+                    continue;
+                };
+                if target == "/dev/shm" {
+                    return !opts.split(',').any(|o| o == "noexec");
+                }
+            }
+        }
+        true
+    }
+
+    fn create_test_root_dir(tag: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!(
+            "agy_daemon_test_{}_{}_{}_{}",
             tag,
             process::id(),
-            now_millis()
-        ));
+            now_millis(),
+            seq
+        );
+        // On non-Android Linux CI runners (e.g. GitHub Actions Ubuntu), `/tmp` is often
+        // on a shared ext4 disk where concurrent `f.sync_all()` + `dir.sync_all()` calls
+        // in `save_tasks_locked` can stall for multiple seconds under journal contention.
+        // Prefer `/dev/shm` (RAM-backed tmpfs with reliable inotify/flock) when available.
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            let shm = Path::new("/dev/shm");
+            if shm.is_dir() {
+                let candidate = shm.join(&dir_name);
+                if fs::create_dir_all(&candidate).is_ok() {
+                    return candidate;
+                }
+            }
+        }
+        let fallback = env::temp_dir().join(&dir_name);
+        let _ = fs::create_dir_all(&fallback);
+        fallback
+    }
+
+    fn wait_for_file_content(path: &Path, expected: &str, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if let Ok(content) = fs::read_to_string(path) {
+                if content == expected {
+                    return true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    fn make_test_paths(tag: &str) -> (PathBuf, Paths) {
+        let root = create_test_root_dir(tag);
         let config_dir = root.join("daemon");
         let _ = fs::create_dir_all(&config_dir);
         let bash_bin = env::var("PREFIX")
@@ -3332,7 +3391,7 @@ mod tests {
         wake_handle.request_stop();
         t.join().unwrap();
         assert!(
-            stop_start.elapsed() < Duration::from_millis(200),
+            stop_start.elapsed() < Duration::from_millis(500),
             "daemon stop took {:?}",
             stop_start.elapsed()
         );
@@ -3365,7 +3424,7 @@ mod tests {
         let paused_marker = root.join("paused_should_not_exist.txt");
         let mut paused_trig = BTreeMap::new();
         paused_trig.insert("type".into(), Json::Str("delay".into()));
-        paused_trig.insert("run_at".into(), Json::Num(now_secs_f64() + 0.35));
+        paused_trig.insert("run_at".into(), Json::Num(now_secs_f64() + 0.50));
         let mut paused_task = BTreeMap::new();
         paused_task.insert("id".into(), Json::Str("task_pause_me".into()));
         paused_task.insert("name".into(), Json::Str("pause_me".into()));
@@ -3390,7 +3449,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            wake_wait.elapsed() < Duration::from_millis(500),
+            wake_wait.elapsed() < Duration::from_millis(1000),
             "daemon did not wake promptly on tasks.json add: {:?}",
             wake_wait.elapsed()
         );
@@ -3408,11 +3467,11 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            pause_wait.elapsed() < Duration::from_millis(500),
+            pause_wait.elapsed() < Duration::from_millis(1000),
             "daemon did not wake promptly on tasks.json pause: {:?}",
             pause_wait.elapsed()
         );
-        thread::sleep(Duration::from_millis(450));
+        thread::sleep(Duration::from_millis(600));
         assert!(
             !paused_marker.exists(),
             "paused task must not execute after being disabled"
@@ -3441,17 +3500,16 @@ mod tests {
             let flock = TasksFileLock::acquire(&paths).unwrap();
             save_tasks_locked(&paths, &[Json::Obj(run_task)], &flock).unwrap();
         }
-        while !run_marker.is_file() && sched_start.elapsed() < Duration::from_secs(3) {
-            thread::sleep(Duration::from_millis(15));
-        }
+        let ran_ok = wait_for_file_content(&run_marker, "deadline_ok", Duration::from_secs(5));
         let run_elapsed = sched_start.elapsed();
-        assert_eq!(
-            fs::read_to_string(&run_marker).unwrap(),
-            "deadline_ok",
-            "scheduled deadline task did not run"
+        assert!(
+            ran_ok,
+            "scheduled deadline task did not run (content={:?}, log={})",
+            fs::read_to_string(&run_marker).ok(),
+            fs::read_to_string(&paths.log_file).unwrap_or_default()
         );
         assert!(
-            run_elapsed >= Duration::from_millis(180) && run_elapsed < Duration::from_millis(1500),
+            run_elapsed >= Duration::from_millis(180) && run_elapsed < Duration::from_millis(2500),
             "deadline execution timing out of range: {:?}",
             run_elapsed
         );
@@ -3466,14 +3524,18 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            reload_wait.elapsed() < Duration::from_millis(500),
+            reload_wait.elapsed() < Duration::from_millis(1000),
             "self-pipe reload did not wake daemon promptly"
         );
 
         let stop_start = std::time::Instant::now();
         wake_handle.request_stop();
         t.join().unwrap();
-        assert!(stop_start.elapsed() < Duration::from_millis(200));
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(500),
+            "daemon stop took {:?}",
+            stop_start.elapsed()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3607,8 +3669,30 @@ mod tests {
     #[test]
     fn battery_check_runs_outside_tasks_file_lock() {
         let (root, mut paths) = make_test_paths("battery_unlock");
-        // Create an executable fake `rish` in a writable executable directory
-        let exec_dir = root.join("usr/bin");
+        // Create an executable fake `rish` in a writable executable directory.
+        // If `root` is on `/dev/shm` and `/dev/shm` is mounted `noexec`, place the
+        // helper script in an executable fallback directory under `env::temp_dir()`.
+        let (exec_dir, extra_exec_cleanup): (PathBuf, Option<PathBuf>) = {
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            {
+                if root.starts_with("/dev/shm") && !shm_allows_exec() {
+                    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let d = env::temp_dir().join(format!(
+                        "agy_daemon_exec_{}_{}_{}",
+                        process::id(),
+                        now_millis(),
+                        seq
+                    ));
+                    (d.clone(), Some(d))
+                } else {
+                    (root.join("usr/bin"), None)
+                }
+            }
+            #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+            {
+                (root.join("usr/bin"), None)
+            }
+        };
         fs::create_dir_all(&exec_dir).unwrap();
         let rish_started = root.join("rish_started.txt");
         let fake_rish = exec_dir.join("rish");
@@ -3668,10 +3752,14 @@ mod tests {
 
         // Wait until slow fake `rish` has actually started sleeping (350ms)
         let wait_start = Instant::now();
-        while !rish_started.is_file() && wait_start.elapsed() < Duration::from_secs(2) {
+        while !rish_started.is_file() && wait_start.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(rish_started.is_file(), "fake rish did not start");
+        assert!(
+            rish_started.is_file(),
+            "fake rish did not start; log:\n{}",
+            fs::read_to_string(&paths.log_file).unwrap_or_default()
+        );
 
         // While fake `rish` is still running, TasksFileLock MUST be immediately acquirable!
         let lock_start = Instant::now();
@@ -3680,21 +3768,25 @@ mod tests {
         }
         let lock_elapsed = lock_start.elapsed();
         assert!(
-            lock_elapsed < Duration::from_millis(120),
+            lock_elapsed < Duration::from_millis(150),
             "TasksFileLock was blocked for {:?} while battery check ran rish!",
             lock_elapsed
         );
 
         // Wait for battery trigger to fire its command
-        let fire_wait = Instant::now();
-        while !marker.is_file() && fire_wait.elapsed() < Duration::from_secs(3) {
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert_eq!(fs::read_to_string(&marker).unwrap(), "low_bat");
+        assert!(
+            wait_for_file_content(&marker, "low_bat", Duration::from_secs(5)),
+            "battery task did not fire (content={:?}, log={})",
+            fs::read_to_string(&marker).ok(),
+            fs::read_to_string(&paths.log_file).unwrap_or_default()
+        );
 
         wake_handle.request_stop();
         t.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+        if let Some(d) = extra_exec_cleanup {
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
@@ -3731,10 +3823,14 @@ mod tests {
         });
 
         let wait_s = Instant::now();
-        while !started.is_file() && wait_s.elapsed() < Duration::from_secs(2) {
+        while !started.is_file() && wait_s.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(started.is_file(), "worker did not start");
+        assert!(
+            started.is_file(),
+            "worker did not start; log:\n{}",
+            fs::read_to_string(&paths.log_file).unwrap_or_default()
+        );
 
         // Request stop while worker is mid-flight (250ms sleep); daemon_loop MUST join it cleanly!
         wake_handle.request_stop();

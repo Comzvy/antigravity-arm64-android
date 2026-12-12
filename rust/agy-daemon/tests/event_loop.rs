@@ -50,12 +50,30 @@ fn unique_test_root(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let root = env::temp_dir().join(format!(
+    let dir_name = format!(
         "agy_daemon_it_{}_{}_{}",
         tag,
         std::process::id(),
         nanos
-    ));
+    );
+    // Prefer RAM-backed tmpfs (`/dev/shm`) on non-Android Linux CI runners so
+    // `save_tasks_locked` `fsync`s don't stall on shared ext4 disk contention.
+    let root = {
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            let shm = Path::new("/dev/shm");
+            let candidate = shm.join(&dir_name);
+            if shm.is_dir() && fs::create_dir_all(&candidate).is_ok() {
+                candidate
+            } else {
+                env::temp_dir().join(&dir_name)
+            }
+        }
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        {
+            env::temp_dir().join(&dir_name)
+        }
+    };
     let bin_dir = root.join("usr/bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -136,11 +154,13 @@ fn wait_for_log_contains(log_path: &Path, needle: &str, timeout: Duration) -> bo
     false
 }
 
-fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+fn wait_for_file_content(path: &Path, expected: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if path.is_file() {
-            return true;
+        if let Ok(content) = fs::read_to_string(path) {
+            if content == expected {
+                return true;
+            }
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -267,7 +287,7 @@ fn live_cli_add_wakes_idle_daemon_fires_on_deadline_and_cli_stop_is_fast() {
     );
 
     assert!(
-        wait_for_file(&marker, Duration::from_secs(3)),
+        wait_for_file_content(&marker, "fired_ok", Duration::from_secs(5)),
         "delay task did not fire in time; log:\n{}",
         fs::read_to_string(&log_path).unwrap_or_default()
     );
@@ -344,7 +364,7 @@ fn live_watch_file_fires_promptly_via_inotify_without_waiting_interval() {
     fs::write(&watched, "v2_modified").unwrap();
 
     assert!(
-        wait_for_file(&marker, Duration::from_secs(3)),
+        wait_for_file_content(&marker, "watch_ok", Duration::from_secs(5)),
         "watch_file did not trigger promptly via inotify; log:\n{}",
         fs::read_to_string(&log_path).unwrap_or_default()
     );
