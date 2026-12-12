@@ -126,6 +126,7 @@ function validateCatalogueRepoUrl(rawUrl, rawSubPath) {
 var activeCatalogueBackdrop = null;
 var activeCatalogueRender = null;
 var activeCatalogueCleanup = null;
+var activeCatalogueSessionId = 0;
 var catalogueJobsInFlight = {};
 var catalogueChangesMade = false;
 var catalogueStatus = { type: '', message: '' };
@@ -166,6 +167,7 @@ function installCatalogueEventListener() {
 }
 
 function closeCatalogueModal() {
+  activeCatalogueSessionId++;
   clearMcpPollTimers();
   if (typeof activeCatalogueCleanup === 'function') {
     try { activeCatalogueCleanup(); } catch (_) {}
@@ -363,6 +365,18 @@ function openCatalogueModal(initialTab) {
 
   backdrop.appendChild(modal);
   activeCatalogueBackdrop = backdrop;
+  var modalSessionId = ++activeCatalogueSessionId;
+
+  function isModalSessionActive() {
+    return modalSessionId === activeCatalogueSessionId &&
+      activeCatalogueBackdrop === backdrop &&
+      activeCatalogueRender === render;
+  }
+
+  function safeRender() {
+    if (!isModalSessionActive()) return;
+    render();
+  }
 
   if (typeof window.__agAttachSwipeDismiss === 'function') {
     swipeCtrl = window.__agAttachSwipeDismiss(backdrop, modal, closeCatalogueModal, {
@@ -476,7 +490,11 @@ function openCatalogueModal(initialTab) {
           message: item.name + (isReconfigure ? ' updated and refreshed.' : ' installed and synced live.')
         };
       }
-      render();
+      safeRender();
+    }).catch(function (err) {
+      delete catalogueJobsInFlight[jobKey];
+      catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed refreshing ' + item.name) };
+      safeRender();
     });
   }
 
@@ -624,7 +642,11 @@ function openCatalogueModal(initialTab) {
             } else {
               catalogueStatus = { type: 'ok', message: item.name + (nextEnabled ? ' enabled.' : ' disabled.') };
             }
-            render();
+            safeRender();
+          }).catch(function (err) {
+            delete catalogueJobsInFlight[key];
+            catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed toggling ' + item.name) };
+            safeRender();
           });
         });
         actions.appendChild(toggleBtn);
@@ -674,7 +696,11 @@ function openCatalogueModal(initialTab) {
           } else {
             catalogueStatus = { type: 'ok', message: 'Removed ' + item.name + '.' };
           }
-          render();
+          safeRender();
+        }).catch(function (err) {
+          delete catalogueJobsInFlight[key];
+          catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed refreshing after removing ' + item.name) };
+          safeRender();
         });
       });
       actions.appendChild(rmBtn);
@@ -737,9 +763,10 @@ function openCatalogueModal(initialTab) {
 
     var metaText = '';
     if (item.transport === 'remote' && item.serverUrl) {
-      metaText = item.serverUrl;
+      metaText = scrubSensitiveUri(item.serverUrl);
     } else if (item.command) {
-      metaText = item.command + (item.args && item.args.length > 0 ? (' ' + item.args.join(' ')) : '');
+      var safeMetaArgs = redactMcpArgs(item.args, item.templateArgs, item.variables);
+      metaText = item.command + (safeMetaArgs.length > 0 ? (' ' + safeMetaArgs.join(' ')) : '');
     }
     if (metaText) {
       var metaEl = document.createElement('div');
@@ -1096,7 +1123,10 @@ function openCatalogueModal(initialTab) {
         } else {
           catalogueStatus = { type: 'ok', message: 'Added custom MCP server ' + spec.id + '.' };
         }
-        render();
+        safeRender();
+      }).catch(function (err) {
+        catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed connecting ' + spec.id) };
+        safeRender();
       });
     });
 
@@ -1194,13 +1224,18 @@ function openCatalogueModal(initialTab) {
         toggleBtn.disabled = isBusy;
         toggleBtn.textContent = item.disabled ? 'Enable' : 'Disable';
         toggleBtn.addEventListener('click', function () {
-          Promise.resolve(store.togglePlugin(item.livePlugin, Boolean(item.disabled))).then(function (res) {
+          Promise.resolve().then(function () {
+            return store.togglePlugin(item.livePlugin, Boolean(item.disabled));
+          }).then(function (res) {
             if (res && res.ok === false) {
               catalogueStatus = { type: 'err', message: res.error || ('Failed to toggle ' + (item.displayName || item.name)) };
             } else {
               catalogueStatus = { type: 'ok', message: (item.displayName || item.name) + (item.disabled ? ' enabled.' : ' disabled.') };
             }
-            render();
+            safeRender();
+          }).catch(function (err) {
+            catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed to toggle ' + (item.displayName || item.name)) };
+            safeRender();
           });
         });
         actions.appendChild(toggleBtn);
@@ -1244,7 +1279,11 @@ function openCatalogueModal(initialTab) {
         pUninstBtn.textContent = 'Remove';
         pUninstBtn.addEventListener('click', function () {
           var removeViaStore = (item.livePlugin && store && typeof store.uninstallPlugin === 'function')
-            ? Promise.resolve(store.uninstallPlugin(item.pluginId))
+            ? Promise.resolve().then(function () {
+                return store.uninstallPlugin(item.pluginId);
+              }).catch(function (err) {
+                return { ok: false, error: (err && err.message) || ('Failed to remove ' + item.name) };
+              })
             : Promise.resolve({ ok: false });
           removeViaStore.then(function (sRes) {
             var diskRes = uninstallCatalogueItemViaBridge(item.id, true);
@@ -1255,7 +1294,10 @@ function openCatalogueModal(initialTab) {
             } else {
               catalogueStatus = { type: 'err', message: (sRes && sRes.error) || diskRes.error || ('Failed to remove ' + item.name) };
             }
-            render();
+            safeRender();
+          }).catch(function (err) {
+            catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed to remove ' + item.name) };
+            safeRender();
           });
         });
         actions.appendChild(pUninstBtn);
@@ -1292,7 +1334,11 @@ function openCatalogueModal(initialTab) {
         sUninstBtn.textContent = 'Remove';
         sUninstBtn.addEventListener('click', function () {
           var removeViaStore = (item.liveSkillId && store && typeof store.uninstallSkill === 'function')
-            ? Promise.resolve(store.uninstallSkill(item.liveSkillId))
+            ? Promise.resolve().then(function () {
+                return store.uninstallSkill(item.liveSkillId);
+              }).catch(function (err) {
+                return { ok: false, error: (err && err.message) || ('Failed to remove ' + item.name) };
+              })
             : Promise.resolve({ ok: false });
           removeViaStore.then(function (sRes) {
             var diskRes = uninstallCatalogueItemViaBridge(item.id, false);
@@ -1303,7 +1349,10 @@ function openCatalogueModal(initialTab) {
             } else {
               catalogueStatus = { type: 'err', message: (sRes && sRes.error) || diskRes.error || ('Failed to remove ' + item.name) };
             }
-            render();
+            safeRender();
+          }).catch(function (err) {
+            catalogueStatus = { type: 'err', message: (err && err.message) || ('Failed to remove ' + item.name) };
+            safeRender();
           });
         });
         actions.appendChild(sUninstBtn);
@@ -1348,6 +1397,7 @@ function openCatalogueModal(initialTab) {
   }
 
   function render() {
+    if (!isModalSessionActive()) return;
     var bodyEl = modal.querySelector('.agy-cat-body');
     var prevScroll = bodyEl ? bodyEl.scrollTop : 0;
     var activeFocusId = '';
@@ -1394,6 +1444,7 @@ function openCatalogueModal(initialTab) {
     var filtered = items.filter(function (it) {
       if (!matchesCatalogueFilter(it, selectedFilterKey)) return false;
       if (qLower) {
+        var safeSearchArgs = redactMcpArgs(it.args, it.templateArgs, it.variables);
         var hay = (
           (it.displayName || '') + ' ' +
           (it.name || '') + ' ' +
@@ -1401,9 +1452,9 @@ function openCatalogueModal(initialTab) {
           (it.category || '') + ' ' +
           (it.viaPlugin || '') + ' ' +
           (it.transport || '') + ' ' +
-          (it.serverUrl || '') + ' ' +
+          scrubSensitiveUri(it.serverUrl || '') + ' ' +
           (it.command || '') + ' ' +
-          (Array.isArray(it.args) ? it.args.join(' ') : '') + ' ' +
+          (safeSearchArgs.length > 0 ? safeSearchArgs.join(' ') : '') + ' ' +
           (it.description || '')
         ).toLowerCase();
         if (hay.indexOf(qLower) === -1) return false;
@@ -1578,7 +1629,10 @@ function openCatalogueModal(initialTab) {
           } else {
             catalogueStatus = { type: 'info', message: 'Showing saved mcp_config.json entries (Core RPC unavailable).' };
           }
-          render();
+          safeRender();
+        }).catch(function () {
+          catalogueStatus = { type: 'info', message: 'Showing saved mcp_config.json entries (Core RPC unavailable).' };
+          safeRender();
         });
       });
 

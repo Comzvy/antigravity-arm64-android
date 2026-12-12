@@ -8,7 +8,21 @@ GEN_TERM="$WEB_DIR/generated/patches/terminal_mobile.js"
 GEN_MAIN="$WEB_DIR/generated/main.js"
 ORIG_MAIN="$WEB_DIR/main.js"
 
+need_build=0
 if [ ! -f "$GEN_TERM" ] || [ ! -f "$GEN_MAIN" ]; then
+    need_build=1
+else
+    for srcf in "$WEB_DIR/src/patches/terminal_mobile/"*.js "$WEB_DIR/src.manifest"; do
+        if [ -f "$srcf" ] && [ "$srcf" -nt "$GEN_TERM" ]; then
+            need_build=1
+            break
+        fi
+    done
+    if [ "$WEB_DIR/patch_main.py" -nt "$GEN_MAIN" ] || [ "$ORIG_MAIN" -nt "$GEN_MAIN" ]; then
+        need_build=1
+    fi
+fi
+if [ "$need_build" -eq 1 ]; then
     bash "$WEB_DIR/build.sh" >/dev/null
 fi
 
@@ -430,6 +444,7 @@ function createSandbox({ android = true, innerWidth = 412, innerHeight = 890, ma
     }
   } : null;
 
+  const vvListeners = new Map();
   const win = {
     document: doc,
     innerWidth,
@@ -437,7 +452,10 @@ function createSandbox({ android = true, innerWidth = 412, innerHeight = 890, ma
     visualViewport: {
       width: innerWidth,
       height: innerHeight,
-      addEventListener() {}
+      addEventListener(type, fn) {
+        if (!vvListeners.has(type)) vvListeners.set(type, []);
+        vvListeners.get(type).push(fn);
+      }
     },
     Android: androidBridge,
     __AG_NATIVE_BRIDGE_TOKEN__: 'tok-secret-123',
@@ -535,7 +553,14 @@ function createSandbox({ android = true, innerWidth = 412, innerHeight = 890, ma
     flushRafs,
     advanceTime,
     setNow(v) { nowMs = v; },
-    setRange(r) { currentRange = r; }
+    setRange(r) { currentRange = r; },
+    fireViewportResize(nextHeight) {
+      if (typeof nextHeight === 'number') {
+        win.innerHeight = nextHeight;
+        win.visualViewport.height = nextHeight;
+      }
+      for (const fn of (vvListeners.get('resize') || []).slice()) fn();
+    }
   };
 }
 
@@ -1060,6 +1085,72 @@ function makeClosureMinifiedTerm(sb, {
   sb.advanceTime(600);
   assert.strictEqual(sb.body.querySelector('[data-testid="terminal-selection-pill"]'), null,
     'Vertical swipe must cancel empty-space long-press timer');
+
+  // 4H-2. Regression M16: hold-and-drag text selection must NOT be hijacked or cleared by scroll.js
+  {
+    const deltasBefore = t.term._stats().scrollDeltas.length;
+    sb.dispatchDomEvent(layer.children[0], 'touchstart', { touches: [{ clientX: 120, clientY: 160 }] });
+    // Simulate Chromium GestureLongPress firing selectionchange mid-touch while finger is still down
+    const rHold = sb.makeRange();
+    rHold.setStart(layer.children[0].firstChild, 0);
+    rHold.setEnd(layer.children[0].firstChild, 8);
+    rHold._rect = { left: 40, top: 150, right: 160, bottom: 170, width: 120, height: 20 };
+    sb.setRange(rHold);
+    sb.doc.dispatch('selectionchange');
+    sb.flushRafs();
+    // Now drag vertically > 8px to extend selection across rows
+    const moveEv = sb.dispatchDomEvent(layer.children[1], 'touchmove', { touches: [{ clientX: 120, clientY: 220 }] });
+    assert.strictEqual(moveEv.defaultPrevented, false, 'M16: hold-and-drag touchmove must not be preventDefault()ed into scroll');
+    assert.strictEqual(t.term._stats().scrollDeltas.length, deltasBefore, 'M16: hold-and-drag must not scroll terminal');
+    assert.strictEqual(sb.api.isTerminalSelectionActive(), true, 'M16: hold-and-drag must keep native selection active');
+    sb.dispatchDomEvent(layer.children[1], 'touchend', { touches: [], changedTouches: [{ clientX: 120, clientY: 220 }] });
+    assert.strictEqual(sb.api.isTerminalSelectionActive(), true, 'M16: selection must remain active after drag touchend');
+  }
+
+  // 4H-3. Regression M17: refitAllVisibleTerminals skips fitFn while selectionFrozen, repositions pill, and flushes deferred refit on clear
+  {
+    const sbM17 = createSandbox({ android: true, innerWidth: 390, innerHeight: 500, maxTouchPoints: 5 });
+    const tm = makeClosureMinifiedTerm(sbM17, { normalLines: lines, rows: 6 });
+    let fitCalls = 0;
+    sbM17.api.registerTerminal(tm.term, tm.containerEl, () => {}, () => { fitCalls++; });
+    sbM17.advanceTime(30); // flush initial post-registration toolbar fit
+    const m17Layer = tm.screenEl.querySelector('[data-testid="terminal-select-layer"]');
+    const rF = sbM17.makeRange();
+    rF.setStart(m17Layer.children[0].firstChild, 0);
+    rF.setEnd(m17Layer.children[0].firstChild, 8);
+    rF._rect = { left: 40, top: 150, right: 160, bottom: 170, width: 120, height: 20 };
+    sbM17.setRange(rF);
+    sbM17.doc.dispatch('selectionchange');
+    sbM17.flushRafs();
+    const fitBeforeResize = fitCalls;
+    // Simulate Gboard closing -> visualViewport grows from 500 to 844
+    sbM17.fireViewportResize(844);
+    sbM17.advanceTime(120);
+    assert.strictEqual(fitCalls, fitBeforeResize, 'M17: refitAllVisibleTerminals must skip fitFn while selectionFrozen is true');
+    assert.ok(sbM17.body.querySelector('[data-testid="terminal-selection-pill"]'), 'M17: selection pill remains visible after viewport resize');
+    // Clearing selection must flush the deferred refit once
+    sbM17.win.__agHandleAndroidBack();
+    assert.strictEqual(fitCalls, fitBeforeResize + 1, 'M17: clearing selection must flush deferred fitFn');
+  }
+
+  // 4H-4. Regression L15: sticky Ctrl input handler must ignore deleteContentBackward with residual textarea.value
+  {
+    const sbL15 = createSandbox({ android: true, innerWidth: 390, innerHeight: 844, maxTouchPoints: 5 });
+    const tl = makeClosureMinifiedTerm(sbL15, { normalLines: lines, rows: 6 });
+    const sent = [];
+    tl.term.input = (seq) => { sent.push(seq); };
+    sbL15.api.registerTerminal(tl.term, tl.containerEl, () => {}, () => {});
+    const ctrlBtn = sbL15.body.querySelector('[data-term-key="ctrl"]')
+      || sbL15.body.querySelectorAll('button').find((b) => b.textContent === 'Ctrl');
+    assert.ok(ctrlBtn, 'Ctrl toolbar button must exist');
+    sbL15.dispatchDomEvent(ctrlBtn, 'click');
+    tl.textarea.value = 'c';
+    sbL15.dispatchDomEvent(tl.textarea, 'input', { inputType: 'deleteContentBackward', data: null });
+    assert.strictEqual(sent.length, 0, 'L15: deleteContentBackward must not consume residual textarea text as Ctrl+C');
+    // Subsequent real char input still fires Ctrl+C
+    sbL15.dispatchDomEvent(tl.textarea, 'input', { inputType: 'insertText', data: 'c' });
+    assert.strictEqual(sent[0], '\x03', 'L15: sticky Ctrl must still send Ctrl+C on real insertText');
+  }
 
   // 4I. Touching outside terminal (e.g. Conversation) resets native terminal context to false (deduped)
   const convEl = sb.makeEl('div');

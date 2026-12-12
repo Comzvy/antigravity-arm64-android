@@ -1646,6 +1646,41 @@ function deriveMcpIdFromSource(transport, value) {
 var liveMcpStatesCache = [];
 var liveMcpStatesFetched = false;
 var liveMcpPollTimers = [];
+var liveMcpPollSessionId = 0;
+
+function scrubSensitiveUri(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  var s = raw;
+  s = s.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\/\s@?#:]+):([^\/\s@?#]*)@/g, '$1***:***@');
+  s = s.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\/\s@?#:]+)@/g, '$1***@');
+  s = s.replace(/([?&](?:api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd|key|signature|sig|credential|bearer)=)([^&#\s]*)/gi, '$1***');
+  return s;
+}
+
+function redactMcpArgs(args, templateArgs, variables) {
+  if (!Array.isArray(args)) return [];
+  var secretPlaceholders = Object.create(null);
+  if (Array.isArray(variables)) {
+    for (var v = 0; v < variables.length; v++) {
+      var itemVar = variables[v];
+      if (itemVar && itemVar.target === 'arg' && itemVar.isSecret && itemVar.name) {
+        secretPlaceholders['${' + itemVar.name + '}'] = true;
+      }
+    }
+  }
+  var tpl = Array.isArray(templateArgs) ? templateArgs : [];
+  var out = [];
+  for (var i = 0; i < args.length; i++) {
+    var rawVal = String(args[i] == null ? '' : args[i]);
+    var tplToken = i < tpl.length ? String(tpl[i] == null ? '' : tpl[i]) : '';
+    if (tplToken && secretPlaceholders[tplToken] && rawVal && rawVal !== tplToken) {
+      out.push('***');
+    } else {
+      out.push(scrubSensitiveUri(rawVal));
+    }
+  }
+  return out;
+}
 
 function getCatalogueBridgeToken() {
   return window.__AG_NATIVE_BRIDGE_TOKEN__ || '';
@@ -1783,16 +1818,27 @@ function fetchLiveMcpStates() {
 }
 
 function clearMcpPollTimers() {
+  liveMcpPollSessionId++;
   while (liveMcpPollTimers.length > 0) {
     var tid = liveMcpPollTimers.pop();
     try { clearTimeout(tid); } catch (_) {}
   }
 }
 
-function scheduleLiveMcpFollowupPolls(serverName) {
+function removeMcpPollTimer(tid) {
+  var idx = liveMcpPollTimers.indexOf(tid);
+  if (idx !== -1) liveMcpPollTimers.splice(idx, 1);
+}
+
+function scheduleLiveMcpFollowupPolls(serverName, sessionId) {
+  var sid = typeof sessionId === 'number' ? sessionId : liveMcpPollSessionId;
+  if (sid !== liveMcpPollSessionId) return;
   var targetNorm = normalizeCatalogueId(serverName);
   var t1 = setTimeout(function () {
+    removeMcpPollTimer(t1);
+    if (sid !== liveMcpPollSessionId) return;
     fetchLiveMcpStates().then(function (r) {
+      if (sid !== liveMcpPollSessionId) return;
       if (!r || !r.ok || !targetNorm) return;
       var isPending = false;
       for (var i = 0; i < r.states.length; i++) {
@@ -1805,6 +1851,8 @@ function scheduleLiveMcpFollowupPolls(serverName) {
       }
       if (isPending) {
         var t2 = setTimeout(function () {
+          removeMcpPollTimer(t2);
+          if (sid !== liveMcpPollSessionId) return;
           fetchLiveMcpStates();
         }, 1500);
         liveMcpPollTimers.push(t2);
@@ -1815,6 +1863,7 @@ function scheduleLiveMcpFollowupPolls(serverName) {
 }
 
 function refreshLiveMcpServers(serverName) {
+  var sid = liveMcpPollSessionId;
   var body = { shallow: false };
   if (serverName) {
     body.serverName = String(serverName);
@@ -1822,8 +1871,10 @@ function refreshLiveMcpServers(serverName) {
   return callLanguageServerRpc('RefreshMcpServers', body).then(function (res) {
     syncCustomizationsStore();
     if (res && res.ok) {
-      fetchLiveMcpStates();
-      scheduleLiveMcpFollowupPolls(serverName);
+      if (sid === liveMcpPollSessionId) {
+        fetchLiveMcpStates();
+        scheduleLiveMcpFollowupPolls(serverName, sid);
+      }
       return { ok: true, liveSynced: true };
     }
     return { ok: false, liveSynced: false, error: (res && res.error) || 'Core RPC unavailable' };
@@ -1831,13 +1882,19 @@ function refreshLiveMcpServers(serverName) {
 }
 
 function toggleLiveMcpServer(serverName, enabled) {
+  var sid = liveMcpPollSessionId;
   var id = String(serverName || '');
   return callLanguageServerRpc('ToggleMcpServer', { serverName: id, enabled: Boolean(enabled) }).then(function (res) {
     if (res && res.ok) {
       syncCustomizationsStore();
-      fetchLiveMcpStates();
-      scheduleLiveMcpFollowupPolls(id);
+      if (sid === liveMcpPollSessionId) {
+        fetchLiveMcpStates();
+        scheduleLiveMcpFollowupPolls(id, sid);
+      }
       return { ok: true, liveSynced: true };
+    }
+    if (sid !== liveMcpPollSessionId) {
+      return { ok: false, liveSynced: false, error: (res && res.error) || 'Cancelled' };
     }
     return refreshLiveMcpServers(id);
   });
@@ -1876,20 +1933,20 @@ function buildSyncedCatalogueState() {
   var processingIds = liveState.processingIds;
 
   // --- Plugins ---
-  var diskPluginMap = {};
+  var diskPluginMap = Object.create(null);
   disk.plugins.forEach(function (id) {
     diskPluginMap[normalizeCatalogueId(id)] = id;
   });
 
-  var diskPluginDetailsMap = {};
+  var diskPluginDetailsMap = Object.create(null);
   disk.pluginDetails.forEach(function (d) {
     if (!d || !d.id) return;
     diskPluginDetailsMap[normalizeCatalogueId(d.id)] = d;
     if (d.name) diskPluginDetailsMap[normalizeCatalogueId(d.name)] = d;
   });
 
-  var livePluginMap = {};
-  var livePluginRepoMap = {};
+  var livePluginMap = Object.create(null);
+  var livePluginRepoMap = Object.create(null);
   livePlugins.forEach(function (p) {
     if (!p) return;
     var pid = (store && typeof store.getPluginId === 'function') ? store.getPluginId(p) : extractDirFromPath(p.path, '/plugins/');
@@ -1902,14 +1959,14 @@ function buildSyncedCatalogueState() {
     if (repoSlug) livePluginRepoMap[repoSlug] = p;
   });
 
-  var diskPluginRepoMap = {};
+  var diskPluginRepoMap = Object.create(null);
   disk.pluginDetails.forEach(function (d) {
     if (!d) return;
     var slug = normalizeGitHubRepoSlug(d.repository || d.repoUrl);
     if (slug) diskPluginRepoMap[slug] = d;
   });
 
-  var skillsByPlugin = {};
+  var skillsByPlugin = Object.create(null);
   function addPluginSkill(pluginKey, skillName) {
     var k = normalizeCatalogueId(pluginKey);
     var sn = String(skillName || '').trim();
@@ -1938,8 +1995,8 @@ function buildSyncedCatalogueState() {
   });
 
   var mergedPlugins = [];
-  var seenPlugins = {};
-  var seenPluginRepos = {};
+  var seenPlugins = Object.create(null);
+  var seenPluginRepos = Object.create(null);
 
   function resolvePluginEntry(base, isCurated) {
     if (isCurated && isMarketplaceExcludedPlugin(base)) return null;
@@ -2051,19 +2108,19 @@ function buildSyncedCatalogueState() {
   });
 
   // --- Skills ---
-  var diskSkillSet = {};
+  var diskSkillSet = Object.create(null);
   disk.skills.forEach(function (id) { diskSkillSet[normalizeCatalogueId(id)] = id; });
-  var builtinSkillSet = {};
+  var builtinSkillSet = Object.create(null);
   disk.builtinSkills.forEach(function (id) { builtinSkillSet[normalizeCatalogueId(id)] = id; });
 
-  var diskSkillDetailsMap = {};
+  var diskSkillDetailsMap = Object.create(null);
   disk.skillDetails.forEach(function (d) {
     if (!d || !d.id) return;
     diskSkillDetailsMap[normalizeCatalogueId(d.id)] = d;
   });
 
-  var liveSkillByKey = {};
-  var livePluginSkillMap = {};
+  var liveSkillByKey = Object.create(null);
+  var livePluginSkillMap = Object.create(null);
   liveSkills.forEach(function (s) {
     if (!s) return;
     var dirId = extractDirFromPath(s.path, '/skills/');
@@ -2076,7 +2133,7 @@ function buildSyncedCatalogueState() {
     }
   });
 
-  var pluginProviderBySkill = {};
+  var pluginProviderBySkill = Object.create(null);
   mergedPlugins.forEach(function (pl) {
     if (!pl.isInstalled || pl.disabled) return;
     var pLabel = pl.displayName || pl.name || pl.id;
@@ -2093,7 +2150,7 @@ function buildSyncedCatalogueState() {
   });
 
   var mergedSkills = [];
-  var seenSkills = {};
+  var seenSkills = Object.create(null);
 
   function resolveSkillEntry(base, isCurated) {
     var normId = normalizeCatalogueId(base.id);
@@ -2199,18 +2256,18 @@ function buildSyncedCatalogueState() {
   });
 
   // --- MCP Servers ---
-  var diskMcpIdSet = {};
+  var diskMcpIdSet = Object.create(null);
   disk.mcpServers.forEach(function (id) {
     diskMcpIdSet[normalizeCatalogueId(id)] = id;
   });
 
-  var diskMcpDetailsMap = {};
+  var diskMcpDetailsMap = Object.create(null);
   disk.mcpDetails.forEach(function (d) {
     if (!d || !d.id) return;
     diskMcpDetailsMap[normalizeCatalogueId(d.id)] = d;
   });
 
-  var liveMcpByKey = {};
+  var liveMcpByKey = Object.create(null);
   liveMcpStatesCache.forEach(function (st) {
     if (!st || !st.spec) return;
     var sn = st.spec.serverName || '';
@@ -2222,7 +2279,7 @@ function buildSyncedCatalogueState() {
   });
 
   var mergedMcps = [];
-  var seenMcps = {};
+  var seenMcps = Object.create(null);
 
   function resolveMcpEntry(base, isCurated) {
     var normId = normalizeCatalogueId(base.id);
@@ -2263,9 +2320,11 @@ function buildSyncedCatalogueState() {
       || base.transport
       || (base.serverUrl ? 'remote' : 'stdio');
     var command = (diskDetail && diskDetail.command) || (liveSpec && liveSpec.command) || base.command || '';
-    var args = (diskDetail && Array.isArray(diskDetail.args))
+    var templateArgs = Array.isArray(base.args) ? base.args.slice() : [];
+    var rawArgs = (diskDetail && Array.isArray(diskDetail.args))
       ? diskDetail.args.slice()
-      : ((liveSpec && Array.isArray(liveSpec.args)) ? liveSpec.args.slice() : (Array.isArray(base.args) ? base.args.slice() : []));
+      : ((liveSpec && Array.isArray(liveSpec.args)) ? liveSpec.args.slice() : templateArgs.slice());
+    var args = redactMcpArgs(rawArgs, templateArgs, base.variables);
     var serverUrl = (diskDetail && diskDetail.serverUrl) || (liveSpec && liveSpec.serverUrl) || base.serverUrl || '';
     var disabled = Boolean((diskDetail && diskDetail.disabled) || (liveSpec && liveSpec.disabled));
     var liveStatus = liveStateObj ? normalizeMcpStatus(liveStateObj.status) : '';
@@ -2316,7 +2375,7 @@ function buildSyncedCatalogueState() {
       transport: transport,
       command: command,
       args: args,
-      templateArgs: Array.isArray(base.args) ? base.args.slice() : [],
+      templateArgs: templateArgs,
       serverUrl: serverUrl,
       auth: base.auth || 'none',
       variables: Array.isArray(base.variables) ? base.variables : [],

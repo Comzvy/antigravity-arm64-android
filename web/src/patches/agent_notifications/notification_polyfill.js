@@ -45,6 +45,23 @@ function handleNativePermissionResult(granted) {
   resolvePendingPermissionRequests(ok ? 'granted' : 'denied');
 }
 
+var MAX_ACTIVE_NOTIFICATIONS = 64;
+
+function enforceActiveNotificationCap() {
+  while (state.activeByTag.size > MAX_ACTIVE_NOTIFICATIONS) {
+    var oldestEntry = state.activeByTag.entries().next();
+    if (!oldestEntry || oldestEntry.done) {
+      break;
+    }
+    var oldestTag = oldestEntry.value[0];
+    var oldestNotif = oldestEntry.value[1];
+    state.activeByTag.delete(oldestTag);
+    if (oldestNotif) {
+      untrackTagForCascade(oldestNotif._cascadeId, oldestTag);
+    }
+  }
+}
+
 function trackTagForCascade(cascadeId, tag) {
   if (!cascadeId || !tag) {
     return;
@@ -126,6 +143,15 @@ function createNotificationPolyfill() {
       } catch (_) {
         posted = false;
       }
+    }
+
+    if (!posted) {
+      if (state.activeByTag.get(resolvedTag) === this) {
+        state.activeByTag.delete(resolvedTag);
+      }
+      untrackTagForCascade(resolvedCascadeId, resolvedTag);
+    } else {
+      enforceActiveNotificationCap();
     }
 
     var self = this;
@@ -272,29 +298,8 @@ function createNotificationPolyfill() {
         resolve(finalize(res));
       };
 
+      var alreadyInFlight = state.permissionResolvers.length > 0;
       state.permissionResolvers.push(done);
-
-      var launched = false;
-      try {
-        launched = !!bridge.requestNotificationPermission(getBridgeToken());
-      } catch (_) {
-        launched = false;
-      }
-
-      if (!launched) {
-        var idx = state.permissionResolvers.indexOf(done);
-        if (idx !== -1) {
-          state.permissionResolvers.splice(idx, 1);
-        }
-        var nowGranted = false;
-        try {
-          nowGranted = typeof bridge.hasNotificationPermission === 'function'
-            && !!bridge.hasNotificationPermission(getBridgeToken());
-        } catch (_) {}
-        state.permissionDeniedThisSession = !nowGranted;
-        done(nowGranted ? 'granted' : 'denied');
-        return;
-      }
 
       if (typeof setTimeout === 'function') {
         timer = setTimeout(function () {
@@ -304,6 +309,28 @@ function createNotificationPolyfill() {
           }
           done(resolveNativePermission() === 'granted' ? 'granted' : 'denied');
         }, PERMISSION_TIMEOUT_MS);
+      }
+
+      if (alreadyInFlight) {
+        return;
+      }
+
+      var launched = false;
+      try {
+        launched = !!bridge.requestNotificationPermission(getBridgeToken());
+      } catch (_) {
+        launched = false;
+      }
+
+      if (!launched) {
+        var nowGranted = false;
+        try {
+          nowGranted = typeof bridge.hasNotificationPermission === 'function'
+            && !!bridge.hasNotificationPermission(getBridgeToken());
+        } catch (_) {}
+        state.permissionDeniedThisSession = !nowGranted;
+        resolvePendingPermissionRequests(nowGranted ? 'granted' : 'denied');
+        return;
       }
     });
   };

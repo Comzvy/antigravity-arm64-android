@@ -98,6 +98,7 @@ function createCatalogueInlineCard() {
 }
 
 var catalogueCardsRefreshHooked = false;
+var catalogueCardsStoreUnsub = null;
 function refreshAllCatalogueInlineCards() {
   var cards = document.querySelectorAll('[' + CATALOGUE_CARD_MARKER + ']');
   for (var i = 0; i < cards.length; i++) {
@@ -111,9 +112,16 @@ function ensureCatalogueInlineCardSync() {
   catalogueCardsRefreshHooked = true;
   window.addEventListener('agy:catalogue-updated', refreshAllCatalogueInlineCards);
   function bindStore() {
+    if (typeof catalogueCardsStoreUnsub === 'function') {
+      try { catalogueCardsStoreUnsub(); } catch (_) {}
+      catalogueCardsStoreUnsub = null;
+    }
     var st = getCustomizationsStore();
     if (st && typeof st.subscribe === 'function') {
-      st.subscribe(refreshAllCatalogueInlineCards);
+      var unsub = st.subscribe(refreshAllCatalogueInlineCards);
+      if (typeof unsub === 'function') {
+        catalogueCardsStoreUnsub = unsub;
+      }
     }
     refreshAllCatalogueInlineCards();
   }

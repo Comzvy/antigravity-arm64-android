@@ -717,6 +717,38 @@ def patch_default_project_dir(content):
     return content, modified
 
 
+MOBILE_PROJECT_SETTINGS_MARKER = "/*__agMobileProjectSettingsPatch*/"
+MOBILE_PROJECT_SETTINGS_CASES = 'case "Project General":case "Project Folders":case "Project Agent":'
+MOBILE_PROJECT_SETTINGS_SWITCH_RE = re.compile(
+    r'case "Project General":case "Project Folders":case "Project Agent":'
+    r'return [A-Za-z0-9_$]+\.createElement\([A-Za-z0-9_$]+,null\);'
+    r'case "Provide Feedback":return [A-Za-z0-9_$]+\.createElement\('
+)
+
+
+def _new_function_between(content, start, end):
+    """True when a top-level `function X(` declaration starts between start and end."""
+    return bool(re.search(r"(?:^|[\n;}])function [A-Za-z0-9_$]+\(", content[start:end]))
+
+
+def _mobile_project_settings_switch_anchor(content):
+    """Locate the injected mobile Project Settings cases inside the settings screen switcher.
+
+    Returns (cases_offset, provide_feedback_offset) or (-1, -1). The cases are valid only
+    when they sit inside the same function as the injected
+    `/*__agMobileProjectSettingsPatch*/` marker (i.e. the `$Fc` renderer) and are followed
+    immediately by that function's own `case "Provide Feedback":return <react_id>.createElement(`.
+    """
+    marker_at = content.find(MOBILE_PROJECT_SETTINGS_MARKER)
+    if marker_at == -1:
+        return -1, -1
+    m = MOBILE_PROJECT_SETTINGS_SWITCH_RE.search(content, marker_at)
+    if not m or _new_function_between(content, marker_at, m.start()):
+        return -1, -1
+    case_at = content.find('case "Provide Feedback":', m.start())
+    return m.start(), case_at
+
+
 def patch_mobile_project_settings(content):
     """Make Project Settings work on mobile Settings and via touch-hold on project folders."""
     if "__agMobileProjectSettingsPatch" in content:
@@ -739,17 +771,34 @@ def patch_mobile_project_settings(content):
         tec_hdr, tec_body, react_id = m_tec.groups()
         ugc_fn, tg_sel, _ug_sel = ugc_m.groups()
         tec_repl = (
-            f'{tec_hdr}/*__agMobileProjectSettingsPatch*/'
+            f'{tec_hdr}{MOBILE_PROJECT_SETTINGS_MARKER}'
             f'if(typeof a==="string"&&a.startsWith("project:"))return {react_id}.createElement({ugc_fn},null);'
             f'{tec_body}'
         )
         content = content[:m_tec.start()] + tec_repl + content[m_tec.end():]
-        # Also handle "Project General" / "Project Folders" / "Project Agent" inside the switch
-        content = content.replace(
-            'case "Provide Feedback":',
-            f'case "Project General":case "Project Folders":case "Project Agent":return {react_id}.createElement({ugc_fn},null);case "Provide Feedback":',
-            1,
-        )
+        # Also handle "Project General" / "Project Folders" / "Project Agent" inside the
+        # *same* switch. This must be scoped to the settings screen switcher: main.js also
+        # contains earlier `case "Provide Feedback":` occurrences in unrelated functions
+        # (e.g. the screen-id -> display-title mapper DU), and patching one of those turns
+        # the return value into a React element and leaves $Fc with `default:return null`
+        # (blank Project General / Folders / Agent screens).
+        marker_at = content.find(MOBILE_PROJECT_SETTINGS_MARKER)
+        sw_target = f'case "Provide Feedback":return {react_id}.createElement('
+        sw_anchor = content.find(sw_target, marker_at) if marker_at != -1 else -1
+        if marker_at != -1 and sw_anchor != -1 and not _new_function_between(content, marker_at, sw_anchor):
+            content = (
+                content[:sw_anchor]
+                + MOBILE_PROJECT_SETTINGS_CASES
+                + f'return {react_id}.createElement({ugc_fn},null);'
+                + content[sw_anchor:]
+            )
+            modified = True
+        else:
+            print(
+                "[web-patch] WARNING: mobile Project Settings switch case anchor not found inside "
+                "the settings screen switcher",
+                file=sys.stderr,
+            )
         modified = True
 
     # 2. Wire selectedProjectId / contextProjectId & Projects list into mobile settings container (xec)
@@ -1989,8 +2038,18 @@ def verify_patched_content(content):
         # Mobile Project Settings
         ("mobile_project_settings:tec", "__agMobileProjectSettingsPatch" in content),
         (
+            # The injected cases must land inside the settings screen switcher ($Fc), directly
+            # before its own `case "Provide Feedback":return F.createElement(`, and never in the
+            # earlier screen-id -> display-title mapper `DU` (whose first `case "Provide
+            # Feedback":` starts ~355 KB earlier). A plain substring check passes even when the
+            # cases were injected into the wrong function, which blanks the mobile Project
+            # General / Folders / Agent screens (`default:return null`).
             "mobile_project_settings:switch",
-            'case "Project General":case "Project Folders":case "Project Agent":' in content,
+            _mobile_project_settings_switch_anchor(content)[0] != -1,
+        ),
+        (
+            "mobile_project_settings:switch_single",
+            content.count(MOBILE_PROJECT_SETTINGS_CASES) == 1,
         ),
         ("mobile_project_settings:xec", "_agPid=" in content),
         # Remote avatar spacer

@@ -37,6 +37,7 @@ function endPillTouch(reconcileEntry) {
     if (reconcileEntry.selectionFrozen) {
       reconcileEntry.selectionFrozen = false;
       reconcileEntry.lastSelectedText = '';
+      flushDeferredRefitForEntry(reconcileEntry);
       if (reconcileEntry.overlayDirty && reconcileEntry.selectionController && typeof reconcileEntry.selectionController.scheduleSync === 'function') {
         reconcileEntry.selectionController.scheduleSync();
       }
@@ -45,6 +46,27 @@ function endPillTouch(reconcileEntry) {
       hideSelectionPill();
     }
   }
+}
+
+function flushDeferredRefitForEntry(entry) {
+  if (!entry || !entry.pendingRefitAfterSelection || entry.selectionFrozen) return;
+  entry.pendingRefitAfterSelection = false;
+  if (typeof entry.fitFn === 'function' && entry.containerEl &&
+      typeof isValidResizeContainer === 'function' && isValidResizeContainer(entry.containerEl)) {
+    try { entry.fitFn(); } catch (_) {}
+  }
+}
+
+function repositionActiveSelectionPill(entry) {
+  if (!activeSelectionPill || !activeSelectionPill.el || !activeSelectionPill.el.isConnected) return;
+  if (entry && activeSelectionPill.entry !== entry) return;
+  positionFloatingPill(
+    activeSelectionPill.el,
+    activeSelectionPill.entry,
+    activeSelectionPill.mode,
+    activeSelectionPill.x,
+    activeSelectionPill.y
+  );
 }
 
 /**
@@ -292,6 +314,9 @@ function clearOverlaySelectionForEntry(entry) {
     var wasFrozen = entry.selectionFrozen;
     entry.selectionFrozen = false;
     entry.lastSelectedText = '';
+    if (wasFrozen) {
+      flushDeferredRefitForEntry(entry);
+    }
     if (wasFrozen && entry.overlayDirty && entry.selectionController && typeof entry.selectionController.scheduleSync === 'function') {
       entry.selectionController.scheduleSync();
     }
@@ -741,6 +766,7 @@ function installGlobalSelectionListeners() {
       if (other.selectionFrozen) {
         other.selectionFrozen = false;
         other.lastSelectedText = '';
+        flushDeferredRefitForEntry(other);
         if (other.overlayDirty && other.selectionController && typeof other.selectionController.scheduleSync === 'function') {
           other.selectionController.scheduleSync();
         }
@@ -1196,6 +1222,9 @@ function attachTerminalNativeSelection(entry) {
     touchMoved = true;
     touchTracking = false;
     pendingTapFocusUntil = 0;
+    if (entry.selectionChangedDuringTouch || entry.selectionFrozen) {
+      return;
+    }
     if (isOverlaySelectionActive(entry)) {
       clearOverlaySelectionForEntry(entry);
     }

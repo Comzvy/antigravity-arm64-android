@@ -165,13 +165,47 @@ async function run() {
       }
     };
 
+    let fakeNow = 1000;
+    let nextTimerId = 1;
+    const fakeTimers = new Map();
+    function fakeSetTimeout(fn, ms) {
+      const id = nextTimerId++;
+      fakeTimers.set(id, { fn, at: fakeNow + Math.max(0, Number(ms) || 0) });
+      return id;
+    }
+    function fakeClearTimeout(id) {
+      fakeTimers.delete(id);
+    }
+    function advanceClock(ms) {
+      const target = fakeNow + ms;
+      while (true) {
+        let nextId = null;
+        let nextAt = Infinity;
+        for (const [id, entry] of fakeTimers.entries()) {
+          if (entry.at <= target && entry.at < nextAt) {
+            nextAt = entry.at;
+            nextId = id;
+          }
+        }
+        if (nextId === null) break;
+        const entry = fakeTimers.get(nextId);
+        fakeTimers.delete(nextId);
+        fakeNow = entry.at;
+        entry.fn();
+      }
+      fakeNow = target;
+    }
+    const FakeDate = Object.assign(function (...args) {
+      return args.length ? new Date(...args) : new Date(fakeNow);
+    }, { now: () => fakeNow });
+
     const sandbox = {
       window: null,
       document: doc,
       KeyboardEvent: function (type, init) { this.type = type; Object.assign(this, init); },
-      setTimeout,
-      clearTimeout,
-      Date,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      Date: FakeDate,
       console
     };
     sandbox.window = sandbox;
@@ -203,7 +237,7 @@ async function run() {
     listeners.touchend.forEach(fn => fn({
       changedTouches: [{ clientX: 301, clientY: 501 }]
     }));
-    await new Promise(r => setTimeout(r, 120));
+    advanceClock(120);
     assert.equal(inputBlurred, true, 'editable input must blur on tap');
     assert.equal(buttonClicks, 1, 'synthetic fallback click must open popover when IME ate tap');
     assert.equal(popoverOpen, true, 'popover must be open');
@@ -236,7 +270,7 @@ async function run() {
       preventDefault() {},
       stopPropagation() {}
     }));
-    await new Promise(r => setTimeout(r, 120));
+    advanceClock(120);
     assert.equal(buttonClicks, clicksBeforeNormal, 'trusted click must not trigger duplicate synthetic click');
     assert.equal(inputBlurred, true, 'trusted click must blur active editable composer');
   }

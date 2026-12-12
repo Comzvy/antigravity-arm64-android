@@ -70,13 +70,14 @@ function handleNativeClick(tag, cascadeId) {
     try {
       notif._triggerClick();
     } catch (_) {}
-    if (safeCascadeId) {
-      clearForConversation(safeCascadeId);
+    var clickedCascadeId = safeCascadeId || (notif && notif._cascadeId) || '';
+    if (clickedCascadeId) {
+      clearForConversation(clickedCascadeId);
     }
     return true;
   }
 
-  var targetCascadeId = safeCascadeId || extractCascadeId(safeTag, null);
+  var targetCascadeId = safeCascadeId || (notif && notif._cascadeId) || extractCascadeId(safeTag, null);
   if (targetCascadeId) {
     if (typeof state.navigatorFn === 'function') {
       try {

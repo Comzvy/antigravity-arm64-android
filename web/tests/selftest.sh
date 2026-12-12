@@ -22,10 +22,23 @@ for f in "$TMP"/web/generated/boot/*.js "$TMP"/web/generated/patches/*.js; do
         {
             line = $0
             if (in_block) {
-                if (line ~ /\*\//) { sub(/^.*\*\//, "", line); in_block = 0 }
+                end_idx = index(line, "*/")
+                if (end_idx > 0) { line = substr(line, end_idx + 2); in_block = 0 }
                 else next
             }
-            if (line ~ /\/\*/) { sub(/\/\*.*$/, "", line); in_block = 1 }
+            while (1) {
+                start_idx = index(line, "/*")
+                if (start_idx == 0) break
+                rest = substr(line, start_idx + 2)
+                end_idx = index(rest, "*/")
+                if (end_idx > 0) {
+                    line = substr(line, 1, start_idx - 1) substr(rest, end_idx + 2)
+                } else {
+                    line = substr(line, 1, start_idx - 1)
+                    in_block = 1
+                    break
+                }
+            }
             sub(/^[ \t]+/, "", line)
             if (line ~ /^\(function/) iife_opens++
         }
@@ -2748,6 +2761,51 @@ EOF
             echo "Fail-closed regression: patch_main.py modified file on failure ($name)" >&2; exit 1; }
     done
 fi
+
+# Verify H1 regression: mobile Project Settings switch cases patch $Fc (not DU title mapper)
+# and L1 regression: --color-overlay-default color-mix() fallback present in custom CSS without :has(.
+if command -v python3 >/dev/null 2>&1; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$TMP/web/generated/main.js" "$TMP/web/patch_main.py" <<'PYEOF'
+import importlib.util, re, sys
+gen_main_path, patcher_path = sys.argv[1], sys.argv[2]
+with open(gen_main_path, "r", encoding="utf-8") as f:
+    gen = f.read()
+
+spec = importlib.util.spec_from_file_location("patch_main_mod", patcher_path)
+pm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pm)
+
+# 1. DU title mapper must remain untouched (no React JSX injected before return"Give Feedback")
+assert 'case "Provide Feedback":return"Give Feedback"' in gen, "DU Provide Feedback title mapping missing"
+assert 'return F.createElement(' not in gen[gen.find('return"Give Feedback"') - 160 : gen.find('return"Give Feedback"')], \
+    "H1 regression: DU title mapper was erroneously patched with React JSX"
+
+# 2. Injected cases must appear exactly once, inside $Fc, immediately before case "Provide Feedback":return <react>.createElement(
+assert gen.count(pm.MOBILE_PROJECT_SETTINGS_CASES) == 1, "H1 regression: expected exactly 1 injected switch case group"
+cases_at, pf_at = pm._mobile_project_settings_switch_anchor(gen)
+assert cases_at != -1 and pf_at > cases_at, "H1 regression: switch cases not anchored inside $Fc"
+assert re.match(r'case "Provide Feedback":return [A-Za-z0-9_$]+\.createElement\(', gen[pf_at:pf_at + 80]), \
+    "H1 regression: injected cases must sit immediately before $Fc's createElement branch"
+
+# 3. Verifier must reject a broken file where cases were mistakenly injected into DU instead of $Fc
+bad_gen = gen.replace(
+    pm.MOBILE_PROJECT_SETTINGS_CASES + gen[cases_at + len(pm.MOBILE_PROJECT_SETTINGS_CASES):pf_at],
+    "",
+    1,
+).replace(
+    'case "Provide Feedback":return"Give Feedback"',
+    pm.MOBILE_PROJECT_SETTINGS_CASES + 'return F.createElement(X,null);case "Provide Feedback":return"Give Feedback"',
+    1,
+)
+assert pm._mobile_project_settings_switch_anchor(bad_gen) == (-1, -1), \
+    "H1 regression: verifier failed to reject DU-injected mobile project settings cases"
+PYEOF
+fi
+
+grep -Fq '@supports not (color: color-mix(in srgb, red, red))' "$TMP/web/generated/patches/web_optimizations.js" || {
+    echo "L1 regression: color-mix() fallback missing in web_optimizations.js" >&2; exit 1; }
+grep -Fq -- '--color-overlay-default: rgba(0, 0, 0, 0.5)' "$TMP/web/generated/patches/web_optimizations.js" || {
+    echo "L1 regression: --color-overlay-default fallback missing in web_optimizations.js" >&2; exit 1; }
 
 bash "$TMP/web/tests/test_context_quota_byok.sh" "$TMP/web" "$ROOT"
 bash "$TMP/web/tests/test_remote_byok.sh" "$TMP/web"

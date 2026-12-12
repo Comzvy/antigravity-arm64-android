@@ -519,6 +519,11 @@ function installMobileLayoutStyles(doc) {
     'html[data-agy-desktop-mode="true"][data-agy-narrow="true"] .agy-shell main {',
     '  min-width: 0 !important;',
     '  max-width: 100% !important;',
+    '}',
+    '@supports not (color: color-mix(in srgb, red, red)) {',
+    '  :root, :host {',
+    '    --color-overlay-default: rgba(0, 0, 0, 0.5);',
+    '  }',
     '}'
   ].join('\n');
   (doc.head || doc.documentElement).appendChild(style);

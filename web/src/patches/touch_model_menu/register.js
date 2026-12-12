@@ -9,6 +9,7 @@ function isMouseOrPen(event) {
 function registerBaseUiSubmenuRow(row) {
   var rowState = {
     touchActive: false,
+    wasOpenAtStart: false,
     startX: 0,
     startY: 0,
     lastTouchAt: 0,
@@ -24,6 +25,12 @@ function registerBaseUiSubmenuRow(row) {
 
   function scheduleFallback() {
     rowState.touchActive = false;
+    if (rowState.wasOpenAtStart) {
+      rowState.wasOpenAtStart = false;
+      rowState.lastTouchAt = 0;
+      cancelFallback();
+      return;
+    }
     if (rowState.fallbackTimer) return;
     rowState.fallbackTimer = setTimeout(function () {
       rowState.fallbackTimer = 0;
@@ -38,13 +45,20 @@ function registerBaseUiSubmenuRow(row) {
   row.addEventListener('pointerdown', function (event) {
     if (event.__agTouchSynthetic) return;
     cancelFallback();
+    if (typeof cancelPendingOpenRetries === 'function') cancelPendingOpenRetries();
     if (event.pointerType === 'touch') {
+      var now = Date.now();
+      var sameGesture = rowState.touchActive && (now - rowState.lastTouchAt) < 100;
+      rowState.wasOpenAtStart = sameGesture
+        ? (rowState.wasOpenAtStart || isRowSubmenuOpen(row))
+        : isRowSubmenuOpen(row);
       rowState.touchActive = true;
-      rowState.lastTouchAt = Date.now();
+      rowState.lastTouchAt = now;
       rowState.startX = typeof event.clientX === 'number' ? event.clientX : 0;
       rowState.startY = typeof event.clientY === 'number' ? event.clientY : 0;
     } else {
       rowState.touchActive = false;
+      rowState.wasOpenAtStart = false;
       rowState.lastTouchAt = 0;
     }
   }, { capture: true, passive: true });
@@ -52,25 +66,34 @@ function registerBaseUiSubmenuRow(row) {
   row.addEventListener('touchstart', function (event) {
     if (event.__agTouchSynthetic) return;
     cancelFallback();
+    if (typeof cancelPendingOpenRetries === 'function') cancelPendingOpenRetries();
     var t = event.touches && event.touches.length === 1 ? event.touches[0] : null;
     if (!t) {
       rowState.touchActive = false;
+      rowState.wasOpenAtStart = false;
       return;
     }
+    var now = Date.now();
+    var sameGesture = rowState.touchActive && (now - rowState.lastTouchAt) < 100;
+    rowState.wasOpenAtStart = sameGesture
+      ? (rowState.wasOpenAtStart || isRowSubmenuOpen(row))
+      : isRowSubmenuOpen(row);
     rowState.touchActive = true;
-    rowState.lastTouchAt = Date.now();
+    rowState.lastTouchAt = now;
     rowState.startX = typeof t.clientX === 'number' ? t.clientX : 0;
     rowState.startY = typeof t.clientY === 'number' ? t.clientY : 0;
   }, { capture: true, passive: true });
 
   row.addEventListener('pointercancel', function () {
     rowState.touchActive = false;
+    rowState.wasOpenAtStart = false;
     rowState.lastTouchAt = 0;
     cancelFallback();
   }, { capture: true, passive: true });
 
   row.addEventListener('touchcancel', function () {
     rowState.touchActive = false;
+    rowState.wasOpenAtStart = false;
     rowState.lastTouchAt = 0;
     cancelFallback();
   }, { capture: true, passive: true });
@@ -81,6 +104,7 @@ function registerBaseUiSubmenuRow(row) {
     var dy = typeof event.clientY === 'number' ? Math.abs(event.clientY - rowState.startY) : 0;
     if (dx > CONFIG.tapMoveSlopPx || dy > CONFIG.tapMoveSlopPx) {
       rowState.touchActive = false;
+      rowState.wasOpenAtStart = false;
       rowState.lastTouchAt = 0;
       return;
     }
@@ -95,6 +119,7 @@ function registerBaseUiSubmenuRow(row) {
       var dy = typeof t.clientY === 'number' ? Math.abs(t.clientY - rowState.startY) : 0;
       if (dx > CONFIG.tapMoveSlopPx || dy > CONFIG.tapMoveSlopPx) {
         rowState.touchActive = false;
+        rowState.wasOpenAtStart = false;
         rowState.lastTouchAt = 0;
         return;
       }
@@ -128,6 +153,7 @@ function registerLegacyMenuRow(row) {
 
   row.addEventListener('touchstart', function (event) {
     if (event.__agTouchSynthetic) return;
+    if (typeof cancelPendingOpenRetries === 'function') cancelPendingOpenRetries();
     rowState.lastPointerType = 'touch';
     rowState.lastTouchAt = Date.now();
   }, { capture: true, passive: true });

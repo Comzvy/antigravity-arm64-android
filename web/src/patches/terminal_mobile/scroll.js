@@ -111,9 +111,22 @@ function attachTerminalTouchScroll(entry) {
     }
   }
 
+  function isSelectionBlockingScroll() {
+    return Boolean(
+      entry.selectionFrozen ||
+      entry.selectionChangedDuringTouch ||
+      (typeof isOverlaySelectionActive === 'function' && isOverlaySelectionActive(entry))
+    );
+  }
+
   function startInertia(initialVel) {
     if (isTermAlternateBuffer(term)) return;
     if (Math.abs(initialVel) < 0.18) return;
+    if (isSelectionBlockingScroll()) {
+      tracking = false;
+      scrolling = false;
+      return;
+    }
     cancelInertia();
     var vel = Math.max(-3.2, Math.min(3.2, initialVel));
     var carryPx = 0;
@@ -165,6 +178,11 @@ function attachTerminalTouchScroll(entry) {
     )) {
       return;
     }
+    if (isSelectionBlockingScroll()) {
+      tracking = false;
+      scrolling = false;
+      return;
+    }
     cancelInertia();
     var t = ev.touches[0];
     tracking = true;
@@ -183,6 +201,11 @@ function attachTerminalTouchScroll(entry) {
 
   function onTouchMove(ev) {
     if (!tracking || !ev.touches || ev.touches.length !== 1) return;
+    if (isSelectionBlockingScroll()) {
+      tracking = false;
+      scrolling = false;
+      return;
+    }
     var t = ev.touches[0];
     var dx = t.clientX - startX;
     var dy = t.clientY - startY;
@@ -269,6 +292,8 @@ function attachTerminalTouchScroll(entry) {
   targetEl.addEventListener('click', onClickCapture, true);
 
   return function cleanup() {
+    tracking = false;
+    scrolling = false;
     cancelInertia();
     targetEl.removeEventListener('touchstart', onTouchStart, { capture: true });
     targetEl.removeEventListener('touchmove', onTouchMove, { capture: true });

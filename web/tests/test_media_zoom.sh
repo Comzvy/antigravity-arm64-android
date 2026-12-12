@@ -5,7 +5,18 @@ set -euo pipefail
 WEB_DIR="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 GEN_MEDIA_ZOOM="$WEB_DIR/generated/patches/media_zoom.js"
 
+need_build=0
 if [ ! -f "$GEN_MEDIA_ZOOM" ]; then
+    need_build=1
+else
+    for srcf in "$WEB_DIR/src/patches/media_zoom/"*.js "$WEB_DIR/src.manifest"; do
+        if [ -f "$srcf" ] && [ "$srcf" -nt "$GEN_MEDIA_ZOOM" ]; then
+            need_build=1
+            break
+        fi
+    done
+fi
+if [ "$need_build" -eq 1 ]; then
     bash "$WEB_DIR/build.sh" >/dev/null
 fi
 

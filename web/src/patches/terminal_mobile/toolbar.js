@@ -171,6 +171,7 @@ function installStickyCtrlInterceptor() {
   document.addEventListener('input', function (ev) {
     if (!stickyCtrlArmed) return;
     if (ev.isComposing || ev.inputType === 'insertCompositionText') return;
+    if (typeof ev.inputType === 'string' && ev.inputType.indexOf('delete') === 0) return;
     var entry = findEntryForTextarea(ev.target);
     if (!entry) return;
     var data = typeof ev.data === 'string' ? ev.data : (ev.target && ev.target.value ? ev.target.value : '');

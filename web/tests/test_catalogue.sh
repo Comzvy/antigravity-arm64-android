@@ -425,6 +425,7 @@ function createHarness({ diskState, storeState, rpcHandler } = {}) {
     rpcCalls,
     storeActions,
     dispatchedEvents,
+    timers,
     flushTimers: () => {
       const pending = timers.splice(0, timers.length);
       for (const t of pending) if (!t.cleared) t.fn();
@@ -991,6 +992,169 @@ function flushMicrotasks() {
     const footerEl = h.body.querySelector('.agy-cat-footer');
     const reloadBtn = footerEl && footerEl.querySelectorAll('button').find((b) => b.textContent === 'Reload Core');
     assert.ok(reloadBtn, 'Core RPC offline fallback must expose Reload Core button');
+    cat.closeModal();
+  }
+
+  // =========================================================================
+  // 7. Regressions M19 (secret arg/URI redaction), M20 (post-close timer/render
+  //    guard + store rejection catch), and L14 (null-proto maps + bindStore)
+  // =========================================================================
+  {
+    // 7a. M19: Secret target:'arg' liveSpec.args & embedded URI creds/query secrets redacted in meta & search
+    const h = createHarness({
+      rpcHandler: async (url) => {
+        if (url.includes('GetMcpServerStates')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              states: [
+                {
+                  status: 'MCP_SERVER_STATUS_READY',
+                  spec: {
+                    serverName: 'postgres',
+                    command: 'npx',
+                    args: ['-y', '@modelcontextprotocol/server-postgres', 'postgresql://admin:SuperSecret99@db.internal:5432/prod'],
+                  },
+                },
+                {
+                  status: 'MCP_SERVER_STATUS_READY',
+                  spec: {
+                    serverName: 'constructor',
+                    serverUrl: 'https://bot:TopSecretPass@mcp.example.com/sse?api_key=XYZSECRET77&mode=ro',
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    const cat = h.win.__agCatalogue;
+    cat.openModal('mcp');
+    await flushMicrotasks();
+
+    const pgCard = h.body.querySelector('[data-agy-mcp-id="postgres"]');
+    assert.ok(pgCard, 'M19: postgres card must render');
+    const pgMeta = pgCard.querySelector('.agy-cat-meta');
+    assert.ok(pgMeta && pgMeta.textContent.includes('***'), 'M19: secret arg position must be masked');
+    assert.ok(!pgMeta.textContent.includes('SuperSecret99'), 'M19: plaintext DB password must never appear in .agy-cat-meta');
+
+    // L14: serverName 'constructor' must not collide with Object.prototype in seenMcps/liveMcpByKey
+    const ctorCard = h.body.querySelector('[data-agy-mcp-id="constructor"]');
+    assert.ok(ctorCard, 'L14: MCP named "constructor" must not collide with Object.prototype');
+    const ctorMeta = ctorCard.querySelector('.agy-cat-meta');
+    assert.ok(ctorMeta && !ctorMeta.textContent.includes('TopSecretPass') && !ctorMeta.textContent.includes('XYZSECRET77'),
+      'M19: embedded URI credentials and sensitive query params must be scrubbed from .agy-cat-meta');
+    assert.ok(ctorMeta.textContent.includes('mode=ro'), 'M19: non-sensitive query params stay visible');
+
+    // Search haystack must NOT match secret values
+    h.body.querySelector('[data-agy-cat-search="1"]').input('SuperSecret99');
+    assert.strictEqual(h.body.querySelector('[data-agy-mcp-id="postgres"]'), null,
+      'M19: search haystack must not index secret arg values');
+    h.body.querySelector('[data-agy-cat-search="1"]').input('XYZSECRET77');
+    assert.strictEqual(h.body.querySelector('[data-agy-mcp-id="constructor"]'), null,
+      'M19: search haystack must not index sensitive URI query tokens');
+    cat.closeModal();
+  }
+
+  {
+    // 7b. M20: Closing modal before RefreshMcpServers resolves must NOT schedule t1/t2 timers or re-render detached modal
+    let resolveRefresh;
+    let getStatesCalls = 0;
+    const h = createHarness({
+      rpcHandler: (url) => {
+        if (url.includes('RefreshMcpServers')) {
+          return new Promise((res) => { resolveRefresh = res; });
+        }
+        if (url.includes('GetMcpServerStates')) {
+          getStatesCalls++;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              states: getStatesCalls === 1
+                ? []
+                : [{ status: 'MCP_SERVER_STATUS_PENDING', spec: { serverName: 'exa', serverUrl: 'https://mcp.exa.ai/mcp' } }],
+            }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      },
+    });
+    const cat = h.win.__agCatalogue;
+    cat.openModal('mcp');
+    await flushMicrotasks();
+    const detachedBackdrop = h.body.querySelector('.agy-cat-backdrop');
+    const exaCard = h.body.querySelector('[data-agy-mcp-id="exa"]');
+    exaCard.querySelectorAll('button').find((b) => b.textContent === 'Install').click();
+
+    // Close modal WHILE RefreshMcpServers is still pending
+    cat.closeModal();
+    const timersBeforeResolve = h.timers.length;
+    const statesCallsBeforeResolve = getStatesCalls;
+
+    resolveRefresh({ ok: true, status: 200, json: async () => ({}) });
+    await flushMicrotasks();
+    assert.strictEqual(h.timers.length, timersBeforeResolve,
+      'M20: resolving RefreshMcpServers after closeModal() must NOT schedule post-close poll timers');
+    assert.strictEqual(getStatesCalls, statesCallsBeforeResolve,
+      'M20: resolving RefreshMcpServers after closeModal() must NOT invoke GetMcpServerStates');
+    assert.strictEqual(h.body.querySelector('.agy-cat-backdrop'), null,
+      'M20: detached modal must remain closed');
+    assert.ok(detachedBackdrop, 'sanity: backdrop existed before close');
+  }
+
+  {
+    // 7c. M20 + L14: Rejecting store.togglePlugin / uninstallPlugin / uninstallSkill caught cleanly,
+    //     disk bridge uninstall still runs, and repeated store-ready disposes prior subscriptions
+    let unsubCount = 0;
+    const h = createHarness({
+      diskState: {
+        plugins: ['my-plug'],
+        skills: ['my-skill'],
+      },
+      storeState: {
+        installedPlugins: [{ id: 'my-plug', name: 'my-plug', displayName: 'My Plug', path: '/p/plugins/my-plug', disabled: false }],
+        installedSkills: [{ id: 'my-skill', name: 'my-skill', path: '/s/skills/my-skill' }],
+        processingIds: new Set(),
+      },
+    });
+    h.store.subscribe = () => () => { unsubCount++; };
+    h.store.togglePlugin = () => Promise.reject(new Error('toggle boom'));
+    h.store.uninstallPlugin = () => Promise.reject(new Error('uninstall plugin boom'));
+    h.store.uninstallSkill = () => Promise.reject(new Error('uninstall skill boom'));
+
+    const cat = h.win.__agCatalogue;
+    // Open modal and verify repeated store-ready disposes prior subscription
+    cat.openModal('plugins');
+    await flushMicrotasks();
+    h.win.dispatchEvent({ type: 'agy:customizations-store-ready' });
+    h.win.dispatchEvent({ type: 'agy:customizations-store-ready' });
+    assert.ok(unsubCount >= 2, 'L14: repeated store-ready must dispose prior store subscription');
+
+    const plugCard = h.body.querySelectorAll('.agy-cat-card').find((c) => c.textContent.includes('My Plug'));
+    assert.ok(plugCard, 'plugin card must exist');
+    plugCard.querySelectorAll('button').find((b) => b.textContent === 'Disable').click();
+    await flushMicrotasks();
+    assert.ok(h.body.querySelector('.agy-cat-status.err') && h.body.querySelector('.agy-cat-status.err').textContent.includes('toggle boom'),
+      'M20: rejected store.togglePlugin must be caught and shown as error status');
+
+    const plugCard2 = h.body.querySelectorAll('.agy-cat-card').find((c) => c.textContent.includes('My Plug'));
+    plugCard2.querySelectorAll('button').find((b) => b.textContent === 'Remove').click();
+    await flushMicrotasks();
+    assert.ok(h.bridgeCalls.some((c) => c.fn === 'uninstallCatalogueItem' && c.id === 'my-plug' && c.isPlugin === true),
+      'M20: rejected store.uninstallPlugin must still fall back to uninstallCatalogueItemViaBridge');
+
+    h.body.querySelector('[data-agy-cat-tab="skills"]').click();
+    await flushMicrotasks();
+    const skillCard = h.body.querySelectorAll('.agy-cat-card').find((c) => c.textContent.includes('my-skill'));
+    assert.ok(skillCard, 'skill card must exist');
+    skillCard.querySelectorAll('button').find((b) => b.textContent === 'Remove').click();
+    await flushMicrotasks();
+    assert.ok(h.bridgeCalls.some((c) => c.fn === 'uninstallCatalogueItem' && c.id === 'my-skill' && c.isPlugin === false),
+      'M20: rejected store.uninstallSkill must still fall back to uninstallCatalogueItemViaBridge');
     cat.closeModal();
   }
 

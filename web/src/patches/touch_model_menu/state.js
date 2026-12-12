@@ -11,5 +11,8 @@ var state = {
   opens: 0,
   observer: null,
   unsubscribe: null,
-  scanTimer: 0
+  scanTimer: 0,
+  openRetryTimers: [],
+  openRetryObserver: null,
+  openRetryListenersInstalled: false
 };

@@ -829,5 +829,62 @@ function bootEnv({ maxTouchPoints = 5 } = {}) {
     'Active chat streaming must produce 0 model-picker/dom-scheduler dispatches');
 }
 
+// =========================================================================
+// TEST 6 (M18): Tapping an already-open Base UI submenu closes it cleanly
+// (never snaps back open) and user pointer/close cancels pending open retries
+// =========================================================================
+{
+  const { dom, clock, touch } = bootEnv({ maxTouchPoints: 5 });
+  const panel = dom.doc.createElement('div');
+  panel.setAttribute('data-testid', 'model-selector-panel');
+  const rowA = dom.doc.createElement('div');
+  rowA.setAttribute('role', 'menuitem');
+  rowA.setAttribute('aria-haspopup', 'menu');
+  rowA.setAttribute('aria-expanded', 'true');
+  rowA.setAttribute('data-popup-open', '');
+  rowA.setAttribute('data-testid', 'model-selector-effort-group');
+  const rowB = dom.doc.createElement('div');
+  rowB.setAttribute('role', 'menuitem');
+  rowB.setAttribute('aria-haspopup', 'menu');
+  rowB.setAttribute('aria-expanded', 'false');
+  rowB.setAttribute('data-testid', 'model-selector-orchestrator');
+  panel.appendChild(rowA);
+  panel.appendChild(rowB);
+  dom.body.appendChild(panel);
+  dom.flushMutations();
+  clock.advance(120);
+
+  assert.strictEqual(rowA.__agTouchMode, 'baseui-fallback');
+  const opensBefore = touch.probe().opens;
+
+  // 6a. Tap already-open Base UI rowA: native closes it during gesture, then pointerup/touchend/click fire
+  rowA.dispatchEvent(createEvent('pointerdown', { pointerType: 'touch', clientX: 100, clientY: 40 }));
+  rowA.dispatchEvent(createEvent('touchstart', { touches: [{ clientX: 100, clientY: 40 }] }));
+  rowA.setAttribute('aria-expanded', 'false');
+  rowA.removeAttribute('data-popup-open');
+  rowA.dispatchEvent(createEvent('pointerup', { pointerType: 'touch', clientX: 100, clientY: 40 }));
+  rowA.dispatchEvent(createEvent('touchend', { changedTouches: [{ clientX: 100, clientY: 40 }] }));
+  rowA.dispatchEvent(createEvent('click', { pointerType: 'touch', clientX: 100, clientY: 40 }));
+  clock.advance(350);
+  assert.strictEqual(touch.probe().opens, opensBefore,
+    'M18: tapping an already-open Base UI submenu trigger must NOT arm fallback to re-open it');
+
+  // 6b. Trigger openSubmenu fallback on rowB, then user taps elsewhere within 50ms -> 90ms/220ms retries cancelled
+  let arrowRightCount = 0;
+  rowB.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight') arrowRightCount++;
+  });
+  rowB.dispatchEvent(createEvent('pointerdown', { pointerType: 'touch', clientX: 100, clientY: 90 }));
+  rowB.dispatchEvent(createEvent('pointerup', { pointerType: 'touch', clientX: 100, clientY: 90 }));
+  clock.advance(100); // triggers fallback -> openSubmenu(rowB) which schedules 90ms/220ms retries
+  assert.strictEqual(touch.probe().opens, opensBefore + 1);
+  // Before 90ms retry fires, user starts another pointer interaction (tapping rowA)
+  clock.advance(40);
+  rowA.dispatchEvent(createEvent('pointerdown', { pointerType: 'touch', clientX: 100, clientY: 40 }));
+  clock.advance(300);
+  assert.strictEqual(arrowRightCount, 0,
+    'M18: pending 90ms/220ms openSubmenu retries must be cancelled when another pointer interaction starts');
+}
+
 console.log('test_touch_model_menu: ALL TESTS PASSED');
 EOF

@@ -11,8 +11,24 @@ WEB_DIR="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 GEN_NOTIF="$WEB_DIR/generated/patches/agent_notifications.js"
 GEN_MAIN="$WEB_DIR/generated/main.js"
 
-# 1. Build web bundles + patched main.js
-bash "$WEB_DIR/build.sh" >/dev/null
+# 1. Build web bundles + patched main.js only if missing or stale (skip when prebuilt by selftest.sh)
+need_build=0
+if [ ! -f "$GEN_NOTIF" ] || [ ! -f "$GEN_MAIN" ]; then
+    need_build=1
+else
+    for srcf in "$WEB_DIR/src/patches/agent_notifications/"*.js "$WEB_DIR/src.manifest"; do
+        if [ -f "$srcf" ] && [ "$srcf" -nt "$GEN_NOTIF" ]; then
+            need_build=1
+            break
+        fi
+    done
+    if [ "$WEB_DIR/patch_main.py" -nt "$GEN_MAIN" ] || [ "$WEB_DIR/main.js" -nt "$GEN_MAIN" ]; then
+        need_build=1
+    fi
+fi
+if [ "$need_build" -eq 1 ]; then
+    bash "$WEB_DIR/build.sh" >/dev/null
+fi
 [ -s "$GEN_NOTIF" ] || { echo "Missing generated bundle: $GEN_NOTIF" >&2; exit 1; }
 [ -s "$GEN_MAIN" ] || { echo "Missing generated main.js: $GEN_MAIN" >&2; exit 1; }
 
@@ -476,6 +492,65 @@ async function main() {
     // Warm post-reload click after navigator is registered -> navigates immediately
     env.win.__onAgNotificationClick('agent-finished-convWarm-2', 'convWarm');
     assert.deepStrictEqual(coldNavigated, ['convCold', 'convWarm']);
+  }
+
+  // Test 7 (L13): Failed post cleanup, bounded active cap (64), click fallback to _cascadeId, and concurrent requestPermission dedupe
+  {
+    const env = createEnv({ permissionGranted: false });
+
+    // 7a. Failed showAgentNotification (returns false) must NOT leak into activeByTag/tagsByCascadeId
+    const origShow = env.win.Android.showAgentNotification;
+    env.win.Android.showAgentNotification = () => false;
+    const failedNotif = new env.win.Notification('Antigravity', {
+      body: 'Dropped alert',
+      tag: 'agent-finished-convFail-1',
+      data: { cascadeId: 'convFail' },
+    });
+    assert.strictEqual(env.win.__agAgentNotifications.probe().activeCount, 0,
+      'Failed showAgentNotification must not leak activeByTag entries');
+    let errFired = 0;
+    failedNotif.onerror = () => { errFired++; };
+    await Promise.resolve();
+    assert.strictEqual(errFired, 1, 'Failed notification must still emit error event');
+    env.win.Android.showAgentNotification = origShow;
+
+    // 7b. Bounded cap of 64 active notifications
+    for (let i = 0; i < 70; i++) {
+      new env.win.Notification('Antigravity', {
+        body: 'Msg ' + i,
+        tag: 'cap-tag-' + i,
+        data: { cascadeId: 'convCap-' + i },
+      });
+    }
+    assert.strictEqual(env.win.__agAgentNotifications.probe().activeCount, 64,
+      'activeByTag must enforce bounded cap of 64 entries');
+
+    // 7c. click_router falls back to notif._cascadeId when native click passes empty cascadeId
+    let clickedFallback = 0;
+    const nFallback = new env.win.Notification('Antigravity', {
+      body: 'Fallback conv clear',
+      tag: 'opaque-tag-no-id',
+      data: { cascadeId: 'convFromNotif' },
+    });
+    nFallback.onclick = () => { clickedFallback++; };
+    env.win.__onAgNotificationClick('opaque-tag-no-id', '');
+    assert.strictEqual(clickedFallback, 1);
+    assert.ok(env.calls.cancelledByConv.includes('convFromNotif'),
+      'click_router must fall back to notif._cascadeId when safeCascadeId is empty');
+
+    // 7d. Concurrent requestPermission() calls join in-flight request without re-calling bridge or setting denied
+    let reqCalls = 0;
+    env.win.Android.requestNotificationPermission = () => {
+      reqCalls++;
+      return reqCalls === 1;
+    };
+    const p1 = env.win.Notification.requestPermission();
+    const p2 = env.win.Notification.requestPermission();
+    assert.strictEqual(reqCalls, 1, 'Concurrent requestPermission() must not re-invoke native bridge');
+    env.win.__onAgNotificationPermissionResult(true);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.strictEqual(r1, 'granted');
+    assert.strictEqual(r2, 'granted');
   }
 
   console.log('agent_notifications runtime tests: ALL OK');

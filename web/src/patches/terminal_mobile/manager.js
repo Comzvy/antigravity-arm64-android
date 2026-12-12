@@ -44,12 +44,20 @@ function refitAllVisibleTerminals() {
     if (e.selectionController && typeof e.selectionController.updateActiveState === 'function') {
       try { e.selectionController.updateActiveState(); } catch (_) {}
     }
+    if (e.selectionFrozen) {
+      e.pendingRefitAfterSelection = true;
+      continue;
+    }
+    e.pendingRefitAfterSelection = false;
     if (e.containerEl && isValidResizeContainer(e.containerEl) && typeof e.fitFn === 'function') {
       try { e.fitFn(); } catch (_) {}
     }
     if (e.selectionController && typeof e.selectionController.scheduleSync === 'function') {
       try { e.selectionController.scheduleSync(); } catch (_) {}
     }
+  }
+  if (typeof repositionActiveSelectionPill === 'function') {
+    try { repositionActiveSelectionPill(); } catch (_) {}
   }
 }
 
@@ -244,6 +252,11 @@ function registerTerminal(term, containerEl, onResize, fitFn) {
           if (obsTimer) clearTimeout(obsTimer);
           obsTimer = setTimeout(function () {
             obsTimer = null;
+            if (entry.selectionFrozen) {
+              entry.pendingRefitAfterSelection = true;
+              return;
+            }
+            entry.pendingRefitAfterSelection = false;
             if (isValidResizeContainer(containerEl) && typeof entry.fitFn === 'function') {
               try { entry.fitFn(); } catch (_) {}
             }
@@ -265,6 +278,10 @@ function registerTerminal(term, containerEl, onResize, fitFn) {
   // Trigger a clean re-fit once the docked toolbar reserves its bottom height.
   if (typeof fitFn === 'function') {
     setTimeout(function () {
+      if (entry.selectionFrozen) {
+        entry.pendingRefitAfterSelection = true;
+        return;
+      }
       if (isValidResizeContainer(containerEl)) {
         try { fitFn(); } catch (_) {}
       }
