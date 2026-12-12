@@ -190,6 +190,12 @@ JS
 echo -e "\n${BLUE}>>> [10/12] Testing pure-JVM Android Java unit tests (optional)...${NC}"
 JAVAC_BIN="$(command -v javac 2>/dev/null || true)"
 JAVA_BIN="$(command -v java 2>/dev/null || true)"
+if [ -z "$JAVAC_BIN" ] && [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/lib/jvm/java-21-openjdk/bin/javac" ]; then
+    JAVAC_BIN="$PREFIX/lib/jvm/java-21-openjdk/bin/javac"
+fi
+if [ -z "$JAVA_BIN" ] && [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/lib/jvm/java-21-openjdk/bin/java" ]; then
+    JAVA_BIN="$PREFIX/lib/jvm/java-21-openjdk/bin/java"
+fi
 ANDROID_JAR="$PROJECT_ROOT/tools/android.jar"
 if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
     JAVA_TMP_BASE="${HOME:-/tmp}/tmp"
@@ -249,7 +255,7 @@ if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
                     -cp "$JAVA_TEST_TMP/classes:$ANDROID_JSON_LOCAL:tools/android.jar" "$cls"
                 ran=$((ran + 1))
             done < <(find app/src/test/java -name "*Test.java" | sort)
-            [ "$ran" -ge 31 ] || { echo "[ERROR] Expected at least 31 Java test suites, ran $ran" >&2; exit 1; }
+            [ "$ran" -ge 32 ] || { echo "[ERROR] Expected at least 32 Java test suites, ran $ran" >&2; exit 1; }
             echo "[OK] Ran $ran pure-JVM Android Java test suites"
         )
     fi

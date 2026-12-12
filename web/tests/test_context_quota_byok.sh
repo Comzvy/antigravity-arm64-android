@@ -33,7 +33,7 @@ if [ -f "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" ]; t
         echo "cachedContentTokenCount missing in GeminiWireTranslator.java" >&2; exit 1; }
     grep -Fq 'cache_read_input_tokens' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
         echo "Anthropic cache_read_input_tokens handling missing in GeminiWireTranslator.java" >&2; exit 1; }
-    grep -Fq 'flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, gFinish, usage, clientOut, metrics)' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
+    grep -Fq 'flushPendingOpenAiToolCalls(tcIds, tcNames, tcArgs, tcOverflowed, gFinish, usage, clientOut, metrics)' "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" || {
         echo "OpenAI tool-call usage forwarding missing in GeminiWireTranslator.java" >&2; exit 1; }
     grep -Fq 'int approxPromptTokens = ' "$REPO_ROOT/app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java" && \
     grep -Fq 'approxPromptTokens);' "$REPO_ROOT/app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java" || {

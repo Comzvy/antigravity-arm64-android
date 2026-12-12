@@ -342,7 +342,7 @@ jobs:
             java -cp "$TMP_JTEST/classes:$TMP_JTEST/android-json.jar:tools/android.jar" "$cls"
             ran=$((ran + 1))
           done < <(find app/src/test/java -name "*Test.java" | sort)
-          [ "$ran" -ge 31 ] || { echo "::error::Expected at least 31 Java test suites, ran $ran" >&2; exit 1; }
+          [ "$ran" -ge 32 ] || { echo "::error::Expected at least 32 Java test suites, ran $ran" >&2; exit 1; }
           echo "[OK] Ran $ran Java test suites"
 
   build:
