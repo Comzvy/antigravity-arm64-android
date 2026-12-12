@@ -1,6 +1,7 @@
 package com.agy.ai;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -9,8 +10,12 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
@@ -281,7 +286,8 @@ public final class GeminiWireTranslator {
         }
 
         JSONArray contents = geminiReq.optJSONArray("contents");
-        Map<String, String> lastCallIdByName = new HashMap<>();
+        Map<String, ArrayDeque<String>> pendingCallIdsByName = new HashMap<>();
+        Map<String, String> lastSeenCallIdByName = new HashMap<>();
         int toolSeq = 0;
 
         if (contents != null) {
@@ -312,13 +318,15 @@ public final class GeminiWireTranslator {
                             String frName = optNonNullString(fr, "name").trim();
                             String frCallId = optNonNullString(fr, "id").trim();
                             if (frCallId.isEmpty()) {
-                                frCallId = lastCallIdByName.get(frName);
+                                ArrayDeque<String> q = pendingCallIdsByName.get(frName);
+                                frCallId = (q != null && !q.isEmpty()) ? q.pollFirst() : lastSeenCallIdByName.get(frName);
                             }
                             frCallId = sanitizeToolCallId(frCallId, "call_" + frName, ++toolSeq);
                             Object frResp = fr.opt("response");
                             JSONObject tm = new JSONObject();
                             tm.put("role", "tool");
                             tm.put("tool_call_id", frCallId);
+                            if (!frName.isEmpty()) tm.put("name", frName);
                             tm.put("content", frResp != null ? frResp.toString() : "{}");
                             toolResponses.put(tm);
                             continue;
@@ -329,7 +337,13 @@ public final class GeminiWireTranslator {
                             String name = optNonNullString(fc, "name").trim();
                             if (name.isEmpty()) continue;
                             String callId = sanitizeToolCallId(optNonNullString(fc, "id"), "call_" + name, ++toolSeq);
-                            lastCallIdByName.put(name, callId);
+                            ArrayDeque<String> q = pendingCallIdsByName.get(name);
+                            if (q == null) {
+                                q = new ArrayDeque<>();
+                                pendingCallIdsByName.put(name, q);
+                            }
+                            q.addLast(callId);
+                            lastSeenCallIdByName.put(name, callId);
                             JSONObject argsObj = fc.optJSONObject("args");
                             JSONObject tc = new JSONObject();
                             tc.put("id", callId);
@@ -347,7 +361,7 @@ public final class GeminiWireTranslator {
                         if (textBuf.length() > 0) {
                             asst.put("content", textBuf.toString());
                         } else {
-                            asst.put("content", JSONObject.NULL);
+                            asst.put("content", "");
                         }
                         if (toolCalls.length() > 0) {
                             asst.put("tool_calls", toolCalls);
@@ -372,7 +386,8 @@ public final class GeminiWireTranslator {
                             String name = optNonNullString(fr, "name").trim();
                             String callId = optNonNullString(fr, "id").trim();
                             if (callId.isEmpty()) {
-                                callId = lastCallIdByName.get(name);
+                                ArrayDeque<String> q = pendingCallIdsByName.get(name);
+                                callId = (q != null && !q.isEmpty()) ? q.pollFirst() : lastSeenCallIdByName.get(name);
                             }
                             callId = sanitizeToolCallId(callId, "call_" + name, ++toolSeq);
                             Object respObj = fr.opt("response");
@@ -380,6 +395,7 @@ public final class GeminiWireTranslator {
                             JSONObject tm = new JSONObject();
                             tm.put("role", "tool");
                             tm.put("tool_call_id", callId);
+                            if (!name.isEmpty()) tm.put("name", name);
                             tm.put("content", respText);
                             toolResponses.put(tm);
                             continue;
@@ -471,6 +487,40 @@ public final class GeminiWireTranslator {
             }
         }
 
+        // ToolConfig -> tool_choice
+        JSONObject toolCfg = geminiReq.optJSONObject("toolConfig");
+        if (toolCfg == null) toolCfg = geminiReq.optJSONObject("tool_config");
+        if (toolCfg != null) {
+            JSONObject fcc = toolCfg.optJSONObject("functionCallingConfig");
+            if (fcc == null) fcc = toolCfg.optJSONObject("function_calling_config");
+            if (fcc != null) {
+                String mode = optNonNullString(fcc, "mode").trim().toUpperCase(Locale.US);
+                if ("NONE".equals(mode)) {
+                    out.put("tool_choice", "none");
+                } else if ("AUTO".equals(mode)) {
+                    out.put("tool_choice", "auto");
+                } else if ("ANY".equals(mode)) {
+                    JSONArray allowed = fcc.optJSONArray("allowedFunctionNames");
+                    if (allowed == null) allowed = fcc.optJSONArray("allowed_function_names");
+                    if (allowed != null && allowed.length() == 1) {
+                        String onlyFn = allowed.optString(0, "").trim();
+                        if (!onlyFn.isEmpty()) {
+                            JSONObject fnSpec = new JSONObject();
+                            fnSpec.put("name", onlyFn);
+                            JSONObject choice = new JSONObject();
+                            choice.put("type", "function");
+                            choice.put("function", fnSpec);
+                            out.put("tool_choice", choice);
+                        } else {
+                            out.put("tool_choice", "required");
+                        }
+                    } else {
+                        out.put("tool_choice", "required");
+                    }
+                }
+            }
+        }
+
         // GenerationConfig
         JSONObject genCfg = geminiReq.optJSONObject("generationConfig");
         if (genCfg == null) genCfg = geminiReq.optJSONObject("generation_config");
@@ -483,9 +533,217 @@ public final class GeminiWireTranslator {
             }
             JSONArray stops = genCfg.optJSONArray("stopSequences");
             if (stops != null && stops.length() > 0) out.put("stop", stops);
+
+            String respMime = optNonNullString(genCfg, "responseMimeType").trim();
+            if (respMime.isEmpty()) {
+                respMime = optNonNullString(genCfg, "response_mime_type").trim();
+            }
+            if ("application/json".equalsIgnoreCase(respMime)) {
+                JSONObject respSchema = genCfg.optJSONObject("responseSchema");
+                if (respSchema == null) respSchema = genCfg.optJSONObject("response_schema");
+                JSONObject respFmt = new JSONObject();
+                if (respSchema != null) {
+                    respFmt.put("type", "json_schema");
+                    JSONObject js = new JSONObject();
+                    js.put("name", "response");
+                    js.put("schema", normalizeSchemaTypes(respSchema));
+                    respFmt.put("json_schema", js);
+                } else {
+                    respFmt.put("type", "json_object");
+                }
+                out.put("response_format", respFmt);
+            }
         }
 
         return out;
+    }
+
+    static JSONObject parseStrictToolArgs(String rawArgs) {
+        if (rawArgs == null || rawArgs.trim().isEmpty()) {
+            return new JSONObject();
+        }
+        try {
+            return new JSONObject(rawArgs.trim());
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Repairs OpenAI chat/completions {@code messages} arrays: removes orphan {@code role:"tool"}
+     * entries, fills synthetic outputs for dangling {@code tool_calls}, guarantees non-empty tool
+     * content, and normalizes malformed tool-call {@code arguments} to valid JSON objects.
+     */
+    public static void sanitizeOpenAiMessages(JSONObject reqJson) {
+        if (reqJson == null) return;
+        try {
+            JSONArray messages = reqJson.optJSONArray("messages");
+            if (messages == null || messages.length() == 0) {
+                return;
+            }
+            JSONArray sanitized = new JSONArray();
+            LinkedHashSet<String> pendingCallIds = new LinkedHashSet<>();
+
+            for (int i = 0; i < messages.length(); i++) {
+                JSONObject msg = messages.optJSONObject(i);
+                if (msg == null) continue;
+                String role = msg.optString("role", "");
+
+                if ("tool".equals(role)) {
+                    String tcId = msg.optString("tool_call_id", "").trim();
+                    if (tcId.isEmpty() || !pendingCallIds.contains(tcId)) {
+                        continue;
+                    }
+                    pendingCallIds.remove(tcId);
+                    if (!msg.has("content") || msg.isNull("content") || msg.optString("content", "").isEmpty()) {
+                        msg.put("content", "(no output)");
+                    }
+                    sanitized.put(msg);
+                    continue;
+                }
+
+                if (!pendingCallIds.isEmpty()) {
+                    for (String missingId : pendingCallIds) {
+                        JSONObject synthetic = new JSONObject();
+                        synthetic.put("role", "tool");
+                        synthetic.put("tool_call_id", missingId);
+                        synthetic.put("content", "Tool execution did not return output (interrupted or failed).");
+                        sanitized.put(synthetic);
+                    }
+                    pendingCallIds.clear();
+                }
+
+                if ("assistant".equals(role) && msg.has("tool_calls")) {
+                    JSONArray tcs = msg.optJSONArray("tool_calls");
+                    if (tcs == null || tcs.length() == 0) {
+                        msg.remove("tool_calls");
+                    } else {
+                        for (int j = 0; j < tcs.length(); j++) {
+                            JSONObject tc = tcs.optJSONObject(j);
+                            if (tc == null) continue;
+                            String id = tc.optString("id", "").trim();
+                            if (!id.isEmpty()) {
+                                pendingCallIds.add(id);
+                            }
+                            JSONObject fn = tc.optJSONObject("function");
+                            if (fn != null) {
+                                String rawArgs = (!fn.has("arguments") || fn.isNull("arguments"))
+                                        ? "" : fn.optString("arguments", "");
+                                if (parseStrictToolArgs(rawArgs) == null || rawArgs.trim().isEmpty()) {
+                                    fn.put("arguments", "{}");
+                                }
+                            }
+                        }
+                    }
+                }
+                sanitized.put(msg);
+            }
+
+            if (!pendingCallIds.isEmpty()) {
+                for (String missingId : pendingCallIds) {
+                    JSONObject synthetic = new JSONObject();
+                    synthetic.put("role", "tool");
+                    synthetic.put("tool_call_id", missingId);
+                    synthetic.put("content", "Tool execution did not return output (interrupted or failed).");
+                    sanitized.put(synthetic);
+                }
+                pendingCallIds.clear();
+            }
+
+            reqJson.put("messages", sanitized);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static final String[] LOCAL_PRIORITY_TOOL_KEYS = new String[]{
+            "read_file", "write_file", "edit_file", "run_command",
+            "grep", "search", "find", "list", "view", "replace", "command"
+    };
+
+    private static boolean isPriorityLocalTool(String toolName) {
+        if (toolName == null || toolName.isEmpty()) return false;
+        String lower = toolName.toLowerCase(Locale.US);
+        for (String key : LOCAL_PRIORITY_TOOL_KEYS) {
+            if (lower.equals(key) || lower.contains(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void truncateSchemaDescriptions(Object node, int maxLen) {
+        if (node instanceof JSONObject) {
+            JSONObject obj = (JSONObject) node;
+            if (obj.has("description") && obj.opt("description") instanceof String) {
+                String d = obj.optString("description", "");
+                if (d.length() > maxLen) {
+                    try {
+                        obj.put("description", d.substring(0, maxLen - 3) + "...");
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                if (!"description".equals(k)) {
+                    truncateSchemaDescriptions(obj.opt(k), maxLen);
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                truncateSchemaDescriptions(arr.opt(i), maxLen);
+            }
+        }
+    }
+
+    /**
+     * Compacts an OpenAI chat request for small-context local models by truncating verbose
+     * tool/parameter descriptions to {@code <= 160} characters and capping tool definitions
+     * (keeping core coding tools first).
+     */
+    public static void compactOpenAiRequestForLocal(JSONObject oaiReq, int maxTools) {
+        if (oaiReq == null) return;
+        JSONArray tools = oaiReq.optJSONArray("tools");
+        if (tools == null || tools.length() == 0) return;
+
+        int limit = Math.max(8, maxTools <= 0 ? 24 : maxTools);
+        List<JSONObject> prioritized = new ArrayList<>();
+        List<JSONObject> others = new ArrayList<>();
+
+        for (int i = 0; i < tools.length(); i++) {
+            JSONObject t = tools.optJSONObject(i);
+            if (t == null) continue;
+            JSONObject fn = t.optJSONObject("function");
+            if (fn != null) {
+                truncateSchemaDescriptions(fn, 160);
+            } else {
+                truncateSchemaDescriptions(t, 160);
+            }
+            String name = fn != null ? optNonNullString(fn, "name").trim() : optNonNullString(t, "name").trim();
+            if (isPriorityLocalTool(name)) {
+                prioritized.add(t);
+            } else {
+                others.add(t);
+            }
+        }
+
+        if (prioritized.size() + others.size() > limit) {
+            JSONArray trimmed = new JSONArray();
+            for (JSONObject t : prioritized) {
+                if (trimmed.length() >= limit) break;
+                trimmed.put(t);
+            }
+            for (JSONObject t : others) {
+                if (trimmed.length() >= limit) break;
+                trimmed.put(t);
+            }
+            try {
+                oaiReq.put("tools", trimmed);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     public static void streamOpenAiSseToCloudCode(InputStream upstream, OutputStream clientOut) throws Exception {
@@ -658,18 +916,17 @@ public final class GeminiWireTranslator {
             String name = e.getValue();
             String id = tcIds.containsKey(idx) ? tcIds.get(idx) : ("call_" + idx);
             String rawArgs = tcArgs.containsKey(idx) ? tcArgs.get(idx).toString() : "{}";
-            JSONObject argsObj;
-            try {
-                argsObj = rawArgs.trim().isEmpty() ? new JSONObject() : new JSONObject(rawArgs);
-            } catch (Exception ex) {
-                argsObj = new JSONObject();
-            }
-            JSONObject fc = new JSONObject();
-            fc.put("id", id);
-            fc.put("name", name);
-            fc.put("args", argsObj);
+            JSONObject argsObj = parseStrictToolArgs(rawArgs);
             JSONObject part = new JSONObject();
-            part.put("functionCall", fc);
+            if (argsObj == null) {
+                part.put("text", "[Tool call '" + name + "' skipped: malformed JSON arguments from model]");
+            } else {
+                JSONObject fc = new JSONObject();
+                fc.put("id", id);
+                fc.put("name", name);
+                fc.put("args", argsObj);
+                part.put("functionCall", fc);
+            }
             parts.put(part);
         }
         writeCloudCodePartsEvent(clientOut, parts, finishReason, openAiUsage, metrics);
@@ -719,19 +976,18 @@ public final class GeminiWireTranslator {
                             String name = optNonNullString(fn, "name");
                             String rawArgs = optNonNullString(fn, "arguments");
                             approxOutputChars += rawArgs.length();
-                            JSONObject argsObj;
-                            try {
-                                argsObj = rawArgs.trim().isEmpty() ? new JSONObject() : new JSONObject(rawArgs);
-                            } catch (Exception ex) {
-                                argsObj = new JSONObject();
-                            }
-                            JSONObject fc = new JSONObject();
-                            String tcId = optNonNullString(tc, "id");
-                            fc.put("id", tcId.isEmpty() ? ("call_" + i) : tcId);
-                            fc.put("name", name);
-                            fc.put("args", argsObj);
+                            JSONObject argsObj = parseStrictToolArgs(rawArgs);
                             JSONObject p = new JSONObject();
-                            p.put("functionCall", fc);
+                            if (argsObj == null) {
+                                p.put("text", "[Tool call '" + name + "' skipped: malformed JSON arguments from model]");
+                            } else {
+                                JSONObject fc = new JSONObject();
+                                String tcId = optNonNullString(tc, "id");
+                                fc.put("id", tcId.isEmpty() ? ("call_" + i) : tcId);
+                                fc.put("name", name);
+                                fc.put("args", argsObj);
+                                p.put("functionCall", fc);
+                            }
                             parts.put(p);
                         }
                     }

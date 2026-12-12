@@ -1393,6 +1393,96 @@ public final class HybridProxyTest {
         CloudCodeHybridProxy.setOrchestratorStateForTest(true, false, null);
     }
 
+    private static void testLocalModelCatalogEntryAndThinkingBudget() throws Exception {
+        org.json.JSONObject localTextOnly = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "Qwen 2.5 Coder 7B", "MODEL_PLACEHOLDER_M200", true, false,
+                8192L, 4096L, "Local", false);
+        assertEq("local text-only supportsImages=false", Boolean.FALSE, localTextOnly.getBoolean("supportsImages"));
+        assertEq("local tagTitle=Local", "Local", localTextOnly.getString("tagTitle"));
+        assertEq("local real maxTokens preserved", 8192L, localTextOnly.getLong("maxTokens"));
+        assertEq("8192 ctx thinkingBudget = 2048", 2048L, localTextOnly.getLong("thinkingBudget"));
+        org.json.JSONObject mime = localTextOnly.getJSONObject("supportedMimeTypes");
+        assertEq("text-only mime has only 1 entry", 1, mime.length());
+        assertEq("text-only mime allows text/plain", Boolean.TRUE, mime.getBoolean("text/plain"));
+
+        org.json.JSONObject tinyCtx = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "Tiny", "MODEL_PLACEHOLDER_M201", true, false,
+                2048L, 1024L, "Local", false);
+        assertEq("tiny ctx thinkingBudget floored at 1024", 1024L, tinyCtx.getLong("thinkingBudget"));
+
+        org.json.JSONObject bigCtx = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "Big", "MODEL_PLACEHOLDER_M202", true, true,
+                128000L, 16384L, "API Key", false);
+        assertEq("big ctx thinkingBudget capped at 16384", 16384L, bigCtx.getLong("thinkingBudget"));
+        assertEq("vision model supportsImages=true", Boolean.TRUE, bigCtx.getBoolean("supportsImages"));
+        assertEq("vision model allows image/png", Boolean.TRUE,
+                bigCtx.getJSONObject("supportedMimeTypes").getBoolean("image/png"));
+    }
+
+    private static void testLoopbackContextDetectionAndModelParsing() throws Exception {
+        assertEq("127.0.0.1 is loopback", Boolean.TRUE,
+                AiModelManager.isLoopbackBaseUrl("http://127.0.0.1:8080/v1"));
+        assertEq("localhost is loopback", Boolean.TRUE,
+                AiModelManager.isLoopbackBaseUrl("http://localhost:11434/v1"));
+        assertEq("[::1] is loopback", Boolean.TRUE,
+                AiModelManager.isLoopbackBaseUrl("http://[::1]:8080/v1"));
+        assertEq("cloud url is not loopback", Boolean.FALSE,
+                AiModelManager.isLoopbackBaseUrl("https://api.openai.com/v1"));
+
+        org.json.JSONArray arr = new org.json.JSONArray()
+                .put(new org.json.JSONObject().put("id", "qwen2.5-coder-7b-instruct")
+                        .put("meta", new org.json.JSONObject().put("n_ctx_train", 32768L)))
+                .put(new org.json.JSONObject().put("id", "qwen2.5-vl-7b")
+                        .put("n_ctx", 16384L))
+                .put(new org.json.JSONObject().put("id", "custom-text")
+                        .put("supportsImages", true));
+
+        org.json.JSONArray discovered = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(arr, discovered, false, true, 0L);
+        assertEq("meta.n_ctx_train used when no liveServerCtx or n_ctx", 32768L,
+                discovered.getJSONObject(0).getLong("maxTokens"));
+        assertEq("non-vl loopback supportsImages=false", Boolean.FALSE,
+                discovered.getJSONObject(0).getBoolean("supportsImages"));
+        assertEq("item n_ctx used when no liveServerCtx", 16384L,
+                discovered.getJSONObject(1).getLong("maxTokens"));
+        assertEq("vl loopback supportsImages=true", Boolean.TRUE,
+                discovered.getJSONObject(1).getBoolean("supportsImages"));
+        assertEq("loopback fallback ctx=8192", 8192L,
+                discovered.getJSONObject(2).getLong("maxTokens"));
+        assertEq("explicit supportsImages honored", Boolean.TRUE,
+                discovered.getJSONObject(2).getBoolean("supportsImages"));
+
+        // liveServerCtx overrides item n_ctx & meta.n_ctx_train
+        org.json.JSONArray discoveredLive = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(arr, discoveredLive, false, true, 6144L);
+        assertEq("liveServerCtx takes top priority", 6144L,
+                discoveredLive.getJSONObject(0).getLong("maxTokens"));
+    }
+
+    private static void testLocalModelLoaderHook() {
+        final String[] captured = new String[1];
+        final int[] capturedTimeout = new int[1];
+        CloudCodeHybridProxy.setLocalModelLoader(new CloudCodeHybridProxy.LocalModelLoader() {
+            @Override
+            public boolean ensureLoaded(android.content.Context context, String modelId, int timeoutMs) {
+                captured[0] = modelId;
+                capturedTimeout[0] = timeoutMs;
+                return true;
+            }
+        });
+        try {
+            CloudCodeHybridProxy.LocalModelLoader loader = CloudCodeHybridProxy.getLocalModelLoader();
+            assertEq("loader hook registered", Boolean.TRUE, loader != null);
+            boolean ok = loader.ensureLoaded(null, "qwen2.5-coder", 90000);
+            assertEq("loader hook returns true", Boolean.TRUE, ok);
+            assertEq("loader hook modelId", "qwen2.5-coder", captured[0]);
+            assertEq("loader hook timeout", 90000, capturedTimeout[0]);
+        } finally {
+            CloudCodeHybridProxy.setLocalModelLoader(null);
+        }
+        assertEq("loader hook cleared", Boolean.TRUE, CloudCodeHybridProxy.getLocalModelLoader() == null);
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -1411,6 +1501,9 @@ public final class HybridProxyTest {
         testStrictOAuthPassthroughContract();
         testGunzipDecompressionBombCapAndHttp413();
         testStrictOAuthOrchestratorStateIsolation();
+        testLocalModelCatalogEntryAndThinkingBudget();
+        testLoopbackContextDetectionAndModelParsing();
+        testLocalModelLoaderHook();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

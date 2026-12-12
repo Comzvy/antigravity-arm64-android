@@ -1100,10 +1100,13 @@ public final class AiModelManager {
             }
 
             JSONArray discovered = new JSONArray();
+            boolean isLoopback = isLoopbackBaseUrl(cleanUrl);
+            long liveServerCtx = (!isGenAi && !isAnthropic && isLoopback)
+                    ? fetchLlamaServerPropsContext(cleanUrl) : 0L;
             String trimmedBody = body != null ? body.trim() : "";
             if (trimmedBody.startsWith("[")) {
                 JSONArray rawArr = new JSONArray(trimmedBody);
-                parseOpenAiOrAnthropicModelArray(rawArr, discovered, isAnthropic);
+                parseOpenAiOrAnthropicModelArray(rawArr, discovered, isAnthropic, isLoopback, liveServerCtx);
             } else {
                 JSONObject json = new JSONObject(trimmedBody.isEmpty() ? "{}" : trimmedBody);
                 if (json.has("models") && json.optJSONArray("models") != null) {
@@ -1155,7 +1158,7 @@ public final class AiModelManager {
                     }
                 } else if (json.has("data") && json.optJSONArray("data") != null) {
                     // OpenAI & Anthropic /v1/models format
-                    parseOpenAiOrAnthropicModelArray(json.optJSONArray("data"), discovered, isAnthropic);
+                    parseOpenAiOrAnthropicModelArray(json.optJSONArray("data"), discovered, isAnthropic, isLoopback, liveServerCtx);
                 }
             }
 
@@ -1220,8 +1223,79 @@ public final class AiModelManager {
         return false;
     }
 
+    static boolean isLoopbackBaseUrl(String baseUrl) {
+        if (baseUrl == null) return false;
+        String trimmed = baseUrl.trim();
+        if (trimmed.isEmpty()) return false;
+        try {
+            String host = new URL(trimmed).getHost();
+            if (host != null) {
+                String h = host.trim().toLowerCase(java.util.Locale.US);
+                return "127.0.0.1".equals(h) || "localhost".equals(h) || "[::1]".equals(h) || "::1".equals(h);
+            }
+        } catch (Exception ignored) {
+        }
+        String lower = trimmed.toLowerCase(java.util.Locale.US);
+        return lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]");
+    }
+
+    private static String extractOriginUrl(String baseUrl) {
+        try {
+            URL u = new URL(baseUrl.trim());
+            int port = u.getPort();
+            return u.getProtocol() + "://" + u.getHost() + (port >= 0 ? (":" + port) : "");
+        } catch (Exception ignored) {
+            return baseUrl != null ? baseUrl.trim() : "";
+        }
+    }
+
+    private static boolean inferLoopbackVisionModel(String modelId) {
+        if (modelId == null || modelId.isEmpty()) return false;
+        String lower = modelId.toLowerCase(java.util.Locale.US);
+        return lower.contains("vl")
+                || lower.contains("vision")
+                || lower.contains("llava")
+                || lower.contains("minicpm-v")
+                || lower.contains("pixtral")
+                || lower.contains("gemma-3")
+                || lower.contains("gemma-4");
+    }
+
+    static long fetchLlamaServerPropsContext(String baseUrl) {
+        if (!isLoopbackBaseUrl(baseUrl)) return 0L;
+        HttpURLConnection conn = null;
+        try {
+            String propsUrl = extractOriginUrl(baseUrl) + "/props";
+            conn = (HttpURLConnection) new URL(propsUrl).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(3000);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) return 0L;
+            String body = readStreamToString(conn.getInputStream());
+            if (body == null || body.trim().isEmpty()) return 0L;
+            JSONObject obj = new JSONObject(body);
+            JSONObject dgs = obj.optJSONObject("default_generation_settings");
+            long ctx = dgs != null ? dgs.optLong("n_ctx", 0L) : 0L;
+            if (ctx <= 0L) ctx = obj.optLong("n_ctx", 0L);
+            return ctx > 0L ? ctx : 0L;
+        } catch (Exception ignored) {
+            return 0L;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     private static void parseOpenAiOrAnthropicModelArray(JSONArray arr, JSONArray discovered,
                                                          boolean isAnthropic) throws Exception {
+        parseOpenAiOrAnthropicModelArray(arr, discovered, isAnthropic, false, 0L);
+    }
+
+    static void parseOpenAiOrAnthropicModelArray(JSONArray arr, JSONArray discovered,
+                                                 boolean isAnthropic, boolean isLoopback,
+                                                 long liveServerCtx) throws Exception {
         if (arr == null) return;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject item = arr.optJSONObject(i);
@@ -1261,7 +1335,7 @@ public final class AiModelManager {
                     || containsStringInJsonArray(supportedParams, "reasoning_effort");
             boolean thinking = apiSupportsReasoning || (!explicitCapNoReasoning && isReasoningModelId(id));
 
-            long defaultCtx = (isAnthropic || id.contains("claude")) ? 200000L : 128000L;
+            long defaultCtx = isLoopback ? 8192L : ((isAnthropic || id.contains("claude")) ? 200000L : 128000L);
             long defaultOut = 16384L;
             if (id.contains("claude-sonnet-4") || id.contains("claude-3-7") || id.contains("claude-haiku-4")) {
                 defaultOut = 64000L;
@@ -1270,14 +1344,40 @@ public final class AiModelManager {
             } else if (id.contains("claude-3-5")) {
                 defaultOut = 8192L;
             }
-            long maxTokens = item.optLong("context_length",
-                    item.optLong("max_input_tokens", item.optLong("maxTokens", defaultCtx)));
+            JSONObject meta = item.optJSONObject("meta");
+            long maxTokens = 0L;
+            if (liveServerCtx > 0L) {
+                maxTokens = liveServerCtx;
+            } else if (item.optLong("n_ctx", 0L) > 0L) {
+                maxTokens = item.optLong("n_ctx", 0L);
+            } else if (meta != null && meta.optLong("n_ctx_train", 0L) > 0L) {
+                maxTokens = meta.optLong("n_ctx_train", 0L);
+            } else {
+                maxTokens = item.optLong("context_length",
+                        item.optLong("max_context_length",
+                                item.optLong("max_input_tokens", item.optLong("maxTokens", defaultCtx))));
+            }
             long maxOut = item.optLong("max_output_tokens",
                     item.optLong("max_completion_tokens", item.optLong("maxOutputTokens", defaultOut)));
+
+            boolean supportsImages;
+            if (item.has("supportsImages")) {
+                supportsImages = item.optBoolean("supportsImages", false);
+            } else if (caps != null && caps.has("vision")) {
+                supportsImages = caps.optBoolean("vision", false);
+            } else if (caps != null && caps.has("images")) {
+                supportsImages = caps.optBoolean("images", false);
+            } else if (isLoopback) {
+                supportsImages = inferLoopbackVisionModel(id);
+            } else {
+                supportsImages = true;
+            }
+
             JSONObject mObj = new JSONObject();
             mObj.put("modelId", id);
             mObj.put("displayName", disp);
             mObj.put("supportsThinking", thinking);
+            mObj.put("supportsImages", supportsImages);
             mObj.put("enabled", i < 15); // enable first 15 by default so catalog isn't flooded
             mObj.put("maxTokens", maxTokens > 0 ? maxTokens : defaultCtx);
             mObj.put("maxOutputTokens", maxOut > 0 ? maxOut : defaultOut);
@@ -1369,12 +1469,45 @@ public final class AiModelManager {
      */
     private static JSONObject probeOpenAiEndpoint(String baseUrl, String apiKey,
                                                   String providerId, String wireProtocol) {
+        return probeOpenAiEndpoint(baseUrl, apiKey, providerId, wireProtocol, null);
+    }
+
+    static JSONObject probeOpenAiEndpoint(String baseUrl, String apiKey,
+                                          String providerId, String wireProtocol,
+                                          String preferredModelId) {
         JSONObject res = new JSONObject();
+        boolean isLoopback = isLoopbackBaseUrl(baseUrl);
+        if (isLoopback) {
+            String origin = extractOriginUrl(baseUrl);
+            String[] healthPaths = new String[]{"/health", "/props"};
+            for (String path : healthPaths) {
+                HttpURLConnection hConn = null;
+                try {
+                    hConn = (HttpURLConnection) new URL(origin + path).openConnection();
+                    hConn.setRequestMethod("GET");
+                    hConn.setConnectTimeout(5000);
+                    hConn.setReadTimeout(5000);
+                    hConn.setRequestProperty("Accept", "application/json");
+                    hConn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+                    if (hConn.getResponseCode() == 200) {
+                        res.put("ok", true);
+                        res.put("verifiedViaProbe", true);
+                        res.put("models", new JSONArray());
+                        return res;
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (hConn != null) hConn.disconnect();
+                }
+            }
+        }
         HttpURLConnection conn = null;
         try {
             String chatUrl = resolveOpenAiChatUrl(baseUrl, providerId, wireProtocol);
+            String probeModel = (preferredModelId != null && !preferredModelId.trim().isEmpty())
+                    ? preferredModelId.trim() : "gpt-4o-mini";
             JSONObject payload = new JSONObject();
-            payload.put("model", "gpt-4o-mini");
+            payload.put("model", probeModel);
             payload.put("max_tokens", 1);
             JSONArray msgs = new JSONArray();
             JSONObject u = new JSONObject();
@@ -1387,7 +1520,7 @@ public final class AiModelManager {
             conn = (HttpURLConnection) new URL(chatUrl).openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
+            conn.setReadTimeout(isLoopback ? 30000 : 15000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "application/json");
@@ -3015,80 +3148,7 @@ public final class AiModelManager {
      * preventing HTTP 400 "No tool output found for function call ..." errors.
      */
     private static void sanitizeOpenAiMessages(JSONObject reqJson) {
-        try {
-            JSONArray messages = reqJson.optJSONArray("messages");
-            if (messages == null || messages.length() == 0) {
-                return;
-            }
-            JSONArray sanitized = new JSONArray();
-            java.util.LinkedHashSet<String> pendingCallIds = new java.util.LinkedHashSet<>();
-
-            for (int i = 0; i < messages.length(); i++) {
-                JSONObject msg = messages.optJSONObject(i);
-                if (msg == null) continue;
-                String role = msg.optString("role", "");
-
-                if ("tool".equals(role)) {
-                    String tcId = msg.optString("tool_call_id", "").trim();
-                    if (tcId.isEmpty() || !pendingCallIds.contains(tcId)) {
-                        continue;
-                    }
-                    pendingCallIds.remove(tcId);
-                    if (!msg.has("content") || msg.isNull("content") || msg.optString("content", "").isEmpty()) {
-                        msg.put("content", "(no output)");
-                    }
-                    sanitized.put(msg);
-                    continue;
-                }
-
-                if (!pendingCallIds.isEmpty()) {
-                    for (String missingId : pendingCallIds) {
-                        JSONObject synthetic = new JSONObject();
-                        synthetic.put("role", "tool");
-                        synthetic.put("tool_call_id", missingId);
-                        synthetic.put("content", "Tool execution did not return output (interrupted or failed).");
-                        sanitized.put(synthetic);
-                    }
-                    pendingCallIds.clear();
-                }
-
-                if ("assistant".equals(role) && msg.has("tool_calls")) {
-                    JSONArray tcs = msg.optJSONArray("tool_calls");
-                    if (tcs == null || tcs.length() == 0) {
-                        msg.remove("tool_calls");
-                    } else {
-                        for (int j = 0; j < tcs.length(); j++) {
-                            JSONObject tc = tcs.optJSONObject(j);
-                            if (tc == null) continue;
-                            String id = tc.optString("id", "").trim();
-                            if (!id.isEmpty()) {
-                                pendingCallIds.add(id);
-                            }
-                            JSONObject fn = tc.optJSONObject("function");
-                            if (fn != null && (!fn.has("arguments") || fn.isNull("arguments") || fn.optString("arguments", "").isEmpty())) {
-                                fn.put("arguments", "{}");
-                            }
-                        }
-                    }
-                }
-                sanitized.put(msg);
-            }
-
-            if (!pendingCallIds.isEmpty()) {
-                for (String missingId : pendingCallIds) {
-                    JSONObject synthetic = new JSONObject();
-                    synthetic.put("role", "tool");
-                    synthetic.put("tool_call_id", missingId);
-                    synthetic.put("content", "Tool execution did not return output (interrupted or failed).");
-                    sanitized.put(synthetic);
-                }
-                pendingCallIds.clear();
-            }
-
-            reqJson.put("messages", sanitized);
-        } catch (Exception e) {
-            Log.w(TAG, "sanitizeOpenAiMessages warning: " + e.getMessage());
-        }
+        GeminiWireTranslator.sanitizeOpenAiMessages(reqJson);
     }
 
     /** Builds an OpenAI-compatible /v1/models list from configured local profiles. */

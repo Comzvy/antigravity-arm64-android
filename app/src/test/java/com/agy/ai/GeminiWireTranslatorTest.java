@@ -320,12 +320,224 @@ public final class GeminiWireTranslatorTest {
         assertEq("TreeMap order [2]", "tool_two", names.get(2));
     }
 
+    private static void testFifoSameNameToolCallsAndToolNameAndEmptyContent() throws Exception {
+        JSONObject req = new JSONObject()
+                .put("contents", new JSONArray()
+                        .put(new JSONObject().put("role", "user").put("parts", new JSONArray()
+                                .put(new JSONObject().put("text", "read both"))))
+                        .put(new JSONObject().put("role", "model").put("parts", new JSONArray()
+                                .put(new JSONObject().put("functionCall", new JSONObject()
+                                        .put("name", "read_file").put("id", "call_first")
+                                        .put("args", new JSONObject().put("path", "a.txt"))))
+                                .put(new JSONObject().put("functionCall", new JSONObject()
+                                        .put("name", "read_file").put("id", "call_second")
+                                        .put("args", new JSONObject().put("path", "b.txt"))))))
+                        .put(new JSONObject().put("role", "user").put("parts", new JSONArray()
+                                .put(new JSONObject().put("functionResponse", new JSONObject()
+                                        .put("name", "read_file")
+                                        .put("response", new JSONObject().put("text", "A"))))
+                                .put(new JSONObject().put("functionResponse", new JSONObject()
+                                        .put("name", "read_file")
+                                        .put("response", new JSONObject().put("text", "B")))))));
+        JSONObject oai = GeminiWireTranslator.geminiToOpenAiRequest(req, "local-model", false, null, "custom");
+        JSONArray msgs = oai.getJSONArray("messages");
+        JSONObject asst = msgs.getJSONObject(1);
+        assertEq("assistant tool-call content is empty string not null", "", asst.getString("content"));
+        assertFalse("assistant tool-call content is not JSONObject.NULL", asst.isNull("content"));
+
+        JSONObject t1 = msgs.getJSONObject(2);
+        JSONObject t2 = msgs.getJSONObject(3);
+        assertEq("FIFO first tool_call_id", "call_first", t1.getString("tool_call_id"));
+        assertEq("FIFO first tool name", "read_file", t1.getString("name"));
+        assertEq("FIFO second tool_call_id", "call_second", t2.getString("tool_call_id"));
+        assertEq("FIFO second tool name", "read_file", t2.getString("name"));
+
+        // Also check model-turn functionResponse gets name
+        JSONObject modelFrReq = new JSONObject()
+                .put("contents", new JSONArray()
+                        .put(new JSONObject().put("role", "model").put("parts", new JSONArray()
+                                .put(new JSONObject().put("functionCall", new JSONObject()
+                                        .put("name", "grep").put("id", "g1")
+                                        .put("args", new JSONObject())))
+                                .put(new JSONObject().put("functionResponse", new JSONObject()
+                                        .put("name", "grep")
+                                        .put("response", new JSONObject().put("ok", true)))))));
+        JSONArray mMsgs = GeminiWireTranslator.geminiToOpenAiRequest(modelFrReq, "m", false, null, "custom")
+                .getJSONArray("messages");
+        assertEq("model-turn tool_call_id matched FIFO", "g1", mMsgs.getJSONObject(1).getString("tool_call_id"));
+        assertEq("model-turn tool msg includes name", "grep", mMsgs.getJSONObject(1).getString("name"));
+    }
+
+    private static void testStrictMalformedToolArgsSkippedInSseAndNonStream() throws Exception {
+        assertTrue("null rawArgs -> empty JSONObject", GeminiWireTranslator.parseStrictToolArgs(null) != null);
+        assertTrue("blank rawArgs -> empty JSONObject", GeminiWireTranslator.parseStrictToolArgs("   ") != null);
+        assertTrue("malformed rawArgs -> null", GeminiWireTranslator.parseStrictToolArgs("{broken") == null);
+
+        // Non-stream
+        JSONObject resp = new JSONObject()
+                .put("choices", new JSONArray().put(new JSONObject()
+                        .put("finish_reason", "tool_calls")
+                        .put("message", new JSONObject().put("tool_calls", new JSONArray()
+                                .put(new JSONObject().put("id", "tc1").put("function", new JSONObject()
+                                        .put("name", "bad_tool").put("arguments", "{not json")))))));
+        JSONObject cc = GeminiWireTranslator.convertOpenAiJsonToCloudCode(resp);
+        JSONArray parts = cc.getJSONObject("response").getJSONArray("candidates")
+                .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+        assertFalse("non-stream malformed args omits functionCall", parts.getJSONObject(0).has("functionCall"));
+        assertEq("non-stream malformed args emits skip text",
+                "[Tool call 'bad_tool' skipped: malformed JSON arguments from model]",
+                parts.getJSONObject(0).getString("text"));
+
+        // SSE
+        String sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc2\",\"function\":{\"name\":\"bad_sse\",\"arguments\":\"{bad\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                new ByteArrayInputStream(sse.getBytes(StandardCharsets.UTF_8)), out, null, 10);
+        List<JSONObject> events = extractSseResponses(new String(out.toByteArray(), StandardCharsets.UTF_8));
+        boolean foundSkip = false;
+        boolean foundFc = false;
+        for (JSONObject ev : events) {
+            JSONArray cands = ev.optJSONArray("candidates");
+            if (cands == null || cands.length() == 0) continue;
+            JSONArray ep = cands.getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+            for (int i = 0; i < ep.length(); i++) {
+                JSONObject p = ep.getJSONObject(i);
+                if (p.has("functionCall")) foundFc = true;
+                if ("[Tool call 'bad_sse' skipped: malformed JSON arguments from model]".equals(p.optString("text"))) {
+                    foundSkip = true;
+                }
+            }
+        }
+        assertFalse("SSE malformed args omits functionCall", foundFc);
+        assertTrue("SSE malformed args emits skip text", foundSkip);
+    }
+
+    private static void testToolConfigAndResponseSchemaForwarding() throws Exception {
+        JSONObject base = new JSONObject().put("contents", new JSONArray()
+                .put(new JSONObject().put("role", "user").put("parts", new JSONArray()
+                        .put(new JSONObject().put("text", "hi")))));
+
+        // NONE
+        JSONObject noneReq = new JSONObject(base.toString()).put("toolConfig", new JSONObject()
+                .put("functionCallingConfig", new JSONObject().put("mode", "NONE")));
+        assertEq("toolConfig NONE -> none", "none",
+                GeminiWireTranslator.geminiToOpenAiRequest(noneReq, "m", false, null, "custom").getString("tool_choice"));
+
+        // AUTO
+        JSONObject autoReq = new JSONObject(base.toString()).put("tool_config", new JSONObject()
+                .put("function_calling_config", new JSONObject().put("mode", "AUTO")));
+        assertEq("tool_config AUTO -> auto", "auto",
+                GeminiWireTranslator.geminiToOpenAiRequest(autoReq, "m", false, null, "custom").getString("tool_choice"));
+
+        // ANY with 1 allowed
+        JSONObject anyOneReq = new JSONObject(base.toString()).put("toolConfig", new JSONObject()
+                .put("functionCallingConfig", new JSONObject().put("mode", "ANY")
+                        .put("allowedFunctionNames", new JSONArray().put("read_file"))));
+        JSONObject choiceOne = GeminiWireTranslator.geminiToOpenAiRequest(anyOneReq, "m", false, null, "custom")
+                .getJSONObject("tool_choice");
+        assertEq("ANY(1) type", "function", choiceOne.getString("type"));
+        assertEq("ANY(1) function name", "read_file", choiceOne.getJSONObject("function").getString("name"));
+
+        // ANY with 2 allowed -> required
+        JSONObject anyTwoReq = new JSONObject(base.toString()).put("toolConfig", new JSONObject()
+                .put("functionCallingConfig", new JSONObject().put("mode", "ANY")
+                        .put("allowedFunctionNames", new JSONArray().put("read_file").put("grep"))));
+        assertEq("ANY(2) -> required", "required",
+                GeminiWireTranslator.geminiToOpenAiRequest(anyTwoReq, "m", false, null, "custom").getString("tool_choice"));
+
+        // responseMimeType without schema -> json_object
+        JSONObject jsonObjReq = new JSONObject(base.toString()).put("generationConfig", new JSONObject()
+                .put("responseMimeType", "application/json"));
+        assertEq("json_object format", "json_object",
+                GeminiWireTranslator.geminiToOpenAiRequest(jsonObjReq, "m", false, null, "custom")
+                        .getJSONObject("response_format").getString("type"));
+
+        // responseMimeType with responseSchema -> json_schema normalized
+        JSONObject schemaReq = new JSONObject(base.toString()).put("generation_config", new JSONObject()
+                .put("response_mime_type", "application/json")
+                .put("response_schema", new JSONObject().put("type", "OBJECT")
+                        .put("properties", new JSONObject()
+                                .put("ans", new JSONObject().put("type", "STRING")))));
+        JSONObject rf = GeminiWireTranslator.geminiToOpenAiRequest(schemaReq, "m", false, null, "custom")
+                .getJSONObject("response_format");
+        assertEq("json_schema format type", "json_schema", rf.getString("type"));
+        assertEq("json_schema name", "response", rf.getJSONObject("json_schema").getString("name"));
+        assertEq("normalized schema type", "object",
+                rf.getJSONObject("json_schema").getJSONObject("schema").getString("type"));
+        assertEq("normalized nested schema type", "string",
+                rf.getJSONObject("json_schema").getJSONObject("schema")
+                        .getJSONObject("properties").getJSONObject("ans").getString("type"));
+    }
+
+    private static void testSanitizeOpenAiMessages() throws Exception {
+        JSONObject req = new JSONObject().put("messages", new JSONArray()
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", "orphan").put("content", "drop me"))
+                .put(new JSONObject().put("role", "assistant").put("content", "")
+                        .put("tool_calls", new JSONArray()
+                                .put(new JSONObject().put("id", "c1").put("type", "function")
+                                        .put("function", new JSONObject().put("name", "a").put("arguments", "{bad")))
+                                .put(new JSONObject().put("id", "c2").put("type", "function")
+                                        .put("function", new JSONObject().put("name", "b").put("arguments", "")))))
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", "c1").put("content", "")));
+        GeminiWireTranslator.sanitizeOpenAiMessages(req);
+        JSONArray msgs = req.getJSONArray("messages");
+        assertEq("sanitized length (assistant + c1 + synthetic c2)", 3, msgs.length());
+        JSONArray tcs = msgs.getJSONObject(0).getJSONArray("tool_calls");
+        assertEq("malformed args repaired to {}", "{}", tcs.getJSONObject(0).getJSONObject("function").getString("arguments"));
+        assertEq("blank args repaired to {}", "{}", tcs.getJSONObject(1).getJSONObject("function").getString("arguments"));
+        assertEq("empty tool content filled", "(no output)", msgs.getJSONObject(1).getString("content"));
+        assertEq("dangling tool_call gets synthetic output", "c2", msgs.getJSONObject(2).getString("tool_call_id"));
+    }
+
+    private static void testCompactOpenAiRequestForLocal() throws Exception {
+        StringBuilder longDesc = new StringBuilder();
+        for (int i = 0; i < 250; i++) longDesc.append('x');
+        JSONArray tools = new JSONArray();
+        // Add 25 filler tools first, then 5 priority tools at the end
+        for (int i = 0; i < 25; i++) {
+            tools.put(new JSONObject().put("type", "function").put("function", new JSONObject()
+                    .put("name", "misc_tool_" + i)
+                    .put("description", longDesc.toString())
+                    .put("parameters", new JSONObject().put("type", "object")
+                            .put("properties", new JSONObject().put("p", new JSONObject()
+                                    .put("type", "string").put("description", longDesc.toString()))))));
+        }
+        String[] prio = new String[]{"read_file", "write_file", "edit_file", "run_command", "grep"};
+        for (String name : prio) {
+            tools.put(new JSONObject().put("type", "function").put("function", new JSONObject()
+                    .put("name", name).put("description", longDesc.toString())));
+        }
+        JSONObject req = new JSONObject().put("tools", tools);
+        GeminiWireTranslator.compactOpenAiRequestForLocal(req, 10);
+        JSONArray outTools = req.getJSONArray("tools");
+        assertEq("tools capped at 10", 10, outTools.length());
+        assertEq("priority tool retained first", "read_file", outTools.getJSONObject(0).getJSONObject("function").getString("name"));
+        assertEq("priority tool grep retained", "grep", outTools.getJSONObject(4).getJSONObject("function").getString("name"));
+        int dLen = outTools.getJSONObject(0).getJSONObject("function").getString("description").length();
+        assertTrue("tool description truncated <= 160", dLen <= 160);
+        int nestedLen = outTools.getJSONObject(5).getJSONObject("function")
+                .getJSONObject("parameters").getJSONObject("properties").getJSONObject("p")
+                .getString("description").length();
+        assertTrue("nested param description truncated <= 160", nestedLen <= 160);
+
+        // Min cap of 8
+        JSONObject reqMin = new JSONObject().put("tools", tools);
+        GeminiWireTranslator.compactOpenAiRequestForLocal(reqMin, 3);
+        assertEq("maxTools min clamped to 8", 8, reqMin.getJSONArray("tools").length());
+    }
+
     public static void main(String[] args) throws Exception {
         testExplicitJsonNullFieldsNeverEmitLiteralNull();
         testZeroUsageTriggersFallbackAndPositiveUsagePreserved();
         testEstimatePromptTokensExcludesBase64Images();
         testAnthropicCacheTokensAndSseErrorAbort();
         testOpenAiEofToolFlushAndTreeMapOrdering();
+        testFifoSameNameToolCallsAndToolNameAndEmptyContent();
+        testStrictMalformedToolArgsSkippedInSseAndNonStream();
+        testToolConfigAndResponseSchemaForwarding();
+        testSanitizeOpenAiMessages();
+        testCompactOpenAiRequestForLocal();
         System.out.println("GeminiWireTranslatorTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }
