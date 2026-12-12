@@ -1,15 +1,22 @@
 package com.agy.ai.local;
 
+import android.webkit.JavascriptInterface;
+
+import com.agy.ai.AiProfileStore;
+import com.agy.bridge.AndroidBridge;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -423,6 +430,10 @@ public final class LocalLlmTest {
         assertTrue("compactLocalPrompt flag", localProf.optBoolean("compactLocalPrompt"));
         assertEquals("maxLocalTools", 24, localProf.optInt("maxLocalTools"));
         JSONObject m0 = localProf.getJSONArray("models").getJSONObject(0);
+        assertEquals("model modelId schema", "unsloth-qwen3-4b", m0.optString("modelId"));
+        assertEquals("model displayName schema", "Qwen3 4B", m0.optString("displayName"));
+        assertFalse("model legacy id absent", m0.has("id"));
+        assertFalse("model legacy name absent", m0.has("name"));
         assertEquals("model maxTokens", 8192, m0.optInt("maxTokens"));
         assertEquals("model maxOutputTokens", 4096, m0.optInt("maxOutputTokens"));
         assertTrue("model supportsThinking", m0.optBoolean("supportsThinking"));
@@ -435,12 +446,326 @@ public final class LocalLlmTest {
                 cleared.getJSONArray("profiles").getJSONObject(0).optString("id"));
     }
 
+    private static void testProfileRoundTripAndCatalogCompatibility() throws Exception {
+        // Case 1: Brand-new user who never enabled cloud BYOK (enabled=false, no profiles)
+        JSONObject freshCfg = new JSONObject();
+        freshCfg.put("enabled", false);
+        freshCfg.put("multiProviderMode", false);
+        freshCfg.put("profiles", new JSONArray());
+
+        JSONObject localCfg = new JSONObject()
+                .put("port", 45172)
+                .put("compactLocalPrompt", true)
+                .put("maxLocalTools", 18);
+        JSONArray downloaded = new JSONArray();
+        downloaded.put(new JSONObject()
+                .put("id", "unsloth-qwen3-4b")
+                .put("displayName", "Qwen3 4B")
+                .put("supportsThinking", true)
+                .put("supportsImages", false));
+
+        JSONObject built = LocalLlmManager.buildProfileConfig(freshCfg, localCfg, downloaded, 12288);
+        assertTrue("fresh user gets enabled=true for local models", built.optBoolean("enabled", false));
+        assertEquals("fresh user activeProfileId set to local-huggingface",
+                LocalLlmManager.LOCAL_PROFILE_ID, built.optString("activeProfileId"));
+
+        // Direct normalizeProfileJson round-trip + maxLocalTools bounds clamping
+        JSONObject rawLocalProf = built.getJSONArray("profiles").getJSONObject(0);
+        JSONObject normProf = AiProfileStore.normalizeProfileJson(rawLocalProf, new JSONObject(), 0);
+        assertTrue("normalizeProfileJson preserves managedLocalLlm", normProf.optBoolean("managedLocalLlm", false));
+        assertTrue("normalizeProfileJson preserves compactLocalPrompt", normProf.optBoolean("compactLocalPrompt", false));
+        assertEquals("normalizeProfileJson preserves maxLocalTools", 18, normProf.optInt("maxLocalTools", -1));
+
+        JSONObject lowTools = new JSONObject(rawLocalProf.toString()).put("maxLocalTools", 1);
+        assertEquals("maxLocalTools lower clamp", AiProfileStore.MIN_LOCAL_TOOLS,
+                AiProfileStore.normalizeProfileJson(lowTools, new JSONObject(), 0).optInt("maxLocalTools", -1));
+        JSONObject highTools = new JSONObject(rawLocalProf.toString()).put("maxLocalTools", 999);
+        assertEquals("maxLocalTools upper clamp", AiProfileStore.MAX_LOCAL_TOOLS,
+                AiProfileStore.normalizeProfileJson(highTools, new JSONObject(), 0).optInt("maxLocalTools", -1));
+
+        // Full AiProfileStore.migrateAndNormalizeConfig -> extractSpecs round-trip
+        JSONObject defaults = new JSONObject();
+        defaults.put("enabled", false);
+        defaults.put("activeProvider", "gemini");
+        defaults.put("providers", new JSONObject());
+        JSONObject normalized = AiProfileStore.migrateAndNormalizeConfig(defaults, built);
+        assertTrue("normalized config remains enabled", normalized.optBoolean("enabled", false));
+        assertEquals("normalized activeProfileId preserved",
+                LocalLlmManager.LOCAL_PROFILE_ID, normalized.optString("activeProfileId"));
+
+        List<AiProfileStore.ProfileSpec> specs = AiProfileStore.extractSpecs(normalized);
+        assertEquals("one extracted profile spec", 1, specs.size());
+        AiProfileStore.ProfileSpec spec = specs.get(0);
+        assertEquals("spec id", LocalLlmManager.LOCAL_PROFILE_ID, spec.id);
+        assertTrue("spec isUsableProfile", AiProfileStore.isUsableProfile(spec));
+        assertEquals("spec enabledModelIds count", 1, spec.enabledModelIds.size());
+        assertEquals("spec enabledModelIds[0]", "unsloth-qwen3-4b", spec.enabledModelIds.get(0));
+        assertTrue("spec thinkingModelIds contains model", spec.thinkingModelIds.contains("unsloth-qwen3-4b"));
+        assertTrue("spec rawJson retains managedLocalLlm", spec.rawJson.optBoolean("managedLocalLlm", false));
+        assertTrue("spec rawJson retains compactLocalPrompt", spec.rawJson.optBoolean("compactLocalPrompt", false));
+        assertEquals("spec rawJson retains maxLocalTools", 18, spec.rawJson.optInt("maxLocalTools", -1));
+
+        // Verify CloudCodeHybridProxy catalog injection contract fields on normalized models array
+        JSONObject m0 = spec.rawJson.getJSONArray("models").getJSONObject(0);
+        assertEquals("catalog modelId present", "unsloth-qwen3-4b", m0.optString("modelId", ""));
+        assertEquals("catalog displayName present", "Qwen3 4B", m0.optString("displayName", ""));
+        assertTrue("catalog model enabled", m0.optBoolean("enabled", false));
+
+        // Case 2: Existing usable cloud profile + new local model -> enables multiProviderMode without clobbering activeProfileId
+        JSONObject cloudCfg = new JSONObject();
+        cloudCfg.put("enabled", true);
+        cloudCfg.put("multiProviderMode", false);
+        cloudCfg.put("activeProfileId", "cloud-gemini");
+        JSONArray cloudProfs = new JSONArray();
+        cloudProfs.put(new JSONObject()
+                .put("id", "cloud-gemini")
+                .put("name", "My Gemini")
+                .put("providerId", "gemini")
+                .put("apiKey", "AIzaFakeKey123")
+                .put("baseUrl", "https://generativelanguage.googleapis.com")
+                .put("wireProtocol", "genai")
+                .put("enabled", true)
+                .put("models", new JSONArray().put(new JSONObject()
+                        .put("modelId", "gemini-2.5-flash")
+                        .put("displayName", "Gemini 2.5 Flash")
+                        .put("enabled", true))));
+        cloudCfg.put("profiles", cloudProfs);
+
+        JSONObject combined = LocalLlmManager.buildProfileConfig(cloudCfg, localCfg, downloaded, 8192);
+        assertTrue("combined enables multiProviderMode", combined.optBoolean("multiProviderMode", false));
+        assertEquals("combined keeps cloud activeProfileId", "cloud-gemini", combined.optString("activeProfileId"));
+        assertEquals("combined has 2 profiles", 2, combined.getJSONArray("profiles").length());
+
+        // Case 3: Deleting last local model when no other profiles exist disables BYOK cleanly
+        JSONObject afterDeleteOnly = LocalLlmManager.buildProfileConfig(built, localCfg, new JSONArray(), 8192);
+        assertEquals("no profiles left", 0, afterDeleteOnly.getJSONArray("profiles").length());
+        assertFalse("enabled reset to false when only local profile removed", afterDeleteOnly.optBoolean("enabled", true));
+        assertEquals("activeProfileId cleared", "", afterDeleteOnly.optString("activeProfileId"));
+    }
+
+    private static void testBeginEndRequestIdleProtection() {
+        LocalLlmManager.resetInFlightForTest();
+        assertEquals("initial in-flight 0", 0, LocalLlmManager.getInFlightRequestCount());
+
+        LocalLlmManager.beginRequest();
+        LocalLlmManager.beginRequest();
+        assertEquals("two in-flight requests", 2, LocalLlmManager.getInFlightRequestCount());
+        long fakeNow = System.currentTimeMillis() + 600_000L;
+        assertFalse("idle unload blocked while 2 requests in flight",
+                LocalLlmManager.shouldUnloadForIdle(fakeNow, fakeNow - 500_000L, 300,
+                        LocalLlmManager.getInFlightRequestCount()));
+
+        LocalLlmManager.endRequest();
+        assertEquals("one in-flight request remaining", 1, LocalLlmManager.getInFlightRequestCount());
+        assertFalse("idle unload still blocked while 1 request in flight",
+                LocalLlmManager.shouldUnloadForIdle(fakeNow, fakeNow - 500_000L, 300,
+                        LocalLlmManager.getInFlightRequestCount()));
+
+        LocalLlmManager.endRequest();
+        assertEquals("zero in-flight requests", 0, LocalLlmManager.getInFlightRequestCount());
+        assertTrue("idle unload allowed once all requests ended and timeout elapsed",
+                LocalLlmManager.shouldUnloadForIdle(fakeNow, fakeNow - 500_000L, 300,
+                        LocalLlmManager.getInFlightRequestCount()));
+
+        // Extra endRequest never goes negative
+        LocalLlmManager.endRequest();
+        assertEquals("in-flight floored at 0", 0, LocalLlmManager.getInFlightRequestCount());
+    }
+
+    private static void testCorruptConfigAndHfTokenHardening() throws Exception {
+        File filesDir = createTempDir("local-llm-corrupt-");
+        try {
+            File cfgFile = LocalModelStore.getConfigFile(filesDir);
+            String secret = "hf_super_secret_do_not_log_98765";
+            try (FileOutputStream fos = new FileOutputStream(cfgFile)) {
+                fos.write(("{\"hfToken\": \"" + secret + "\", broken json").getBytes(UTF_8));
+            }
+            // Corrupt config falls back to safe defaults without throwing or logging raw hfToken
+            final AtomicReference<String> capturedLog = new AtomicReference<>("");
+            LocalModelStore.testLogSink = (level, msg) -> capturedLog.set(level + ":" + msg);
+            try {
+                JSONObject recovered = LocalModelStore.loadConfig(filesDir, 8192);
+                assertEquals("recovered default port", LocalModelStore.DEFAULT_PORT, recovered.optInt("port"));
+                assertEquals("recovered empty hfToken", "", recovered.optString("hfToken"));
+                assertTrue("warning was logged", !capturedLog.get().isEmpty());
+                assertFalse("logged warning does not leak hfToken", capturedLog.get().contains(secret));
+            } finally {
+                LocalModelStore.testLogSink = null;
+            }
+
+            // redactSecret strips raw token from error strings
+            String scrubbed = LocalModelStore.redactSecret("Error near " + secret + " at offset 12", secret, "fallback");
+            assertFalse("scrubbed error does not contain secret", scrubbed.contains(secret));
+            assertTrue("scrubbed error contains REDACTED", scrubbed.contains("[REDACTED]"));
+
+            // CRLF injection in hfToken is rejected by updateSettings
+            JSONObject badTok = new JSONObject().put("hfToken", "hf_good\r\nX-Injected: 1");
+            JSONObject afterBad = LocalModelStore.updateSettings(filesDir, badTok, 8192);
+            assertEquals("CRLF hfToken rejected", "", afterBad.optString("hfToken"));
+        } finally {
+            deleteRecursive(filesDir);
+        }
+    }
+
+    private static void testHubRedirectValidationAndAuthStripping() throws Exception {
+        // CRLF and backslash rejection in URL allowlist
+        assertFalse("reject CR in redirect URL",
+                HuggingFaceCatalog.isAllowedDownloadRedirectUrl("https://huggingface.co/a\rb"));
+        assertFalse("reject LF in redirect URL",
+                HuggingFaceCatalog.isAllowedDownloadRedirectUrl("https://huggingface.co/a\nb"));
+        assertFalse("reject backslash in redirect URL",
+                HuggingFaceCatalog.isAllowedDownloadRedirectUrl("https://huggingface.co\\@evil.com/a"));
+
+        // 1. Disallowed redirect target is blocked and never followed
+        try (ServerSocket serverA = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            int portA = serverA.getLocalPort();
+            Thread tA = new Thread(() -> {
+                try (Socket s = serverA.accept()) {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), UTF_8));
+                    String line;
+                    while ((line = br.readLine()) != null && !line.isEmpty()) {
+                        // drain
+                    }
+                    OutputStream out = s.getOutputStream();
+                    out.write(("HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").getBytes(UTF_8));
+                    out.flush();
+                } catch (IOException ignored) {
+                }
+            });
+            tA.setDaemon(true);
+            tA.start();
+
+            boolean blocked = false;
+            try {
+                HuggingFaceCatalog.fetchHubJson(
+                        "http://127.0.0.1:" + portA + "/api/models",
+                        "hf_secret_hub_1",
+                        url -> url.startsWith("http://127.0.0.1:"));
+            } catch (IOException e) {
+                blocked = e.getMessage() != null && e.getMessage().toLowerCase().contains("blocked");
+            }
+            assertTrue("disallowed hub redirect blocked", blocked);
+        }
+
+        // 2. Cross-host redirect strips Authorization header (127.0.0.1 -> localhost)
+        final AtomicReference<String> hostAAuth = new AtomicReference<>("");
+        final AtomicReference<String> hostBAuth = new AtomicReference<>("");
+        try (ServerSocket serverA = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+             ServerSocket serverB = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            int portA = serverA.getLocalPort();
+            int portB = serverB.getLocalPort();
+
+            Thread tA = new Thread(() -> {
+                try (Socket s = serverA.accept()) {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), UTF_8));
+                    String line;
+                    while ((line = br.readLine()) != null && !line.isEmpty()) {
+                        if (line.toLowerCase().startsWith("authorization:")) {
+                            hostAAuth.set(line);
+                        }
+                    }
+                    OutputStream out = s.getOutputStream();
+                    String resp = "HTTP/1.1 302 Found\r\nLocation: http://localhost:" + portB
+                            + "/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    out.write(resp.getBytes(UTF_8));
+                    out.flush();
+                } catch (IOException ignored) {
+                }
+            });
+            Thread tB = new Thread(() -> {
+                try (Socket s = serverB.accept()) {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), UTF_8));
+                    String line;
+                    while ((line = br.readLine()) != null && !line.isEmpty()) {
+                        if (line.toLowerCase().startsWith("authorization:")) {
+                            hostBAuth.set(line);
+                        }
+                    }
+                    byte[] body = "{\"ok\":true}".getBytes(UTF_8);
+                    OutputStream out = s.getOutputStream();
+                    String resp = "HTTP/1.1 200 OK\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
+                    out.write(resp.getBytes(UTF_8));
+                    out.write(body);
+                    out.flush();
+                } catch (IOException ignored) {
+                }
+            });
+            tA.setDaemon(true);
+            tB.setDaemon(true);
+            tA.start();
+            tB.start();
+
+            String body = HuggingFaceCatalog.fetchHubJson(
+                    "http://127.0.0.1:" + portA + "/api/models",
+                    "hf_secret_hub_token_xyz",
+                    url -> url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"));
+            assertEquals("cross-host redirect body", "{\"ok\":true}", body);
+            assertTrue("initial host received Bearer token", hostAAuth.get().contains("Bearer hf_secret_hub_token_xyz"));
+            assertEquals("cross-host redirect stripped Authorization header", "", hostBAuth.get());
+        }
+    }
+
+    private static void testPropsCapAndBridgeJsEscaping() throws Exception {
+        // Valid /props stream
+        byte[] validProps = "{\"default_generation_settings\":{\"n_ctx\":12288}}".getBytes(UTF_8);
+        assertEquals("valid props n_ctx parsed", 12288,
+                LocalLlmManager.parseEffectiveContextFromStream(new ByteArrayInputStream(validProps)));
+
+        // Oversized (>256 KiB) /props stream capped safely to 0
+        byte[] oversized = new byte[300 * 1024];
+        for (int i = 0; i < oversized.length; i++) {
+            oversized[i] = ' ';
+        }
+        assertEquals("oversized props stream returns 0", 0,
+                LocalLlmManager.parseEffectiveContextFromStream(new ByteArrayInputStream(oversized)));
+
+        // AndroidBridge JS escaping for U+2028, U+2029, and </script>
+        String raw = "{\"msg\":\"a\u2028b\u2029</script>\"}";
+        String escaped = AndroidBridge.escapeJsonForEvaluateJavascript(raw);
+        assertFalse("U+2028 escaped", escaped.contains("\u2028"));
+        assertFalse("U+2029 escaped", escaped.contains("\u2029"));
+        assertFalse("</ escaped", escaped.contains("</"));
+        assertTrue("contains \\u2028 sequence", escaped.contains("\\u2028"));
+        assertTrue("contains \\u2029 sequence", escaped.contains("\\u2029"));
+        assertTrue("contains <\\/ sequence", escaped.contains("<\\/"));
+        assertEquals("null payload defaults to {}", "{}", AndroidBridge.escapeJsonForEvaluateJavascript(null));
+
+        // AndroidBridge async startLocalLlmServer token-gated @JavascriptInterface overloads
+        Method m2 = AndroidBridge.class.getMethod("startLocalLlmServer", String.class, String.class);
+        assertTrue("2-arg startLocalLlmServer has @JavascriptInterface",
+                m2.isAnnotationPresent(JavascriptInterface.class));
+        Method m4 = AndroidBridge.class.getMethod("startLocalLlmServer",
+                String.class, String.class, String.class, int.class);
+        assertTrue("4-arg startLocalLlmServer has @JavascriptInterface",
+                m4.isAnnotationPresent(JavascriptInterface.class));
+
+        Constructor<AndroidBridge> ctor = AndroidBridge.class.getDeclaredConstructor(com.agy.bridge.ThemeBridge.class);
+        ctor.setAccessible(true);
+        AndroidBridge bridge = ctor.newInstance(new Object[]{null});
+        JSONObject unauth = new JSONObject(bridge.startLocalLlmServer("bad-token", "m1", "cpu", 4096));
+        assertFalse("unauth startLocalLlmServer rejected", unauth.optBoolean("ok", true));
+        JSONObject unauth2 = new JSONObject(bridge.startLocalLlmServer("bad-token", "m1"));
+        assertFalse("unauth 2-arg startLocalLlmServer rejected", unauth2.optBoolean("ok", true));
+        String validToken = bridge.getBlobBridgeToken();
+        JSONObject nullCtxBridge = new JSONObject(bridge.startLocalLlmServer(validToken, "m1", "cpu", 4096));
+        assertFalse("valid token with null appContext fails safely", nullCtxBridge.optBoolean("ok", true));
+
+        // Async start with null context returns immediately with ok=false
+        JSONObject nullCtxRes = LocalLlmManager.startServerAsync(null, "m1", "cpu", 4096, null);
+        assertFalse("null ctx startServerAsync returns ok=false", nullCtxRes.optBoolean("ok", true));
+    }
+
     public static void main(String[] args) throws Exception {
         testCatalogAndValidation();
         testGgufMagicAndModelSlug();
         testConfigPermissionsAndTokenRedaction();
         testResumableDownloadLoopback();
         testCommandBuilderIdleAndProfileSync();
+        testProfileRoundTripAndCatalogCompatibility();
+        testBeginEndRequestIdleProtection();
+        testCorruptConfigAndHfTokenHardening();
+        testHubRedirectValidationAndAuthStripping();
+        testPropsCapAndBridgeJsEscaping();
         System.out.println("LocalLlmTest: " + passed + " assertions passed.");
     }
 }

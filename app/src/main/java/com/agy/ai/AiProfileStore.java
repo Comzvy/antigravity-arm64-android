@@ -26,6 +26,9 @@ public final class AiProfileStore {
     public static final int BYOK_PLACEHOLDER_START = 1500;
     public static final int BYOK_PLACEHOLDER_MAX = 1650;
     public static final int BYOK_ORCHESTRATOR_SLOT = 1650;
+    public static final int DEFAULT_MAX_LOCAL_TOOLS = 24;
+    public static final int MIN_LOCAL_TOOLS = 4;
+    public static final int MAX_LOCAL_TOOLS = 128;
 
     private static final String[] CANONICAL_EFFORT_ORDER = new String[]{
             "none", "minimal", "low", "medium", "high", "xhigh", "max"
@@ -825,7 +828,7 @@ public final class AiProfileStore {
         return findProfileJsonInArray(cfg.optJSONArray("profiles"), profileId);
     }
 
-    private static JSONObject normalizeProfileJson(JSONObject src, JSONObject defProviders, int index) throws Exception {
+    public static JSONObject normalizeProfileJson(JSONObject src, JSONObject defProviders, int index) throws Exception {
         JSONObject out = new JSONObject();
         String providerId = src.optString("providerId", "custom").trim();
         if (providerId.isEmpty() || "multi".equals(providerId)) {
@@ -854,6 +857,8 @@ public final class AiProfileStore {
         JSONArray models = src.optJSONArray("models");
         if ((models == null || models.length() == 0) && defProv != null && defProv.optJSONArray("models") != null) {
             models = new JSONArray(defProv.optJSONArray("models").toString());
+        } else if (models != null) {
+            models = new JSONArray(models.toString());
         }
 
         out.put("id", id);
@@ -866,6 +871,22 @@ public final class AiProfileStore {
         out.put("models", models != null ? models : new JSONArray());
         out.put("enabled", src.optBoolean("enabled", true));
         out.put("priority", src.optInt("priority", index));
+        if (src.has("managedLocalLlm")) {
+            out.put("managedLocalLlm", src.optBoolean("managedLocalLlm", false));
+        }
+        if (src.has("compactLocalPrompt")) {
+            out.put("compactLocalPrompt", src.optBoolean("compactLocalPrompt", true));
+        }
+        if (src.has("maxLocalTools")) {
+            int maxLocalTools = src.optInt("maxLocalTools", DEFAULT_MAX_LOCAL_TOOLS);
+            if (maxLocalTools < MIN_LOCAL_TOOLS) {
+                maxLocalTools = MIN_LOCAL_TOOLS;
+            }
+            if (maxLocalTools > MAX_LOCAL_TOOLS) {
+                maxLocalTools = MAX_LOCAL_TOOLS;
+            }
+            out.put("maxLocalTools", maxLocalTools);
+        }
         return out;
     }
 

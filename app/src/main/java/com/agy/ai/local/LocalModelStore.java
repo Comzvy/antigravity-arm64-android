@@ -38,6 +38,7 @@ public final class LocalModelStore {
     private static final String TAG = "LocalModelStore";
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     private static final int MAX_REDIRECTS = 5;
+    private static final int MAX_CONFIG_BYTES = 2 * 1024 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 60_000;
     private static final long PROGRESS_THROTTLE_MS = 250L;
@@ -51,6 +52,35 @@ public final class LocalModelStore {
     private static final Object CONFIG_LOCK = new Object();
     private static final ConcurrentHashMap<String, AtomicBoolean> ACTIVE_CANCEL_FLAGS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, JSONObject> ACTIVE_PROGRESS = new ConcurrentHashMap<>();
+
+    interface LogSink {
+        void onLog(String level, String message);
+    }
+
+    static volatile LogSink testLogSink;
+
+    private static void safeLogW(String msg) {
+        LogSink sink = testLogSink;
+        if (sink != null) {
+            sink.onLog("W", msg);
+        }
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+            // Pure-JVM unit tests use android.jar stubs where android.util.Log throws RuntimeException("Stub!").
+        }
+    }
+
+    private static void safeLogE(String msg) {
+        LogSink sink = testLogSink;
+        if (sink != null) {
+            sink.onLog("E", msg);
+        }
+        try {
+            Log.e(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
 
     public interface DownloadListener {
         void onProgress(String modelId, long downloadedBytes, long totalBytes, double bytesPerSec);
@@ -325,7 +355,8 @@ public final class LocalModelStore {
                         cfg = new JSONObject(raw);
                     }
                 } catch (Exception e) {
-                    Log.w(TAG, "Failed to parse local_llm_config.json, using defaults: " + e.getMessage());
+                    // Never log e.getMessage(): JSONTokener.syntaxError embeds raw file content including hfToken.
+                    safeLogW("Failed to parse local_llm_config.json (" + e.getClass().getSimpleName() + "), using defaults.");
                     cfg = new JSONObject();
                 }
             }
@@ -346,7 +377,7 @@ public final class LocalModelStore {
                 writeAtomicPrivateFile(target, normalized.toString(2).getBytes(UTF_8));
                 return true;
             } catch (Exception e) {
-                Log.e(TAG, "Failed to save local_llm_config.json: " + e.getMessage());
+                safeLogE("Failed to save local_llm_config.json (" + e.getClass().getSimpleName() + ")");
                 return false;
             }
         }
@@ -442,13 +473,13 @@ public final class LocalModelStore {
                     cfg.put("hfToken", "");
                 } else if (patch.has("hfToken")) {
                     String candidate = patch.optString("hfToken", "").trim();
-                    if (!candidate.isEmpty()) {
+                    if (!candidate.isEmpty() && isSafeHeaderValue(candidate)) {
                         cfg.put("hfToken", candidate);
                     }
                 }
                 saveConfig(filesDir, cfg, totalRamMb);
             } catch (Exception e) {
-                Log.e(TAG, "Failed to update settings: " + e.getMessage());
+                safeLogE("Failed to update settings (" + e.getClass().getSimpleName() + ")");
             }
             return loadConfig(filesDir, totalRamMb);
         }
@@ -754,7 +785,7 @@ public final class LocalModelStore {
                     }
                 } catch (Exception e) {
                     if (listener != null) {
-                        listener.onError(modelId, e.getMessage() != null ? e.getMessage() : "Download failed", false);
+                        listener.onError(modelId, redactSecret(e.getMessage(), hfToken, "Download failed"), false);
                     }
                 } finally {
                     ACTIVE_PROGRESS.remove(modelId);
@@ -791,7 +822,8 @@ public final class LocalModelStore {
 
         String currentUrl = initialUrl;
         String initialHost = extractHostLower(initialUrl);
-        boolean sendAuth = hfToken != null && !hfToken.trim().isEmpty();
+        String cleanToken = hfToken != null ? hfToken.trim() : "";
+        boolean sendAuth = !cleanToken.isEmpty() && isSafeHeaderValue(cleanToken);
 
         HttpURLConnection conn = null;
         try {
@@ -801,7 +833,7 @@ public final class LocalModelStore {
                     throw new DownloadCancelledException();
                 }
                 if (validator != null && !validator.isAllowed(currentUrl)) {
-                    throw new IOException("Blocked disallowed download URL: " + currentUrl);
+                    throw new IOException("Blocked disallowed download URL.");
                 }
                 conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                 conn.setInstanceFollowRedirects(false);
@@ -811,7 +843,7 @@ public final class LocalModelStore {
                 conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
                 String currentHost = extractHostLower(currentUrl);
                 if (sendAuth && initialHost != null && initialHost.equals(currentHost)) {
-                    conn.setRequestProperty("Authorization", "Bearer " + hfToken.trim());
+                    conn.setRequestProperty("Authorization", "Bearer " + cleanToken);
                 }
                 if (offset > 0L) {
                     conn.setRequestProperty("Range", "bytes=" + offset + "-");
@@ -823,13 +855,21 @@ public final class LocalModelStore {
                     String location = conn.getHeaderField("Location");
                     conn.disconnect();
                     conn = null;
-                    if (location == null || location.trim().isEmpty()) {
-                        throw new IOException("Redirect missing Location header.");
+                    if (hop == MAX_REDIRECTS) {
+                        throw new IOException("Too many redirects while downloading model.");
                     }
-                    URI resolved = URI.create(currentUrl).resolve(location.trim());
-                    String nextUrl = resolved.toString();
+                    if (location == null || location.trim().isEmpty() || !isSafeHeaderValue(location)) {
+                        throw new IOException("Redirect missing or invalid Location header.");
+                    }
+                    String nextUrl;
+                    try {
+                        URI resolved = URI.create(currentUrl).resolve(location.trim());
+                        nextUrl = resolved.toString();
+                    } catch (IllegalArgumentException e) {
+                        throw new IOException("Invalid redirect Location header.");
+                    }
                     if (validator != null && !validator.isAllowed(nextUrl)) {
-                        throw new IOException("Blocked disallowed redirect URL: " + nextUrl);
+                        throw new IOException("Blocked disallowed redirect URL.");
                     }
                     String nextHost = extractHostLower(nextUrl);
                     if (initialHost == null || !initialHost.equals(nextHost)) {
@@ -1038,13 +1078,42 @@ public final class LocalModelStore {
         }
     }
 
+    private static boolean isSafeHeaderValue(String value) {
+        if (value == null) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String redactSecret(String message, String secret, String fallback) {
+        if (message == null || message.trim().isEmpty()) {
+            return fallback;
+        }
+        String out = message;
+        if (secret != null && !secret.trim().isEmpty()) {
+            out = out.replace(secret.trim(), "[REDACTED]");
+        }
+        return out;
+    }
+
     private static String readFileUtf8(File file) throws IOException {
         FileInputStream fis = new FileInputStream(file);
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
+            int total = 0;
             int n;
             while ((n = fis.read(buf)) != -1) {
+                total += n;
+                if (total > MAX_CONFIG_BYTES) {
+                    throw new IOException("Config file exceeds size limit.");
+                }
                 bos.write(buf, 0, n);
             }
             return new String(bos.toByteArray(), UTF_8);

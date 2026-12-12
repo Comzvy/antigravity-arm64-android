@@ -30,7 +30,12 @@ public final class HuggingFaceCatalog {
     private static final int HUB_CONNECT_TIMEOUT_MS = 10_000;
     private static final int HUB_READ_TIMEOUT_MS = 15_000;
     private static final int MAX_HUB_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_REDIRECTS = 5;
     private static final long MB = 1024L * 1024L;
+
+    interface RedirectValidator {
+        boolean isAllowed(String url);
+    }
 
     private static final Pattern REPO_ID_PATTERN =
             Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$");
@@ -231,6 +236,12 @@ public final class HuggingFaceCatalog {
         if (trimmed.isEmpty() || trimmed.length() > 4096) {
             return false;
         }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x1F || c == 0x7F || c == '\\') {
+                return false;
+            }
+        }
         URI uri;
         try {
             uri = URI.create(trimmed);
@@ -425,7 +436,10 @@ public final class HuggingFaceCatalog {
         } catch (Exception e) {
             try {
                 result.put("ok", false);
-                result.put("error", e.getMessage() != null ? e.getMessage() : "Search failed");
+                String errMsg = (e instanceof org.json.JSONException)
+                        ? "Invalid JSON response from Hugging Face API."
+                        : LocalModelStore.redactSecret(e.getMessage(), hfToken, "Search failed");
+                result.put("error", errMsg);
                 result.put("models", new JSONArray());
             } catch (Exception ignored) {
             }
@@ -506,7 +520,10 @@ public final class HuggingFaceCatalog {
         } catch (Exception e) {
             try {
                 result.put("ok", false);
-                result.put("error", e.getMessage() != null ? e.getMessage() : "Failed to list repo files");
+                String errMsg = (e instanceof org.json.JSONException)
+                        ? "Invalid JSON response from Hugging Face API."
+                        : LocalModelStore.redactSecret(e.getMessage(), hfToken, "Failed to list repo files");
+                result.put("error", errMsg);
                 result.put("files", new JSONArray());
             } catch (Exception ignored) {
             }
@@ -515,29 +532,82 @@ public final class HuggingFaceCatalog {
     }
 
     private static String fetchHubJson(String urlStr, String hfToken) throws IOException {
-        if (!isAllowedDownloadRedirectUrl(urlStr)) {
-            throw new IOException("Blocked non-allowlisted Hugging Face URL.");
-        }
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(HUB_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HUB_READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
-            if (hfToken != null && !hfToken.trim().isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + hfToken.trim());
+        return fetchHubJson(urlStr, hfToken, new RedirectValidator() {
+            @Override
+            public boolean isAllowed(String url) {
+                return isAllowedDownloadRedirectUrl(url);
             }
-            int code = conn.getResponseCode();
+        });
+    }
+
+    static String fetchHubJson(String initialUrl, String hfToken, RedirectValidator validator) throws IOException {
+        if (initialUrl == null || !isSafeHeaderOrUrl(initialUrl)) {
+            throw new IOException("Blocked invalid Hugging Face URL.");
+        }
+        String currentUrl = initialUrl.trim();
+        String initialHost = extractHostLower(currentUrl);
+        String cleanToken = hfToken != null ? hfToken.trim() : "";
+        boolean sendAuth = !cleanToken.isEmpty() && isSafeHeaderOrUrl(cleanToken);
+
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        try {
+            int code = -1;
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                if (validator != null && !validator.isAllowed(currentUrl)) {
+                    throw new IOException("Blocked non-allowlisted Hugging Face URL.");
+                }
+                conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(HUB_CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(HUB_READ_TIMEOUT_MS);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+                String currentHost = extractHostLower(currentUrl);
+                if (sendAuth && initialHost != null && initialHost.equals(currentHost)) {
+                    conn.setRequestProperty("Authorization", "Bearer " + cleanToken);
+                }
+
+                code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (hop == MAX_REDIRECTS) {
+                        throw new IOException("Too many redirects from Hugging Face API.");
+                    }
+                    if (location == null || location.trim().isEmpty() || !isSafeHeaderOrUrl(location)) {
+                        throw new IOException("Redirect missing or invalid Location header.");
+                    }
+                    String nextUrl;
+                    try {
+                        URI resolved = URI.create(currentUrl).resolve(location.trim());
+                        nextUrl = resolved.toString();
+                    } catch (IllegalArgumentException e) {
+                        throw new IOException("Invalid redirect Location header.");
+                    }
+                    if (validator != null && !validator.isAllowed(nextUrl)) {
+                        throw new IOException("Blocked disallowed Hugging Face redirect URL.");
+                    }
+                    String nextHost = extractHostLower(nextUrl);
+                    if (initialHost == null || !initialHost.equals(nextHost)) {
+                        // Never leak HF Bearer token to third-party/CDN hosts.
+                        sendAuth = false;
+                    }
+                    currentUrl = nextUrl;
+                    continue;
+                }
+                break;
+            }
+
             if (code == 401 || code == 403) {
                 throw new IOException("Hugging Face returned HTTP " + code + ". This repository may be gated — add a valid HF token in settings.");
             }
             if (code < 200 || code >= 300) {
                 throw new IOException("Hugging Face API returned HTTP " + code);
             }
-            InputStream in = conn.getInputStream();
+            in = conn.getInputStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int total = 0;
@@ -551,9 +621,37 @@ public final class HuggingFaceCatalog {
             }
             return new String(bos.toByteArray(), UTF_8);
         } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }
             if (conn != null) {
                 conn.disconnect();
             }
+        }
+    }
+
+    private static boolean isSafeHeaderOrUrl(String value) {
+        if (value == null) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String extractHostLower(String urlStr) {
+        try {
+            URI u = URI.create(urlStr);
+            return u.getHost() != null ? u.getHost().toLowerCase(Locale.US) : null;
+        } catch (Exception e) {
+            return null;
         }
     }
 }
