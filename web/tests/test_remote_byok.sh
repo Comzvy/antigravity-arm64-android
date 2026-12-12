@@ -46,10 +46,10 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("us_target", "var {userStatus:m}=l(await k(a.getUserStatus()));if(!f()){if(m){",
-                  "var {userStatus:m}=l(await k(a.getUserStatus_BROKEN()));if(!f()){if(m){"),
-    ("spd_target", "var sPd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,",
-                   "var sPd_BROKEN=({upgrade:a}={})=>{var {groups:b,refreshModels:c,"),
+    ("us_target", "let {userStatus:p}=l(await k(a.getUserStatus()));if(!f()){if(p){",
+                  "let {userStatus:p}=l(await k(a.getUserStatus_BROKEN()));if(!f()){if(p){"),
+    ("spd_target", "var sRd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,",
+                   "var sRd_BROKEN=({upgrade:a}={})=>{var {groups:b,refreshModels:c,"),
 ]
 for name, old, new in cases:
     assert old in raw, f"Missing anchor {name}"
@@ -327,10 +327,10 @@ async function run() {
   // B. Verify generated/main.js sPd Remote Desktop + Local + Cloud Remote behavior
   // -------------------------------------------------------------------------
   {
-    const startIdx = mainJs.indexOf('var sPd=({upgrade:a}={})=>{');
-    assert.ok(startIdx !== -1, 'Patched sPd must exist in generated/main.js');
-    const endIdx = mainJs.indexOf('};var tPd=', startIdx);
-    assert.ok(endIdx !== -1, 'End of sPd must exist in generated/main.js');
+    const startIdx = mainJs.indexOf('var sRd=({upgrade:a}={})=>{');
+    assert.ok(startIdx !== -1, 'Patched sRd must exist in generated/main.js');
+    const endIdx = mainJs.indexOf('};var tRd=', startIdx);
+    assert.ok(endIdx !== -1, 'End of sRd must exist in generated/main.js');
     const spdCode = mainJs.slice(startIdx, endIdx + 1);
 
     function collectNodes(tree, predicate, out = []) {
@@ -369,7 +369,7 @@ async function run() {
           useMemo: (fn) => fn(),
           createElement: (type, props, ...children) => ({ type, props: props || {}, children })
         },
-        LU: () => ({
+        ZU: () => ({
           groups,
           refreshModels: () => {},
           customModels: [],
@@ -378,19 +378,20 @@ async function run() {
           showCustomModelHeader: false,
           bestOfNConfig: { isBestOfNEnabled: isBestOfN },
           isModelListLoading: false,
+          emptyMessage: undefined,
           isCloudRemote
         }),
-        SH: () => ({ scrollRef: {}, overflow: { top: false, bottom: false }, onScroll: () => {} }),
-        pPd: (g) => ({ available: g, locked: [] }),
-        lPd: 'lPd',
-        oPd: 'oPd',
-        kPd: 'kPd',
-        rPd: 'rPd',
-        jPd: 'jPd',
-        TK: 'TK',
-        PK: 'PK'
+        pRd: (g) => ({ available: g, locked: [] }),
+        SQd: 'SQd',
+        oRd: 'oRd',
+        RQd: 'RQd',
+        rRd: 'rRd',
+        WQd: 'WQd',
+        dRd: 'dRd',
+        XK: 'XK',
+        TK: 'TK'
       };
-      const tree = vm.runInNewContext(`${spdCode}; sPd({});`, sandbox, { filename: 'sPd_eval.js' });
+      const tree = vm.runInNewContext(`${spdCode}; sRd({});`, sandbox, { filename: 'sRd_eval.js' });
       return { tree, getLocalOpened: () => localModalOpened, getRemoteOpened: () => remoteByokOpened };
     }
 
@@ -427,8 +428,8 @@ async function run() {
     // B2: Remote Desktop with populated BYOK models renders oPd BYOK group + Android Keys header button
     {
       const res = renderSpd({ groups: mixed, isRemoteControl: true, hasLocalAi: false, hasOpenByok: true });
-      const byokOpds = collectNodes(res.tree, (n) => n.type === 'oPd' && n.props.group && n.props.group.groupName === 'Custom API Key');
-      assert.equal(byokOpds.length, 1, 'Remote Desktop must render injected BYOK models via oPd');
+      const byokOpds = collectNodes(res.tree, (n) => n.type === 'oRd' && n.props.group && n.props.group.groupName === 'Custom API Key');
+      assert.equal(byokOpds.length, 1, 'Remote Desktop must render injected BYOK models via oRd');
       assert.equal(byokOpds[0].props.group.options.length, 2);
       const ctaRows = collectNodes(res.tree, (n) => n.props && n.props['data-testid'] === 'byok-remote-enable-row');
       assert.equal(ctaRows.length, 0, 'Empty CTA must not show when BYOK models are populated');

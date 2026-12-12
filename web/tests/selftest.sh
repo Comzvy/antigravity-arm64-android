@@ -221,10 +221,10 @@ const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 const code = fs.readFileSync(process.argv[2], 'utf8');
-const start = code.indexOf('function lvd(){');
-assert.ok(start !== -1, 'function lvd not found');
-const end = code.indexOf('};function Z2(', start);
-assert.ok(end !== -1, 'end of function lvd not found');
+const start = code.indexOf('function axd(){');
+assert.ok(start !== -1, 'function axd not found');
+const end = code.indexOf('};function d3(', start);
+assert.ok(end !== -1, 'end of function axd not found');
 const widSrc = code.slice(start, end + 1);
 
 function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpstreamGvd = false }) {
@@ -249,10 +249,10 @@ function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpst
     },
   };
   const inputRef = { current: { lexicalRef: { current: editor }, getMediaAttachments: () => media || [] } };
-  const Y2 = new Map([['c1', new Set([inputRef])]]);
-  const fvd = new WeakMap();
+  const c3 = new Map([['c1', new Set([inputRef])]]);
+  const e8c = new WeakMap();
   if (withUpstreamGvd) {
-    fvd.set(editor, (fn) => {
+    e8c.set(editor, (fn) => {
       gvdCalls++;
       const prev = drafts['c1'];
       editorNodes = prev ? [...prev.editorStateJson.root.children] : [];
@@ -264,8 +264,8 @@ function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpst
 
   const ctx = {
     F: { useCallback: (fn) => fn },
-    Kp: () => () => {},
-    jm: () => ({
+    qp: () => () => {},
+    pm: () => ({
       getState: () => ({ inputDrafts: { drafts } }),
       dispatch: (act) => {
         dispatched.push(act);
@@ -273,27 +273,27 @@ function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpst
         if (act.type === 'setSidePanelMaximized') maximized = act.payload;
       },
     }),
-    ZZ: () => (ps) => { closedScope = ps; },
-    wO: () => panelScope,
-    P1c: () => presentation,
-    Y2,
-    jvd: () => editor,
-    fvd,
-    gvd: (ed, fn) => { const h = fvd.get(ed); if (h) h(fn); else fn(); },
-    Wu: (_ed, json) => json,
-    bv: () => ({ setDirection() {}, clear() { editorNodes = []; } }),
-    K2a: (_ed, items) => { editorNodes.push(...items); },
-    kz: (json) => json,
-    hvd: (m) => [...m],
-    d3a: (payload) => ({ type: 'setInputDraft', payload }),
-    DHa: (payload) => ({ type: 'setSidePanelMaximized', payload }),
+    f_: () => (ps) => { closedScope = ps; },
+    HO: () => panelScope,
+    e3c: () => presentation,
+    c3,
+    Zwd: () => editor,
+    e8c,
+    f8c: (ed, fn) => { const h = e8c.get(ed); if (h) h(fn); else fn(); },
+    Au: (_ed, json) => json,
+    Gu: () => ({ setDirection() {}, clear() { editorNodes = []; } }),
+    y4a: (_ed, items) => { editorNodes.push(...items); },
+    Uy: (json) => json,
+    g8c: (m) => [...m],
+    S4a: (payload) => ({ type: 'setInputDraft', payload }),
+    CIa: (payload) => ({ type: 'setSidePanelMaximized', payload }),
     document: { activeElement: null },
   };
   vm.createContext(ctx);
   vm.runInContext(widSrc, ctx);
-  const insert = ctx.lvd();
+  const insert = ctx.axd();
   const ok = insert('c1', [{ type: 'sideQuestionQuote', text: 'Answer' }]);
-  assert.strictEqual(ok, true, `lvd() should return true for ${presentation}`);
+  assert.strictEqual(ok, true, `axd() should return true for ${presentation}`);
 
   // Simulate ivd.onReveal() overwriting the Lexical editor from Redux inputDrafts when un-occluded.
   const isOccluded = presentation === 'stacked' || presentation === 'popover' || presentation === 'maximized';
@@ -346,8 +346,8 @@ fi
 # Desktop Mode interior-screen horizontal swipe for Left Sidebar & Right Side Panel (including popover mode & Swarm sidecar relay).
 grep -Fq '__agDesktopSwipePatch' "$TMP/web/generated/main.js" || {
     echo "Desktop swipe patch missing (__agDesktopSwipePatch not found)" >&2; exit 1; }
-grep -Fq 'sb=Qce({left:!y||D||(fa||bb&&ca)&&!k?void 0:{isOpen:k,setOpen:lb},right:!(y&&ra&&xb)||U&&k?void 0:{isOpen:ca,setOpen:ab}})' "$TMP/web/generated/main.js" || {
-    echo "Desktop swipe Qce wiring missing (popover right swipe not enabled)" >&2; exit 1; }
+grep -Fq 'pb=hhe({left:!y||E||(ha||hb&&ca)&&!k?void 0:{isOpen:k,setOpen:lb},right:!(y&&oa&&Lb)||U&&k?void 0:{isOpen:ca,setOpen:Ya}})' "$TMP/web/generated/main.js" || {
+    echo "Desktop swipe hhe wiring missing (popover right swipe not enabled)" >&2; exit 1; }
 grep -Fq '"__ag_sidecar_swipe"' "$TMP/web/generated/main.js" || {
     echo "Sidecar swipe message relay missing in Qce" >&2; exit 1; }
 grep -Fq '"data-testid":"side-panel-popover-backdrop"' "$TMP/web/generated/main.js" || {
@@ -367,10 +367,10 @@ const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 const code = fs.readFileSync(process.argv[2], 'utf8');
-const start = code.indexOf('var Oce=1/3;function Pce(');
-assert.ok(start !== -1, 'Pce/Qce start not found');
-const end = code.indexOf('function Rce(', start);
-assert.ok(end !== -1, 'Qce end not found');
+const start = code.indexOf('var fhe=1/3;function ghe(');
+assert.ok(start !== -1, 'ghe/hhe start not found');
+const end = code.indexOf('function ihe(', start);
+assert.ok(end !== -1, 'hhe end not found');
 const swipeSrc = code.slice(start, end);
 
 class MockElement {
@@ -418,7 +418,7 @@ function runSwipe({ leftCfg, rightCfg, startX, moves, endX, targetOpts = {}, mod
     performance: { now: () => now },
     setTimeout: () => 1,
     clearTimeout: () => {},
-    bl: (v) => ({ current: v }),
+    sl: (v) => ({ current: v }),
     F: {
       useRef: (init) => ({ current: init }),
       useCallback: (fn) => fn,
@@ -433,7 +433,7 @@ function runSwipe({ leftCfg, rightCfg, startX, moves, endX, targetOpts = {}, mod
     left: leftCfg ? { isOpen: leftCfg.isOpen, setOpen: (v) => calls.push(['left', v]) } : undefined,
     right: rightCfg ? { isOpen: rightCfg.isOpen, setOpen: (v) => calls.push(['right', v]) } : undefined,
   };
-  const onTouchStartCapture = ctx.Qce(cfg);
+  const onTouchStartCapture = ctx.hhe(cfg);
   assert.strictEqual(typeof onTouchStartCapture, 'function');
 
   const touch = (x, y) => ({ identifier: 1, target, clientX: x, clientY: y });
@@ -601,7 +601,7 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
     performance: { now: () => 1000 },
     setTimeout: () => 1,
     clearTimeout: () => {},
-    bl: (v) => ({ current: v }),
+    sl: (v) => ({ current: v }),
     F: {
       useRef: (init) => ({ current: init }),
       useCallback: (fn) => fn,
@@ -610,9 +610,9 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
   };
   vm.createContext(ctx);
   vm.runInContext(swipeSrc, ctx);
-  ctx.Qce({ right: { isOpen: true, setOpen: (v) => calls.push(['right', v]) } });
+  ctx.hhe({ right: { isOpen: true, setOpen: (v) => calls.push(['right', v]) } });
   const onMsg = winListeners.get('message');
-  assert.strictEqual(typeof onMsg, 'function', 'Qce must register window message listener');
+  assert.strictEqual(typeof onMsg, 'function', 'hhe must register window message listener');
   onMsg({ origin: 'https://evil.example', data: { type: '__ag_sidecar_swipe', direction: 'right' } });
   assert.deepStrictEqual(calls, [], 'non-loopback origin must be rejected');
   onMsg({ origin: 'http://localhost:33573', data: { type: '__ag_sidecar_swipe', direction: 'right' } });
@@ -621,12 +621,12 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
   assert.strictEqual(winListeners.size, 0, 'message listener must be cleaned up on unmount');
 }
 
-// 11. Settings hamburger menu drawer (YEc) horizontal swipe open/close + edge guard.
+// 11. Settings hamburger menu drawer (qJc) horizontal swipe open/close + edge guard.
 {
-  const dtcStart = code.indexOf('function YEc(){');
-  assert.ok(dtcStart !== -1, 'function YEc not found');
-  const dtcEnd = code.indexOf('};function ZEc(', dtcStart);
-  assert.ok(dtcEnd !== -1, 'end of function YEc not found');
+  const dtcStart = code.indexOf('function qJc(){');
+  assert.ok(dtcStart !== -1, 'function qJc not found');
+  const dtcEnd = code.indexOf('};function rJc(', dtcStart);
+  assert.ok(dtcEnd !== -1, 'end of function qJc not found');
   const dtcSrc = code.slice(dtcStart, dtcEnd + 2);
 
   function runDtcSwipe({ initiallyOpen, startX, onMenuBtn = false, moves, endX }) {
@@ -660,11 +660,11 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
       performance: { now: () => now },
       setTimeout: () => 1,
       clearTimeout: () => {},
-      CD: 'CD', DD: 'DD', ED: 'ED', GD: 'GD',
-      lm: (sel) => (sel === 'CD' ? 'General' : null),
-      VAc: () => ['Settings', 'General'],
-      ky: () => null,
-      XEc: () => null,
+      HD: 'HD', ID: 'ID', JD: 'JD', LD: 'LD',
+      rm: (sel) => (sel === 'HD' ? 'General' : null),
+      eGc: () => ['Settings', 'General'],
+      Px: () => null,
+      pJc: () => null,
       F: {
         Fragment: 'Fragment',
         createElement: (_tag, props) => {
@@ -678,10 +678,10 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
     };
     vm.createContext(ctx);
     vm.runInContext(dtcSrc, ctx);
-    ctx.YEc();
+    ctx.qJc();
     const cleanups = effects.map((fn) => fn()).filter((c) => typeof c === 'function');
     const onStart = rootListeners.get('touchstart');
-    assert.strictEqual(typeof onStart, 'function', 'YEc must register touchstart on Settings root');
+    assert.strictEqual(typeof onStart, 'function', 'qJc must register touchstart on Settings root');
 
     const touch = (x, y) => ({ identifier: 1, target, clientX: x, clientY: y });
     onStart({ touches: [touch(startX, 200)], target });
@@ -746,8 +746,8 @@ EOF
 fi
 
 # Onboarding terminal sandbox defaults must be disabled in generated/main.js.
-if grep -Fq 'enableTerminalSandbox:!0' "$TMP/web/generated/main.js"; then
-    echo "Onboarding patch regression: enableTerminalSandbox:!0 still present in generated/main.js" >&2
+if grep -Fq 'enableTerminalSandbox:!0' "$TMP/web/generated/main.js" || grep -Fq 'ENABLE_TERMINAL_SANDBOX]:!0' "$TMP/web/generated/main.js"; then
+    echo "Onboarding patch regression: terminal sandbox default still enabled in generated/main.js" >&2
     exit 1
 fi
 if grep -Fq 'sandboxMode:!0' "$TMP/web/generated/main.js"; then
@@ -2131,8 +2131,8 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
   let cleanupFn = null;
   const ctx = {
     F: { useEffect: (fn) => { cleanupFn = fn(); } },
-    YKc: function () { this.dispose = () => {}; },
-    XKc: () => proposedDims,
+    dMc: function () { this.dispose = () => {}; },
+    cMc: () => proposedDims,
     ResizeObserver: function (cb) {
       observerCb = cb;
       this.observe = () => {};
@@ -2194,7 +2194,7 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
   const sent = [];
   const ctx = {
     e: (x) => x,
-    lh: { TERMINAL_RESIZE_FAILED: 'TERMINAL_RESIZE_FAILED' },
+    Ch: { TERMINAL_RESIZE_FAILED: 'TERMINAL_RESIZE_FAILED' },
   };
   vm.createContext(ctx);
   const Cls = vm.runInContext(resizeClassSrc, ctx);
@@ -2722,12 +2722,12 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("onboarding_sandbox", "enableTerminalSandbox:!0,cascadeAutoExecutionPolicy:", "enableTerminalSandbox:!0,brokenAutoExecPolicy:"),
-    ("vpd_c1", "F.createElement(XCd,{fileContents:q,customNotFoundView:d,", "F.createElement(XCd,{fileContents:q_BROKEN,customNotFoundView:d,"),
-    ("hybrid_locked", "function pPd(a){var b=[];", "function pPd_BROKEN(a){var b=[];"),
+    ("onboarding_sandbox", "[dk.ENABLE_TERMINAL_SANDBOX]:!0,[dk.CASCADE_AUTO_EXECUTION_POLICY]:", "[dk.ENABLE_TERMINAL_SANDBOX]:!0,[dk.BROKEN_AUTO_EXEC_POLICY]:"),
+    ("vpd_c1", "F.createElement(EFd,{fileContents:r,customNotFoundView:d,", "F.createElement(EFd,{fileContents:r_BROKEN,customNotFoundView:d,"),
+    ("hybrid_locked", "function pRd(a){var b=[];", "function pRd_BROKEN(a){var b=[];"),
     ("portrait_aux", 'auxPaneComponent:{feature:{location:"sidebar",', 'auxPaneComponent_BROKEN:{feature:{location:"sidebar",'),
     ("appearance", '{label:"Theme"', '{label:"Theme_BROKEN"'),
-    ("terminal_resize", 'useAutoResize(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new YKc;', 'useAutoResize_BROKEN(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new YKc;'),
+    ("terminal_resize", 'useAutoResize(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new dMc;', 'useAutoResize_BROKEN(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new dMc;'),
 ]
 for name, old, new in cases:
     assert old in raw, f"selftest setup failed: {old!r} not in main.js"

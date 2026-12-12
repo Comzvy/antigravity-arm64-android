@@ -71,20 +71,20 @@ for needle in [
     "tag:a.id,data:a.payload",
     "window.__agAgentNotifications?.clearForConversation?.(a)",
     "window.__agAgentNotifications?.isHostForeground?window.__agAgentNotifications.isHostForeground():",
-    "window.__agAgentNotifications?.registerNavigator?.($he)",
-    'notificationsSettings:{feature:!0,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}',
-    'window.__agAgentNotifications?.hasNativeBridge?.()||ik(gk(),"enable-notifications-settings")',
+    "window.__agAgentNotifications?.registerNavigator?.(Oke)",
+    'notificationsSettings:{feature:!0,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},\nfeature:!0}]}',
+    'window.__agAgentNotifications?.hasNativeBridge?.()||Ek(Bk(),"enable-notifications-settings")',
 ]:
     assert needle in after1, f"Expected patched needle missing: {needle}"
 
 # Fail-closed checks: breaking each individual notification anchor must exit non-zero without writing
 anchors = [
     ("uae_send", 'else if(typeof document==="undefined"||!document.hasFocus()){try{var g=new Notification(a.title,{body:a.body,silent:f,tag:a.id})}'),
-    ("uae_clear", 'async clearNotifications(a){this.extensionApi?this.extensionApi.clearBrowserNotifications({cascadeId:a}).catch(b=>{console.error("[WebNotificationService] Failed to clear notifications:",b)}):this.isEmbedded?(a=Tze(new I9,(new rze).setCascadeId(a)),K9(a)):this.tracker.clear(a)}'),
-    ("dgb_inview", 'l||A.dispatch(Dgb(cb=>wa.notificationService.sendNotification(cb),la.product.nameShort,la.product.soundFiles,cb=>{wa.notificationService.playSound?.(cb)},cb=>{var hb;if(hb=document.visibilityState==="visible"&&document.hasFocus()){'),
-    ("router_nav", 'j6=p=new Pwa({routeTree:Whe,history:q,InnerWrap:k,context:lhe,basepath:p.basepath,parseSearch:Yhe,stringifySearch:Zhe})'),
-    ("notif_settings", 'notificationsSettings:{feature:!1,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}'),
-    ("eae_sound", 'function EAe(a){return ik(gk(),"enable-notifications-settings")&&(a?.getEnableSoundsForSpecialEvents()??!1)}'),
+    ("uae_clear", 'async clearNotifications(a){this.extensionApi?this.extensionApi.clearBrowserNotifications({cascadeId:a}).catch(b=>{console.error("[WebNotificationService] Failed to clear notifications:",b)}):this.isEmbedded?(a=ADe(new H9,(new $Ce).setCascadeId(a)),J9(a)):this.tracker.clear(a)}'),
+    ("dgb_inview", 'm||B.dispatch(tjb(Ya=>za.notificationService.sendNotification(Ya),sa.product.nameShort,sa.product.soundFiles,Ya=>{za.notificationService.playSound?.(Ya)},Ya=>{var lb;if(lb=document.visibilityState==="visible"&&document.hasFocus()){'),
+    ("router_nav", 'h6=p=new Sxa({routeTree:Kke,history:q,InnerWrap:k,context:rke,basepath:p.basepath,parseSearch:Mke,stringifySearch:Nke})'),
+    ("notif_settings", 'notificationsSettings:{feature:!1,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},\nfeature:!0}]}'),
+    ("eae_sound", 'function mEe(a){return Ek(Bk(),"enable-notifications-settings")&&(a?.getEnableSoundsForSpecialEvents()??!1)}'),
 ]
 for name, anchor in anchors:
     assert anchor in src, f"Anchor missing from raw main.js: {name}"
