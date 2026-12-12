@@ -2,6 +2,43 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.40.1
+
+App release `v2.40.1` (`versionCode 45`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.1` directly.
+
+- **On-Device Local Hugging Face GGUF Gallery & `llama-server` Runner:** Added a **Local HF** tab inside **AI Models & API Keys** featuring a curated 7-repo ARM64 GGUF catalog + live Hugging Face Hub search & quantization picker, resumable `.part` downloads with GGUF magic validation and redacted `HF_TOKEN` support, a 1-tap `llama.cpp` installer with live install logs, and an out-of-process `$PREFIX/bin/llama-server` supervisor (`--jinja --cache-reuse 256`, GPU→CPU fallback, non-blocking async startup, and 30s idle auto-unload).
+- **Proxy, Tool-Calling, Multimodal & `LocalModelLoader` Hardening:** Wired `LocalModelLoader` (`ensureLoaded`/`beginRequest`/`endRequest`) request guards between `CloudCodeHybridProxy` and `CoreServerService`, added real `/props` context-window detection, FIFO parallel tool-call ID matching, strict `JSONTokener` malformed tool-arg skipping, `toolConfig`/`responseSchema` forwarding, `sanitizeOpenAiMessages`, optional local prompt/tool compaction, text-only media stripping (`stripUnsupportedMediaForTextOnlyModel`), and `Local` badge/profile normalization preservation.
+- **Catalogue Native Filter Button & Category Bottom Sheet:** Replaced the crowded horizontal filter chip bar in the 4-tab Catalogue with a native-style filter icon button, a swipe-dismissible **Category** bottom sheet (`Installed`, `Plugins`, `Skills`, `MCP`), and a removable active-filter pill.
+- **Test & CI Hardening:** Expanded the automated Java test suite floor to 32 suites (adding `LocalLlmTest` plus expanded `GeminiWireTranslatorTest` and `HybridProxyTest` coverage) and added `test_local_hf_ui.sh` + updated `test_catalogue.sh` in the web selftest suite.
+
+<details>
+<summary>Full v2.40.1 changelog</summary>
+
+#### On-Device Local Hugging Face GGUF Runtime & UI
+- **Native Local LLM Engine (`com.agy.ai.local.*`, `AiProfileStore`, `AndroidBridge`, `CoreServerService`):**
+  - Added `HuggingFaceCatalog` (curated 7-repo ARM64 GGUF catalog + live HF Hub search and per-repo GGUF quantization inspection over a strict HTTPS Hugging Face / CDN manual redirect allowlist that strips `Authorization` on cross-host redirects).
+  - Added `LocalModelStore` (atomic `0600` config persistence with `hfToken` redaction via `hasHfToken` and zero raw token leaks in logs/errors, resumable HTTP `Range` `.part` downloads with GGUF magic header verification, disk-space checks, and slug deduplication).
+  - Added `LocalLlmManager` (out-of-process `$PREFIX/bin/llama-server` supervisor with non-blocking `startServerAsync` + sync `startServer`, `--jinja --cache-reuse 256`, GPU→CPU fallback, `/health` and bounded `/props` probing, 30s idle auto-unload with in-flight request guards, and clean `stopServer()` teardown in `CoreServerService.cleanupCoreResources()`).
+  - Auto-synced managed BYOK profile `local-huggingface` (`managedLocalLlm`, `compactLocalPrompt`, `maxLocalTools` preserved across `AiProfileStore.normalizeProfileJson`), exposing token-gated `AndroidBridge` methods for catalog/search, install, download/cancel, server start/stop/logs, and config management.
+- **Local HF Gallery Tab (`web/src/patches/ai_models_menu/local_hf.js`, `modal.js`, `styles.js`):** Added the swipe-dismissed **Local HF** tab to **AI Models & API Keys** with device RAM/storage summary, live `llama.cpp` installer logs, non-blocking async server controls and status/log drawer, active download progress/cancel with slug deduplication, curated + live HF Hub search with expandable quantization rows, and local engine settings (context size, GPU layers, threads, compact prompt, max tools, and redacted `HF_TOKEN`).
+
+#### Proxy, Translator, Multimodal & `LocalModelLoader` Hardening
+- **Local Server Request Guards & Error Hardening (`CloudCodeHybridProxy`, `AiModelManager`, `CoreServerService`):** Wired `CloudCodeHybridProxy.setLocalModelLoader(...)` in `CoreServerService.onCreate()` so local GGUF requests automatically invoke `ensureLoaded`/`beginRequest`/`endRequest` without premature idle-unload, hardened structured JSON error responses, synced real `maxTokens` from `/props`, advertised text-only `supportsImages`/`supportedMimeTypes`, and rendered the `Local` badge for managed local models.
+- **Wire Translation & Tool-Calling Fixes (`GeminiWireTranslator`):** Added FIFO parallel tool-call ID matching, strict `JSONTokener` validation skipping malformed tool arguments, `toolConfig` & `responseSchema` forwarding, `sanitizeOpenAiMessages`, optional `compactOpenAiRequestForLocal`, and `stripUnsupportedMediaForTextOnlyModel` to prevent text-only local models from failing on image/media parts.
+
+#### Catalogue Native Filter Bottom Sheet
+- **Filter Sheet UX (`web/src/patches/catalogue/modal.js`, `public-api.js`, `styles.js`, `mobile-ux.js`):** Replaced the horizontal category chip strip with a native-style filter icon button (with active-selection dot/count), a swipe-dismissible **Category** bottom sheet (with hardware Back dismissal) spanning all 4 Catalogue tabs, and a removable active-filter pill.
+
+#### Tests, Versioning & Build Hygiene
+- **Automated Coverage & Release Metadata:** Added `LocalLlmTest` and `web/tests/test_local_hf_ui.sh`, expanded `GeminiWireTranslatorTest`, `HybridProxyTest`, and `web/tests/test_catalogue.sh`, bumped the CI/local Java suite floor to 32 suites, bumped `config/app.env` (`APP_VERSION_NAME=2.40.1`, `APP_VERSION_CODE=45`, `CORE_VERSION=2.40.0`) and `rust/agy-upgrade` (`2.40.1`), and rebuilt prebuilt ARM64 Rust binaries with verified ELF hygiene.
+
+</details>
+
+---
+
+<details>
+<summary><strong>Earlier Releases (v2.40.0 – v2.33.0)</strong></summary>
+
 ## v2.40.0
 
 App release `v2.40.0` (`versionCode 44`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.0` directly.
@@ -40,9 +77,6 @@ App release `v2.40.0` (`versionCode 44`, upstream `language_server` `v2.40.0`). 
 </details>
 
 ---
-
-<details>
-<summary><strong>Earlier Releases (v2.39.0 – v2.33.0)</strong></summary>
 
 ## v2.39.0
 
