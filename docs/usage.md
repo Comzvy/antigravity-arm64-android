@@ -51,12 +51,13 @@ agy-fix-paths
 1. Start Antigravity on your computer and open its Remote Control pairing QR code or link.
 2. On Android, open **Settings ➔ Remote** (or **Settings ➔ Application ➔ Open Remote**).
 3. Scan the QR code with your camera or paste the link, then use the **Android ⇄ Desktop** switcher to jump between local mobile projects and your desktop workspace.
+4. *(Optional — Android API Keys on Remote Desktop)* Open the Remote Desktop Model Picker and enable **Android API Keys (BYOK)** using **Desktop Loopback** (1-tap automatic proxy over any network/5G) or **Direct LAN / Tailscale** (zero files written on Desktop).
 
-## 6. Installing Skills & Plugins
+## 6. Installing Skills, Plugins & MCP Servers
 
 1. Open **Settings ➔ Skills & Plugins** (or type `/customizations` in chat to browse Marketplace).
-2. Install any of the **10 plugins** or **23 skills** with one tap.
-3. Manage or uninstall extensions anytime from the **Installed** tab (bi-directionally synced).
+2. Browse the 4 tabs (**Installed**, **Plugins**, **Skills**, **MCP**) featuring **18 non-Marketplace plugins**, **48 curated skills**, and **29 Android-ARM64-safe MCP servers** with automatic 15-category filter chips.
+3. Install, configure, toggle, or uninstall extensions and MCP servers (`~/.gemini/config/mcp_config.json`, secret-redacted) anytime from the **Installed** tab (bi-directionally synced with Customizations and live ConnectRPC MCP state).
 
 ## 7. Background Tasks (`agy-daemon`), Notifications (`agy-notify`) & Backups (`agy-upgrade`)
 
@@ -87,8 +88,8 @@ agy-upgrade restore
 ## 8. Voice Mode, Mobile Controls & Optional Shizuku
 
 - **Voice Input & TTS:** Tap the microphone button in the composer to dictate via Android `SpeechRecognizer` or cloud transcription.
-- **Touch, Media Zoom & Terminal Shortcuts:** Pinch/wheel zoom, drag-pan, or double-tap any chat image or Mermaid diagram (with fullscreen lightbox). Use the built-in mobile terminal toolbar, touch scroll, and `termux-clipboard-get` / `termux-clipboard-set` for quick copy/paste. Long-press any project folder to open **Project Settings**, toggle **Desktop Mode** under **Settings ➔ Appearance**, and use swipe-down gestures or Android hardware **Back** to dismiss sheets cleanly.
-- **Clean Shutdown:** Tap **Stop** on the persistent Android notification to stop the core server, gateway, wake locks, and `agy-daemon` cleanly.
+- **Touch, Media Zoom & Terminal Shortcuts:** Pinch/wheel zoom, drag-pan, or double-tap any chat image or Mermaid diagram (with fullscreen lightbox and long-press popup suppression). Use the built-in mobile terminal toolbar, touch scroll, native in-place selection with floating Copy/Paste pill & Android ActionMode Paste, and `termux-clipboard-get` / `termux-clipboard-set` for quick copy/paste. Long-press any project folder to open **Project Settings**, toggle **Desktop Mode** under **Settings ➔ Appearance**, and use swipe-down gestures or Android hardware **Back** to dismiss sheets cleanly.
+- **Agent Notifications & Clean Shutdown:** Enable agent alerts in Settings to receive desktop-style native Android notifications when an agent finishes or needs action (tap a notification to jump directly to that conversation). Tap **Stop** on the persistent monochrome Android notification to stop the core server, gateway, wake locks, and `agy-daemon` cleanly.
 - **Shizuku (`rish`):** Start the [Shizuku](https://shizuku.rikka.app/) app on your device, then run `rish -c "pm list packages -3"` or `rish -c "logcat -d -t 100"` from the built-in terminal.
 
 ## Troubleshooting & Upgrades

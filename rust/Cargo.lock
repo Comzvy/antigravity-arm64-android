@@ -16,7 +16,7 @@ version = "0.1.0"
 
 [[package]]
 name = "agy-upgrade"
-version = "2.39.0"
+version = "2.40.0"
 
 [[package]]
 name = "libagy_native"
