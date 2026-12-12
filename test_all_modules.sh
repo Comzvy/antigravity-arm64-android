@@ -22,12 +22,16 @@ fi
 
 CARGO_TEST_TMP=""
 JAVA_TEST_TMP=""
+PROXY_SMOKE_TMP=""
 cleanup() {
     if [ -n "$CARGO_TEST_TMP" ] && [ -d "$CARGO_TEST_TMP" ]; then
         rm -rf "$CARGO_TEST_TMP"
     fi
     if [ -n "$JAVA_TEST_TMP" ] && [ -d "$JAVA_TEST_TMP" ]; then
         rm -rf "$JAVA_TEST_TMP"
+    fi
+    if [ -n "$PROXY_SMOKE_TMP" ] && [ -d "$PROXY_SMOKE_TMP" ]; then
+        rm -rf "$PROXY_SMOKE_TMP"
     fi
 }
 trap cleanup EXIT
@@ -94,10 +98,94 @@ bash "$PROJECT_ROOT/modules/builder/tests/run_all.sh"
 echo -e "\n${BLUE}>>> [8/12] Testing web bundles & patches...${NC}"
 PYTHONDONTWRITEBYTECODE=1 bash "$PROJECT_ROOT/web/tests/selftest.sh"
 
-echo -e "\n${BLUE}>>> [9/12] Testing tools/desktop-byok-proxy...${NC}"
+echo -e "\n${BLUE}>>> [9/12] Testing tools/desktop-byok-proxy & shipped byok-proxy.mjs...${NC}"
 bash -n "$PROJECT_ROOT/tools/desktop-byok-proxy/start-desktop.sh"
 command -v node >/dev/null 2>&1 || { echo "[ERROR] node is required to run tools/desktop-byok-proxy/test.mjs" >&2; exit 1; }
 node "$PROJECT_ROOT/tools/desktop-byok-proxy/test.mjs"
+node --check "$PROJECT_ROOT/app/src/main/assets/remote/byok-proxy.mjs"
+PROXY_TMP_BASE="${HOME:-/tmp}/tmp"
+mkdir -p "$PROXY_TMP_BASE"
+PROXY_SMOKE_TMP="$(mktemp -d "$PROXY_TMP_BASE/agy-byok-smoke.XXXXXX")"
+node --input-type=module - "$PROJECT_ROOT/app/src/main/assets/remote/byok-proxy.mjs" "$PROXY_SMOKE_TMP" <<'JS'
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+
+const proxyScript = path.resolve(process.argv[2]);
+const tmpDir = path.resolve(process.argv[3]);
+const configPath = path.join(tmpDir, 'config.json');
+const pidFile = path.join(tmpDir, 'proxy.pid');
+
+const child = spawn(
+  process.execPath,
+  [proxyScript, '--host', '127.0.0.1', '--port', '0', '--config', configPath, '--pid-file', pidFile],
+  { stdio: ['ignore', 'pipe', 'pipe'] },
+);
+let stderr = '';
+child.stderr.setEncoding('utf8');
+child.stderr.on('data', (chunk) => (stderr += chunk));
+
+try {
+  const startup = await new Promise((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => reject(new Error(`proxy startup timeout (stderr: ${stderr})`)), 10000);
+    child.once('exit', (code, sig) => {
+      clearTimeout(timer);
+      reject(new Error(`proxy exited early (code=${code}, sig=${sig}, stderr=${stderr})`));
+    });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl >= 0) {
+        clearTimeout(timer);
+        try {
+          resolve(JSON.parse(buf.slice(0, nl).trim()));
+        } catch (err) {
+          reject(new Error(`invalid startup JSON: ${buf} (${err.message})`));
+        }
+      }
+    });
+  });
+
+  assert.equal(startup.ok, true);
+  assert.ok(startup.port > 0 && startup.port !== 45157 && startup.port !== 45158, `bad ephemeral port: ${startup.port}`);
+  assert.ok(fs.existsSync(pidFile), 'expected pid file to be created');
+
+  const body = await new Promise((resolve, reject) => {
+    http.get(startup.healthUrl, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (data += c));
+      res.on('end', () => resolve({ status: res.statusCode, data }));
+    }).on('error', reject);
+  });
+  assert.equal(body.status, 200, `unexpected /health status: ${body.status}`);
+  const parsed = JSON.parse(body.data);
+  assert.equal(typeof parsed, 'object');
+
+  const exitInfo = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('proxy shutdown timeout'));
+    }, 5000);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+    child.kill('SIGTERM');
+  });
+  assert.equal(exitInfo.code, 0, `expected clean exit 0 on SIGTERM, got code=${exitInfo.code} signal=${exitInfo.signal}`);
+  assert.ok(!fs.existsSync(pidFile), 'expected pid file to be removed on clean shutdown');
+  console.log(`[OK] shipped byok-proxy.mjs syntax + spawned /health smoke + clean shutdown passed (ephemeral port ${startup.port})`);
+} finally {
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill('SIGKILL');
+  }
+}
+JS
 
 echo -e "\n${BLUE}>>> [10/12] Testing pure-JVM Android Java unit tests (optional)...${NC}"
 JAVAC_BIN="$(command -v javac 2>/dev/null || true)"
@@ -150,7 +238,7 @@ if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
                     -cp "$JAVA_TEST_TMP/classes:$ANDROID_JSON_LOCAL:tools/android.jar" "$cls"
                 ran=$((ran + 1))
             done < <(find app/src/test/java -name "*Test.java" | sort)
-            [ "$ran" -ge 25 ] || { echo "[ERROR] Expected at least 25 Java test suites, ran $ran" >&2; exit 1; }
+            [ "$ran" -ge 31 ] || { echo "[ERROR] Expected at least 31 Java test suites, ran $ran" >&2; exit 1; }
             echo "[OK] Ran $ran pure-JVM Android Java test suites"
         )
     fi

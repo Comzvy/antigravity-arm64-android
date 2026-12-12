@@ -15,7 +15,7 @@
 ## Download & Install
 
 **[Download Latest APK (`antigravity-vX.Y.Z-arm64.apk`)](https://github.com/Comzvy/antigravity-arm64-android/releases/latest)** (`com.agy`, port `45157`, `SHA256SUMS.txt` included).  
-**Requirements:** Android 7.0+ (ARM64 / ARMv8.0-A+) · ~128 MB APK · All Files Access *(Microphone, Camera & [Shizuku](https://shizuku.rikka.app/) optional)*.
+**Requirements:** Android 7.0+ (ARM64 / ARMv8.0-A+) · ~130 MB APK · All Files Access *(Microphone, Camera & [Shizuku](https://shizuku.rikka.app/) optional)*.
 
 > [!IMPORTANT]
 > **Upgrading from `<= v2.38.2`?** Official `v2.38.3+` APKs use a dedicated RSA-4096 signing key. Run `agy-upgrade backup`, uninstall the old app, clean-install directly to **`v2.38.4+`**, then run `agy-upgrade restore`. Releases `v2.38.3+` upgrade in place.

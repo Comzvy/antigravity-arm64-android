@@ -45,7 +45,7 @@ flowchart LR
 | Group | Module | Mechanism |
 | :--- | :--- | :--- |
 | `gates/` | `cli_gate.py` | Bypasses CLI gate checks (`ldrb w1, [x0, #8]` ➔ `mov w1, #1`) |
-| `gates/` | `enterprise_auth.py` | Forces `EnterpriseAuthValidator.Validate` gate bit |
+| `gates/` | `enterprise_auth.py` | Forces `PersonalAuthValidator.Validate` gate bit |
 | `syscalls/` | `faccessat.py` | Retargets `faccessat2` (`439`) ➔ `faccessat` (`48`) via Go `pclntab` + `resolve_text_start` to avoid Android seccomp traps |
 | `syscalls/` | `fchmodat.py` | Retargets `fchmodat2` (`452`) ➔ `fchmodat` (`53`) via Go `pclntab` + `resolve_text_start` |
 | `syscalls/` | `pidfd.py` | Replaces `BL` after `MOVZ X0, #434` in `internal/syscall/unix.PidFDOpen` with `MOVZ X2, #38` (`ENOSYS`) so `os.checkPidfd` cleanly falls back on Android 10 seccomp (#2) |

@@ -340,6 +340,80 @@ class TestBuilder(unittest.TestCase):
         self.assertNotEqual(res_fail.returncode, 0, "Expected AGY_REQUIRE_RELEASE_KEYSTORE=1 to reject debug.keystore")
         self.assertIn("forbids signing with debug.keystore", res_fail.stderr)
 
+    def test_05_stage_app_assets(self):
+        import importlib.util
+
+        stage_path = os.path.join(BUILDER_DIR, "05_stage_assets.py")
+        spec = importlib.util.spec_from_file_location("stage_assets_mod", stage_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Missing source directory returns 0 without error
+        missing_dst = os.path.join(self.tmp_dir, "missing_dst")
+        self.assertEqual(mod.stage_app_assets(missing_dst, os.path.join(self.tmp_dir, "does_not_exist")), 0)
+
+        # Create synthetic app assets tree with nested __pycache__, *.pyc, *.pyo, .DS_Store
+        src = os.path.join(self.tmp_dir, "app_assets")
+        dst = os.path.join(self.tmp_dir, "staging_assets")
+        os.makedirs(os.path.join(src, "remote", "__pycache__"), exist_ok=True)
+        os.makedirs(os.path.join(src, "__pycache__"), exist_ok=True)
+        with open(os.path.join(src, "remote", "byok-proxy.mjs"), "w", encoding="utf-8") as f:
+            f.write("export const ok = true;\n")
+        with open(os.path.join(src, "remote", "junk.pyc"), "wb") as f:
+            f.write(b"\x00pyc")
+        with open(os.path.join(src, "remote", "junk.pyo"), "wb") as f:
+            f.write(b"\x00pyo")
+        with open(os.path.join(src, "remote", ".DS_Store"), "wb") as f:
+            f.write(b"ds")
+        with open(os.path.join(src, "remote", "__pycache__", "nested.pyc"), "wb") as f:
+            f.write(b"\x00nested")
+        with open(os.path.join(src, "__pycache__", "top.pyc"), "wb") as f:
+            f.write(b"\x00top")
+        with open(os.path.join(src, ".DS_Store"), "wb") as f:
+            f.write(b"ds")
+        with open(os.path.join(src, "top.txt"), "w", encoding="utf-8") as f:
+            f.write("hello\n")
+
+        # Pre-seed an existing stale file in dst/remote to ensure clean replacement
+        os.makedirs(os.path.join(dst, "remote"), exist_ok=True)
+        with open(os.path.join(dst, "remote", "stale.txt"), "w", encoding="utf-8") as f:
+            f.write("stale\n")
+
+        count = mod.stage_app_assets(dst, src)
+        self.assertEqual(count, 2)
+        self.assertTrue(os.path.isfile(os.path.join(dst, "remote", "byok-proxy.mjs")))
+        self.assertTrue(os.path.isfile(os.path.join(dst, "top.txt")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "remote", "stale.txt")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "remote", "__pycache__")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "remote", "junk.pyc")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "remote", "junk.pyo")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "remote", ".DS_Store")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "__pycache__")))
+        self.assertFalse(os.path.exists(os.path.join(dst, ".DS_Store")))
+
+        # Reserved top-level names (directory or file) must be rejected without touching existing staged trees
+        for reserved in ("runtime", "web", "env"):
+            r_src = os.path.join(self.tmp_dir, f"bad_src_{reserved}")
+            r_dst = os.path.join(self.tmp_dir, f"bad_dst_{reserved}")
+            os.makedirs(os.path.join(r_src, reserved), exist_ok=True)
+            os.makedirs(os.path.join(r_dst, reserved), exist_ok=True)
+            sentinel = os.path.join(r_dst, reserved, "keep.txt")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("precious\n")
+            with self.assertRaises(ValueError):
+                mod.stage_app_assets(r_dst, r_src)
+            self.assertTrue(os.path.isfile(sentinel), f"Reserved dir '{reserved}' was unexpectedly modified")
+
+        # Also verify staging the real repo app/src/main/assets ships remote/byok-proxy.mjs cleanly
+        real_dst = os.path.join(self.tmp_dir, "real_app_assets")
+        real_count = mod.stage_app_assets(real_dst)
+        self.assertGreaterEqual(real_count, 1)
+        self.assertTrue(os.path.isfile(os.path.join(real_dst, "remote", "byok-proxy.mjs")))
+        for root_dir, dirnames, filenames in os.walk(real_dst):
+            self.assertNotIn("__pycache__", dirnames)
+            for fname in filenames:
+                self.assertFalse(fname.endswith((".pyc", ".pyo")), f"Unexpected bytecode file: {fname}")
+
 
 if __name__ == "__main__":
     unittest.main()

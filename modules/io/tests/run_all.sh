@@ -14,8 +14,14 @@ NC='\033[0m'
 echo -e "${BLUE}=== [1/3] Syntax Validation (Python & Shell) ===${NC}"
 
 # 1. Python syntax check
-python3 -m compileall -q "$IO_ROOT"
-echo "  [OK] compileall: $IO_ROOT"
+python3 -B - "$IO_ROOT" <<'PY'
+import ast, pathlib, sys
+count = 0
+for p in sorted(pathlib.Path(sys.argv[1]).rglob("*.py")):
+    ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+    count += 1
+print(f"  [OK] ast.parse: {sys.argv[1]} ({count} files)")
+PY
 
 # 2. Shell syntax check
 find "$IO_ROOT" -name "*.sh" | while read -r shfile; do
@@ -26,7 +32,7 @@ done
 echo -e "\n${BLUE}=== [2/3] Running Python Unit Tests ===${NC}"
 for test_file in "$SCRIPT_DIR"/test_*.py; do
     echo -e "${BLUE}--> Running $(basename "$test_file")...${NC}"
-    python3 "$test_file"
+    python3 -B "$test_file"
 done
 
 echo -e "\n${GREEN}=== [3/3] ALL I/O MODULE TESTS PASSED (Level 999999+1) ===${NC}\n"
