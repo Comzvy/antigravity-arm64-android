@@ -1,6 +1,6 @@
 # Core Binary Patch Pipeline (`modules/patches`)
 
-Modular AArch64 ELF binary patcher for Adapting the Linux ARM64 `language_server` binary (**v2.39.0**) to run directly under Android's seccomp policy, Bionic filesystem layout, and ARMv8.0-A CPUs.
+Modular AArch64 ELF binary patcher for Adapting the Linux ARM64 `language_server` binary (**v2.40.0**) to run directly under Android's seccomp policy, Bionic filesystem layout, and ARMv8.0-A CPUs.
 
 ## Architecture
 
@@ -15,7 +15,7 @@ Modular AArch64 ELF binary patcher for Adapting the Linux ARM64 `language_server
 | Group | Module | Target & Behavior |
 | :--- | :--- | :--- |
 | `gates/` | `cli_gate.py` | Bypasses CLI gate checks (`ldrb w1, [x0, #8]` -> `mov w1, #1`) unless `--skip-gates`. |
-| `gates/` | `enterprise_auth.py` | Forces `EnterpriseAuthValidator.Validate` gate bit unless `--skip-gates`. |
+| `gates/` | `enterprise_auth.py` | Forces `PersonalAuthValidator.Validate` gate bit (`x3/w4` on v2.40.0, `x0/w3` on <=v2.39.0) unless `--skip-gates`. |
 | `syscalls/` | `faccessat.py` | Retargets `syscall.faccessat2` (`439`) to `faccessat` (`48`) via Go `pclntab` + `resolve_text_start` to avoid Android seccomp traps. |
 | `syscalls/` | `fchmodat.py` | Retargets `syscall.fchmodat2` (`452`) to `fchmodat` (`53`) via Go `pclntab` + `resolve_text_start`. |
 | `syscalls/` | `pidfd.py` | Replaces `BL` after `MOVZ X0, #434` in `internal/syscall/unix.PidFDOpen` with `MOVZ X2, #38` (`ENOSYS`) to prevent Android 10 `SYS_pidfd_open` `SIGSYS`. |

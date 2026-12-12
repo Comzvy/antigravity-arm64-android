@@ -14,9 +14,12 @@ from typing import Tuple, Dict, Any, List, Union
 
 # 1. exebox.newBox:
 #    str x1, [sp, #128]; mov x1, #1; strb w1, [sp, #39];
-#    bl validateHostLoopbackPorts; cbnz x0, ...; ldr x0, [sp, #88]
+#    [ldr x0, [x0]; bl validateConfigFiles] / [bl validateHostLoopbackPorts]; cbnz x0, ...; ldr x0, [sp, #88]
 # -> str x1, [sp, #128]; mov x1, #1; strb w1, [sp, #39];
 #    ldr x2, [x0]; strb w1, [x2]; b <bl exebox.(*Box).init>
+# v2.40.0 (0x6b50244..0x6b50260 -> b +0x8c to 0x6b502e4: bl exebox.(*Box).init)
+EXEBOX_CLEAN_V240 = bytes.fromhex("e14300f9e10340b2e19f0039000040f9e3030094a01300b5e02f40f9")
+EXEBOX_PATCHED_V240 = bytes.fromhex("e14300f9e10340b2e19f0039020040f94100003923000014e02f40f9")
 # v2.38.0-v2.39.0 (v2.38.0: 0x69134d4..0x69134ec -> b +0x70; v2.39.0: 0x6a9ac34..0x6a9ac4c -> b +0x70 to 0x6a9acb8)
 EXEBOX_CLEAN_V238 = bytes.fromhex("e14300f9e10340b2e19f0039ac030094e00e00b5e02f40f9")
 EXEBOX_PATCHED_V238 = bytes.fromhex("e14300f9e10340b2e19f0039020040f9410000391c000014")
@@ -29,7 +32,7 @@ EXEBOX_PATCHED_V233 = bytes.fromhex("e14300f9e10340b2e19f0039020040f941000039110
 
 # 2. RunCommandHandler.isSandboxEnabled epilogue:
 #    force return value x0 = xzr (false)
-# v2.34.0 (0x81d8fd8..0x81d8ff0, leaf epilogue mov x0, x2; ret -> mov x0, xzr; ret)
+# v2.34.0-v2.40.0 (v2.34.0: 0x81d8fd8..0x81d8ff0; v2.40.0: 0x91a6b98..0x91a6bb0, leaf epilogue mov x0, x2; ret -> mov x0, xzr; ret)
 SANDBOX_ENABLED_CLEAN_V234 = bytes.fromhex("034840396300003641000037e2031faae00302aac0035fd6")
 SANDBOX_ENABLED_PATCHED_V234 = bytes.fromhex("034840396300003641000037e2031faae0031faac0035fd6")
 # v2.33.0 (0x8009e30..0x8009e50, framed epilogue mov x0, x1 -> mov x0, xzr)
@@ -41,6 +44,7 @@ SANDBOX_ENABLED_PATCHED_V233 = bytes.fromhex(
 )
 
 PATTERNS = [
+    ("exebox_newbox_v240", EXEBOX_CLEAN_V240, EXEBOX_PATCHED_V240),
     ("exebox_newbox_v238", EXEBOX_CLEAN_V238, EXEBOX_PATCHED_V238),
     ("exebox_newbox_v234", EXEBOX_CLEAN_V234, EXEBOX_PATCHED_V234),
     ("exebox_newbox_v233", EXEBOX_CLEAN_V233, EXEBOX_PATCHED_V233),
