@@ -42,7 +42,9 @@ env:
   ANDROID_JAR_SHA256: '6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad'
   R8_JAR_URL: 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.2.42/r8-8.2.42.jar'
   R8_JAR_SHA256: 'a1d7f902d56cfa8d1e8cd64aa250e63549359fcd096eb793286787b1a1e76db1'
-  ANDROID_JSON_URL: 'https://repo1.maven.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar'
+  ANDROID_JSON_URL: 'https://maven-central.storage-download.googleapis.com/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar'
+  ANDROID_JSON_MIRROR_1: 'https://repo1.maven.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar'
+  ANDROID_JSON_MIRROR_2: 'https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar'
   ANDROID_JSON_SHA256: 'dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79'
   LANGUAGE_SERVER_URL: 'https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.0-5902526466359296/unsigned/language_server-linux-arm64'
   EXPECTED_RELEASE_CERT_SHA256: 'bf132f224df84f3af6dabbcae5ffa8730eacfe5537954f41f6fca141137ea004'
@@ -267,6 +269,12 @@ jobs:
           bash env/tests/invariant
           bash env/tests/selftest
 
+      - name: Cache Pinned android-json.jar
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/agy-ci/android-json
+          key: android-json-${{ env.ANDROID_JSON_SHA256 }}
+
       - name: Run Pure-JVM Java Unit Tests (app/src/test/java/)
         run: |
           set -euo pipefail
@@ -284,7 +292,36 @@ jobs:
           trap 'rm -rf "$TMP_JTEST"' EXIT
           mkdir -p "$TMP_JTEST/build" "$TMP_JTEST/classes"
 
-          curl -fsSL --retry 3 -o "$TMP_JTEST/android-json.jar" "$ANDROID_JSON_URL"
+          ANDROID_JSON_CACHE_DIR="$HOME/.cache/agy-ci/android-json"
+          ANDROID_JSON_CACHE="$ANDROID_JSON_CACHE_DIR/android-json.jar"
+          mkdir -p "$ANDROID_JSON_CACHE_DIR"
+          if [ ! -f "$ANDROID_JSON_CACHE" ] || ! echo "${ANDROID_JSON_SHA256}  $ANDROID_JSON_CACHE" | sha256sum -c - >/dev/null 2>&1; then
+            rm -f "$ANDROID_JSON_CACHE"
+            fetched=0
+            for url in "$ANDROID_JSON_URL" "$ANDROID_JSON_MIRROR_1" "$ANDROID_JSON_MIRROR_2"; do
+              echo "[CI] Fetching pinned android-json.jar from $url..."
+              if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors -o "$TMP_JTEST/android-json.jar.part" "$url"; then
+                if echo "${ANDROID_JSON_SHA256}  $TMP_JTEST/android-json.jar.part" | sha256sum -c -; then
+                  mv "$TMP_JTEST/android-json.jar.part" "$ANDROID_JSON_CACHE"
+                  fetched=1
+                  break
+                else
+                  echo "::warning::SHA-256 mismatch for android-json.jar from $url; trying next mirror" >&2
+                  rm -f "$TMP_JTEST/android-json.jar.part"
+                fi
+              else
+                echo "::warning::Download failed for $url; trying next mirror" >&2
+                rm -f "$TMP_JTEST/android-json.jar.part"
+              fi
+            done
+            if [ "$fetched" -ne 1 ]; then
+              echo "::error::Failed to fetch verified android-json.jar from all mirrors" >&2
+              exit 1
+            fi
+          else
+            echo "[CI] Using cached android-json.jar ($ANDROID_JSON_CACHE)"
+          fi
+          cp -f "$ANDROID_JSON_CACHE" "$TMP_JTEST/android-json.jar"
           echo "${ANDROID_JSON_SHA256}  $TMP_JTEST/android-json.jar" | sha256sum -c -
 
           python3 -B modules/builder/01_gen_config.py "$TMP_JTEST/build" >/dev/null

@@ -197,7 +197,11 @@ if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
     JAVA_TEST_TMP="$(mktemp -d "$JAVA_TMP_BASE/agy-jtest.XXXXXX")"
     mkdir -p "$JAVA_TEST_TMP/build" "$JAVA_TEST_TMP/classes" "$JAVA_TEST_TMP/io"
 
-    ANDROID_JSON_URL="https://repo1.maven.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar"
+    ANDROID_JSON_URLS=(
+        "https://maven-central.storage-download.googleapis.com/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar"
+        "https://repo1.maven.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar"
+        "https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar"
+    )
     ANDROID_JSON_SHA256="dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79"
     ANDROID_JSON_LOCAL=""
     if [ -n "${ANDROID_JSON_JAR:-}" ] && [ -f "$ANDROID_JSON_JAR" ]; then
@@ -205,11 +209,18 @@ if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
     elif [ -f "$PROJECT_ROOT/tools/android-json.jar" ]; then
         ANDROID_JSON_LOCAL="$PROJECT_ROOT/tools/android-json.jar"
     elif command -v curl >/dev/null 2>&1; then
-        if curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 -o "$JAVA_TEST_TMP/android-json.jar" "$ANDROID_JSON_URL"; then
-            echo "${ANDROID_JSON_SHA256}  $JAVA_TEST_TMP/android-json.jar" | sha256sum -c -
-            ANDROID_JSON_LOCAL="$JAVA_TEST_TMP/android-json.jar"
-        else
-            echo "[SKIP] Unable to fetch android-json.jar (offline?); set ANDROID_JSON_JAR or place tools/android-json.jar to run Java tests offline."
+        for url in "${ANDROID_JSON_URLS[@]}"; do
+            if curl -fsSL --connect-timeout 10 --max-time 30 --retry 4 --retry-delay 3 --retry-all-errors -o "$JAVA_TEST_TMP/android-json.jar.part" "$url"; then
+                if echo "${ANDROID_JSON_SHA256}  $JAVA_TEST_TMP/android-json.jar.part" | sha256sum -c -; then
+                    mv "$JAVA_TEST_TMP/android-json.jar.part" "$JAVA_TEST_TMP/android-json.jar"
+                    ANDROID_JSON_LOCAL="$JAVA_TEST_TMP/android-json.jar"
+                    break
+                fi
+                rm -f "$JAVA_TEST_TMP/android-json.jar.part"
+            fi
+        done
+        if [ -z "$ANDROID_JSON_LOCAL" ]; then
+            echo "[SKIP] Unable to fetch android-json.jar from any mirror (offline?); set ANDROID_JSON_JAR or place tools/android-json.jar to run Java tests offline."
         fi
     else
         echo "[SKIP] curl not available and tools/android-json.jar absent; skipping pure-JVM Android Java unit tests."

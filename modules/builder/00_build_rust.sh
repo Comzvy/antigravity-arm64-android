@@ -103,10 +103,14 @@ fi
 # `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` is appended to (it does not replace) the
 # `rustflags` in rust/.cargo/config.toml, so `-C target-cpu=generic
 # -C target-feature=-lse` (ARMv8.0-A baseline) stays in effect.
+# Enforce 16 KiB (0x4000) PT_LOAD alignment on both NDK r26d (whose ld.lld
+# defaults to 4 KiB / 0x1000) and on-device toolchains for Android 15+ 16 KiB
+# page-size compatibility.
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384"
 if [ "$ONDEVICE_DRIVER" = "1" ]; then
     install_rpath_scrub_wrapper
     if [ -n "$RPATH_SCRUB_WRAPPER" ]; then
-        export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=--ld-path=$RPATH_SCRUB_WRAPPER"
+        export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS} -C link-arg=--ld-path=$RPATH_SCRUB_WRAPPER"
     fi
 fi
 
