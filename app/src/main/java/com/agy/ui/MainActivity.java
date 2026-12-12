@@ -59,6 +59,8 @@ public class MainActivity extends Activity
     public static final int REQUEST_VOICE_RECOGNITION = 9003;
     public static final int REQUEST_WEBVIEW_AUDIO = 9004;
     public static final int REQUEST_POST_NOTIFICATIONS = 9005;
+    public static final long PENDING_NOTIFICATION_TTL_MS = 60_000L;
+    public static final int PENDING_NOTIFICATION_MAX_ATTEMPTS = 8;
     private static final long SPLASH_TIMEOUT_MS = 60000;
     private static final long POLL_STARTUP_INTERVAL_MS = 50;
     private static final long POLL_READY_INTERVAL_MS = 1000;
@@ -80,13 +82,17 @@ public class MainActivity extends Activity
     private WebViewHost webViewHost;
     private SplashController splash;
     private FrameLayout rootLayout;
-    private com.agy.remote.RemoteSessionHost remoteSessionHost;
+    private volatile com.agy.remote.RemoteSessionHost remoteSessionHost;
+    private volatile boolean remoteDesktopShowing = false;
+    private volatile boolean awaitingNotificationSettingsResult = false;
 
     private boolean appLoaded = false;
     private boolean activityStarted = false;
     private volatile boolean activityResumed = false;
     private volatile String pendingNotificationTag = null;
     private volatile String pendingNotificationCascadeId = null;
+    private volatile long pendingNotificationCapturedAtMs = 0L;
+    private volatile int pendingNotificationAttempts = 0;
     private boolean webViewTimersSuspended = false;
     private final Object voiceStateLock = new Object();
     private volatile boolean voiceModeActive = false;
@@ -289,6 +295,7 @@ public class MainActivity extends Activity
     @Override
     public void onPageFinished(String url) {
         Log.i(TAG, "onPageFinished " + SensitiveDataRedactor.safeUrl(url));
+        syncRemoteDesktopShowingOnUiThread();
         notifyHostForegroundState(isLocalWorkspaceForegroundInternal());
         dispatchPendingNotificationClick();
     }
@@ -322,25 +329,32 @@ public class MainActivity extends Activity
     }
 
     public void openRemoteDesktopSession(final String urlOrUuid, final String name) {
-        if (remoteSessionHost != null) {
+        com.agy.remote.RemoteSessionHost host = remoteSessionHost;
+        if (host != null) {
+            remoteDesktopShowing = true;
+            notifyHostForegroundState(false);
             CoreServerService.pulseWakeLease(
                     WakeLockHolder.LEASE_REMOTE_DESKTOP,
                     WakeLockHolder.REMOTE_DESKTOP_LEASE_TIMEOUT_MS);
-            remoteSessionHost.connectDesktop(urlOrUuid, name);
+            host.connectDesktop(urlOrUuid, name);
         }
     }
 
     public void switchToLocalWorkspace() {
-        if (remoteSessionHost != null) {
-            remoteSessionHost.switchToLocal();
+        remoteDesktopShowing = false;
+        com.agy.remote.RemoteSessionHost host = remoteSessionHost;
+        if (host != null) {
+            host.switchToLocal();
             notifyHostForegroundState(activityResumed);
         }
     }
 
     public void closeRemoteDesktopSession() {
+        remoteDesktopShowing = false;
         CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
-        if (remoteSessionHost != null) {
-            remoteSessionHost.disconnectDesktop();
+        com.agy.remote.RemoteSessionHost host = remoteSessionHost;
+        if (host != null) {
+            host.disconnectDesktop();
             notifyHostForegroundState(activityResumed);
         }
     }
@@ -475,6 +489,15 @@ public class MainActivity extends Activity
         }
     }
 
+    /** Returns the live activity class (e.g. LauncherDarkActivity / LauncherLightActivity) if active. */
+    public static Class<?> getActiveLauncherClass() {
+        MainActivity act = activeActivity;
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            return act.getClass();
+        }
+        return null;
+    }
+
     /** True while MainActivity is started in the foreground (used by CoreServerService on cold bind). */
     public static boolean isForegroundActive() {
         return foregroundActive;
@@ -492,14 +515,28 @@ public class MainActivity extends Activity
         return act.isLocalWorkspaceForegroundInternal();
     }
 
+    private void syncRemoteDesktopShowingOnUiThread() {
+        com.agy.remote.RemoteSessionHost host = remoteSessionHost;
+        remoteDesktopShowing = host != null && host.isShowing();
+    }
+
     private boolean isLocalWorkspaceForegroundInternal() {
         if (!activityResumed || isFinishing() || isDestroyed()) {
             return false;
         }
+        com.agy.remote.RemoteSessionHost host = remoteSessionHost;
+        if (host == null) {
+            return true;
+        }
         try {
-            return remoteSessionHost == null || !remoteSessionHost.isShowing();
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                boolean showing = host.isShowing();
+                remoteDesktopShowing = showing;
+                return !showing;
+            }
+            return !remoteDesktopShowing;
         } catch (Throwable ignored) {
-            return activityResumed;
+            return !remoteDesktopShowing;
         }
     }
 
@@ -529,6 +566,25 @@ public class MainActivity extends Activity
         }
     }
 
+    /** Pure-Java TTL + attempt-cap check for pending notification tap dispatches. */
+    public static boolean isPendingNotificationExpired(long capturedAtMs, long nowMs, int attempts) {
+        if (attempts >= PENDING_NOTIFICATION_MAX_ATTEMPTS) {
+            return true;
+        }
+        if (capturedAtMs <= 0L) {
+            return true;
+        }
+        long age = nowMs - capturedAtMs;
+        return age < 0L || age > PENDING_NOTIFICATION_TTL_MS;
+    }
+
+    private void clearPendingNotificationClick() {
+        pendingNotificationTag = null;
+        pendingNotificationCascadeId = null;
+        pendingNotificationCapturedAtMs = 0L;
+        pendingNotificationAttempts = 0;
+    }
+
     private void captureNotificationIntent(Intent intent) {
         if (intent == null) {
             return;
@@ -538,26 +594,37 @@ public class MainActivity extends Activity
                 com.agy.core.AgentNotificationManager.EXTRA_AGENT_CASCADE_ID);
         String rawTag = intent.getStringExtra(
                 com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_TAG);
+        String authToken = intent.getStringExtra(
+                com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_AUTH_TOKEN);
         boolean isAgentNotif = com.agy.core.AgentNotificationManager.ACTION_OPEN_AGENT_NOTIFICATION
                 .equals(action)
                 || (rawCascadeId != null && !rawCascadeId.trim().isEmpty())
                 || (rawTag != null && !rawTag.trim().isEmpty());
+        try {
+            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_CASCADE_ID);
+            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_TAG);
+            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_AUTH_TOKEN);
+        } catch (Throwable ignored) {
+        }
         if (!isAgentNotif) {
+            return;
+        }
+        if (!com.agy.core.AgentNotificationManager.isVerifiedNotificationIntent(
+                authToken, action, rawTag, rawCascadeId)) {
+            Log.w(TAG, "Rejected unverified external agent notification intent");
             return;
         }
         String safeCascadeId = com.agy.core.AgentNotificationManager.sanitizeCascadeId(rawCascadeId);
         String safeTag = com.agy.core.AgentNotificationManager.sanitizeTag(rawTag, safeCascadeId);
-        try {
-            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_CASCADE_ID);
-            intent.removeExtra(com.agy.core.AgentNotificationManager.EXTRA_AGENT_NOTIFICATION_TAG);
-        } catch (Throwable ignored) {
-        }
         if (safeCascadeId.isEmpty() && safeTag.isEmpty()) {
             return;
         }
         pendingNotificationTag = safeTag;
         pendingNotificationCascadeId = safeCascadeId;
-        if (remoteSessionHost != null && remoteSessionHost.isShowing()) {
+        pendingNotificationCapturedAtMs = WakeLockHolder.monotonicNowMs();
+        pendingNotificationAttempts = 0;
+        com.agy.remote.RemoteSessionHost host = remoteSessionHost;
+        if (host != null && host.isShowing()) {
             switchToLocalWorkspace();
         }
         dispatchPendingNotificationClick();
@@ -569,9 +636,17 @@ public class MainActivity extends Activity
         if ((tag == null || tag.isEmpty()) && (cascadeId == null || cascadeId.isEmpty())) {
             return;
         }
+        if (isPendingNotificationExpired(
+                pendingNotificationCapturedAtMs,
+                WakeLockHolder.monotonicNowMs(),
+                pendingNotificationAttempts)) {
+            clearPendingNotificationClick();
+            return;
+        }
         if (!appLoaded || webViewHost == null || webViewHost.getWebView() == null) {
             return;
         }
+        final int attempt = ++pendingNotificationAttempts;
         final WebView wv = webViewHost.getWebView();
         runOnUiThread(new Runnable() {
             @Override
@@ -585,11 +660,10 @@ public class MainActivity extends Activity
                     wv.evaluateJavascript(js, new ValueCallback<String>() {
                         @Override
                         public void onReceiveValue(String value) {
-                            if ("\"ok\"".equals(value)) {
+                            if ("\"ok\"".equals(value) || attempt >= PENDING_NOTIFICATION_MAX_ATTEMPTS) {
                                 if ((tag == null ? pendingNotificationTag == null : tag.equals(pendingNotificationTag))
                                         && (cascadeId == null ? pendingNotificationCascadeId == null : cascadeId.equals(pendingNotificationCascadeId))) {
-                                    pendingNotificationTag = null;
-                                    pendingNotificationCascadeId = null;
+                                    clearPendingNotificationClick();
                                 }
                             }
                         }
@@ -600,13 +674,22 @@ public class MainActivity extends Activity
         });
     }
 
-    /** Launches Android 13+ POST_NOTIFICATIONS runtime permission dialog or delivers current state to JS. */
+    /**
+     * Ensures notification channels exist, then requests notification permission via
+     * runtime prompt (targetSdk >= 33) or App Notification Settings fallback (targetSdk < 33).
+     */
     public void requestPostNotificationsPermission() {
+        com.agy.core.AgentNotificationManager.ensureChannelsForContext(this);
         if (com.agy.core.AgentNotificationManager.hasNotificationPermission(this)) {
+            awaitingNotificationSettingsResult = false;
             deliverNotificationPermissionResult(true);
             return;
         }
-        if (Build.VERSION.SDK_INT >= 33 /* Android 13 / TIRAMISU */) {
+        int targetSdk = com.agy.core.AgentNotificationManager.resolveTargetSdkVersion(this);
+        com.agy.core.AgentNotificationManager.PermissionRequestStrategy strategy =
+                com.agy.core.AgentNotificationManager.resolvePermissionRequestStrategy(
+                        Build.VERSION.SDK_INT, targetSdk, false);
+        if (strategy == com.agy.core.AgentNotificationManager.PermissionRequestStrategy.RUNTIME_PROMPT) {
             try {
                 requestPermissions(
                         new String[]{com.agy.core.AgentNotificationManager.PERMISSION_POST_NOTIFICATIONS},
@@ -615,7 +698,24 @@ public class MainActivity extends Activity
             } catch (Throwable t) {
                 Log.w(TAG, "requestPostNotificationsPermission failed: " + t.getMessage());
             }
+        } else if (strategy == com.agy.core.AgentNotificationManager.PermissionRequestStrategy.OPEN_APP_SETTINGS) {
+            try {
+                awaitingNotificationSettingsResult = true;
+                startActivity(com.agy.core.AgentNotificationManager.buildAppNotificationSettingsIntent(this));
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "ACTION_APP_NOTIFICATION_SETTINGS failed, trying app details: " + t.getMessage());
+                try {
+                    awaitingNotificationSettingsResult = true;
+                    startActivity(com.agy.core.AgentNotificationManager.buildAppDetailsSettingsIntent(this));
+                    return;
+                } catch (Throwable t2) {
+                    awaitingNotificationSettingsResult = false;
+                    Log.w(TAG, "App notification settings fallback failed: " + t2.getMessage());
+                }
+            }
         }
+        awaitingNotificationSettingsResult = false;
         deliverNotificationPermissionResult(false);
     }
 
@@ -697,8 +797,9 @@ public class MainActivity extends Activity
     protected void onDestroy() {
         activityStarted = false;
         activityResumed = false;
-        resumedActive = false;
-        foregroundActive = false;
+        remoteDesktopShowing = false;
+        awaitingNotificationSettingsResult = false;
+        clearPendingNotificationClick();
         synchronized (voiceStateLock) {
             voiceModeActive = false;
             voiceModeExpiresAtMs = 0L;
@@ -709,14 +810,16 @@ public class MainActivity extends Activity
             voiceTranscribeCount = 0;
             voiceTranscribeExpiresAtMs = 0L;
         }
-        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_FOREGROUND);
-        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE);
-        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_STT);
-        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TTS);
-        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TRANSCRIBE);
-        CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
-        com.agy.voice.VoiceBridge.shutdown();
         if (activeActivity == this) {
+            resumedActive = false;
+            foregroundActive = false;
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_FOREGROUND);
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE);
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_STT);
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TTS);
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_VOICE_TRANSCRIBE);
+            CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_REMOTE_DESKTOP);
+            com.agy.voice.VoiceBridge.shutdown();
             activeActivity = null;
         }
         AppLifecycle.destroy(handler);
@@ -791,6 +894,7 @@ public class MainActivity extends Activity
                 WakeLockHolder.LEASE_FOREGROUND,
                 WakeLockHolder.FOREGROUND_LEASE_TIMEOUT_MS);
         CoreServerService.ensureNotificationVisible();
+        syncRemoteDesktopShowingOnUiThread();
         if (webViewTimersSuspended && webViewHost != null) {
             webViewTimersSuspended = false;
             if (remoteSessionHost == null || !remoteSessionHost.isShowing()) {
@@ -846,12 +950,18 @@ public class MainActivity extends Activity
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
         com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(this);
+        syncRemoteDesktopShowingOnUiThread();
         if (webViewHost != null) {
-            if (remoteSessionHost == null || !remoteSessionHost.isShowing()) {
+            if (!remoteDesktopShowing) {
                 AppLifecycle.resume(webViewHost.getWebView());
             } else {
                 AppLifecycle.resumeTimersOnly(webViewHost.getWebView());
             }
+        }
+        if (awaitingNotificationSettingsResult) {
+            awaitingNotificationSettingsResult = false;
+            deliverNotificationPermissionResult(
+                    com.agy.core.AgentNotificationManager.hasNotificationPermission(this));
         }
         notifyHostForegroundState(isLocalWorkspaceForegroundInternal());
         dispatchPendingNotificationClick();
@@ -1197,10 +1307,6 @@ public class MainActivity extends Activity
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQUEST_POST_NOTIFICATIONS) {
             boolean granted = com.agy.core.AgentNotificationManager.hasNotificationPermission(this);
-            if (!granted && grantResults != null && grantResults.length > 0
-                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                granted = true;
-            }
             deliverNotificationPermissionResult(granted);
             return;
         }

@@ -123,8 +123,26 @@ public final class AndroidBridgeSecurityTest {
             assertTrue("readClipboard rejected for bad token", "".equals(bridge.readClipboard(bad)));
             bridge.setTerminalContextActive(bad, true);
             assertFalse("setTerminalContextActive rejected for bad token", bridge.isTerminalContextActive());
-            passed += 5;
+            assertFalse("hasNotificationPermission rejected for bad token", bridge.hasNotificationPermission(bad));
+            assertFalse("requestNotificationPermission rejected for bad token", bridge.requestNotificationPermission(bad));
+            assertFalse("showAgentNotification rejected for bad token",
+                    bridge.showAgentNotification(bad, "tag", "Title", "Body", false, "conv-1"));
+            bridge.cancelAgentNotification(bad, "tag");
+            bridge.cancelAgentNotificationsForConversation(bad, "conv-1");
+            assertFalse("isAppInForeground rejected for bad token", bridge.isAppInForeground(bad));
+            passed += 7;
         }
+
+        // Confirm notification bridge methods fail safely when appContext is null even with valid token
+        assertFalse("hasNotificationPermission safe with null appContext", bridge.hasNotificationPermission(validToken));
+        assertFalse("requestNotificationPermission safe with null appContext", bridge.requestNotificationPermission(validToken));
+        assertFalse("showAgentNotification safe with null appContext",
+                bridge.showAgentNotification(validToken, "tag", "Title", "Body", false, "conv-1"));
+        bridge.cancelAgentNotification(validToken, "tag");
+        bridge.cancelAgentNotificationsForConversation(validToken, "conv-1");
+        assertFalse("isAppInForeground returns false without active resumed activity",
+                bridge.isAppInForeground(validToken));
+        passed += 2;
 
         // Confirm valid token toggles terminalContextActive and native reset clears it
         assertFalse("terminalContextActive defaults false", bridge.isTerminalContextActive());

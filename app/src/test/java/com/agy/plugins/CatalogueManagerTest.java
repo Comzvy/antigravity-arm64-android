@@ -13,6 +13,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
@@ -1130,6 +1131,293 @@ public final class CatalogueManagerTest {
         }
     }
 
+    private static void testMcpAuditHardeningRegressions() throws Exception {
+        Path root = createTempRoot();
+        try {
+            File filesDir = root.toFile();
+            File mcpFile = McpConfigManager.getMcpConfigFile(filesDir);
+            assertTrue("mkdir mcp config parent",
+                    mcpFile.getParentFile().isDirectory() || mcpFile.getParentFile().mkdirs());
+
+            // 1. Corrupt JSON in appendInstalledMcpFields & handleMcpRequest must NEVER log raw secrets
+            String rawSecret = "sk_CORRUPT_LOGCAT_SECRET_DO_NOT_LEAK_98765";
+            String corruptPayload = "{\"mcpServers\":{\"bad\":{\"env\":{\"API_KEY\":\"" + rawSecret + "\"}";
+            Files.write(mcpFile.toPath(), corruptPayload.getBytes(StandardCharsets.UTF_8));
+            final List<String> loggedWarnings = new ArrayList<>();
+            McpConfigManager.testWarnLogger = new McpConfigManager.WarnLogger() {
+                @Override
+                public void warn(String message) {
+                    loggedWarnings.add(message);
+                }
+            };
+            try {
+                String listed = CatalogueManager.listInstalledJson(filesDir);
+                assertFalse("listInstalledJson leaks no corrupt secret", listed.contains(rawSecret));
+                assertTrue("corrupt JSON logged warning", !loggedWarnings.isEmpty());
+                for (String w : loggedWarnings) {
+                    assertFalse("appendInstalledMcpFields log leaks no secret: " + w, w.contains(rawSecret));
+                    assertFalse("appendInstalledMcpFields log leaks no raw json: " + w, w.contains("API_KEY"));
+                }
+
+                loggedWarnings.clear();
+                JSONObject installOnCorrupt = new JSONObject();
+                installOnCorrupt.put("kind", "mcp");
+                installOnCorrupt.put("id", "other");
+                installOnCorrupt.put("transport", "stdio");
+                installOnCorrupt.put("command", "npx");
+                String corruptResp = McpConfigManager.handleMcpRequest(filesDir, installOnCorrupt);
+                assertFalse("corrupt write fails closed", new JSONObject(corruptResp).getBoolean("ok"));
+                assertFalse("corrupt write response leaks no secret", corruptResp.contains(rawSecret));
+                for (String w : loggedWarnings) {
+                    assertFalse("handleMcpRequest log leaks no secret: " + w, w.contains(rawSecret));
+                }
+
+                // Direct Android JSONTokener.syntaxError message sanitization check
+                org.json.JSONException androidStyleErr = new org.json.JSONException(
+                        "Unterminated object at character 42 of " + corruptPayload);
+                String sanitized = McpConfigManager.sanitizeJsonParseError(androidStyleErr);
+                assertTrue("sanitized error keeps char pos", sanitized.contains("at character 42"));
+                assertFalse("sanitized error drops raw secret", sanitized.contains(rawSecret));
+            } finally {
+                McpConfigManager.testWarnLogger = null;
+            }
+
+            // 2. Extended inline arg redaction (-H/--header, --key/--pwd/--pat, embedded URLs, -h safe)
+            JSONArray auditArgs = new JSONArray(Arrays.asList(
+                    "-H", "X-Api-Key: secretHdr1",
+                    "--header", "X-Auth-Token: secretHdr2",
+                    "--header", "Cookie: sid=secretCookie3",
+                    "-H=Authorization: Bearer secretHdr4",
+                    "--header=X-Api-Key: secretHdr5",
+                    "-h", "localhost",
+                    "--key=secretKey6",
+                    "--key", "secretKey7",
+                    "--pwd=secretPwd8",
+                    "--pwd", "secretPwd9",
+                    "--pat=ghp_secretPat10",
+                    "--pat", "ghp_secretPat11",
+                    "X-Api-Key: standaloneSecret12",
+                    "X-Auth-Token: standaloneSecret13",
+                    "Cookie: sid=standaloneSecret14",
+                    "URL=https://api.example.com/mcp?api_key=embedSecret15&mode=fast",
+                    "--config={\"url\":\"https://api.example.com/mcp?token=jsonSecret16&v=1\"}",
+                    "WS=wss://rt.example.com/stream?token=wsSecret17"
+            ));
+            JSONArray red = McpConfigManager.redactArgs(auditArgs);
+            String redAll = red.toString();
+            String[] forbidden = {
+                    "secretHdr1", "secretHdr2", "secretCookie3", "secretHdr4", "secretHdr5",
+                    "secretKey6", "secretKey7", "secretPwd8", "secretPwd9",
+                    "ghp_secretPat10", "ghp_secretPat11",
+                    "standaloneSecret12", "standaloneSecret13", "standaloneSecret14",
+                    "embedSecret15", "jsonSecret16", "wsSecret17"
+            };
+            for (String s : forbidden) {
+                assertFalse("extended arg redaction hides " + s, redAll.contains(s));
+            }
+            assertEq("-H value redacted", "<redacted>", red.getString(1));
+            assertEq("--header X-Auth-Token redacted", "<redacted>", red.getString(3));
+            assertEq("--header Cookie redacted", "<redacted>", red.getString(5));
+            assertEq("-H= redacted", "-H=<redacted>", red.getString(6));
+            assertEq("--header= redacted", "--header=<redacted>", red.getString(7));
+            assertEq("lowercase -h host preserved", "localhost", red.getString(9));
+            assertEq("--key= redacted", "--key=<redacted>", red.getString(10));
+            assertEq("--key split redacted", "<redacted>", red.getString(12));
+            assertEq("--pwd= redacted", "--pwd=<redacted>", red.getString(13));
+            assertEq("--pwd split redacted", "<redacted>", red.getString(15));
+            assertEq("--pat= redacted", "--pat=<redacted>", red.getString(16));
+            assertEq("--pat split redacted", "<redacted>", red.getString(18));
+            assertEq("standalone X-Api-Key redacted", "X-Api-Key: <redacted>", red.getString(19));
+            assertEq("standalone X-Auth-Token redacted", "X-Auth-Token: <redacted>", red.getString(20));
+            assertEq("standalone Cookie redacted", "Cookie: <redacted>", red.getString(21));
+            assertEq("URL= embedded query secret redacted",
+                    "URL=https://api.example.com/mcp?api_key=<redacted>&mode=fast", red.getString(22));
+            assertEq("JSON flag embedded URL token redacted",
+                    "--config={\"url\":\"https://api.example.com/mcp?token=<redacted>&v=1\"}", red.getString(23));
+            assertEq("wss:// embedded URL token redacted",
+                    "WS=wss://rt.example.com/stream?token=<redacted>", red.getString(24));
+
+            // 3. Dangerous loader/interpreter/path env keys rejected
+            Files.write(mcpFile.toPath(), "{\"mcpServers\":{}}".getBytes(StandardCharsets.UTF_8));
+            String[] dangerousKeys = {
+                    "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+                    "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS",
+                    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE",
+                    "BASH_ENV", "ENV", "IFS", "PERL5OPT", "RUBYOPT", "UV_PYTHON"
+            };
+            for (String dk : dangerousKeys) {
+                assertTrue("isDangerousEnvKey(" + dk + ")", McpConfigManager.isDangerousEnvKey(dk));
+                JSONObject req = new JSONObject();
+                req.put("kind", "mcp");
+                req.put("id", "env-test");
+                req.put("transport", "stdio");
+                req.put("command", "npx");
+                JSONObject env = new JSONObject();
+                env.put(dk, "/tmp/evil");
+                req.put("env", env);
+                JSONObject resp = new JSONObject(McpConfigManager.handleMcpRequest(filesDir, req));
+                assertFalse("reject dangerous env key " + dk, resp.getBoolean("ok"));
+            }
+            assertFalse("safe env key allowed", McpConfigManager.isDangerousEnvKey("GITHUB_PERSONAL_ACCESS_TOKEN"));
+
+            // 4. cwd validation, clearing with "", and stdio -> remote cwd removal
+            assertEq("normalize valid cwd", "/data/work/proj", McpConfigManager.validateCwd("/data//work/proj/"));
+            assertEq("root cwd valid", "/", McpConfigManager.validateCwd("/"));
+            assertEq("empty cwd allowed to clear", "", McpConfigManager.validateCwd(""));
+            String[] badCwds = {"relative/dir", "../escape", "/data/../etc", "/data/./work", "/data\\work"};
+            for (String badCwd : badCwds) {
+                boolean threw = false;
+                try {
+                    McpConfigManager.validateCwd(badCwd);
+                } catch (IllegalArgumentException expected) {
+                    threw = true;
+                }
+                assertTrue("reject bad cwd <" + badCwd + ">", threw);
+            }
+
+            JSONObject stdioWithCwd = new JSONObject();
+            stdioWithCwd.put("kind", "mcp");
+            stdioWithCwd.put("id", "cwd-srv");
+            stdioWithCwd.put("transport", "stdio");
+            stdioWithCwd.put("command", "npx");
+            stdioWithCwd.put("cwd", "/data/work");
+            assertTrue("install stdio with cwd ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, stdioWithCwd)).getBoolean("ok"));
+
+            // Clearing cwd with "" removes cwd on disk
+            JSONObject clearCwd = new JSONObject();
+            clearCwd.put("kind", "mcp");
+            clearCwd.put("id", "cwd-srv");
+            clearCwd.put("transport", "stdio");
+            clearCwd.put("command", "npx");
+            clearCwd.put("cwd", "");
+            assertTrue("clear cwd with empty string ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, clearCwd)).getBoolean("ok"));
+            JSONObject diskCleared = new JSONObject(
+                    new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            assertFalse("cwd removed when set to empty string",
+                    diskCleared.getJSONObject("mcpServers").getJSONObject("cwd-srv").has("cwd"));
+
+            // Re-add cwd, then convert stdio -> remote -> cwd must be removed
+            assertTrue("re-set cwd ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, stdioWithCwd)).getBoolean("ok"));
+            JSONObject convertRemote = new JSONObject();
+            convertRemote.put("kind", "mcp");
+            convertRemote.put("id", "cwd-srv");
+            convertRemote.put("transport", "remote");
+            convertRemote.put("serverUrl", "https://mcp.example.com/mcp");
+            assertTrue("convert stdio->remote ok",
+                    new JSONObject(McpConfigManager.handleMcpRequest(filesDir, convertRemote)).getBoolean("ok"));
+            JSONObject diskConverted = new JSONObject(
+                    new String(Files.readAllBytes(mcpFile.toPath()), StandardCharsets.UTF_8));
+            assertFalse("stale cwd removed on stdio->remote conversion",
+                    diskConverted.getJSONObject("mcpServers").getJSONObject("cwd-srv").has("cwd"));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private static void testCatalogueHardeningRegressions() throws Exception {
+        // 1. sanitizeId rejects leading '.' and unsafe chars
+        String[] badIds = {null, "", "   ", ".", "..", ".hidden", ".git", "a..b", "a/b", "a\\b", "bad id", "../evil"};
+        for (String bad : badIds) {
+            assertEq("sanitizeId rejects <" + bad + ">", "", CatalogueManager.sanitizeId(bad));
+        }
+        assertEq("sanitizeId accepts valid id", "my-skill_v1.2", CatalogueManager.sanitizeId("  my-skill_v1.2  "));
+
+        // 2. unquoteYamlScalar single-pass escape order (\\n stays literal \n, \n becomes newline)
+        assertEq("escaped backslash before n stays literal",
+                "a\\nb", CatalogueManager.unquoteYamlScalar("\"a\\\\nb\""));
+        assertEq("newline escape becomes newline",
+                "line1\nline2", CatalogueManager.unquoteYamlScalar("\"line1\\nline2\""));
+        assertEq("escaped quote unquoted",
+                "say \"hi\"", CatalogueManager.unquoteYamlScalar("\"say \\\"hi\\\"\""));
+        assertEq("single-quoted escaped apostrophe",
+                "it's", CatalogueManager.unquoteYamlScalar("'it''s'"));
+
+        // 3. ACTIVE_JOBS lock in uninstall() and unpackContainerSkills() + unrelated skill preservation
+        Path root = createTempRoot();
+        try {
+            File filesDir = root.toFile();
+            File skillsDir = new File(filesDir, ".gemini/config/skills");
+            File existingSkill = new File(skillsDir, "user-skill");
+            assertTrue("mkdir user-skill", existingSkill.mkdirs());
+            Files.write(new File(existingSkill, "SKILL.md").toPath(),
+                    "---\nname: user-skill\ndescription: original\n---\n".getBytes(StandardCharsets.UTF_8));
+
+            // Busy skill locked in ACTIVE_JOBS cannot be uninstalled
+            String lockKey = CatalogueManager.buildJobLockKey(false, "user-skill");
+            CatalogueManager.ACTIVE_JOBS.put(lockKey, Boolean.TRUE);
+            try {
+                JSONObject busyResp = new JSONObject(CatalogueManager.uninstall(filesDir, "user-skill", false));
+                assertFalse("uninstall rejects busy target", busyResp.getBoolean("ok"));
+                assertTrue("busy skill directory preserved", existingSkill.isDirectory());
+            } finally {
+                CatalogueManager.ACTIVE_JOBS.remove(lockKey);
+            }
+
+            // Prepare vault repo containing 3 child skills: user-skill (unrelated), busy-child, fresh-child
+            File repoRoot = root.resolve("vault-repo").toFile();
+            File childUnrelated = new File(repoRoot, "skills/user-skill");
+            File childBusy = new File(repoRoot, "skills/busy-child");
+            File childFresh = new File(repoRoot, "skills/fresh-child");
+            assertTrue("mkdir childUnrelated", childUnrelated.mkdirs());
+            assertTrue("mkdir childBusy", childBusy.mkdirs());
+            assertTrue("mkdir childFresh", childFresh.mkdirs());
+            Files.write(new File(childUnrelated, "SKILL.md").toPath(), "OVERWRITTEN".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(childBusy, "SKILL.md").toPath(), "BUSY".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(childFresh, "SKILL.md").toPath(), "FRESH_V1".getBytes(StandardCharsets.UTF_8));
+
+            String busyChildKey = CatalogueManager.buildJobLockKey(false, "busy-child");
+            CatalogueManager.ACTIVE_JOBS.put(busyChildKey, Boolean.TRUE);
+            try {
+                CatalogueManager.unpackContainerSkills(repoRoot, skillsDir, true, "my-vault", true);
+            } finally {
+                CatalogueManager.ACTIVE_JOBS.remove(busyChildKey);
+            }
+
+            // Unrelated skill MUST NOT be overwritten
+            String userSkillContent = new String(
+                    Files.readAllBytes(new File(existingSkill, "SKILL.md").toPath()), StandardCharsets.UTF_8);
+            assertTrue("unrelated skill not clobbered", userSkillContent.contains("original"));
+            // Busy child skill MUST be skipped
+            assertFalse("busy child skill skipped during unpack", new File(skillsDir, "busy-child").exists());
+            // Fresh child skill unpacked and marked owned by my-vault
+            assertEq("fresh child unpacked", "FRESH_V1", new String(
+                    Files.readAllBytes(new File(skillsDir, "fresh-child/SKILL.md").toPath()), StandardCharsets.UTF_8));
+            assertEq("fresh child owner marker recorded", "my-vault", new String(
+                    Files.readAllBytes(new File(skillsDir, "fresh-child/" + CatalogueManager.VAULT_OWNER_MARKER).toPath()),
+                    StandardCharsets.UTF_8).trim());
+            // Re-unpacking same vault updates its own child skill
+            Files.write(new File(childFresh, "SKILL.md").toPath(), "FRESH_V2".getBytes(StandardCharsets.UTF_8));
+            CatalogueManager.unpackContainerSkills(repoRoot, skillsDir, true, "my-vault", true);
+            assertEq("same vault updates own child skill", "FRESH_V2", new String(
+                    Files.readAllBytes(new File(skillsDir, "fresh-child/SKILL.md").toPath()), StandardCharsets.UTF_8));
+            // Active lock released after unpack
+            assertFalse("fresh-child lock released",
+                    CatalogueManager.ACTIVE_JOBS.containsKey(CatalogueManager.buildJobLockKey(false, "fresh-child")));
+
+            // Free uninstall succeeds and releases lock
+            JSONObject freeResp = new JSONObject(CatalogueManager.uninstall(filesDir, "user-skill", false));
+            assertTrue("uninstall succeeds when unlocked", freeResp.getBoolean("ok"));
+            assertFalse("uninstalled skill removed", existingSkill.exists());
+            assertFalse("uninstall releases lock", CatalogueManager.ACTIVE_JOBS.containsKey(lockKey));
+
+            // Plugin hasRules true/false check (single rulesDir.list() path)
+            File pluginWithRules = new File(filesDir, ".gemini/config/plugins/p-rules/rules");
+            assertTrue("mkdir p-rules", pluginWithRules.mkdirs());
+            Files.write(new File(pluginWithRules, "AGENTS.md").toPath(), "# rules\n".getBytes(StandardCharsets.UTF_8));
+            File pluginEmptyRules = new File(filesDir, ".gemini/config/plugins/p-empty/rules");
+            assertTrue("mkdir p-empty", pluginEmptyRules.mkdirs());
+            JSONObject listed = new JSONObject(CatalogueManager.listInstalledJson(filesDir));
+            JSONArray pDetails = listed.getJSONArray("pluginDetails");
+            assertEq("p-empty hasRules false", false, pDetails.getJSONObject(0).getBoolean("hasRules"));
+            assertEq("p-rules hasRules true", true, pDetails.getJSONObject(1).getBoolean("hasRules"));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testPinnedRtkReleaseAndSha256();
         testDownloadUrlValidation();
@@ -1141,6 +1429,8 @@ public final class CatalogueManagerTest {
         testListInstalledJsonCategoriesTagsAndSecretRedaction();
         testMcpInstallUpdateToggleUninstallAndPreservation();
         testMcpValidationSecurity();
+        testMcpAuditHardeningRegressions();
+        testCatalogueHardeningRegressions();
         System.out.println("CatalogueManagerTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

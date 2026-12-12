@@ -1,14 +1,17 @@
 package com.agy.ui.webview;
 
 import android.content.Context;
+import android.graphics.Rect;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.View;
 import android.webkit.WebView;
 
 import com.agy.bridge.AndroidBridge;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -476,6 +479,139 @@ public final class TerminalActionModeTest {
                 TerminalActionMode.isClipboardTextMimeType(true, true, false, false));
     }
 
+    private static Object allocateWithoutConstructor(Class<?> cls) throws Exception {
+        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Object unsafe = theUnsafe.get(null);
+        Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+        return alloc.invoke(unsafe, cls);
+    }
+
+    private static final class RecordingCallback2 extends ActionMode.Callback2 {
+        int createCalls;
+        int prepareCalls;
+        int clickCalls;
+        int destroyCalls;
+        int contentRectCalls;
+
+        @Override
+        public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            createCalls++;
+            menu.add(Menu.NONE, android.R.id.copy, 2, "Copy");
+            return true;
+        }
+
+        @Override
+        public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            prepareCalls++;
+            return false;
+        }
+
+        @Override
+        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            clickCalls++;
+            return true;
+        }
+
+        @Override
+        public void onDestroyActionMode(ActionMode mode) {
+            destroyCalls++;
+        }
+
+        @Override
+        public void onGetContentRect(ActionMode mode, View view, Rect outRect) {
+            contentRectCalls++;
+        }
+    }
+
+    private static void testTerminalCallback2Delegation() throws Exception {
+        // Instantiate ActionMode.Callback2 & TerminalCallback2 bypassing android.jar Stub! super ctor
+        RecordingCallback2 delegate2 = (RecordingCallback2) allocateWithoutConstructor(RecordingCallback2.class);
+        final int[] pasteClicks = {0};
+        TerminalActionMode.StateProvider activeState = new TerminalActionMode.StateProvider() {
+            @Override
+            public boolean isTerminalContextActive() {
+                return true;
+            }
+
+            @Override
+            public boolean hasClipboardText() {
+                return true;
+            }
+        };
+
+        Class<?> cb1Cls = Class.forName("com.agy.ui.webview.TerminalActionMode$TerminalCallback");
+        Constructor<?> cb1Ctor = cb1Cls.getDeclaredConstructor(
+                ActionMode.Callback.class,
+                TerminalActionMode.StateProvider.class,
+                Runnable.class,
+                String.class,
+                String.class);
+        cb1Ctor.setAccessible(true);
+        Object inner = cb1Ctor.newInstance(delegate2, activeState, new Runnable() {
+            @Override
+            public void run() {
+                pasteClicks[0]++;
+            }
+        }, "Paste", "Copy");
+
+        Class<?> cb2Cls = Class.forName("com.agy.ui.webview.TerminalActionMode$TerminalCallback2");
+        ActionMode.Callback2 wrapped2 = (ActionMode.Callback2) allocateWithoutConstructor(cb2Cls);
+        Field delegate2Field = cb2Cls.getDeclaredField("delegate2");
+        delegate2Field.setAccessible(true);
+        delegate2Field.set(wrapped2, delegate2);
+        Field innerField = cb2Cls.getDeclaredField("inner");
+        innerField.setAccessible(true);
+        innerField.set(wrapped2, inner);
+
+        FakeMenu menu = new FakeMenu();
+        assertTrue("TerminalCallback2 onCreateActionMode returns true",
+                wrapped2.onCreateActionMode(null, menu.proxy));
+        assertEq("delegate2 onCreateActionMode called", Integer.valueOf(1), Integer.valueOf(delegate2.createCalls));
+        assertTrue("TerminalCallback2 injects Paste",
+                menu.proxy.findItem(TerminalActionMode.MENU_ID_TERMINAL_PASTE) != null);
+
+        wrapped2.onPrepareActionMode(null, menu.proxy);
+        assertEq("delegate2 onPrepareActionMode called", Integer.valueOf(1), Integer.valueOf(delegate2.prepareCalls));
+
+        MenuItem pasteItem = menu.proxy.findItem(TerminalActionMode.MENU_ID_TERMINAL_PASTE);
+        assertTrue("TerminalCallback2 handles Paste click", wrapped2.onActionItemClicked(null, pasteItem));
+        assertEq("TerminalCallback2 pasteAction invoked", Integer.valueOf(1), Integer.valueOf(pasteClicks[0]));
+        assertEq("delegate2 not invoked for Paste click", Integer.valueOf(0), Integer.valueOf(delegate2.clickCalls));
+
+        wrapped2.onGetContentRect(null, null, null);
+        assertEq("TerminalCallback2 delegates onGetContentRect",
+                Integer.valueOf(1), Integer.valueOf(delegate2.contentRectCalls));
+
+        wrapped2.onDestroyActionMode(null);
+        assertEq("TerminalCallback2 delegates onDestroyActionMode",
+                Integer.valueOf(1), Integer.valueOf(delegate2.destroyCalls));
+
+        // Double-wrap guard preserves TerminalCallback2 identity
+        assertTrue("wrapPlainCallback does not double-wrap TerminalCallback2",
+                TerminalActionMode.wrapPlainCallback(wrapped2, activeState, null, "Paste", "Copy") == wrapped2);
+    }
+
+    private static void testWebViewClientOnPageStartedResetsTerminalContext() throws Exception {
+        Constructor<AndroidBridge> bridgeCtor = AndroidBridge.class.getDeclaredConstructor(
+                Class.forName("com.agy.bridge.ThemeBridge"));
+        bridgeCtor.setAccessible(true);
+        AndroidBridge bridge = bridgeCtor.newInstance(new Object[]{null});
+        String token = bridge.getBlobBridgeToken();
+
+        bridge.setTerminalContextActive(token, true);
+        assertTrue("terminal context active before onPageStarted", bridge.isTerminalContextActive());
+
+        AgyWebViewClient client = (AgyWebViewClient) allocateWithoutConstructor(AgyWebViewClient.class);
+        Field bridgeField = AgyWebViewClient.class.getDeclaredField("bridge");
+        bridgeField.setAccessible(true);
+        bridgeField.set(client, bridge);
+
+        client.onPageStarted(null, "about:blank", null);
+        assertFalse("onPageStarted resets terminalContextActive to false", bridge.isTerminalContextActive());
+    }
+
     public static void main(String[] args) throws Exception {
         testAgyWebViewContract();
         testConversationUntouchedWhenInactive();
@@ -483,6 +619,8 @@ public final class TerminalActionModeTest {
         testActionModeLifecycleAndClickDispatch();
         testFinishBeforePasteOrdering();
         testClipboardMimePredicate();
+        testTerminalCallback2Delegation();
+        testWebViewClientOnPageStartedResetsTerminalContext();
         System.out.println("TerminalActionModeTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

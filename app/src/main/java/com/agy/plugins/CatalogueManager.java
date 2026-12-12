@@ -79,7 +79,8 @@ public final class CatalogueManager {
                     + "Truncated results state their recovery path in their own output. "
                     + "Re-run a command as `rtk bypass <cmd>` only when its result is unusable: empty when output was clearly expected, contradicting its exit code, or garbled.\n";
 
-    private static final ConcurrentHashMap<String, Boolean> ACTIVE_JOBS = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<String, Boolean> ACTIVE_JOBS = new ConcurrentHashMap<>();
+    static final String VAULT_OWNER_MARKER = ".agy-vault-owner";
 
     private CatalogueManager() {
     }
@@ -398,7 +399,8 @@ public final class CatalogueManager {
                 Collections.sort(childSkills);
                 obj.put("skills", toJsonArray(childSkills));
                 File rulesDir = new File(dir, "rules");
-                obj.put("hasRules", rulesDir.isDirectory() && rulesDir.list() != null && rulesDir.list().length > 0);
+                String[] ruleEntries = rulesDir.isDirectory() ? rulesDir.list() : null;
+                obj.put("hasRules", ruleEntries != null && ruleEntries.length > 0);
                 arr.put(obj);
             } catch (Exception ignored) {
             }
@@ -942,14 +944,43 @@ public final class CatalogueManager {
         outLastIdx[0] = idx - 1;
     }
 
-    private static String unquoteYamlScalar(String s) {
+    static String unquoteYamlScalar(String s) {
         if (s == null) {
             return "";
         }
         String t = s.trim();
         if (t.length() >= 2 && t.startsWith("\"") && t.endsWith("\"")) {
             String inner = t.substring(1, t.length() - 1);
-            return inner.replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n").trim();
+            StringBuilder sb = new StringBuilder(inner.length());
+            for (int i = 0; i < inner.length(); i++) {
+                char c = inner.charAt(i);
+                if (c == '\\' && i + 1 < inner.length()) {
+                    char next = inner.charAt(i + 1);
+                    if (next == '\\') {
+                        sb.append('\\');
+                        i++;
+                        continue;
+                    } else if (next == '"') {
+                        sb.append('"');
+                        i++;
+                        continue;
+                    } else if (next == 'n') {
+                        sb.append('\n');
+                        i++;
+                        continue;
+                    } else if (next == 'r') {
+                        sb.append('\r');
+                        i++;
+                        continue;
+                    } else if (next == 't') {
+                        sb.append('\t');
+                        i++;
+                        continue;
+                    }
+                }
+                sb.append(c);
+            }
+            return sb.toString().trim();
         }
         if (t.length() >= 2 && t.startsWith("'") && t.endsWith("'")) {
             String inner = t.substring(1, t.length() - 1);
@@ -1005,11 +1036,35 @@ public final class CatalogueManager {
         if (rawId == null) {
             return "";
         }
-        String cleaned = rawId.trim().replaceAll("[^a-zA-Z0-9._-]", "");
-        if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned) || cleaned.contains("..")) {
+        String trimmed = rawId.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 128
+                || trimmed.charAt(0) == '.'
+                || trimmed.contains("..")) {
             return "";
         }
-        return cleaned;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                return "";
+            }
+        }
+        return trimmed;
+    }
+
+    static String buildJobLockKey(boolean isPlugin, String safeId) {
+        return (isPlugin ? "plugin:" : "skill:") + safeId;
+    }
+
+    private static void safeLogWarn(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (Throwable ignored) {
+            // Pure-JVM unit tests use android.jar stubs
+        }
     }
 
     public static String installAsync(final Context context, final String itemJson, final EventEmitter emitter) {
@@ -1033,40 +1088,53 @@ public final class CatalogueManager {
                 return out.toString();
             }
 
-            final String lockKey = (isPlugin ? "plugin:" : "skill:") + safeId;
+            final String lockKey = buildJobLockKey(isPlugin, safeId);
             if (ACTIVE_JOBS.putIfAbsent(lockKey, Boolean.TRUE) != null) {
                 out.put("ok", false);
                 out.put("error", "Installation already in progress for " + safeId);
                 return out.toString();
             }
 
-            final String jobId = UUID.randomUUID().toString();
-            final Context appCtx = context.getApplicationContext();
+            boolean workerStarted = false;
+            try {
+                final String jobId = UUID.randomUUID().toString();
+                final Context appCtx = context != null ? context.getApplicationContext() : null;
+                if (appCtx == null) {
+                    out.put("ok", false);
+                    out.put("error", "App context unavailable");
+                    return out.toString();
+                }
 
-            Thread worker = new Thread(() -> {
-                try {
-                    emitSafe(emitter, jobId, safeId, isPlugin, "starting",
-                            "Starting installation of " + name + "...", false, true);
-                    if (isPlugin) {
-                        installPlugin(appCtx, jobId, safeId, name, description, repoUrl, emitter);
-                    } else {
-                        installSkill(appCtx, jobId, safeId, name, description, repoUrl, subPath, emitter);
+                Thread worker = new Thread(() -> {
+                    try {
+                        emitSafe(emitter, jobId, safeId, isPlugin, "starting",
+                                "Starting installation of " + name + "...", false, true);
+                        if (isPlugin) {
+                            installPlugin(appCtx, jobId, safeId, name, description, repoUrl, emitter);
+                        } else {
+                            installSkill(appCtx, jobId, safeId, name, description, repoUrl, subPath, emitter);
+                        }
+                        emitSafe(emitter, jobId, safeId, isPlugin, "done",
+                                (isPlugin ? "Plugin " : "Skill ") + name + " installed and ready.", true, true);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Install failed for " + safeId + ": " + t.getMessage(), t);
+                        String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        emitSafe(emitter, jobId, safeId, isPlugin, "error", "Failed: " + err, true, false);
+                    } finally {
+                        ACTIVE_JOBS.remove(lockKey);
                     }
-                    emitSafe(emitter, jobId, safeId, isPlugin, "done",
-                            (isPlugin ? "Plugin " : "Skill ") + name + " installed and ready.", true, true);
-                } catch (Throwable t) {
-                    Log.e(TAG, "Install failed for " + safeId + ": " + t.getMessage(), t);
-                    String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                    emitSafe(emitter, jobId, safeId, isPlugin, "error", "Failed: " + err, true, false);
-                } finally {
+                }, "CatalogueInstaller-" + safeId);
+                worker.start();
+                workerStarted = true;
+
+                out.put("ok", true);
+                out.put("jobId", jobId);
+                out.put("id", safeId);
+            } finally {
+                if (!workerStarted) {
                     ACTIVE_JOBS.remove(lockKey);
                 }
-            }, "CatalogueInstaller-" + safeId);
-            worker.start();
-
-            out.put("ok", true);
-            out.put("jobId", jobId);
-            out.put("id", safeId);
+            }
         } catch (Exception e) {
             try {
                 out.put("ok", false);
@@ -1078,24 +1146,43 @@ public final class CatalogueManager {
     }
 
     public static String uninstall(Context context, String id, boolean isPlugin) {
+        return uninstall(context != null ? context.getFilesDir() : null, id, isPlugin);
+    }
+
+    static String uninstall(File filesDir, String id, boolean isPlugin) {
         JSONObject out = new JSONObject();
         try {
+            if (filesDir == null) {
+                out.put("ok", false);
+                out.put("error", "App files directory unavailable");
+                return out.toString();
+            }
             String safeId = sanitizeId(id);
             if (safeId.isEmpty()) {
                 out.put("ok", false);
                 out.put("error", "Invalid item id");
                 return out.toString();
             }
-            File parent = isPlugin ? getPluginsDir(context) : getSkillsDir(context);
-            File target = new File(parent, safeId);
-            if (!PathSafety.isInside(parent, target) || target.equals(parent)) {
+            String lockKey = buildJobLockKey(isPlugin, safeId);
+            if (ACTIVE_JOBS.putIfAbsent(lockKey, Boolean.TRUE) != null) {
                 out.put("ok", false);
-                out.put("error", "Invalid target path");
+                out.put("error", "Operation already in progress for " + safeId);
                 return out.toString();
             }
-            deleteRecursive(target);
-            out.put("ok", true);
-            out.put("id", safeId);
+            try {
+                File parent = new File(filesDir, isPlugin ? ".gemini/config/plugins" : ".gemini/config/skills");
+                File target = new File(parent, safeId);
+                if (!PathSafety.isInside(parent, target) || target.equals(parent)) {
+                    out.put("ok", false);
+                    out.put("error", "Invalid target path");
+                    return out.toString();
+                }
+                deleteRecursive(target);
+                out.put("ok", true);
+                out.put("id", safeId);
+            } finally {
+                ACTIVE_JOBS.remove(lockKey);
+            }
         } catch (Exception e) {
             try {
                 out.put("ok", false);
@@ -1154,7 +1241,7 @@ public final class CatalogueManager {
             deleteRecursive(targetDir);
             copyDirectory(repoRoot, targetDir);
             ensurePluginManifestAndRules(targetDir, safeId, name, description, repoRoot);
-            unpackContainerSkills(repoRoot, new File(targetDir, "skills"), false);
+            unpackContainerSkills(repoRoot, new File(targetDir, "skills"), false, null, false);
             makeScriptsExecutable(targetDir);
         } finally {
             deleteRecursive(workDir);
@@ -1223,7 +1310,7 @@ public final class CatalogueManager {
                 downloadToFile(resolveGitHubArchiveUrl(repoUrl), zipFile);
                 unzipSafely(zipFile, extractDir);
                 File repoRoot = findSingleRootDir(extractDir);
-                unpackContainerSkills(repoRoot, new File(targetDir, "skills"), false);
+                unpackContainerSkills(repoRoot, new File(targetDir, "skills"), false, null, false);
             } catch (Exception e) {
                 Log.w(TAG, "Optional RTK skills archive fetch skipped: " + e.getMessage());
             } finally {
@@ -1344,7 +1431,7 @@ public final class CatalogueManager {
             } else {
                 copyDirectory(repoRoot, targetDir);
                 // Also unpack individual child skills in vault repos so language_server discovers them directly
-                unpackContainerSkills(repoRoot, skillsDir, true);
+                unpackContainerSkills(repoRoot, skillsDir, true, safeId, true);
             }
             ensureSkillMd(targetDir, safeId, name, description);
             makeScriptsExecutable(targetDir);
@@ -1459,7 +1546,8 @@ public final class CatalogueManager {
         }
     }
 
-    private static void unpackContainerSkills(File repoRoot, File destSkillsDir, boolean requireSkillMd)
+    static void unpackContainerSkills(File repoRoot, File destSkillsDir, boolean requireSkillMd,
+                                      String ownerSkillId, boolean sharedSkillsDir)
             throws IOException {
         if (repoRoot == null || !repoRoot.isDirectory()) {
             return;
@@ -1484,20 +1572,61 @@ public final class CatalogueManager {
                 if (requireSkillMd && !new File(child, "SKILL.md").isFile()) {
                     continue;
                 }
-                if (!destSkillsDir.isDirectory()) {
-                    destSkillsDir.mkdirs();
-                }
-                File outChild = new File(destSkillsDir, cname);
-                if (!PathSafety.isInside(destSkillsDir, outChild)) {
+                if (sharedSkillsDir && cname.equals(ownerSkillId)) {
                     continue;
                 }
-                if (!outChild.getCanonicalPath().equals(child.getCanonicalPath())) {
-                    deleteRecursive(outChild);
-                    copyDirectory(child, outChild);
-                    makeScriptsExecutable(outChild);
+                String childLockKey = buildJobLockKey(false, cname);
+                boolean acquiredLock = false;
+                if (sharedSkillsDir) {
+                    if (ACTIVE_JOBS.putIfAbsent(childLockKey, Boolean.TRUE) != null) {
+                        safeLogWarn("Skipping unpack of busy skill target: " + cname);
+                        continue;
+                    }
+                    acquiredLock = true;
+                }
+                try {
+                    if (!destSkillsDir.isDirectory()) {
+                        destSkillsDir.mkdirs();
+                    }
+                    File outChild = new File(destSkillsDir, cname);
+                    if (!PathSafety.isInside(destSkillsDir, outChild)) {
+                        continue;
+                    }
+                    if (sharedSkillsDir && !canOverwriteSharedSkill(outChild, ownerSkillId)) {
+                        safeLogWarn("Refusing to overwrite unrelated installed skill: " + cname);
+                        continue;
+                    }
+                    if (!outChild.getCanonicalPath().equals(child.getCanonicalPath())) {
+                        deleteRecursive(outChild);
+                        copyDirectory(child, outChild);
+                        if (sharedSkillsDir && ownerSkillId != null && !ownerSkillId.isEmpty()) {
+                            AtomicFileWriter.writeText(
+                                    new File(outChild, VAULT_OWNER_MARKER), ownerSkillId + "\n");
+                        }
+                        makeScriptsExecutable(outChild);
+                    }
+                } finally {
+                    if (acquiredLock) {
+                        ACTIVE_JOBS.remove(childLockKey);
+                    }
                 }
             }
         }
+    }
+
+    private static boolean canOverwriteSharedSkill(File outChild, String ownerSkillId) {
+        if (!outChild.exists()) {
+            return true;
+        }
+        if (ownerSkillId == null || ownerSkillId.isEmpty()) {
+            return false;
+        }
+        File marker = new File(outChild, VAULT_OWNER_MARKER);
+        if (!marker.isFile()) {
+            return false;
+        }
+        String recorded = readBoundedUtf8(marker, 256).trim();
+        return ownerSkillId.equals(recorded);
     }
 
     private static void makeScriptsExecutable(File root) {
@@ -1669,65 +1798,64 @@ public final class CatalogueManager {
         for (int redirect = 0; redirect < 6; redirect++) {
             validateDownloadUrl(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(30000);
-            conn.setReadTimeout(60000);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "Antigravity-Android");
-            int code = conn.getResponseCode();
-            if (code == HttpURLConnection.HTTP_MOVED_PERM
-                    || code == HttpURLConnection.HTTP_MOVED_TEMP
-                    || code == 307 || code == 308) {
-                String loc = conn.getHeaderField("Location");
-                conn.disconnect();
-                if (loc == null || loc.trim().isEmpty()) {
-                    throw new IOException("Redirect without Location header from " + currentUrl);
-                }
-                String trimmedLoc = loc.trim();
-                String lowerLoc = trimmedLoc.toLowerCase(Locale.US);
-                if (lowerLoc.contains("..") || lowerLoc.contains("\\")
-                        || lowerLoc.contains("%5c")
-                        || lowerLoc.contains("%2e%2e")
-                        || lowerLoc.contains(".%2e")
-                        || lowerLoc.contains("%2e.")) {
-                    throw new IOException("Unsafe redirect Location path: " + trimmedLoc);
-                }
-                if (lowerLoc.startsWith("https://") || lowerLoc.startsWith("http://")) {
-                    currentUrl = trimmedLoc;
-                } else {
-                    currentUrl = new URL(new URL(currentUrl), trimmedLoc).toString();
-                }
-                validateDownloadUrl(currentUrl);
-                continue;
-            }
-            if (code < 200 || code >= 300) {
-                conn.disconnect();
-                throw new IOException("HTTP " + code + " downloading " + currentUrl);
-            }
-            long contentLength = conn.getContentLengthLong();
-            if (contentLength > MAX_DOWNLOAD_BYTES) {
-                conn.disconnect();
-                throw new IOException("Download exceeds maximum allowed size (" + MAX_DOWNLOAD_BYTES + " bytes)");
-            }
-            long totalRead = 0L;
-            try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
-                 OutputStream out = new BufferedOutputStream(new FileOutputStream(destFile), 65536)) {
-                byte[] buf = new byte[32768];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    totalRead += n;
-                    if (totalRead > MAX_DOWNLOAD_BYTES) {
-                        throw new IOException("Download exceeds maximum allowed size (" + MAX_DOWNLOAD_BYTES + " bytes)");
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(30000);
+                conn.setReadTimeout(60000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "Antigravity-Android");
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) {
+                        throw new IOException("Redirect without Location header from " + currentUrl);
                     }
-                    out.write(buf, 0, n);
+                    String trimmedLoc = loc.trim();
+                    String lowerLoc = trimmedLoc.toLowerCase(Locale.US);
+                    if (lowerLoc.contains("..") || lowerLoc.contains("\\")
+                            || lowerLoc.contains("%5c")
+                            || lowerLoc.contains("%2e%2e")
+                            || lowerLoc.contains(".%2e")
+                            || lowerLoc.contains("%2e.")) {
+                        throw new IOException("Unsafe redirect Location path: " + trimmedLoc);
+                    }
+                    if (lowerLoc.startsWith("https://") || lowerLoc.startsWith("http://")) {
+                        currentUrl = trimmedLoc;
+                    } else {
+                        currentUrl = new URL(new URL(currentUrl), trimmedLoc).toString();
+                    }
+                    validateDownloadUrl(currentUrl);
+                    continue;
                 }
-            } catch (IOException e) {
-                destFile.delete();
-                throw e;
+                if (code < 200 || code >= 300) {
+                    throw new IOException("HTTP " + code + " downloading " + currentUrl);
+                }
+                long contentLength = conn.getContentLengthLong();
+                if (contentLength > MAX_DOWNLOAD_BYTES) {
+                    throw new IOException("Download exceeds maximum allowed size (" + MAX_DOWNLOAD_BYTES + " bytes)");
+                }
+                long totalRead = 0L;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
+                     OutputStream out = new BufferedOutputStream(new FileOutputStream(destFile), 65536)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        totalRead += n;
+                        if (totalRead > MAX_DOWNLOAD_BYTES) {
+                            throw new IOException("Download exceeds maximum allowed size (" + MAX_DOWNLOAD_BYTES + " bytes)");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                } catch (IOException e) {
+                    destFile.delete();
+                    throw e;
+                }
+                return;
             } finally {
                 conn.disconnect();
             }
-            return;
         }
         throw new IOException("Too many HTTP redirects downloading " + urlStr);
     }

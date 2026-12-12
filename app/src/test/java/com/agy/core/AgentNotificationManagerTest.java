@@ -1,11 +1,18 @@
 package com.agy.core;
 
+import android.app.Notification;
 import android.app.NotificationManager;
 import android.webkit.JavascriptInterface;
 
 import com.agy.bridge.AndroidBridge;
+import com.agy.ui.MainActivity;
+import com.agy.ui.launcher.LauncherDarkActivity;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Pure-JVM unit tests for {@link AgentNotificationManager} channel isolation,
@@ -227,7 +234,8 @@ public final class AgentNotificationManagerTest {
         AgentNotificationManager.cancelByCascadeId(null, "c1");
         AgentNotificationManager.cancelByCascadeId(null, null);
         AgentNotificationManager.ensureChannels(null);
-        passed += 5;
+        AgentNotificationManager.ensureChannelsForContext(null);
+        passed += 6;
     }
 
     private static void assertBridgeMethod(String name, Class<?> returnType, Class<?>... params)
@@ -268,6 +276,187 @@ public final class AgentNotificationManagerTest {
         assertBridgeMethodAbsent("isAppInForeground");
     }
 
+    private static void testPrivacyTrampolineAndAntiSpoofing() throws Exception {
+        // Lockscreen privacy: channels and notifications use VISIBILITY_PRIVATE
+        assertEq("lockscreen visibility is VISIBILITY_PRIVATE",
+                Notification.VISIBILITY_PRIVATE,
+                AgentNotificationManager.LOCKSCREEN_VISIBILITY);
+
+        // Tap target uses non-exported trampoline, never hardcoded MainActivity
+        assertEq("tap target is AgentNotificationTrampolineActivity",
+                AgentNotificationTrampolineActivity.class,
+                AgentNotificationManager.TAP_TARGET_ACTIVITY);
+
+        // Active launcher resolution prefers live activity, falls back to launcher, then MainActivity
+        assertEq("resolve prefers live LauncherDarkActivity",
+                LauncherDarkActivity.class.getName(),
+                AgentNotificationTrampolineActivity.resolveTargetActivityName(
+                        LauncherDarkActivity.class, "com.agy.ui.launcher.LauncherLightActivity"));
+        assertEq("resolve falls back to manifest launcher when no live activity",
+                "com.agy.ui.launcher.LauncherLightActivity",
+                AgentNotificationTrampolineActivity.resolveTargetActivityName(
+                        null, "com.agy.ui.launcher.LauncherLightActivity"));
+        assertEq("resolve falls back to MainActivity when neither present",
+                MainActivity.class.getName(),
+                AgentNotificationTrampolineActivity.resolveTargetActivityName(null, null));
+
+        // Unique data URI per tag prevents FNV-1a PendingIntent bucket collisions
+        String uriA = AgentNotificationManager.buildTapUriString("tag-alpha");
+        String uriB = AgentNotificationManager.buildTapUriString("tag-beta");
+        assertTrue("tap URI uses agy-notif scheme", uriA.startsWith("agy-notif:"));
+        assertTrue("distinct tags produce distinct tap URIs", !uriA.equals(uriB));
+
+        // Constant-time per-process trampoline token prevents external spoofing
+        String token = AgentNotificationManager.getNotificationIntentToken();
+        assertTrue("trampoline token is 64-char hex", token != null && token.matches("^[0-9a-f]{64}$"));
+        assertTrue("valid trampoline token matches",
+                AgentNotificationManager.matchesNotificationIntentToken(token));
+        assertFalse("null trampoline token rejected",
+                AgentNotificationManager.matchesNotificationIntentToken(null));
+        assertFalse("empty trampoline token rejected",
+                AgentNotificationManager.matchesNotificationIntentToken(""));
+        String forged = (token.charAt(0) == 'f' ? "0" : "f") + token.substring(1);
+        assertFalse("forged trampoline token rejected",
+                AgentNotificationManager.matchesNotificationIntentToken(forged));
+
+        // Spoofed external intent without valid token is rejected even with valid action/extras
+        assertFalse("spoofed intent without token rejected",
+                AgentNotificationManager.isVerifiedNotificationIntent(
+                        null,
+                        AgentNotificationManager.ACTION_OPEN_AGENT_NOTIFICATION,
+                        "tag-1",
+                        "conv-1"));
+        assertFalse("spoofed intent with wrong token rejected",
+                AgentNotificationManager.isVerifiedNotificationIntent(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                        AgentNotificationManager.ACTION_OPEN_AGENT_NOTIFICATION,
+                        "tag-1",
+                        "conv-1"));
+        assertTrue("verified trampoline intent accepted",
+                AgentNotificationManager.isVerifiedNotificationIntent(
+                        token,
+                        AgentNotificationManager.ACTION_OPEN_AGENT_NOTIFICATION,
+                        "tag-1",
+                        "conv-1"));
+        assertFalse("verified token with no notification payload ignored",
+                AgentNotificationManager.isVerifiedNotificationIntent(token, "android.intent.action.MAIN", "", ""));
+    }
+
+    private static void testApi33PermissionStrategyAndNoOverride() {
+        // Under targetSdk 28 on API 33+, programmatic requestPermissions auto-denies -> OPEN_APP_SETTINGS
+        assertEq("API 33 targetSdk 28 uses OPEN_APP_SETTINGS",
+                AgentNotificationManager.PermissionRequestStrategy.OPEN_APP_SETTINGS,
+                AgentNotificationManager.resolvePermissionRequestStrategy(33, 28, false));
+        assertEq("API 35 targetSdk 28 uses OPEN_APP_SETTINGS",
+                AgentNotificationManager.PermissionRequestStrategy.OPEN_APP_SETTINGS,
+                AgentNotificationManager.resolvePermissionRequestStrategy(35, 28, false));
+        assertEq("API 33 targetSdk 33 uses RUNTIME_PROMPT",
+                AgentNotificationManager.PermissionRequestStrategy.RUNTIME_PROMPT,
+                AgentNotificationManager.resolvePermissionRequestStrategy(33, 33, false));
+        assertEq("already granted returns ALREADY_GRANTED",
+                AgentNotificationManager.PermissionRequestStrategy.ALREADY_GRANTED,
+                AgentNotificationManager.resolvePermissionRequestStrategy(33, 28, true));
+        assertEq("API 31 disabled uses OPEN_APP_SETTINGS",
+                AgentNotificationManager.PermissionRequestStrategy.OPEN_APP_SETTINGS,
+                AgentNotificationManager.resolvePermissionRequestStrategy(31, 28, false));
+        assertEq("API 25 disabled returns UNAVAILABLE",
+                AgentNotificationManager.PermissionRequestStrategy.UNAVAILABLE,
+                AgentNotificationManager.resolvePermissionRequestStrategy(25, 28, false));
+
+        // areNotificationsEnabled == false must NEVER be overridden to true
+        assertFalse("areNotificationsEnabled=false never overridden on API 33",
+                AgentNotificationManager.resolveEffectivePermissionGranted(false, 33, true));
+        assertFalse("areNotificationsEnabled=false never overridden on API 28",
+                AgentNotificationManager.resolveEffectivePermissionGranted(false, 28, true));
+        assertFalse("POST_NOTIFICATIONS denied on API 33 returns false",
+                AgentNotificationManager.resolveEffectivePermissionGranted(true, 33, false));
+        assertTrue("both enabled and granted on API 33 returns true",
+                AgentNotificationManager.resolveEffectivePermissionGranted(true, 33, true));
+        assertTrue("enabled on API 32 returns true",
+                AgentNotificationManager.resolveEffectivePermissionGranted(true, 32, false));
+    }
+
+    private static void testRateLimitingAndActiveCapEviction() {
+        AgentNotificationManager.resetRateLimiterForTests();
+        try {
+            long t0 = 100_000L;
+            // Per-tag cooldown blocks immediate duplicate bursts
+            assertTrue("first post for tag-a allowed",
+                    AgentNotificationManager.tryAcquirePostSlot("tag-a", t0));
+            assertFalse("rapid duplicate for tag-a blocked by cooldown",
+                    AgentNotificationManager.tryAcquirePostSlot("tag-a", t0 + 500L));
+            assertTrue("tag-a allowed again after cooldown",
+                    AgentNotificationManager.tryAcquirePostSlot("tag-a", t0 + AgentNotificationManager.PER_TAG_COOLDOWN_MS));
+
+            // Sliding-window cap blocks bursts exceeding RATE_LIMIT_MAX_PER_WINDOW
+            AgentNotificationManager.resetRateLimiterForTests();
+            for (int i = 0; i < AgentNotificationManager.RATE_LIMIT_MAX_PER_WINDOW; i++) {
+                assertTrue("window slot " + i + " allowed",
+                        AgentNotificationManager.tryAcquirePostSlot("burst-" + i, t0 + i * 10L));
+            }
+            assertFalse("exceeding sliding window blocked",
+                    AgentNotificationManager.tryAcquirePostSlot("burst-overflow", t0 + 500L));
+            assertTrue("allowed once sliding window expires",
+                    AgentNotificationManager.tryAcquirePostSlot(
+                            "burst-after", t0 + AgentNotificationManager.RATE_LIMIT_WINDOW_MS + 1L));
+        } finally {
+            AgentNotificationManager.resetRateLimiterForTests();
+        }
+
+        // Active notification cap selects oldest entries for eviction and ignores same-tag updates
+        List<AgentNotificationManager.ActiveEntry> active = new ArrayList<>();
+        for (int i = 0; i < AgentNotificationManager.MAX_ACTIVE_NOTIFICATIONS; i++) {
+            String t = "agy_agent:conv-" + i;
+            active.add(new AgentNotificationManager.ActiveEntry(t, 300000 + i, 1000L + i * 100L));
+        }
+        // Updating an already-active notification does not evict anything
+        List<AgentNotificationManager.ActiveEntry> sameUpdate =
+                AgentNotificationManager.selectEvictionsForCap(
+                        active, "agy_agent:conv-5", 300005, AgentNotificationManager.MAX_ACTIVE_NOTIFICATIONS);
+        assertEq("updating existing active tag evicts 0", 0, sameUpdate.size());
+
+        // Adding a 25th distinct notification evicts the single oldest entry (conv-0)
+        List<AgentNotificationManager.ActiveEntry> newEvict =
+                AgentNotificationManager.selectEvictionsForCap(
+                        active, "agy_agent:conv-new", 300999, AgentNotificationManager.MAX_ACTIVE_NOTIFICATIONS);
+        assertEq("inserting at cap evicts 1 oldest", 1, newEvict.size());
+        assertEq("oldest entry evicted first", "agy_agent:conv-0", newEvict.get(0).androidTag);
+
+        // Over-cap list evicts oldest entries in chronological order
+        active.add(new AgentNotificationManager.ActiveEntry("agy_agent:conv-extra", 300500, 500L));
+        List<AgentNotificationManager.ActiveEntry> multiEvict =
+                AgentNotificationManager.selectEvictionsForCap(
+                        active, "agy_agent:conv-new2", 300998, AgentNotificationManager.MAX_ACTIVE_NOTIFICATIONS);
+        assertEq("over-cap evicts 2 oldest", 2, multiEvict.size());
+        assertEq("earliest postTimeMs evicted first", "agy_agent:conv-extra", multiEvict.get(0).androidTag);
+        assertEq("second earliest evicted next", "agy_agent:conv-0", multiEvict.get(1).androidTag);
+    }
+
+    private static void testMainActivityPendingTtlAndVolatileFields() throws Exception {
+        long t0 = 50_000L;
+        assertFalse("fresh pending click not expired",
+                MainActivity.isPendingNotificationExpired(t0, t0, 0));
+        assertFalse("within TTL and below max attempts not expired",
+                MainActivity.isPendingNotificationExpired(
+                        t0, t0 + MainActivity.PENDING_NOTIFICATION_TTL_MS,
+                        MainActivity.PENDING_NOTIFICATION_MAX_ATTEMPTS - 1));
+        assertTrue("exceeding TTL expires pending click",
+                MainActivity.isPendingNotificationExpired(
+                        t0, t0 + MainActivity.PENDING_NOTIFICATION_TTL_MS + 1L, 0));
+        assertTrue("reaching max attempts expires pending click",
+                MainActivity.isPendingNotificationExpired(
+                        t0, t0 + 100L, MainActivity.PENDING_NOTIFICATION_MAX_ATTEMPTS));
+        assertTrue("zero capturedAt expires",
+                MainActivity.isPendingNotificationExpired(0L, t0, 0));
+
+        Field hostField = MainActivity.class.getDeclaredField("remoteSessionHost");
+        assertTrue("MainActivity.remoteSessionHost is volatile",
+                Modifier.isVolatile(hostField.getModifiers()));
+        Field showingField = MainActivity.class.getDeclaredField("remoteDesktopShowing");
+        assertTrue("MainActivity.remoteDesktopShowing is volatile",
+                Modifier.isVolatile(showingField.getModifiers()));
+    }
+
     public static void main(String[] args) throws Exception {
         testChannelConstantsAndIsolation();
         testNotificationIdRangeAndDeterminism();
@@ -275,6 +464,10 @@ public final class AgentNotificationManagerTest {
         testPayloadBuilding();
         testNullContextSafety();
         testAndroidBridgeNotificationContracts();
+        testPrivacyTrampolineAndAntiSpoofing();
+        testApi33PermissionStrategyAndNoOverride();
+        testRateLimitingAndActiveCapEviction();
+        testMainActivityPendingTtlAndVolatileFields();
         System.out.println("AgentNotificationManagerTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

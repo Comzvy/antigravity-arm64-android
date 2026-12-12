@@ -86,26 +86,38 @@ final class McpConfigManager {
                     "127.0.0.1", "localhost", "::1", "[::1]"
             )));
 
+    private static final Set<String> DANGEROUS_ENV_KEYS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS",
+                    "PYTHONPATH", "PYTHONSTARTUP", "BASH_ENV", "ENV",
+                    "IFS", "PERL5OPT", "RUBYOPT", "UV_PYTHON"
+            )));
+
     private static final Pattern SENSITIVE_FLAG_EQUALS = Pattern.compile(
+            "(?i)^((?:--?(?:[a-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|"
+                    + "refresh[-_]?token|client[-_]?secret|private[-_]?key|bearer|"
+                    + "token|secret|password|passwd|auth|credential|dsn|"
+                    + "connection[-_]?string|database[-_]?url|db[-_]?url|headers?)[a-z0-9_-]*|"
+                    + "(?:[a-z0-9_-]*[-_])?(?:key|pwd|pat|sig|signature|cookie|session)(?:[-_][a-z0-9_-]*)?)|(?-i:-H))=)(.*)$");
+
+    private static final Pattern SENSITIVE_FLAG_NAME = Pattern.compile(
             "(?i)^(--?(?:[a-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|"
                     + "refresh[-_]?token|client[-_]?secret|private[-_]?key|bearer|"
                     + "token|secret|password|passwd|auth|credential|dsn|"
-                    + "connection[-_]?string|database[-_]?url|db[-_]?url)[a-z0-9_-]*)=)(.*)$");
-
-    private static final Pattern SENSITIVE_FLAG_NAME = Pattern.compile(
-            "(?i)^--?(?:[a-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|"
-                    + "refresh[-_]?token|client[-_]?secret|private[-_]?key|bearer|"
-                    + "token|secret|password|passwd|auth|credential|dsn|"
-                    + "connection[-_]?string|database[-_]?url|db[-_]?url)[a-z0-9_-]*)$");
+                    + "connection[-_]?string|database[-_]?url|db[-_]?url|headers?)[a-z0-9_-]*|"
+                    + "(?:[a-z0-9_-]*[-_])?(?:key|pwd|pat|sig|signature|cookie|session)(?:[-_][a-z0-9_-]*)?)|(?-i:-H))$");
 
     private static final Pattern SENSITIVE_ENV_STYLE_ARG = Pattern.compile(
-            "(?i)^([A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)[A-Za-z0-9_]*=)(.+)$");
+            "(?i)^([A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PAT|AUTH|CREDENTIAL|COOKIE|SESSION|SIGNATURE)[A-Za-z0-9_]*=)(.+)$");
 
     private static final Pattern DATABASE_URI_PATTERN = Pattern.compile(
             "(?i)^(postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?|mssql|sqlserver)://.+$");
 
     private static final Pattern EMBEDDED_DATABASE_URI_PATTERN = Pattern.compile(
             "(?i)(postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?|mssql|sqlserver)://[^\\s\"']+");
+
+    private static final Pattern EMBEDDED_WEB_URL_PATTERN = Pattern.compile(
+            "(?i)(?:https?|wss?)://[^\\s\"'<>}\\]]+");
 
     private static final Pattern URI_USERINFO_PATTERN = Pattern.compile(
             "(?i)^([a-z][a-z0-9+.-]*://)([^/?#\\s]+)@(.*)$");
@@ -114,13 +126,21 @@ final class McpConfigManager {
             "(?i)([a-z][a-z0-9+.-]*://)([^/?#\\s]+)@");
 
     private static final Pattern AUTH_HEADER_PATTERN = Pattern.compile(
-            "(?i)^((?:proxy-)?authorization\\s*:\\s*)(.+)$");
+            "(?i)^((?:(?:proxy-)?authorization|cookie|set-cookie|x-[a-z0-9_-]*(?:key|token|secret|auth)[a-z0-9_-]*)\\s*:\\s*)(.+)$");
 
     private static final Pattern BEARER_TOKEN_PATTERN = Pattern.compile(
             "(?i)(\\bBearer\\s+)([^\\s,;]+)");
 
     private static final Pattern SENSITIVE_QUERY_KEY_PATTERN = Pattern.compile(
-            "(?i)(?:key|token|secret|auth|password|passwd|pwd|sig|signature|credential|bearer|session|cookie)");
+            "(?i)(?:key|token|secret|auth|password|passwd|pwd|pat|sig|signature|credential|bearer|session|cookie)");
+
+    private static final Pattern JSON_SYNTAX_CHAR_POS = Pattern.compile("at character (\\d+)");
+
+    interface WarnLogger {
+        void warn(String message);
+    }
+
+    static volatile WarnLogger testWarnLogger = null;
 
     private McpConfigManager() {
     }
@@ -178,8 +198,10 @@ final class McpConfigManager {
                         details.put(buildRedactedMcpDetail(id, entry));
                     }
                 }
+            } catch (JSONException e) {
+                logWarn("Failed reading mcp_config.json: " + sanitizeJsonParseError(e));
             } catch (Exception e) {
-                logWarn("Failed reading mcp_config.json: " + e.getMessage());
+                logWarn("Failed reading mcp_config.json (" + e.getClass().getSimpleName() + ")");
             }
         }
         outResp.put("mcpServers", serverIds);
@@ -220,8 +242,15 @@ final class McpConfigManager {
                 }
             } catch (IllegalArgumentException e) {
                 return errorResponse(e.getMessage());
+            } catch (JSONException e) {
+                String safeDetail = sanitizeJsonParseError(e);
+                logWarn("MCP action " + action + " failed for " + id + ": " + safeDetail);
+                return errorResponse("MCP operation failed: " + safeDetail);
             } catch (Exception e) {
-                logWarn("MCP action " + action + " failed for " + id + ": " + e.getMessage());
+                String safeMsg = (e instanceof IOException && e.getMessage() != null && !e.getMessage().isEmpty())
+                        ? e.getMessage()
+                        : e.getClass().getSimpleName();
+                logWarn("MCP action " + action + " failed for " + id + ": " + safeMsg);
                 String msg = e.getMessage();
                 return errorResponse(msg != null && !msg.isEmpty() ? msg : "MCP operation failed");
             }
@@ -265,6 +294,7 @@ final class McpConfigManager {
             updated.remove("command");
             updated.remove("args");
             updated.remove("env");
+            updated.remove("cwd");
             updated.remove("url");
             updated.put("serverUrl", serverUrl);
             if (mergedHeaders.length() > 0) {
@@ -301,14 +331,20 @@ final class McpConfigManager {
                 updated.remove("env");
             }
 
-            if (req.has("cwd") && !req.isNull("cwd")) {
-                Object cwdObj = req.opt("cwd");
-                if (!(cwdObj instanceof String)) {
-                    throw new IllegalArgumentException("Invalid cwd value");
-                }
-                String cwd = validateCwd((String) cwdObj);
-                if (!cwd.isEmpty()) {
-                    updated.put("cwd", cwd);
+            if (req.has("cwd")) {
+                if (req.isNull("cwd")) {
+                    updated.remove("cwd");
+                } else {
+                    Object cwdObj = req.opt("cwd");
+                    if (!(cwdObj instanceof String)) {
+                        throw new IllegalArgumentException("Invalid cwd value");
+                    }
+                    String cwd = validateCwd((String) cwdObj);
+                    if (!cwd.isEmpty()) {
+                        updated.put("cwd", cwd);
+                    } else {
+                        updated.remove("cwd");
+                    }
                 }
             }
         } else {
@@ -506,15 +542,36 @@ final class McpConfigManager {
         return u;
     }
 
-    private static String validateCwd(String rawCwd) {
+    static String validateCwd(String rawCwd) {
+        if (rawCwd == null) {
+            return "";
+        }
         if (containsControlChar(rawCwd)) {
             throw new IllegalArgumentException("MCP cwd contains control characters");
         }
         String cwd = rawCwd.trim();
+        if (cwd.isEmpty()) {
+            return "";
+        }
         if (cwd.length() > MAX_CWD_LENGTH) {
             throw new IllegalArgumentException("MCP cwd exceeds maximum length");
         }
-        return cwd;
+        if (!cwd.startsWith("/") || cwd.indexOf('\\') >= 0) {
+            throw new IllegalArgumentException("MCP cwd must be an absolute path");
+        }
+        String[] parts = cwd.split("/", -1);
+        StringBuilder normalized = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            String seg = parts[i];
+            if (seg.isEmpty()) {
+                continue;
+            }
+            if (".".equals(seg) || "..".equals(seg)) {
+                throw new IllegalArgumentException("MCP cwd must be a normalized path without '.' or '..'");
+            }
+            normalized.append('/').append(seg);
+        }
+        return normalized.length() == 0 ? "/" : normalized.toString();
     }
 
     private static JSONArray mergeArgs(JSONArray existingArgs, JSONObject req) throws JSONException {
@@ -606,6 +663,9 @@ final class McpConfigManager {
                         || FORBIDDEN_KEYS.contains(key.toLowerCase(Locale.US))
                         || !keyPattern.matcher(key).matches()) {
                     throw new IllegalArgumentException("Invalid MCP " + label + " key: " + key);
+                }
+                if ("env".equals(mapKey) && isDangerousEnvKey(key)) {
+                    throw new IllegalArgumentException("Dangerous MCP env key is not allowed: " + key);
                 }
                 if (incoming.isNull(key) || !(incoming.opt(key) instanceof String)) {
                     throw new IllegalArgumentException("MCP " + label + " value must be a string for " + key);
@@ -800,6 +860,15 @@ final class McpConfigManager {
         if (EMBEDDED_DATABASE_URI_PATTERN.matcher(result).find()) {
             result = EMBEDDED_DATABASE_URI_PATTERN.matcher(result).replaceAll("$1://" + REDACTED_PLACEHOLDER);
         }
+        if (EMBEDDED_WEB_URL_PATTERN.matcher(result).find()) {
+            Matcher m = EMBEDDED_WEB_URL_PATTERN.matcher(result);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                m.appendReplacement(sb, Matcher.quoteReplacement(redactServerUrl(m.group())));
+            }
+            m.appendTail(sb);
+            result = sb.toString();
+        }
         if (EMBEDDED_URI_USERINFO_PATTERN.matcher(result).find()) {
             result = EMBEDDED_URI_USERINFO_PATTERN.matcher(result).replaceAll("$1" + REDACTED_PLACEHOLDER + "@");
         }
@@ -807,6 +876,30 @@ final class McpConfigManager {
             result = BEARER_TOKEN_PATTERN.matcher(result).replaceAll("$1" + REDACTED_PLACEHOLDER);
         }
         return result;
+    }
+
+    static boolean isDangerousEnvKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        return DANGEROUS_ENV_KEYS.contains(key)
+                || key.startsWith("LD_")
+                || key.startsWith("DYLD_")
+                || key.startsWith("PYTHON");
+    }
+
+    static String sanitizeJsonParseError(JSONException e) {
+        if (e == null) {
+            return "malformed JSON (JSONException)";
+        }
+        String rawMsg = e.getMessage();
+        if (rawMsg != null) {
+            Matcher m = JSON_SYNTAX_CHAR_POS.matcher(rawMsg);
+            if (m.find()) {
+                return "malformed JSON (JSONException at character " + m.group(1) + ")";
+            }
+        }
+        return "malformed JSON (" + e.getClass().getSimpleName() + ")";
     }
 
     private static boolean startsWithWebSchemeIgnoreCase(String s) {
@@ -954,10 +1047,11 @@ final class McpConfigManager {
         try {
             return new JSONObject(raw);
         } catch (JSONException e) {
+            String safeDetail = sanitizeJsonParseError(e);
             if (failOnCorrupt) {
-                throw new IOException("Existing mcp_config.json is malformed JSON; refusing to overwrite", e);
+                throw new IOException("Existing mcp_config.json is " + safeDetail + "; refusing to overwrite");
             }
-            throw e;
+            throw new JSONException("mcp_config.json is " + safeDetail);
         }
     }
 
@@ -1043,6 +1137,10 @@ final class McpConfigManager {
     }
 
     private static void logWarn(String message) {
+        WarnLogger hook = testWarnLogger;
+        if (hook != null) {
+            hook.warn(message);
+        }
         try {
             Log.w(TAG, message);
         } catch (Throwable ignored) {

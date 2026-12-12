@@ -1241,20 +1241,28 @@ public final class AndroidBridge {
     }
 
     /**
-     * Requests Android 13+ (API 33+) {@code POST_NOTIFICATIONS} runtime permission when needed.
-     * Returns {@code true} if a runtime prompt was launched (result delivered asynchronously to
-     * {@code window.__onAgNotificationPermissionResult(granted)}), or {@code false} if unavailable
-     * or already decided without launching a prompt.
+     * Ensures notification channels exist and requests Android notification permission
+     * (runtime prompt on targetSdk >= 33, or App Notification Settings fallback on
+     * API 33+ with targetSdk < 33 and API 26-32 when disabled).
+     * Returns {@code true} if an interactive permission/settings flow was launched
+     * (result delivered asynchronously to {@code window.__onAgNotificationPermissionResult(granted)}),
+     * or {@code false} if unavailable or already granted without launching UI.
      */
     @JavascriptInterface
     public boolean requestNotificationPermission(String token) {
         if (!matchesNativeBridgeToken(token) || appContext == null) {
             return false;
         }
+        com.agy.core.AgentNotificationManager.ensureChannelsForContext(appContext);
         if (com.agy.core.AgentNotificationManager.hasNotificationPermission(appContext)) {
             return false;
         }
-        if (android.os.Build.VERSION.SDK_INT < 33 /* Android 13 / TIRAMISU */) {
+        int targetSdk = com.agy.core.AgentNotificationManager.resolveTargetSdkVersion(appContext);
+        com.agy.core.AgentNotificationManager.PermissionRequestStrategy strategy =
+                com.agy.core.AgentNotificationManager.resolvePermissionRequestStrategy(
+                        android.os.Build.VERSION.SDK_INT, targetSdk, false);
+        if (strategy == com.agy.core.AgentNotificationManager.PermissionRequestStrategy.UNAVAILABLE
+                || strategy == com.agy.core.AgentNotificationManager.PermissionRequestStrategy.ALREADY_GRANTED) {
             return false;
         }
         final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
