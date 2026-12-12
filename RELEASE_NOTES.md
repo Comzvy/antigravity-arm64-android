@@ -2,6 +2,48 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.40.0
+
+App release `v2.40.0` (`versionCode 44`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.0` directly.
+
+- **Upstream Antigravity v2.40.0 Sync:** Synced Linux ARM64 `language_server` (`235,492,352` bytes, Go `go1.28-20261207-RC00`, build `2.40.0-5902526466359296`) and updated web workbench assets (`main.js`, `compiled_tailwind.css`, `diff_worker.js`, `workers/shiki_worker.js`); disassembly-verified all 11 fail-closed ELF patches (adapting `enterprise_auth.py` and `nosandbox.py` for v2.40.0 register/prologue shifts) and re-anchored all 24 fail-closed web patches.
+- **Desktop-Style Native Android Agent Notifications:** Added `AgentNotificationManager` and the `agent_notifications/` web bridge so finished and action-required agent events deliver native Android notifications (`agent_alerts_channel` / `agent_alerts_silent_channel`, `BigTextStyle`, per-conversation stacking) that jump straight to the target conversation when tapped.
+- **Zero-Setup Remote Desktop Android BYOK Bridge:** Added a dual-mode Android BYOK bridge directly inside the Remote Desktop Model Picker — 1-tap **Desktop Loopback** (pushes zero-dependency `byok-proxy.mjs` over Remote Control on any network/5G) and zero-file **Direct LAN / Tailscale** (`RemoteByokLanServer` with per-session 64-hex token auth and `strictOAuthPassthrough`), plus live `UserStatus` refresh and guaranteed `SetCloudCodeURL` reset on teardown.
+- **Expanded 4-Tab Skills, Plugins & MCP Catalogue:** Added an **MCP** tab backed by atomic `0600` `McpConfigManager` (`~/.gemini/config/mcp_config.json`, secret-redacted with `__AGY_KEEP_EXISTING__` preservation), expanded the catalog to **18 live-verified non-Marketplace plugins**, **48 curated skills**, and **29 Android-ARM64-safe MCP servers**, added 15-category automatic detection + dynamic filter chips, and wired live `Installed` / ConnectRPC MCP sync.
+- **Mobile Terminal Selection/Paste, Model Picker Submenus, Media Zoom & Status Bar Icon:** Fixed Closure-minified xterm.js buffer extraction and added native in-place Android selection with floating Copy/Paste pill + native WebView ActionMode `Paste`; restored mobile Model Picker effort & Orchestrator submenus; suppressed image long-press popups while zooming (`media_zoom`); and kept the monochrome Core running status bar icon (`ic_stat_antigravity`) reliably visible via muted `IMPORTANCE_DEFAULT` `core_status_channel`.
+
+<details>
+<summary>Full v2.40.0 changelog</summary>
+
+#### Core Runtime & Web Sync
+- **Upstream Antigravity v2.40.0 (Linux ARM64):** Synced the native Linux AArch64 `language_server` (`235,492,352` bytes, Go `go1.28-20261207-RC00`, CL `1042482837`, build `2.40.0-5902526466359296`, pristine SHA-256 `e8d412173eb72233a753079c8967026b17f7e555eb9cb4281db0a1ede785fa83`) and synced the 4 changed upstream web workbench assets (`main.js`, `compiled_tailwind.css`, `diff_worker.js`, `workers/shiki_worker.js`). Embedded loopback TLS certificate (`app/src/main/res/raw/agy_core_cert.pem`, `notAfter: 2027-03-26`) verified byte-identical.
+- **Fail-Closed ELF & Web Patchers:** Disassembly-verified all 11 binary patch modules (`modules/patches/groups/`, `allow_missing=False`), adding v2.40.0 patterns for `enterprise_auth.py` (`PersonalAuthValidator.Validate` `x3`/`w4` register allocation) and `nosandbox.py` (`exebox.newBox` post-`validateConfigFiles` jump to `exebox.(*Box).init`), updated `modules/core`, `modules/runner`, `config/app.env`, `rust/agy-upgrade`, and CI metadata to `v2.40.0` (`versionCode 44`), and re-anchored all 24 fail-closed `web/patch_main.py` patches.
+
+#### Agent Notifications & Android Host Reliability
+- **Desktop-Style Agent Notifications (`AgentNotificationManager`, `AndroidBridge`, `MainActivity`, `agent_notifications/`):** Added dedicated channels `agent_alerts_channel` (`IMPORTANCE_HIGH`, audible/vibrate/badge) and `agent_alerts_silent_channel` (`IMPORTANCE_DEFAULT`, muted) with `Notification.BigTextStyle`, deterministic per-conversation FNV-1a notification IDs (`300000..399999`, `agy_agent:<tag>`), API 33+ `POST_NOTIFICATIONS` permission checks, `FLAG_IMMUTABLE` `PendingIntent` routing into `MainActivity` to open the finished `cascadeId`, and `__agAgentNotificationsPatch` wiring `WebNotificationService` host focus gating, sound/notification settings toggle enablement, and conversation cleanup.
+- **Persistent Monochrome Status Bar Icon (`ForegroundNotification`, `CoreServerService`):** Switched `CoreServerService`'s ongoing notification channel to muted `IMPORTANCE_DEFAULT` `core_status_channel` (migrating off legacy `core_channel`) so Android reliably keeps the monochrome `ic_stat_antigravity` status bar icon visible while the core service is active.
+
+#### Remote Desktop Zero-Setup Android BYOK Bridge
+- **Dual-Mode Android BYOK Bridge (`RemoteByokCoordinator`, `RemoteByokLanServer`, `assets/remote/byok-proxy.mjs`, `remote_desktop/`):**
+  - **Mode A (`loopback`, 5G / any network):** 1-tap automatic push of self-contained zero-dependency Node.js (`>= 18`) `byok-proxy.mjs` (`127.0.0.1:45169`, live-reloading `0600`/Windows-`icacls` `config.json`, `SIGHUP`-safe, `/health` status) over live Remote Control + runtime `SetCloudCodeURL`.
+  - **Mode B (`lan`, zero Desktop files):** Isolated ephemeral `0.0.0.0:0` `RemoteByokLanServer` gated by a per-session 64-hex constant-time (`MessageDigest.isEqual`) path token (`/cloudcode/<token>/...`), rejecting browser `Origin`/`Sec-Fetch-Site` (`403`) and mutating CORS-safelisted content-types (`415`), preferring Tailscale/CGNAT (`100.64.0.0/10`) and Wi-Fi/Hotspot RFC1918 while excluding cellular interfaces, and delegating to `CloudCodeHybridProxy` with `strictOAuthPassthrough = true`.
+  - **Hardening & UI:** Hardened Windows `icacls`/ConPTY setup, `sessionGen` race protection, ConnectRPC stream error handling, Boq Relay rejection detection, opt-in `autoSync`, guaranteed reset back to `https://daily-cloudcode-pa.googleapis.com` on disable/disconnect/destroy, and Remote Desktop Model Picker Android API Keys UI + live `UserStatus` refresh hook.
+
+#### Expanded Skills, Plugins & MCP Catalogue
+- **Native MCP Config & Auto-Category Engine (`McpConfigManager`, `CatalogueManager`):** Added thread-safe atomic `0600` management of `~/.gemini/config/mcp_config.json` with strict `id`/`command`/`args`/`serverUrl`/`headers` validation, secret redaction across env/headers/inline args/URIs/query params, `__AGY_KEEP_EXISTING__` secret & unknown-field preservation, legacy `url` key cleanup on updates, multiline YAML `SKILL.md` frontmatter parsing, and deterministic 15-category auto-detection (`detectCategory`).
+- **4-Tab Catalogue & Live Sync (`web/src/patches/catalogue/`):** Expanded the swipe-dismissed Catalogue to 4 tabs (**Installed**, **Plugins**, **Skills**, **MCP**) with **18 live-verified non-Marketplace GitHub plugins** (deduplicated against official Google Agent Marketplace while syncing installed Marketplace plugins once in both `Installed` and `Plugins`), **48 curated skills**, **29 Android-ARM64-safe remote & `npx` MCP servers**, dynamic non-empty typed filter chips, secret-safe MCP reconfigure, and live `GetMcpServerStates`/`RefreshMcpServers`/`ToggleMcpServer` ConnectRPC sync.
+
+#### Mobile Terminal, Model Picker & Media Zoom
+- **Native Terminal Selection & ActionMode Paste (`AgyWebView`, `TerminalActionMode`, `terminal_mobile/`):** Fixed empty Closure-minified xterm.js buffer extraction, added native in-place Android selection overlay with soft-wrap copy and hardened floating Copy/Paste pill, and added `AgyWebView` + `TerminalActionMode` exposing localized native `Paste` immediately after `Copy` during terminal selection (using metadata-only clipboard checks to avoid Android 12+ read toasts, finishing ActionMode before queuing paste JS).
+- **Mobile Model Picker Submenus & Media Zoom (`touch_model_menu/`, `media_zoom/`):** Restored mobile Model Picker effort & Orchestrator bottom-sheet drill-down taps alongside a non-blocking Base UI touch fallback for desktop menus, and suppressed image context menus & touch long-press popups while pinch-zooming or panning in `media_zoom`.
+
+</details>
+
+---
+
+<details>
+<summary><strong>Earlier Releases (v2.39.0 – v2.33.0)</strong></summary>
+
 ## v2.39.0
 
 App release `v2.39.0` (`versionCode 43`, upstream `language_server` `v2.39.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.39.0` directly.
@@ -36,9 +78,6 @@ App release `v2.39.0` (`versionCode 43`, upstream `language_server` `v2.39.0`). 
 </details>
 
 ---
-
-<details>
-<summary><strong>Earlier Releases (v2.38.4 – v2.33.0)</strong></summary>
 
 ## v2.38.4
 

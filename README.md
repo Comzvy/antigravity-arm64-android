@@ -38,11 +38,11 @@ Signer: `CN=Antigravity Android Release, O=Comzvy, C=ID` · RSA-4096 SHA-256: `B
 
 ## Highlights
 
-- **No-Account BYOK, Hybrid Orchestrator & Desktop Proxy:** Boots straight into local Gateway mode (10 provider types, auto-failover) without Google login, pairs **Google Account ⇄ Custom API Key** as Planner & Executor on any plan, and exports encrypted `agy-byok-bundle-v1` profiles for the zero-dependency **Desktop Companion BYOK Proxy** ([`tools/desktop-byok-proxy/`](tools/desktop-byok-proxy/README.md)).
+- **No-Account BYOK, Hybrid Orchestrator & Desktop Proxy:** Boots straight into local Gateway mode (10 provider types, auto-failover) without Google login, pairs **Google Account ⇄ Custom API Key** as Planner & Executor on any plan, bridges Android BYOK keys directly to Remote Desktop (1-tap Loopback or Direct LAN/Tailscale), and exports encrypted `agy-byok-bundle-v1` profiles for the zero-dependency **Desktop Companion BYOK Proxy** ([`tools/desktop-byok-proxy/`](tools/desktop-byok-proxy/README.md)).
 - **Multi-Account Google OAuth:** Non-destructive `0600` vault with Weekly & 5-Hour quota bars and instant switching without restarting the core server.
-- **Native Bionic Linux, Mobile Terminal & `pkg`:** Official ARM64 `language_server` via bundled glibc + ARMv8.0-A emulation (`liblse_compat.so`) alongside a Termux-compatible Bionic Bash PTY shell, mobile terminal toolbar/touch scroll, `termux-clipboard`, and `pkg` manager.
-- **Remote Desktop, Media Zoom & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, pinch/wheel zoom & pan for images and Mermaid diagrams, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
-- **Event-Driven Rust Tools, Catalogue & Shizuku:** Zero-dependency Rust binaries (event-driven `agy-daemon` with `0` idle wakeups, `agy-notify`, `agy-fix-paths`, `agy-upgrade`), 1-tap Catalogue (10 plugins, 23 skills), and optional Shizuku `uid=2000` shell (`rish`).
+- **Native Bionic Linux, Mobile Terminal & `pkg`:** Official ARM64 `language_server` via bundled glibc + ARMv8.0-A emulation (`liblse_compat.so`) alongside a Termux-compatible Bionic Bash PTY shell, mobile terminal toolbar/touch scroll, native in-place selection & ActionMode Copy/Paste, `termux-clipboard`, and `pkg` manager.
+- **Remote Desktop, Agent Alerts, Media Zoom & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, desktop-style native Android agent notifications (tap to open the conversation), pinch/wheel zoom & pan for images and Mermaid diagrams, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
+- **Event-Driven Rust Tools, Catalogue & Shizuku:** Zero-dependency Rust binaries (event-driven `agy-daemon` with `0` idle wakeups, `agy-notify`, `agy-fix-paths`, `agy-upgrade`), 4-tab Catalogue (18 non-Marketplace plugins, 48 skills, 29 MCP servers with auto-categories & live sync), and optional Shizuku `uid=2000` shell (`rish`).
 - **Offline-First Loopback Security & Battery Tuning:** Strict `127.0.0.1` services, `0600` gateway token & SSRF-guarded loopback DNS proxy, env-only CSRF, lease-based WakeLock + adaptive `GOMEMLIMIT` + versioned local asset serving, RSA-4096 v2/v3 signing, and GitHub SLSA attestations.
 
 <a id="usage-guide"></a>
@@ -61,7 +61,7 @@ Signer: `CN=Antigravity Android Release, O=Comzvy, C=ID` · RSA-4096 SHA-256: `B
 
 <details><summary>Full Usage Guide — Multi-Account, Remote Desktop, <code>agy-daemon</code>, Catalogue, Shizuku &amp; Troubleshooting</summary>
 
-See [**`docs/usage.md`**](docs/usage.md) for [BYOK Failover & Hybrid Orchestrator](docs/usage.md#3-configuring-byok-keys-failover--hybrid-orchestrator), [Multi-Account OAuth](docs/usage.md#4-managing-multiple-google-accounts), [Remote Desktop](docs/usage.md#5-pairing-remote-desktop), [Skills & Plugins Catalogue](docs/usage.md#6-installing-skills--plugins), [`agy-daemon` / `agy-notify` / `agy-upgrade`](docs/usage.md#7-background-tasks-agy-daemon-notifications-agy-notify--backups-agy-upgrade), [Voice & Shizuku (`rish`)](docs/usage.md#8-voice-mode-mobile-controls--optional-shizuku), and [Troubleshooting](docs/usage.md#troubleshooting--upgrades).
+See [**`docs/usage.md`**](docs/usage.md) for [BYOK Failover & Hybrid Orchestrator](docs/usage.md#3-configuring-byok-keys-failover--hybrid-orchestrator), [Multi-Account OAuth](docs/usage.md#4-managing-multiple-google-accounts), [Remote Desktop](docs/usage.md#5-pairing-remote-desktop), [Skills, Plugins & MCP Catalogue](docs/usage.md#6-installing-skills-plugins--mcp-servers), [`agy-daemon` / `agy-notify` / `agy-upgrade`](docs/usage.md#7-background-tasks-agy-daemon-notifications-agy-notify--backups-agy-upgrade), [Voice & Shizuku (`rish`)](docs/usage.md#8-voice-mode-mobile-controls--optional-shizuku), and [Troubleshooting](docs/usage.md#troubleshooting--upgrades).
 
 </details>
 
