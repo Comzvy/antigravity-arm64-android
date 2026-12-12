@@ -1,0 +1,1345 @@
+/**
+ * patches/ai_models_menu/local_hf.js - Local Hugging Face GGUF Gallery & llama.cpp Engine UI.
+ *
+ * Security invariants:
+ * - Zero raw HTML DOM assignment: all nodes are built via document.createElement + textContent.
+ * - All native bridge calls pass window.__AG_NATIVE_BRIDGE_TOKEN__ as the first argument.
+ * - Window callbacks chain safely with any pre-existing handler and check modal-open state.
+ */
+
+var localHfState = {
+  data: null,
+  loaded: false,
+  bridgeMissing: false,
+  selectedBackend: 'cpu',
+  runtimeInstalling: false,
+  runtimeLog: '',
+  runtimeStatusMsg: '',
+  runtimeStatusErr: false,
+  serverLogOpen: false,
+  searchQuery: '',
+  searchLoading: false,
+  searchError: '',
+  searchResults: null,
+  searchRequestId: '',
+  expandedRepoId: '',
+  repoFilesById: {},
+  repoFilesLoading: {},
+  repoFilesError: {},
+  repoFilesReqIds: {},
+  activeDownloads: {},
+  settingsOpen: false,
+  settingsDraft: null,
+  settingsTokenClear: false,
+  settingsSaving: false,
+  localStatusMsg: '',
+  localStatusType: '',
+  reqCounter: 0,
+  hooksInstalled: false,
+  activeCtx: null,
+  activeBodyEl: null
+};
+
+function clearNode(el) {
+  if (!el) return;
+  while (el.firstChild) {
+    el.removeChild(el.firstChild);
+  }
+}
+
+function getLocalHfToken() {
+  return (window.__AG_NATIVE_BRIDGE_TOKEN__ !== undefined && window.__AG_NATIVE_BRIDGE_TOKEN__ !== null)
+    ? String(window.__AG_NATIVE_BRIDGE_TOKEN__)
+    : '';
+}
+
+function getAndroidBridge() {
+  return (window.Android && typeof window.Android === 'object') ? window.Android : null;
+}
+
+function callLocalBridge(methodName) {
+  var android = getAndroidBridge();
+  if (!android || typeof android[methodName] !== 'function') {
+    return { available: false, value: undefined };
+  }
+  var args = [getLocalHfToken()];
+  for (var i = 1; i < arguments.length; i++) {
+    args.push(arguments[i]);
+  }
+  try {
+    return { available: true, value: android[methodName].apply(android, args) };
+  } catch (err) {
+    return { available: true, error: String((err && err.message) || err || 'Bridge error') };
+  }
+}
+
+function parseJsonSafe(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(String(raw));
+  } catch (_) {
+    return null;
+  }
+}
+
+function formatGb(mb) {
+  var n = Number(mb || 0);
+  if (!isFinite(n) || n <= 0) return '0.0 GB';
+  return (n / 1024).toFixed(1) + ' GB';
+}
+
+function formatMb(bytesOrMb, isBytes) {
+  var n = Number(bytesOrMb || 0);
+  if (!isFinite(n) || n <= 0) return '0 MB';
+  var mb = isBytes ? (n / (1024 * 1024)) : n;
+  if (mb >= 1024) {
+    return (mb / 1024).toFixed(2) + ' GB';
+  }
+  return Math.round(mb) + ' MB';
+}
+
+function formatCount(n) {
+  var num = Number(n || 0);
+  if (!isFinite(num) || num <= 0) return '0';
+  if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
+  if (num >= 1000) return (num / 1000).toFixed(1) + 'k';
+  return String(Math.round(num));
+}
+
+function normalizeCompatibility(rawCompat, fileMb, totalRamMb, availRamMb) {
+  var level = '';
+  var estimatedRamMb = 0;
+  var warning = '';
+  if (rawCompat && typeof rawCompat === 'object') {
+    level = String(rawCompat.level || '').toLowerCase();
+    estimatedRamMb = Number(rawCompat.estimatedRamMb || 0);
+    warning = rawCompat.warning ? String(rawCompat.warning) : '';
+  } else if (typeof rawCompat === 'string') {
+    level = rawCompat.toLowerCase();
+  }
+  if (!level) {
+    var mb = Number(fileMb || 0);
+    var est = estimatedRamMb > 0 ? estimatedRamMb : (mb > 0 ? mb * 1.25 + 600 : 0);
+    var refRam = Number(availRamMb || 0) > 0 ? Number(availRamMb) : Number(totalRamMb || 0);
+    if (refRam > 0 && est > 0) {
+      if (est <= refRam * 0.78) {
+        level = 'compatible';
+      } else if (est <= refRam * 1.08) {
+        level = 'tight';
+      } else {
+        level = 'too_large';
+      }
+    } else {
+      level = 'compatible';
+    }
+  }
+  if (level === 'too_large' || level === 'too-large' || level === 'incompatible') {
+    return { cls: 'too-large', label: 'Too Large', warning: warning };
+  }
+  if (level === 'tight' || level === 'marginal') {
+    return { cls: 'tight', label: 'Tight RAM', warning: warning };
+  }
+  return { cls: 'fit', label: 'Fits RAM', warning: warning };
+}
+
+function getDeviceInfo(data) {
+  var d = (data && data.device && typeof data.device === 'object') ? data.device : {};
+  return {
+    totalRamMb: Number(data && data.totalRamMb !== undefined ? data.totalRamMb : (d.totalRamMb || 0)),
+    availRamMb: Number(data && data.availRamMb !== undefined ? data.availRamMb : (d.availRamMb || 0)),
+    freeStorageMb: Number(data && data.freeStorageMb !== undefined ? data.freeStorageMb : (d.freeStorageMb || 0))
+  };
+}
+
+function getSettingsFromState(data) {
+  var s = (data && data.settings && typeof data.settings === 'object') ? data.settings : (data || {});
+  return {
+    contextSize: Number(s.contextSize || s.nCtx || (data && data.contextSize) || 8192),
+    kvCacheQuant: String(s.kvCacheQuant || (data && data.kvCacheQuant) || 'q8_0'),
+    backend: String(s.backend || (data && data.backend) || 'cpu'),
+    idleTimeoutSec: (s.idleTimeoutSec !== undefined ? Number(s.idleTimeoutSec) : (data && data.idleTimeoutSec !== undefined ? Number(data.idleTimeoutSec) : 300)),
+    compactLocalPrompt: (s.compactLocalPrompt !== undefined ? Boolean(s.compactLocalPrompt) : (data && data.compactLocalPrompt !== undefined ? Boolean(data.compactLocalPrompt) : true)),
+    hasHfToken: Boolean(s.hasHfToken || (data && data.hasHfToken))
+  };
+}
+
+function nextLocalReqId(prefix) {
+  localHfState.reqCounter += 1;
+  return String(prefix || 'hf') + '_' + Date.now() + '_' + localHfState.reqCounter;
+}
+
+function isLocalModalOpen() {
+  if (localHfState.activeCtx && typeof localHfState.activeCtx.isOpen === 'function') {
+    return Boolean(localHfState.activeCtx.isOpen());
+  }
+  return Boolean(activeModalEl && document.body && document.body.contains(activeModalEl));
+}
+
+function setLocalStatus(type, msg) {
+  localHfState.localStatusType = type || '';
+  localHfState.localStatusMsg = msg || '';
+}
+
+function fetchLocalLlmState(skipRender) {
+  var res = callLocalBridge('getLocalLlmState');
+  if (!res.available) {
+    localHfState.bridgeMissing = true;
+    localHfState.loaded = true;
+    localHfState.data = null;
+    if (!skipRender) rerenderLocalHf();
+    return null;
+  }
+  localHfState.bridgeMissing = false;
+  var parsed = parseJsonSafe(res.value);
+  if (res.error) {
+    setLocalStatus('err', 'Failed to read local engine state: ' + res.error);
+  }
+  if (parsed && typeof parsed === 'object') {
+    localHfState.data = parsed;
+    localHfState.loaded = true;
+    var settings = getSettingsFromState(parsed);
+    if (!localHfState.settingsDraft) {
+      localHfState.selectedBackend = settings.backend || 'cpu';
+      localHfState.settingsDraft = {
+        contextSize: settings.contextSize,
+        kvCacheQuant: settings.kvCacheQuant,
+        backend: settings.backend,
+        idleTimeoutSec: settings.idleTimeoutSec,
+        compactLocalPrompt: settings.compactLocalPrompt,
+        hfToken: ''
+      };
+      localHfState.settingsTokenClear = false;
+    }
+    if (Array.isArray(parsed.activeDownloads)) {
+      var nextMap = {};
+      parsed.activeDownloads.forEach(function (dl) {
+        if (dl && dl.modelId) {
+          nextMap[String(dl.modelId)] = dl;
+        }
+      });
+      localHfState.activeDownloads = nextMap;
+    }
+  } else {
+    localHfState.loaded = true;
+  }
+  if (!skipRender) rerenderLocalHf();
+  return parsed;
+}
+
+function rerenderLocalHf() {
+  if (!isLocalModalOpen()) return;
+  if (localHfState.activeCtx && typeof localHfState.activeCtx.isActiveTab === 'function') {
+    if (!localHfState.activeCtx.isActiveTab()) return;
+  }
+  if (localHfState.activeCtx && typeof localHfState.activeCtx.render === 'function') {
+    localHfState.activeCtx.render();
+  }
+}
+
+function updateActiveDownloadProgressInDom(modelId, dl) {
+  var bodyEl = localHfState.activeBodyEl;
+  if (!bodyEl || !isLocalModalOpen()) return false;
+  var selector = '[data-agy-hf-dl-card="' + String(modelId).replace(/"/g, '\\"') + '"]';
+  var card = typeof bodyEl.querySelector === 'function' ? bodyEl.querySelector(selector) : null;
+  if (!card) return false;
+
+  var pct = computeDownloadPercent(dl);
+  var fill = typeof card.querySelector === 'function' ? card.querySelector('.agy-hf-progress-fill') : null;
+  if (fill && fill.style) {
+    fill.style.width = pct + '%';
+  }
+  var label = typeof card.querySelector === 'function' ? card.querySelector('.agy-hf-dl-meta') : null;
+  if (label) {
+    label.textContent = formatDownloadMeta(dl, pct);
+  }
+  return true;
+}
+
+function computeDownloadPercent(dl) {
+  if (!dl) return 0;
+  var p = (dl.percent !== undefined ? Number(dl.percent) : (dl.progress !== undefined ? Number(dl.progress) : NaN));
+  if (isFinite(p)) {
+    if (p > 0 && p <= 1 && Number(dl.totalBytes || 0) > 100 && dl.percent === undefined) {
+      p = p * 100;
+    }
+    return Math.max(0, Math.min(100, Math.round(p)));
+  }
+  var got = Number(dl.downloadedBytes || dl.bytesDownloaded || 0);
+  var tot = Number(dl.totalBytes || 0);
+  if (tot > 0 && got >= 0) {
+    return Math.max(0, Math.min(100, Math.round((got / tot) * 100)));
+  }
+  return 0;
+}
+
+function formatDownloadMeta(dl, pct) {
+  var got = Number(dl.downloadedBytes || dl.bytesDownloaded || 0);
+  var tot = Number(dl.totalBytes || 0);
+  var gotStr = formatMb(got, true);
+  if (tot > 0) {
+    return gotStr + ' / ' + formatMb(tot, true) + ' (' + pct + '%)';
+  }
+  return gotStr + ' downloaded (' + pct + '%)';
+}
+
+function handleLocalLlmEvent(rawEvent) {
+  if (!isLocalModalOpen()) return;
+  var ev = parseJsonSafe(rawEvent);
+  if (!ev || typeof ev !== 'object') return;
+  var kind = String(ev.type || ev.event || ev.kind || '');
+
+  if (kind === 'download_progress' || kind === 'downloadProgress') {
+    var modelId = String(ev.modelId || ev.id || '');
+    if (modelId) {
+      var prev = localHfState.activeDownloads[modelId] || {};
+      var merged = {
+        modelId: modelId,
+        displayName: ev.displayName || prev.displayName || ev.filename || modelId,
+        filename: ev.filename || prev.filename || '',
+        downloadedBytes: ev.downloadedBytes !== undefined ? ev.downloadedBytes : (ev.bytesDownloaded !== undefined ? ev.bytesDownloaded : prev.downloadedBytes),
+        totalBytes: ev.totalBytes !== undefined ? ev.totalBytes : prev.totalBytes,
+        percent: ev.percent,
+        progress: ev.progress,
+        status: ev.status || 'downloading'
+      };
+      var hadExisting = Boolean(localHfState.activeDownloads[modelId]);
+      localHfState.activeDownloads[modelId] = merged;
+      if (hadExisting && updateActiveDownloadProgressInDom(modelId, merged)) {
+        return;
+      }
+      rerenderLocalHf();
+    }
+    return;
+  }
+
+  if (kind === 'download_complete' || kind === 'downloadComplete') {
+    if (ev.modelId) delete localHfState.activeDownloads[String(ev.modelId)];
+    setLocalStatus('ok', 'Download complete: ' + (ev.displayName || ev.filename || ev.modelId || 'model'));
+    fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'download_cancelled' || kind === 'downloadCancelled') {
+    if (ev.modelId) delete localHfState.activeDownloads[String(ev.modelId)];
+    setLocalStatus('ok', 'Download cancelled.');
+    fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'download_error' || kind === 'downloadError') {
+    if (ev.modelId) delete localHfState.activeDownloads[String(ev.modelId)];
+    setLocalStatus('err', String(ev.error || ev.message || 'Download failed.'));
+    fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'runtime_install_progress' || kind === 'runtimeProgress') {
+    localHfState.runtimeInstalling = true;
+    var chunk = String(ev.line || ev.message || ev.output || '');
+    if (chunk) {
+      localHfState.runtimeLog = (localHfState.runtimeLog ? (localHfState.runtimeLog + '\n') : '') + chunk;
+      if (localHfState.runtimeLog.length > 4000) {
+        localHfState.runtimeLog = localHfState.runtimeLog.slice(-4000);
+      }
+    }
+    localHfState.runtimeStatusMsg = chunk || 'Installing llama.cpp...';
+    localHfState.runtimeStatusErr = false;
+    rerenderLocalHf();
+    return;
+  }
+
+  if (kind === 'runtime_install_complete' || kind === 'runtimeInstalled') {
+    localHfState.runtimeInstalling = false;
+    localHfState.runtimeStatusMsg = 'llama.cpp installed successfully.';
+    localHfState.runtimeStatusErr = false;
+    setLocalStatus('ok', 'llama.cpp runtime is ready.');
+    fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'runtime_install_error' || kind === 'runtimeError') {
+    localHfState.runtimeInstalling = false;
+    var rErr = String(ev.error || ev.message || 'Runtime installation failed.');
+    localHfState.runtimeStatusMsg = rErr;
+    localHfState.runtimeStatusErr = true;
+    setLocalStatus('err', rErr);
+    fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'server_started' || kind === 'server_stopped' || kind === 'server_error' || kind === 'state_changed') {
+    if (kind === 'server_error') {
+      setLocalStatus('err', String(ev.error || ev.message || 'Server error.'));
+    } else if (kind === 'server_started') {
+      setLocalStatus('ok', 'Local model server is running.');
+    } else if (kind === 'server_stopped') {
+      setLocalStatus('ok', 'Local model server stopped.');
+    }
+    fetchLocalLlmState(false);
+  }
+}
+
+function handleLocalLlmSearchResult(rawPayload) {
+  if (!isLocalModalOpen()) return;
+  var res = parseJsonSafe(rawPayload);
+  if (!res || typeof res !== 'object') return;
+  if (localHfState.searchRequestId && res.requestId && String(res.requestId) !== localHfState.searchRequestId) {
+    return;
+  }
+  localHfState.searchLoading = false;
+  if (res.ok === false || res.error) {
+    localHfState.searchError = String(res.error || 'Search failed.');
+    localHfState.searchResults = [];
+  } else {
+    localHfState.searchError = '';
+    var list = Array.isArray(res.results) ? res.results : (Array.isArray(res.models) ? res.models : []);
+    localHfState.searchResults = list;
+  }
+  rerenderLocalHf();
+}
+
+function handleLocalLlmFilesResult(rawPayload) {
+  if (!isLocalModalOpen()) return;
+  var res = parseJsonSafe(rawPayload);
+  if (!res || typeof res !== 'object') return;
+  var repoId = String(res.repoId || '');
+  if (!repoId) return;
+  var expectedReq = localHfState.repoFilesReqIds[repoId];
+  if (expectedReq && res.requestId && String(res.requestId) !== expectedReq) {
+    return;
+  }
+  localHfState.repoFilesLoading[repoId] = false;
+  if (res.ok === false || res.error) {
+    localHfState.repoFilesError[repoId] = String(res.error || 'Failed to list repository files.');
+    localHfState.repoFilesById[repoId] = [];
+  } else {
+    localHfState.repoFilesError[repoId] = '';
+    localHfState.repoFilesById[repoId] = Array.isArray(res.files) ? res.files : [];
+  }
+  rerenderLocalHf();
+}
+
+function installLocalHfWindowHooks() {
+  if (localHfState.hooksInstalled) return;
+  localHfState.hooksInstalled = true;
+
+  var prevEvent = window.__onAgLocalLlmEvent;
+  window.__onAgLocalLlmEvent = function (payload) {
+    if (typeof prevEvent === 'function') {
+      try { prevEvent.apply(this, arguments); } catch (_) {}
+    }
+    handleLocalLlmEvent(payload);
+  };
+
+  var prevSearch = window.__onAgLocalLlmSearchResult;
+  window.__onAgLocalLlmSearchResult = function (payload) {
+    if (typeof prevSearch === 'function') {
+      try { prevSearch.apply(this, arguments); } catch (_) {}
+    }
+    handleLocalLlmSearchResult(payload);
+  };
+
+  var prevFiles = window.__onAgLocalLlmFilesResult;
+  window.__onAgLocalLlmFilesResult = function (payload) {
+    if (typeof prevFiles === 'function') {
+      try { prevFiles.apply(this, arguments); } catch (_) {}
+    }
+    handleLocalLlmFilesResult(payload);
+  };
+}
+
+function refreshLocalHfTab() {
+  localHfState.settingsDraft = null;
+  localHfState.settingsTokenClear = false;
+  setLocalStatus('', '');
+  fetchLocalLlmState(false);
+}
+
+function createHfBadge(text, variant) {
+  var span = document.createElement('span');
+  span.className = 'agy-hf-badge' + (variant ? (' ' + variant) : '');
+  span.textContent = text;
+  return span;
+}
+
+function makeSelectOption(value, label, selected) {
+  var opt = document.createElement('option');
+  opt.value = String(value);
+  opt.textContent = String(label);
+  if (selected) opt.selected = true;
+  return opt;
+}
+
+function renderEngineSection(body, data) {
+  var card = document.createElement('div');
+  card.className = 'agy-ai-section agy-hf-card';
+
+  var head = document.createElement('div');
+  head.className = 'agy-hf-card-head';
+  var title = document.createElement('div');
+  title.className = 'agy-ai-label';
+  title.textContent = 'Device & Runtime Engine';
+  head.appendChild(title);
+
+  var dev = getDeviceInfo(data);
+  var runtimeInstalled = Boolean(data && data.runtimeInstalled);
+  var serverStatus = String((data && (data.serverStatus || data.status)) || 'stopped').toLowerCase();
+
+  if (runtimeInstalled) {
+    var statusLabel = 'Stopped';
+    var statusCls = 'muted';
+    if (serverStatus === 'running') {
+      statusLabel = 'Running';
+      statusCls = 'fit';
+    } else if (serverStatus === 'starting') {
+      statusLabel = 'Starting...';
+      statusCls = 'tight';
+    } else if (serverStatus === 'error') {
+      statusLabel = 'Error';
+      statusCls = 'too-large';
+    }
+    head.appendChild(createHfBadge(statusLabel, statusCls));
+  } else {
+    head.appendChild(createHfBadge('Not Installed', 'tight'));
+  }
+  card.appendChild(head);
+
+  // RAM & Storage metrics
+  var metrics = document.createElement('div');
+  metrics.className = 'agy-hf-metrics';
+
+  var ramRow = document.createElement('div');
+  ramRow.className = 'agy-hf-metric-row';
+  var ramLabel = document.createElement('span');
+  ramLabel.className = 'agy-ai-hint';
+  ramLabel.textContent = 'RAM (Available / Total): ' + formatGb(dev.availRamMb) + ' / ' + formatGb(dev.totalRamMb);
+  ramRow.appendChild(ramLabel);
+  metrics.appendChild(ramRow);
+
+  var barTrack = document.createElement('div');
+  barTrack.className = 'agy-hf-progress-track';
+  var ramFill = document.createElement('div');
+  ramFill.className = 'agy-hf-ram-fill';
+  var usedPct = 0;
+  if (dev.totalRamMb > 0) {
+    usedPct = Math.max(0, Math.min(100, Math.round(((dev.totalRamMb - dev.availRamMb) / dev.totalRamMb) * 100)));
+  }
+  ramFill.style.width = usedPct + '%';
+  barTrack.appendChild(ramFill);
+  metrics.appendChild(barTrack);
+
+  var storageHint = document.createElement('div');
+  storageHint.className = 'agy-ai-hint';
+  storageHint.textContent = 'Free Storage: ' + formatGb(dev.freeStorageMb);
+  metrics.appendChild(storageHint);
+  card.appendChild(metrics);
+
+  if (!runtimeInstalled) {
+    var installHint = document.createElement('div');
+    installHint.className = 'agy-ai-hint';
+    installHint.textContent = 'Install the local llama.cpp runtime engine to run GGUF models offline on-device.';
+    card.appendChild(installHint);
+
+    var installRow = document.createElement('div');
+    installRow.className = 'agy-ai-row';
+
+    var backendSel = document.createElement('select');
+    backendSel.className = 'agy-ai-select agy-hf-backend-select';
+    backendSel.setAttribute('aria-label', 'Inference Backend');
+    var availBackends = (data && Array.isArray(data.availableBackends) && data.availableBackends.length > 0)
+      ? data.availableBackends
+      : ['cpu', 'vulkan', 'opencl'];
+    ['cpu', 'vulkan', 'opencl'].forEach(function (b) {
+      var opt = makeSelectOption(b, b.toUpperCase() + (availBackends.indexOf(b) === -1 && b !== 'cpu' ? ' (optional)' : ''), localHfState.selectedBackend === b);
+      backendSel.appendChild(opt);
+    });
+    backendSel.addEventListener('change', function (ev) {
+      localHfState.selectedBackend = String(ev.target.value || 'cpu');
+    });
+    installRow.appendChild(backendSel);
+
+    var installBtn = document.createElement('button');
+    installBtn.type = 'button';
+    installBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+    installBtn.setAttribute('data-agy-hf-install-runtime', '1');
+    installBtn.disabled = localHfState.runtimeInstalling;
+    installBtn.textContent = localHfState.runtimeInstalling ? 'Installing...' : 'Install llama.cpp';
+    installBtn.addEventListener('click', function () {
+      var chosen = localHfState.selectedBackend || 'cpu';
+      localHfState.runtimeInstalling = true;
+      localHfState.runtimeStatusMsg = 'Starting llama.cpp (' + chosen + ') installation...';
+      localHfState.runtimeStatusErr = false;
+      var call = callLocalBridge('installLocalLlmRuntime', chosen);
+      if (!call.available) {
+        localHfState.runtimeInstalling = false;
+        setLocalStatus('err', 'Native Android bridge unavailable.');
+      } else if (call.error) {
+        localHfState.runtimeInstalling = false;
+        setLocalStatus('err', 'Install failed: ' + call.error);
+      }
+      rerenderLocalHf();
+    });
+    installRow.appendChild(installBtn);
+    card.appendChild(installRow);
+
+    if (localHfState.runtimeStatusMsg) {
+      var rMsg = document.createElement('div');
+      rMsg.className = 'agy-ai-status ' + (localHfState.runtimeStatusErr ? 'err' : 'ok');
+      rMsg.textContent = localHfState.runtimeStatusMsg;
+      card.appendChild(rMsg);
+    }
+  } else {
+    var activeModelId = String((data && data.activeModelId) || '');
+    var activeCtx = Number((data && (data.activeContextSize || data.activeNCtx || data.contextSize)) || 0);
+    var srvInfo = document.createElement('div');
+    srvInfo.className = 'agy-hf-server-meta';
+    var mText = document.createElement('span');
+    mText.className = 'agy-ai-hint';
+    mText.textContent = activeModelId
+      ? ('Active Model: ' + (data.activeModelName || activeModelId) + (activeCtx > 0 ? (' · n_ctx ' + activeCtx) : ''))
+      : 'No model loaded in memory.';
+    srvInfo.appendChild(mText);
+
+    if (serverStatus === 'running' || serverStatus === 'starting') {
+      var stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      stopBtn.setAttribute('data-agy-hf-stop-server', '1');
+      stopBtn.textContent = 'Stop Server';
+      stopBtn.addEventListener('click', function () {
+        var stopRes = callLocalBridge('stopLocalLlmServer');
+        if (stopRes.error) {
+          setLocalStatus('err', 'Stop server failed: ' + stopRes.error);
+        } else {
+          setLocalStatus('ok', 'Stopping local server...');
+          fetchLocalLlmState(false);
+        }
+      });
+      srvInfo.appendChild(stopBtn);
+    }
+    card.appendChild(srvInfo);
+
+    var recentLog = data && data.recentLog ? String(data.recentLog) : '';
+    if (recentLog.trim()) {
+      var logToggle = document.createElement('button');
+      logToggle.type = 'button';
+      logToggle.className = 'agy-ai-btn agy-ai-btn-sm agy-hf-collapse-btn';
+      logToggle.textContent = localHfState.serverLogOpen ? 'Hide Server Log' : 'Show Server Log';
+      logToggle.addEventListener('click', function () {
+        localHfState.serverLogOpen = !localHfState.serverLogOpen;
+        rerenderLocalHf();
+      });
+      card.appendChild(logToggle);
+
+      if (localHfState.serverLogOpen) {
+        var logPre = document.createElement('pre');
+        logPre.className = 'agy-hf-log';
+        logPre.textContent = recentLog;
+        card.appendChild(logPre);
+      }
+    }
+  }
+
+  body.appendChild(card);
+}
+
+function renderDownloadedSection(body, data) {
+  var card = document.createElement('div');
+  card.className = 'agy-ai-section agy-hf-card';
+
+  var head = document.createElement('div');
+  head.className = 'agy-hf-card-head';
+  var title = document.createElement('div');
+  title.className = 'agy-ai-label';
+  title.textContent = 'Downloaded Models & Active Downloads';
+  head.appendChild(title);
+  card.appendChild(head);
+
+  var dev = getDeviceInfo(data);
+  var dlKeys = Object.keys(localHfState.activeDownloads);
+  if (dlKeys.length > 0) {
+    dlKeys.forEach(function (modelId) {
+      var dl = localHfState.activeDownloads[modelId];
+      if (!dl) return;
+      var dlCard = document.createElement('div');
+      dlCard.className = 'agy-hf-item-card';
+      dlCard.setAttribute('data-agy-hf-dl-card', modelId);
+
+      var dlHead = document.createElement('div');
+      dlHead.className = 'agy-hf-item-head';
+      var dlName = document.createElement('div');
+      dlName.className = 'agy-hf-item-title';
+      dlName.textContent = String(dl.displayName || dl.filename || modelId);
+      dlHead.appendChild(dlName);
+
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      cancelBtn.setAttribute('data-agy-hf-cancel-dl', modelId);
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', function () {
+        callLocalBridge('cancelLocalLlmDownload', modelId);
+        delete localHfState.activeDownloads[modelId];
+        setLocalStatus('ok', 'Cancelling download...');
+        rerenderLocalHf();
+      });
+      dlHead.appendChild(cancelBtn);
+      dlCard.appendChild(dlHead);
+
+      var pct = computeDownloadPercent(dl);
+      var track = document.createElement('div');
+      track.className = 'agy-hf-progress-track';
+      var fill = document.createElement('div');
+      fill.className = 'agy-hf-progress-fill';
+      fill.style.width = pct + '%';
+      track.appendChild(fill);
+      dlCard.appendChild(track);
+
+      var meta = document.createElement('div');
+      meta.className = 'agy-ai-hint agy-hf-dl-meta';
+      meta.textContent = formatDownloadMeta(dl, pct);
+      dlCard.appendChild(meta);
+
+      card.appendChild(dlCard);
+    });
+  }
+
+  var downloaded = (data && Array.isArray(data.downloadedModels)) ? data.downloadedModels : [];
+  var activeModelId = String((data && data.activeModelId) || '');
+  var serverRunning = String((data && (data.serverStatus || data.status)) || '').toLowerCase() === 'running';
+
+  if (downloaded.length === 0 && dlKeys.length === 0) {
+    var empty = document.createElement('div');
+    empty.className = 'agy-ai-hint';
+    empty.textContent = 'No models downloaded yet. Pick a curated model or search Hugging Face below.';
+    card.appendChild(empty);
+  } else {
+    downloaded.forEach(function (m) {
+      if (!m) return;
+      var id = String(m.id || m.modelId || '');
+      if (!id) return;
+      var item = document.createElement('div');
+      item.className = 'agy-hf-item-card';
+      item.setAttribute('data-agy-hf-local-model', id);
+
+      var top = document.createElement('div');
+      top.className = 'agy-hf-item-head';
+      var nameEl = document.createElement('div');
+      nameEl.className = 'agy-hf-item-title';
+      nameEl.textContent = String(m.displayName || m.name || m.filename || id);
+      top.appendChild(nameEl);
+
+      var isLoaded = serverRunning && activeModelId === id;
+      var actions = document.createElement('div');
+      actions.className = 'agy-hf-item-actions';
+
+      var startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (isLoaded ? '' : ' agy-ai-btn-primary');
+      startBtn.setAttribute('data-agy-hf-start-model', id);
+      startBtn.disabled = isLoaded;
+      startBtn.textContent = isLoaded ? 'Loaded' : 'Load';
+      startBtn.addEventListener('click', function () {
+        var r = callLocalBridge('startLocalLlmServer', id);
+        if (r.error) {
+          setLocalStatus('err', 'Failed to load model: ' + r.error);
+        } else {
+          setLocalStatus('ok', 'Loading ' + (m.displayName || id) + '...');
+          fetchLocalLlmState(false);
+        }
+      });
+      actions.appendChild(startBtn);
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+      delBtn.setAttribute('data-agy-hf-delete-model', id);
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', function () {
+        var r = callLocalBridge('deleteLocalLlmModel', id);
+        if (r.error) {
+          setLocalStatus('err', 'Failed to delete model: ' + r.error);
+        } else {
+          setLocalStatus('ok', 'Deleted ' + (m.displayName || id) + '.');
+          fetchLocalLlmState(false);
+        }
+      });
+      actions.appendChild(delBtn);
+
+      top.appendChild(actions);
+      item.appendChild(top);
+
+      var pills = document.createElement('div');
+      pills.className = 'agy-hf-pills';
+      var quant = m.quant || m.quantization || '';
+      if (quant) pills.appendChild(createHfBadge(String(quant), 'accent'));
+      var szMb = m.sizeMb !== undefined ? Number(m.sizeMb) : (Number(m.sizeBytes || 0) / (1024 * 1024));
+      if (szMb > 0) pills.appendChild(createHfBadge(formatMb(szMb, false), 'muted'));
+      var compat = normalizeCompatibility(m.compatibility, szMb, dev.totalRamMb, dev.availRamMb);
+      pills.appendChild(createHfBadge(compat.label, compat.cls));
+      item.appendChild(pills);
+
+      card.appendChild(item);
+    });
+  }
+
+  var note = document.createElement('div');
+  note.className = 'agy-ai-hint';
+  note.textContent = 'Downloaded models auto-sync to the chat Model Picker under Local.';
+  card.appendChild(note);
+
+  body.appendChild(card);
+}
+
+function isModelDownloaded(data, repoId, filename) {
+  var downloaded = (data && Array.isArray(data.downloadedModels)) ? data.downloadedModels : [];
+  return downloaded.some(function (m) {
+    if (!m) return false;
+    if (filename && m.repoId === repoId && m.filename === filename) return true;
+    if (!filename && m.repoId === repoId) return true;
+    return false;
+  });
+}
+
+function triggerDownload(spec) {
+  var res = callLocalBridge('downloadLocalLlmModel', JSON.stringify(spec));
+  if (!res.available) {
+    setLocalStatus('err', 'Native Android bridge unavailable.');
+  } else if (res.error) {
+    setLocalStatus('err', 'Download failed: ' + res.error);
+  } else {
+    setLocalStatus('ok', 'Started download: ' + (spec.displayName || spec.filename || spec.repoId));
+    var id = String(spec.modelId || (spec.repoId + '/' + spec.filename));
+    if (!localHfState.activeDownloads[id]) {
+      localHfState.activeDownloads[id] = {
+        modelId: id,
+        displayName: spec.displayName || spec.filename || spec.repoId,
+        filename: spec.filename || '',
+        downloadedBytes: 0,
+        totalBytes: Number(spec.sizeBytes || 0) || (Number(spec.sizeMb || 0) * 1024 * 1024),
+        percent: 0
+      };
+    }
+  }
+  rerenderLocalHf();
+}
+
+function renderGallerySection(body, data) {
+  var card = document.createElement('div');
+  card.className = 'agy-ai-section agy-hf-card';
+
+  var title = document.createElement('div');
+  title.className = 'agy-ai-label';
+  title.textContent = 'Hugging Face Model Gallery';
+  card.appendChild(title);
+
+  var searchRow = document.createElement('div');
+  searchRow.className = 'agy-ai-row';
+  var searchInput = document.createElement('input');
+  searchInput.type = 'text';
+  searchInput.className = 'agy-ai-input';
+  searchInput.setAttribute('data-agy-hf-search', '1');
+  searchInput.placeholder = 'Search Hugging Face GGUF models...';
+  searchInput.value = localHfState.searchQuery;
+  searchInput.addEventListener('input', function (ev) {
+    localHfState.searchQuery = String(ev.target.value || '');
+    if (!localHfState.searchQuery.trim() && localHfState.searchResults !== null) {
+      localHfState.searchResults = null;
+      localHfState.searchError = '';
+      localHfState.expandedRepoId = '';
+      rerenderLocalHf();
+    }
+  });
+
+  function runSearch() {
+    var q = localHfState.searchQuery.trim();
+    if (!q) {
+      localHfState.searchResults = null;
+      localHfState.searchError = '';
+      localHfState.expandedRepoId = '';
+      rerenderLocalHf();
+      return;
+    }
+    var reqId = nextLocalReqId('search');
+    localHfState.searchRequestId = reqId;
+    localHfState.searchLoading = true;
+    localHfState.searchError = '';
+    var call = callLocalBridge('searchHuggingFaceModels', reqId, q);
+    if (!call.available) {
+      localHfState.searchLoading = false;
+      localHfState.searchError = 'Native Android bridge unavailable.';
+    } else if (call.error) {
+      localHfState.searchLoading = false;
+      localHfState.searchError = 'Search error: ' + call.error;
+    }
+    rerenderLocalHf();
+  }
+
+  searchInput.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      runSearch();
+    }
+  });
+  searchRow.appendChild(searchInput);
+
+  var searchBtn = document.createElement('button');
+  searchBtn.type = 'button';
+  searchBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+  searchBtn.setAttribute('data-agy-hf-search-btn', '1');
+  searchBtn.disabled = localHfState.searchLoading;
+  searchBtn.textContent = localHfState.searchLoading ? 'Searching...' : 'Search';
+  searchBtn.addEventListener('click', runSearch);
+  searchRow.appendChild(searchBtn);
+  card.appendChild(searchRow);
+
+  if (localHfState.searchError) {
+    var sErr = document.createElement('div');
+    sErr.className = 'agy-ai-status err';
+    sErr.textContent = localHfState.searchError;
+    card.appendChild(sErr);
+  }
+
+  var dev = getDeviceInfo(data);
+  var list = document.createElement('div');
+  list.className = 'agy-hf-list';
+
+  if (localHfState.searchResults !== null) {
+    if (localHfState.searchResults.length === 0 && !localHfState.searchLoading) {
+      var noRes = document.createElement('div');
+      noRes.className = 'agy-ai-hint';
+      noRes.textContent = 'No matching GGUF repositories found.';
+      list.appendChild(noRes);
+    } else {
+      localHfState.searchResults.forEach(function (repo) {
+        if (!repo) return;
+        var repoId = String(repo.repoId || repo.id || '');
+        if (!repoId) return;
+        var repoCard = document.createElement('div');
+        repoCard.className = 'agy-hf-item-card';
+        repoCard.setAttribute('data-agy-hf-repo', repoId);
+
+        var rHead = document.createElement('div');
+        rHead.className = 'agy-hf-item-head';
+        var rName = document.createElement('div');
+        rName.className = 'agy-hf-item-title';
+        rName.textContent = repoId;
+        rHead.appendChild(rName);
+
+        var isExpanded = localHfState.expandedRepoId === repoId;
+        var inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
+        inspectBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        inspectBtn.setAttribute('data-agy-hf-inspect-repo', repoId);
+        inspectBtn.textContent = isExpanded ? 'Hide Files' : 'Choose Quantization';
+        inspectBtn.addEventListener('click', function () {
+          if (localHfState.expandedRepoId === repoId) {
+            localHfState.expandedRepoId = '';
+            rerenderLocalHf();
+            return;
+          }
+          localHfState.expandedRepoId = repoId;
+          localHfState.repoFilesLoading[repoId] = true;
+          localHfState.repoFilesError[repoId] = '';
+          var fReqId = nextLocalReqId('files');
+          localHfState.repoFilesReqIds[repoId] = fReqId;
+          var call = callLocalBridge('listHuggingFaceRepoFiles', fReqId, repoId);
+          if (!call.available) {
+            localHfState.repoFilesLoading[repoId] = false;
+            localHfState.repoFilesError[repoId] = 'Native Android bridge unavailable.';
+          } else if (call.error) {
+            localHfState.repoFilesLoading[repoId] = false;
+            localHfState.repoFilesError[repoId] = 'Error: ' + call.error;
+          }
+          rerenderLocalHf();
+        });
+        rHead.appendChild(inspectBtn);
+        repoCard.appendChild(rHead);
+
+        var rPills = document.createElement('div');
+        rPills.className = 'agy-hf-pills';
+        rPills.appendChild(createHfBadge(formatCount(repo.downloads) + ' downloads', 'muted'));
+        rPills.appendChild(createHfBadge(formatCount(repo.likes) + ' likes', 'muted'));
+        if (repo.gated) {
+          rPills.appendChild(createHfBadge('Gated', 'tight'));
+        }
+        repoCard.appendChild(rPills);
+
+        if (isExpanded) {
+          var filesWrap = document.createElement('div');
+          filesWrap.className = 'agy-hf-files-wrap';
+          if (localHfState.repoFilesLoading[repoId]) {
+            var loadingEl = document.createElement('div');
+            loadingEl.className = 'agy-ai-hint';
+            loadingEl.textContent = 'Loading GGUF files...';
+            filesWrap.appendChild(loadingEl);
+          } else if (localHfState.repoFilesError[repoId]) {
+            var fErrEl = document.createElement('div');
+            fErrEl.className = 'agy-ai-status err';
+            fErrEl.textContent = localHfState.repoFilesError[repoId];
+            filesWrap.appendChild(fErrEl);
+          } else {
+            var files = localHfState.repoFilesById[repoId] || [];
+            if (files.length === 0) {
+              var emptyFiles = document.createElement('div');
+              emptyFiles.className = 'agy-ai-hint';
+              emptyFiles.textContent = 'No .gguf files found in this repository.';
+              filesWrap.appendChild(emptyFiles);
+            } else {
+              files.forEach(function (f) {
+                if (!f) return;
+                var fname = String(f.filename || f.name || '');
+                if (!fname) return;
+                var fRow = document.createElement('div');
+                fRow.className = 'agy-hf-file-row';
+
+                var fInfo = document.createElement('div');
+                fInfo.className = 'agy-hf-file-info';
+                var fNameEl = document.createElement('div');
+                fNameEl.className = 'agy-hf-file-name';
+                fNameEl.textContent = fname;
+                fInfo.appendChild(fNameEl);
+
+                var fPills = document.createElement('div');
+                fPills.className = 'agy-hf-pills';
+                var fQuant = f.quant || f.quantization || '';
+                if (fQuant) fPills.appendChild(createHfBadge(String(fQuant), 'accent'));
+                var fMb = f.sizeMb !== undefined ? Number(f.sizeMb) : (Number(f.sizeBytes || 0) / (1024 * 1024));
+                if (fMb > 0) fPills.appendChild(createHfBadge(formatMb(fMb, false), 'muted'));
+                var fCompat = normalizeCompatibility(f.compatibility, fMb, dev.totalRamMb, dev.availRamMb);
+                fPills.appendChild(createHfBadge(fCompat.label, fCompat.cls));
+                fInfo.appendChild(fPills);
+                fRow.appendChild(fInfo);
+
+                var dlDone = isModelDownloaded(data, repoId, fname);
+                var fBtn = document.createElement('button');
+                fBtn.type = 'button';
+                fBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (dlDone ? '' : ' agy-ai-btn-primary');
+                fBtn.setAttribute('data-agy-hf-download-file', repoId + '/' + fname);
+                fBtn.disabled = dlDone;
+                fBtn.textContent = dlDone ? 'Downloaded' : 'Download';
+                fBtn.addEventListener('click', function () {
+                  triggerDownload({
+                    repoId: repoId,
+                    filename: fname,
+                    displayName: repoId.split('/').pop() + (fQuant ? (' ' + fQuant) : ''),
+                    sizeBytes: Number(f.sizeBytes || 0),
+                    sizeMb: fMb,
+                    quantization: fQuant,
+                    thinking: Boolean(f.thinking),
+                    vision: Boolean(f.vision)
+                  });
+                });
+                fRow.appendChild(fBtn);
+                filesWrap.appendChild(fRow);
+              });
+            }
+          }
+          repoCard.appendChild(filesWrap);
+        }
+
+        list.appendChild(repoCard);
+      });
+    }
+  } else {
+    var curated = (data && Array.isArray(data.curatedModels))
+      ? data.curatedModels
+      : ((data && Array.isArray(data.curated)) ? data.curated : []);
+    if (curated.length === 0) {
+      var noCur = document.createElement('div');
+      noCur.className = 'agy-ai-hint';
+      noCur.textContent = 'No curated models available.';
+      list.appendChild(noCur);
+    } else {
+      curated.forEach(function (c) {
+        if (!c) return;
+        var repoId = String(c.repoId || '');
+        var filename = String(c.filename || '');
+        var cCard = document.createElement('div');
+        cCard.className = 'agy-hf-item-card';
+        cCard.setAttribute('data-agy-hf-curated', repoId);
+
+        var cHead = document.createElement('div');
+        cHead.className = 'agy-hf-item-head';
+        var cTitle = document.createElement('div');
+        cTitle.className = 'agy-hf-item-title';
+        cTitle.textContent = String(c.displayName || c.name || repoId);
+        cHead.appendChild(cTitle);
+
+        var downloaded = Boolean(c.downloaded) || isModelDownloaded(data, repoId, filename);
+        var cBtn = document.createElement('button');
+        cBtn.type = 'button';
+        cBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (downloaded ? '' : ' agy-ai-btn-primary');
+        cBtn.setAttribute('data-agy-hf-download-curated', repoId);
+        cBtn.disabled = downloaded;
+        cBtn.textContent = downloaded ? 'Downloaded' : 'Download';
+        cBtn.addEventListener('click', function () {
+          triggerDownload({
+            repoId: repoId,
+            filename: filename,
+            displayName: c.displayName || c.name || repoId,
+            sizeBytes: Number(c.sizeBytes || 0),
+            sizeMb: Number(c.sizeMb || 0),
+            quantization: c.quant || c.quantization || 'Q4_K_M',
+            thinking: Boolean(c.thinking),
+            vision: Boolean(c.vision)
+          });
+        });
+        cHead.appendChild(cBtn);
+        cCard.appendChild(cHead);
+
+        var cPills = document.createElement('div');
+        cPills.className = 'agy-hf-pills';
+        if (c.recommended) cPills.appendChild(createHfBadge('Recommended', 'accent'));
+        var cQuant = c.quant || c.quantization || '';
+        if (cQuant) cPills.appendChild(createHfBadge(String(cQuant), 'muted'));
+        var cMb = c.sizeMb !== undefined ? Number(c.sizeMb) : (Number(c.sizeBytes || 0) / (1024 * 1024));
+        if (cMb > 0) cPills.appendChild(createHfBadge(formatMb(cMb, false), 'muted'));
+        var cCompat = normalizeCompatibility(c.compatibility, cMb, dev.totalRamMb, dev.availRamMb);
+        cPills.appendChild(createHfBadge(cCompat.label, cCompat.cls));
+        cCard.appendChild(cPills);
+
+        list.appendChild(cCard);
+      });
+    }
+  }
+
+  card.appendChild(list);
+  body.appendChild(card);
+}
+
+function renderSettingsSection(body, data) {
+  var card = document.createElement('div');
+  card.className = 'agy-ai-section agy-hf-card';
+
+  var headBtn = document.createElement('button');
+  headBtn.type = 'button';
+  headBtn.className = 'agy-hf-settings-toggle';
+  headBtn.setAttribute('aria-expanded', localHfState.settingsOpen ? 'true' : 'false');
+  var hTitle = document.createElement('span');
+  hTitle.className = 'agy-ai-label';
+  hTitle.textContent = 'Local Engine Settings';
+  headBtn.appendChild(hTitle);
+  var hChev = document.createElement('span');
+  hChev.className = 'agy-ai-hint';
+  hChev.textContent = localHfState.settingsOpen ? 'Hide' : 'Show';
+  headBtn.appendChild(hChev);
+  headBtn.addEventListener('click', function () {
+    localHfState.settingsOpen = !localHfState.settingsOpen;
+    rerenderLocalHf();
+  });
+  card.appendChild(headBtn);
+
+  if (!localHfState.settingsOpen) {
+    body.appendChild(card);
+    return;
+  }
+
+  var base = getSettingsFromState(data);
+  if (!localHfState.settingsDraft) {
+    localHfState.settingsDraft = {
+      contextSize: base.contextSize,
+      kvCacheQuant: base.kvCacheQuant,
+      backend: base.backend,
+      idleTimeoutSec: base.idleTimeoutSec,
+      compactLocalPrompt: base.compactLocalPrompt,
+      hfToken: ''
+    };
+  }
+  var draft = localHfState.settingsDraft;
+
+  function addSelectField(labelText, attrName, options, currentVal, onChange) {
+    var wrap = document.createElement('div');
+    wrap.className = 'agy-hf-field';
+    var lbl = document.createElement('label');
+    lbl.className = 'agy-ai-hint';
+    lbl.textContent = labelText;
+    wrap.appendChild(lbl);
+    var sel = document.createElement('select');
+    sel.className = 'agy-ai-select';
+    sel.setAttribute(attrName, '1');
+    options.forEach(function (o) {
+      sel.appendChild(makeSelectOption(o.value, o.label, String(currentVal) === String(o.value)));
+    });
+    sel.addEventListener('change', function (ev) {
+      onChange(String(ev.target.value));
+    });
+    wrap.appendChild(sel);
+    card.appendChild(wrap);
+  }
+
+  addSelectField('Context Window', 'data-agy-hf-ctx', [
+    { value: 4096, label: '4096 tokens' },
+    { value: 8192, label: '8192 tokens' },
+    { value: 16384, label: '16384 tokens' },
+    { value: 32768, label: '32768 tokens' }
+  ], draft.contextSize, function (v) { draft.contextSize = Number(v); });
+
+  addSelectField('KV Cache Quant', 'data-agy-hf-kv', [
+    { value: 'q8_0', label: 'q8_0 (Balanced)' },
+    { value: 'q4_0', label: 'q4_0 (Low RAM)' },
+    { value: 'f16', label: 'f16 (Full Precision)' }
+  ], draft.kvCacheQuant, function (v) { draft.kvCacheQuant = v; });
+
+  addSelectField('Backend', 'data-agy-hf-backend', [
+    { value: 'cpu', label: 'CPU' },
+    { value: 'vulkan', label: 'Vulkan' },
+    { value: 'opencl', label: 'OpenCL' }
+  ], draft.backend, function (v) { draft.backend = v; });
+
+  addSelectField('Auto-Unload Idle', 'data-agy-hf-idle', [
+    { value: 120, label: '2 minutes (120s)' },
+    { value: 300, label: '5 minutes (300s)' },
+    { value: 600, label: '10 minutes (600s)' },
+    { value: 0, label: 'Never' }
+  ], draft.idleTimeoutSec, function (v) { draft.idleTimeoutSec = Number(v); });
+
+  var compactLabel = document.createElement('label');
+  compactLabel.className = 'agy-hf-checkbox-row';
+  var compactCb = document.createElement('input');
+  compactCb.type = 'checkbox';
+  compactCb.setAttribute('data-agy-hf-compact', '1');
+  compactCb.checked = Boolean(draft.compactLocalPrompt);
+  compactCb.addEventListener('change', function (ev) {
+    draft.compactLocalPrompt = Boolean(ev.target.checked);
+  });
+  var compactTxt = document.createElement('span');
+  compactTxt.className = 'agy-ai-hint';
+  compactTxt.textContent = 'Compact Local Prompt (trims tool descriptions for small context windows)';
+  compactLabel.appendChild(compactCb);
+  compactLabel.appendChild(compactTxt);
+  card.appendChild(compactLabel);
+
+  var tokWrap = document.createElement('div');
+  tokWrap.className = 'agy-hf-field';
+  var tokLabel = document.createElement('label');
+  tokLabel.className = 'agy-ai-hint';
+  tokLabel.textContent = 'Hugging Face Token';
+  tokWrap.appendChild(tokLabel);
+
+  var tokRow = document.createElement('div');
+  tokRow.className = 'agy-ai-row';
+  var tokInput = document.createElement('input');
+  tokInput.type = 'password';
+  tokInput.className = 'agy-ai-input';
+  tokInput.setAttribute('data-agy-hf-token', '1');
+  tokInput.autocomplete = 'off';
+  tokInput.placeholder = base.hasHfToken && !localHfState.settingsTokenClear
+    ? 'Token saved — leave blank to keep'
+    : 'hf_... (optional, for gated models)';
+  tokInput.value = draft.hfToken || '';
+  tokInput.addEventListener('input', function (ev) {
+    draft.hfToken = String(ev.target.value || '');
+    if (draft.hfToken) localHfState.settingsTokenClear = false;
+  });
+  tokRow.appendChild(tokInput);
+
+  if (base.hasHfToken) {
+    var clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    clearBtn.setAttribute('data-agy-hf-clear-token', '1');
+    clearBtn.textContent = localHfState.settingsTokenClear ? 'Token Will Clear' : 'Clear Token';
+    clearBtn.addEventListener('click', function () {
+      localHfState.settingsTokenClear = !localHfState.settingsTokenClear;
+      if (localHfState.settingsTokenClear) {
+        draft.hfToken = '';
+      }
+      rerenderLocalHf();
+    });
+    tokRow.appendChild(clearBtn);
+  }
+  tokWrap.appendChild(tokRow);
+  card.appendChild(tokWrap);
+
+  var saveRow = document.createElement('div');
+  saveRow.className = 'agy-ai-row';
+  saveRow.style.justifyContent = 'flex-end';
+  var saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+  saveBtn.setAttribute('data-agy-hf-save-settings', '1');
+  saveBtn.disabled = localHfState.settingsSaving;
+  saveBtn.textContent = localHfState.settingsSaving ? 'Saving...' : 'Save Local Settings';
+  saveBtn.addEventListener('click', function () {
+    var payload = {
+      contextSize: Number(draft.contextSize || 8192),
+      kvCacheQuant: String(draft.kvCacheQuant || 'q8_0'),
+      backend: String(draft.backend || 'cpu'),
+      idleTimeoutSec: Number(draft.idleTimeoutSec || 0),
+      compactLocalPrompt: Boolean(draft.compactLocalPrompt)
+    };
+    if (localHfState.settingsTokenClear) {
+      payload.clearHfToken = true;
+    } else if (draft.hfToken && draft.hfToken.trim()) {
+      payload.hfToken = draft.hfToken.trim();
+    }
+    localHfState.settingsSaving = true;
+    var res = callLocalBridge('saveLocalLlmSettings', JSON.stringify(payload));
+    localHfState.settingsSaving = false;
+    if (!res.available) {
+      setLocalStatus('err', 'Native Android bridge unavailable.');
+    } else if (res.error) {
+      setLocalStatus('err', 'Failed to save settings: ' + res.error);
+    } else {
+      draft.hfToken = '';
+      localHfState.settingsTokenClear = false;
+      localHfState.settingsDraft = null;
+      setLocalStatus('ok', 'Local engine settings saved.');
+      fetchLocalLlmState(false);
+      return;
+    }
+    rerenderLocalHf();
+  });
+  saveRow.appendChild(saveBtn);
+  card.appendChild(saveRow);
+
+  body.appendChild(card);
+}
+
+function renderLocalHfTab(body, ctx) {
+  localHfState.activeCtx = ctx || null;
+  localHfState.activeBodyEl = body;
+  installLocalHfWindowHooks();
+
+  if (!localHfState.loaded) {
+    fetchLocalLlmState(true);
+  }
+
+  if (localHfState.bridgeMissing) {
+    var notice = document.createElement('div');
+    notice.className = 'agy-ai-section';
+    var nTitle = document.createElement('div');
+    nTitle.className = 'agy-ai-label';
+    nTitle.textContent = 'Local Hugging Face Models';
+    var nMsg = document.createElement('div');
+    nMsg.className = 'agy-ai-hint';
+    nMsg.textContent = 'The native Android local LLM bridge is unavailable in this environment. Open Antigravity on Android to install llama.cpp and download GGUF models.';
+    notice.appendChild(nTitle);
+    notice.appendChild(nMsg);
+    body.appendChild(notice);
+    return;
+  }
+
+  var data = localHfState.data || {};
+  renderEngineSection(body, data);
+  renderDownloadedSection(body, data);
+  renderGallerySection(body, data);
+  renderSettingsSection(body, data);
+
+  if (localHfState.localStatusMsg) {
+    var st = document.createElement('div');
+    st.className = 'agy-ai-status ' + (localHfState.localStatusType === 'err' ? 'err' : 'ok');
+    st.textContent = localHfState.localStatusMsg;
+    body.appendChild(st);
+  }
+}
+
+function cleanupLocalHfTab() {
+  localHfState.activeCtx = null;
+  localHfState.activeBodyEl = null;
+  localHfState.loaded = false;
+  localHfState.settingsDraft = null;
+  localHfState.settingsTokenClear = false;
+}
