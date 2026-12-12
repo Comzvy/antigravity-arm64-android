@@ -127,9 +127,53 @@ var activeCatalogueBackdrop = null;
 var activeCatalogueRender = null;
 var activeCatalogueCleanup = null;
 var activeCatalogueSessionId = 0;
+var activeCatalogueFilterBackdrop = null;
+var activeCatalogueFilterCleanup = null;
+var activeCatalogueFilterRender = null;
 var catalogueJobsInFlight = {};
 var catalogueChangesMade = false;
 var catalogueStatus = { type: '', message: '' };
+
+function createCatalogueSvg(width, height, viewBox, shapes) {
+  var ns = 'http://www.w3.org/2000/svg';
+  var createEl = function (tag) {
+    return document.createElementNS ? document.createElementNS(ns, tag) : document.createElement(tag);
+  };
+  var svg = createEl('svg');
+  svg.setAttribute('width', String(width));
+  svg.setAttribute('height', String(height));
+  svg.setAttribute('viewBox', viewBox);
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  for (var i = 0; i < shapes.length; i++) {
+    var def = shapes[i];
+    var node = createEl(def.tag);
+    var attrs = def.attrs || {};
+    for (var k in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, k)) {
+        node.setAttribute(k, String(attrs[k]));
+      }
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+function closeCatalogueFilterSheet() {
+  if (typeof activeCatalogueFilterCleanup === 'function') {
+    try { activeCatalogueFilterCleanup(); } catch (_) {}
+  }
+  activeCatalogueFilterCleanup = null;
+  if (activeCatalogueFilterBackdrop && activeCatalogueFilterBackdrop.parentNode) {
+    activeCatalogueFilterBackdrop.parentNode.removeChild(activeCatalogueFilterBackdrop);
+  }
+  activeCatalogueFilterBackdrop = null;
+  activeCatalogueFilterRender = null;
+  if (activeCatalogueBackdrop && typeof activeCatalogueBackdrop.querySelector === 'function') {
+    var fBtn = activeCatalogueBackdrop.querySelector('[data-agy-cat-filter-btn]');
+    if (fBtn) fBtn.setAttribute('aria-expanded', 'false');
+  }
+}
 
 function clearElementChildren(el) {
   while (el && el.firstChild) {
@@ -167,6 +211,7 @@ function installCatalogueEventListener() {
 }
 
 function closeCatalogueModal() {
+  closeCatalogueFilterSheet();
   activeCatalogueSessionId++;
   clearMcpPollTimers();
   if (typeof activeCatalogueCleanup === 'function') {
@@ -317,6 +362,7 @@ function openCatalogueModal(initialTab) {
     activeTab = initialTab;
   }
   var selectedFilterKey = 'all';
+  var currentFilterChips = [];
   var searchQuery = '';
   var customRepoUrl = '';
 
@@ -1396,6 +1442,178 @@ function openCatalogueModal(initialTab) {
     return card;
   }
 
+  function buildFilterOptionEl(fcObj) {
+    var isSelected = selectedFilterKey === fcObj.key;
+    var opt = document.createElement('button');
+    opt.type = 'button';
+    opt.setAttribute('role', 'option');
+    opt.setAttribute('data-agy-filter-key', fcObj.key);
+    opt.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    opt.className = 'agy-cat-filter-option' + (isSelected ? ' active' : '');
+
+    var lbl = document.createElement('span');
+    lbl.className = 'agy-cat-filter-option-label';
+    lbl.textContent = fcObj.label;
+
+    var right = document.createElement('span');
+    right.className = 'agy-cat-filter-option-right';
+    var cnt = document.createElement('span');
+    cnt.className = 'agy-cat-filter-option-count';
+    cnt.textContent = String(fcObj.count);
+    right.appendChild(cnt);
+
+    if (isSelected) {
+      var chk = document.createElement('span');
+      chk.className = 'agy-cat-filter-check';
+      chk.appendChild(createCatalogueSvg(16, 16, '0 0 20 20', [
+        { tag: 'path', attrs: { d: 'M4.5 10.5l3.5 3.5L15.5 6.5', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' } }
+      ]));
+      right.appendChild(chk);
+    }
+
+    opt.appendChild(lbl);
+    opt.appendChild(right);
+    opt.addEventListener('click', function () {
+      selectedFilterKey = fcObj.key;
+      closeCatalogueFilterSheet();
+      safeRender();
+    });
+    return opt;
+  }
+
+  function renderFilterSheetOptions(listEl) {
+    clearElementChildren(listEl);
+    var allItem = null;
+    var quickItems = [];
+    var categoryItems = [];
+    for (var i = 0; i < currentFilterChips.length; i++) {
+      var fcObj = currentFilterChips[i];
+      if (fcObj.kind === 'all') {
+        allItem = fcObj;
+      } else if (fcObj.kind === 'type' || fcObj.kind === 'status') {
+        quickItems.push(fcObj);
+      } else if (fcObj.kind === 'category') {
+        categoryItems.push(fcObj);
+      }
+    }
+
+    if (quickItems.length > 0) {
+      var filterSec = document.createElement('div');
+      filterSec.className = 'agy-cat-filter-section';
+      filterSec.textContent = 'Filter';
+      listEl.appendChild(filterSec);
+      if (allItem) listEl.appendChild(buildFilterOptionEl(allItem));
+      for (var q = 0; q < quickItems.length; q++) {
+        listEl.appendChild(buildFilterOptionEl(quickItems[q]));
+      }
+      var divider = document.createElement('div');
+      divider.className = 'agy-cat-filter-divider';
+      listEl.appendChild(divider);
+      var catSec = document.createElement('div');
+      catSec.className = 'agy-cat-filter-section';
+      catSec.textContent = 'Category';
+      listEl.appendChild(catSec);
+      for (var c1 = 0; c1 < categoryItems.length; c1++) {
+        listEl.appendChild(buildFilterOptionEl(categoryItems[c1]));
+      }
+    } else {
+      var catOnlySec = document.createElement('div');
+      catOnlySec.className = 'agy-cat-filter-section';
+      catOnlySec.textContent = 'Category';
+      listEl.appendChild(catOnlySec);
+      if (allItem) listEl.appendChild(buildFilterOptionEl(allItem));
+      for (var c2 = 0; c2 < categoryItems.length; c2++) {
+        listEl.appendChild(buildFilterOptionEl(categoryItems[c2]));
+      }
+    }
+  }
+
+  function openCatalogueFilterSheet() {
+    closeCatalogueFilterSheet();
+
+    var filterSwipe = null;
+    var filterBackdrop = document.createElement('div');
+    filterBackdrop.className = 'agy-cat-filter-backdrop';
+    filterBackdrop.setAttribute('data-agy-cat-filter-backdrop', '1');
+    filterBackdrop.addEventListener('click', function (ev) {
+      if (ev.target === filterBackdrop) {
+        if (filterSwipe && typeof filterSwipe.dismissAnimated === 'function') {
+          filterSwipe.dismissAnimated();
+        } else {
+          closeCatalogueFilterSheet();
+        }
+      }
+    });
+
+    var filterSheet = document.createElement('div');
+    filterSheet.className = 'agy-cat-filter-sheet';
+    filterSheet.setAttribute('data-agy-cat-filter-sheet', '1');
+    filterSheet.setAttribute('role', 'dialog');
+    filterSheet.setAttribute('aria-label', 'Category');
+
+    var filterHeader = document.createElement('div');
+    filterHeader.className = 'agy-cat-filter-header';
+    var filterHandle = document.createElement('div');
+    filterHandle.className = 'agy-sheet-handle';
+    filterHandle.title = 'Swipe down to dismiss';
+    var filterHandlePill = document.createElement('div');
+    filterHandlePill.className = 'agy-sheet-handle-pill';
+    filterHandle.appendChild(filterHandlePill);
+    filterHeader.appendChild(filterHandle);
+    filterSheet.appendChild(filterHeader);
+
+    var filterList = document.createElement('div');
+    filterList.className = 'agy-cat-filter-list';
+    filterList.setAttribute('role', 'listbox');
+    filterSheet.appendChild(filterList);
+
+    filterBackdrop.appendChild(filterSheet);
+
+    function finishFilterClose() {
+      closeCatalogueFilterSheet();
+    }
+
+    if (typeof window.__agAttachSwipeDismiss === 'function') {
+      filterSwipe = window.__agAttachSwipeDismiss(filterBackdrop, filterSheet, finishFilterClose, {
+        scrollSelector: '.agy-cat-filter-list',
+        headerSelector: '.agy-cat-filter-header',
+        handleEl: filterHandle
+      });
+    }
+
+    function onKeyDown(ev) {
+      if (ev && (ev.key === 'Escape' || ev.keyCode === 27)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeCatalogueFilterSheet();
+      }
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onKeyDown, true);
+    }
+
+    activeCatalogueFilterBackdrop = filterBackdrop;
+    activeCatalogueFilterRender = function () {
+      if (activeCatalogueFilterBackdrop === filterBackdrop) {
+        renderFilterSheetOptions(filterList);
+      }
+    };
+    activeCatalogueFilterCleanup = function () {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('keydown', onKeyDown, true);
+      }
+      if (filterSwipe) {
+        try { filterSwipe.destroy(); } catch (_) {}
+        filterSwipe = null;
+      }
+    };
+
+    renderFilterSheetOptions(filterList);
+    document.body.appendChild(filterBackdrop);
+    var fBtn = modal.querySelector('[data-agy-cat-filter-btn]');
+    if (fBtn) fBtn.setAttribute('aria-expanded', 'true');
+  }
+
   function render() {
     if (!isModalSessionActive()) return;
     var bodyEl = modal.querySelector('.agy-cat-body');
@@ -1430,15 +1648,21 @@ function openCatalogueModal(initialTab) {
 
     var filterChips = buildCatalogueFilterChips(activeTab, items);
     var hasSelectedChip = false;
+    var activeFilterObj = null;
     for (var fc = 0; fc < filterChips.length; fc++) {
       if (filterChips[fc].key === selectedFilterKey) {
         hasSelectedChip = true;
+        if (filterChips[fc].key !== 'all') {
+          activeFilterObj = filterChips[fc];
+        }
         break;
       }
     }
     if (!hasSelectedChip) {
       selectedFilterKey = 'all';
+      activeFilterObj = null;
     }
+    currentFilterChips = filterChips;
 
     var qLower = searchQuery.trim().toLowerCase();
     var filtered = items.filter(function (it) {
@@ -1524,12 +1748,20 @@ function openCatalogueModal(initialTab) {
       body.appendChild(st);
     }
 
-    // Search bar
+    // Search bar + filter button row
     var searchRow = document.createElement('div');
-    searchRow.className = 'agy-cat-row';
+    searchRow.className = 'agy-cat-search-row';
+    var searchBox = document.createElement('div');
+    searchBox.className = 'agy-cat-search-box';
+    var searchIcon = document.createElement('span');
+    searchIcon.className = 'agy-cat-search-icon';
+    searchIcon.appendChild(createCatalogueSvg(15, 15, '0 0 24 24', [
+      { tag: 'circle', attrs: { cx: '11', cy: '11', r: '7', stroke: 'currentColor', 'stroke-width': '2' } },
+      { tag: 'path', attrs: { d: 'M20 20l-3.5-3.5', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' } }
+    ]));
     var searchInput = document.createElement('input');
     searchInput.type = 'text';
-    searchInput.className = 'agy-cat-input';
+    searchInput.className = 'agy-cat-input agy-cat-search-input';
     searchInput.placeholder = activeTab === 'mcp'
       ? 'Search MCP servers by name, category, URL, or package...'
       : ('Search ' + activeTab + ' by name, plugin, category, or description...');
@@ -1545,8 +1777,66 @@ function openCatalogueModal(initialTab) {
         try { refocused.setSelectionRange(searchQuery.length, searchQuery.length); } catch (_) {}
       }
     });
-    searchRow.appendChild(searchInput);
+    searchBox.appendChild(searchIcon);
+    searchBox.appendChild(searchInput);
+
+    var filterBtn = document.createElement('button');
+    filterBtn.type = 'button';
+    filterBtn.className = 'agy-cat-filter-btn' + (activeFilterObj ? ' active' : '');
+    filterBtn.setAttribute('data-agy-cat-filter-btn', '1');
+    filterBtn.setAttribute('aria-label', 'Filter by category');
+    filterBtn.setAttribute('aria-haspopup', 'dialog');
+    filterBtn.setAttribute('aria-expanded', activeCatalogueFilterBackdrop ? 'true' : 'false');
+    filterBtn.title = activeFilterObj ? activeFilterObj.label : 'Filter by category';
+    filterBtn.appendChild(createCatalogueSvg(18, 18, '0 0 24 24', [
+      { tag: 'path', attrs: { d: 'M4 7h16', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' } },
+      { tag: 'path', attrs: { d: 'M7 12h10', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' } },
+      { tag: 'path', attrs: { d: 'M10 17h4', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' } }
+    ]));
+    if (activeFilterObj) {
+      var filterDot = document.createElement('span');
+      filterDot.className = 'agy-cat-filter-dot';
+      filterBtn.appendChild(filterDot);
+    }
+    filterBtn.addEventListener('click', function () {
+      openCatalogueFilterSheet();
+    });
+
+    searchRow.appendChild(searchBox);
+    searchRow.appendChild(filterBtn);
     body.appendChild(searchRow);
+
+    if (activeFilterObj) {
+      var activeFilterRow = document.createElement('div');
+      activeFilterRow.className = 'agy-cat-active-filter-row';
+      var activePill = document.createElement('div');
+      activePill.className = 'agy-cat-active-filter-pill';
+      activePill.setAttribute('data-agy-cat-active-filter', '1');
+
+      var activeLabelBtn = document.createElement('button');
+      activeLabelBtn.type = 'button';
+      activeLabelBtn.className = 'agy-cat-active-filter-label';
+      activeLabelBtn.textContent = activeFilterObj.label + ' (' + activeFilterObj.count + ')';
+      activeLabelBtn.addEventListener('click', function () {
+        openCatalogueFilterSheet();
+      });
+
+      var activeClearBtn = document.createElement('button');
+      activeClearBtn.type = 'button';
+      activeClearBtn.className = 'agy-cat-active-filter-clear';
+      activeClearBtn.setAttribute('data-agy-cat-filter-clear', '1');
+      activeClearBtn.setAttribute('aria-label', 'Clear filter');
+      activeClearBtn.textContent = '×';
+      activeClearBtn.addEventListener('click', function () {
+        selectedFilterKey = 'all';
+        render();
+      });
+
+      activePill.appendChild(activeLabelBtn);
+      activePill.appendChild(activeClearBtn);
+      activeFilterRow.appendChild(activePill);
+      body.appendChild(activeFilterRow);
+    }
 
     if (activeTab === 'plugins' || activeTab === 'skills') {
       // Custom GitHub URL install row
@@ -1645,23 +1935,6 @@ function openCatalogueModal(initialTab) {
       }
     }
 
-    // Dynamic typed filter chips (only non-empty chips)
-    var chips = document.createElement('div');
-    chips.className = 'agy-cat-chips';
-    filterChips.forEach(function (fcObj) {
-      var chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'agy-cat-chip' + (selectedFilterKey === fcObj.key ? ' active' : '');
-      chip.setAttribute('data-agy-filter-key', fcObj.key);
-      chip.textContent = fcObj.label + ' (' + fcObj.count + ')';
-      chip.addEventListener('click', function () {
-        selectedFilterKey = fcObj.key;
-        render();
-      });
-      chips.appendChild(chip);
-    });
-    body.appendChild(chips);
-
     // Cards list
     var list = document.createElement('div');
     list.className = 'agy-cat-list';
@@ -1751,6 +2024,10 @@ function openCatalogueModal(initialTab) {
     footer.appendChild(countHint);
     footer.appendChild(footerBtns);
     shell.appendChild(footer);
+
+    if (typeof activeCatalogueFilterRender === 'function') {
+      activeCatalogueFilterRender();
+    }
 
     if (activeFocusId) {
       try {

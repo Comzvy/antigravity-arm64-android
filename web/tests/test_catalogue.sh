@@ -253,6 +253,7 @@ function createMiniDom() {
     head,
     body,
     createElement: (tag) => new MiniElement(tag),
+    createElementNS: (_ns, tag) => new MiniElement(tag),
     createTextNode: (t) => new MiniText(t),
     getElementById: (id) => docEl.querySelector('#' + id),
     querySelector: (sel) => docEl.querySelector(sel),
@@ -713,13 +714,46 @@ function flushMicrotasks() {
     assert.ok(instChips.some((c) => c.key === 'cat:Security' && c.count === 1), 'Installed tab must include detected category Security');
     assert.ok(instChips.some((c) => c.key === 'cat:System' && c.count >= 1), 'Installed tab must include detected category System');
 
-    // Auto-reset test in DOM: select cat:Security chip on Installed tab, then Remove semgrep -> filter resets to All!
+    // Native filter button & bottom sheet test in DOM:
+    // - horizontal .agy-cat-chips bar must NOT be rendered
+    // - filter button opens bottom sheet with Category section & cat:Security option
+    // - selecting cat:Security narrows to 1 card, closes sheet, activates filter button & pill
+    // - clear button resets filter to All
+    // - re-selecting cat:Security then removing semgrep auto-resets to All & hides pill/option
+    // - closeModal() while filter sheet is open removes .agy-cat-filter-backdrop
     cat.openModal('installed');
     await flushMicrotasks();
-    const secChip = h.body.querySelector('[data-agy-filter-key="cat:Security"]');
-    assert.ok(secChip, 'Security filter chip must exist on Installed tab');
-    secChip.click();
+    assert.strictEqual(h.body.querySelector('.agy-cat-chips'), null, 'horizontal .agy-cat-chips bar must not be rendered');
+    const filterBtn = h.body.querySelector('[data-agy-cat-filter-btn="1"]');
+    assert.ok(filterBtn, 'filter button must be rendered next to search bar');
+    assert.strictEqual(filterBtn.getAttribute('aria-expanded'), 'false');
+
+    filterBtn.click();
+    let filterSheet = h.body.querySelector('[data-agy-cat-filter-sheet="1"]');
+    assert.ok(filterSheet, 'filter bottom sheet must open when filter button is clicked');
+    assert.strictEqual(filterBtn.getAttribute('aria-expanded'), 'true');
+    assert.ok(filterSheet.querySelectorAll('.agy-cat-filter-section').some((el) => el.textContent === 'Category'), 'filter sheet must include Category section heading');
+
+    const secOption = filterSheet.querySelector('[data-agy-filter-key="cat:Security"]');
+    assert.ok(secOption, 'Security filter option must exist in sheet on Installed tab');
+    secOption.click();
+    assert.strictEqual(h.body.querySelector('[data-agy-cat-filter-sheet="1"]'), null, 'selecting a filter option must close the bottom sheet');
     assert.strictEqual(h.body.querySelectorAll('.agy-cat-card').length, 1, 'Security filter must narrow to 1 card');
+    assert.ok(h.body.querySelector('[data-agy-cat-filter-btn="1"]').classList.contains('active'), 'filter button must have .active class when non-all filter is selected');
+    const activePill = h.body.querySelector('[data-agy-cat-active-filter="1"]');
+    assert.ok(activePill, 'active filter pill must render when non-all filter is selected');
+
+    const clearBtn = h.body.querySelector('[data-agy-cat-filter-clear="1"]');
+    assert.ok(clearBtn, 'clear filter button must exist inside active pill');
+    clearBtn.click();
+    assert.strictEqual(h.body.querySelector('[data-agy-cat-active-filter="1"]'), null, 'clearing filter must hide active filter pill');
+    assert.ok(!h.body.querySelector('[data-agy-cat-filter-btn="1"]').classList.contains('active'), 'filter button must lose .active class after clearing filter');
+    assert.ok(h.body.querySelectorAll('.agy-cat-card').length > 1, 'clearing filter must restore all installed cards');
+
+    // Re-select cat:Security then remove semgrep -> auto-reset to All
+    h.body.querySelector('[data-agy-cat-filter-btn="1"]').click();
+    h.body.querySelector('[data-agy-filter-key="cat:Security"]').click();
+    assert.strictEqual(h.body.querySelectorAll('.agy-cat-card').length, 1, 'Security filter must narrow to 1 card before removal');
 
     const semgrepCard = h.body.querySelector('[data-agy-mcp-id="semgrep"]');
     const removeBtn = semgrepCard.querySelectorAll('button').find((b) => b.textContent === 'Remove');
@@ -727,11 +761,18 @@ function flushMicrotasks() {
     removeBtn.click();
     await flushMicrotasks();
 
-    assert.strictEqual(h.body.querySelector('[data-agy-filter-key="cat:Security"]'), null, 'Security chip must disappear once empty');
-    const allChip = h.body.querySelector('[data-agy-filter-key="all"]');
-    assert.ok(allChip && allChip.classList.contains('active'), 'filter must auto-reset to All when selected category disappears');
+    assert.strictEqual(h.body.querySelector('[data-agy-cat-active-filter="1"]'), null, 'active filter pill must hide after auto-reset to All');
+    assert.ok(!h.body.querySelector('[data-agy-cat-filter-btn="1"]').classList.contains('active'), 'filter button must reset to inactive when selected category disappears');
     assert.ok(h.body.querySelectorAll('.agy-cat-card').length >= 1, 'remaining installed items must reappear after auto-reset');
+
+    // Reopen sheet and confirm cat:Security is gone, then verify closeModal() removes open sheet backdrop
+    h.body.querySelector('[data-agy-cat-filter-btn="1"]').click();
+    assert.ok(h.body.querySelector('.agy-cat-filter-backdrop'), 'filter backdrop must be present when sheet is open');
+    assert.strictEqual(h.body.querySelector('[data-agy-filter-key="cat:Security"]'), null, 'Security option must disappear once empty');
+    const allOpt = h.body.querySelector('[data-agy-filter-key="all"]');
+    assert.ok(allOpt && allOpt.classList.contains('active'), 'filter must auto-reset to All when selected category disappears');
     cat.closeModal();
+    assert.strictEqual(h.body.querySelector('.agy-cat-filter-backdrop'), null, 'closeModal() must remove open filter sheet backdrop');
   }
 
   // =========================================================================

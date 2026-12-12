@@ -341,6 +341,17 @@ function installAndroidBackHandler(global, doc) {
         return true;
       }
 
+      // 0b. Close open Catalogue filter bottom sheet before closing the Catalogue modal
+      var catFilterBackdrop = doc.querySelector('.agy-cat-filter-backdrop');
+      if (catFilterBackdrop) {
+        if (global.__agCatalogue && typeof global.__agCatalogue.closeFilterSheet === 'function') {
+          global.__agCatalogue.closeFilterSheet();
+          return true;
+        }
+        catFilterBackdrop.remove();
+        return true;
+      }
+
       // 1. Close Remote Desktop, Google Accounts, Skills & Plugins Catalogue, or AI Models modal if open
       var remoteBackdrop = doc.querySelector('.agy-remote-backdrop');
       if (remoteBackdrop) {
