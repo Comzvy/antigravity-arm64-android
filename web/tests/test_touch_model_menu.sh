@@ -31,52 +31,52 @@ const touchCode = fs.readFileSync(process.argv[4], 'utf8');
 // PART 1: Verify real patched generated/main.js contracts (no pure mocks)
 // =========================================================================
 {
-  // 1a. Mobile bottom sheet MK/NK/xPd narrow portrait gating (360-412px portrait -> isMobile=true)
+  // 1a. Mobile bottom sheet QK/RK/xRd narrow portrait gating (360-412px portrait -> isMobile=true)
   assert.ok(
-    mainCode.includes('function MK({children:a,open:b,onOpenChange:c,onOpenChangeComplete:d,handle:f,ownsHighlight:g=!1,onHighlightExit:h,searchQuery:k,onSearchQueryChange:l}){var _agNarrowMenu=d3b()<2,m=zK()||(_agNarrowMenu&&yK()),'),
-    'MK must switch to mobile bottom sheet on narrow touch viewports (d3b()<2 && yK())'
+    mainCode.includes('function QK({children:a,open:b,onOpenChange:c,onOpenChangeComplete:d,handle:f,ownsHighlight:g=!1,onHighlightExit:h,searchQuery:k,onSearchQueryChange:l}){var _agNarrowMenu=u7b()<2,m=DK()||(_agNarrowMenu&&CK()),'),
+    'QK must switch to mobile bottom sheet on narrow touch viewports (u7b()<2 && CK())'
   );
   assert.ok(
-    mainCode.includes('var wPd=["impression"],xPd=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=d3b()<2,c=zK()||(_agNarrowMenu&&yK()),'),
-    'xPd must match MK mobile bottom-sheet height gating on narrow touch viewports'
+    mainCode.includes('var wRd=["impression"],xRd=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=u7b()<2,c=DK()||(_agNarrowMenu&&CK()),'),
+    'xRd must match QK mobile bottom-sheet height gating on narrow touch viewports'
   );
 
-  // 1b. XK mobile <button onClick={() => h.push(n.id)}> and desktop arb touch handling
+  // 1b. aL mobile <button onClick={() => h.push(n.id)}> and desktop Rtb touch handling
   assert.ok(
     mainCode.includes('return h?.isMobile&&n?F.createElement("button",{type:"button",disabled:d,onClick:()=>{h.push(n.id)},'),
-    'XK mobile branch must render native <button type="button" onClick={() => h.push(n.id)}>'
+    'aL mobile branch must render native <button type="button" onClick={() => h.push(n.id)}>'
   );
   assert.ok(
-    mainCode.includes('F.createElement(arb,{disabled:d,onPointerDown:q=>{k.current=q.pointerType==="touch"},onPointerCancel:()=>{k.current=!1},onKeyDown:()=>{k.current=!1},onClick:q=>{q.stopPropagation();q=k.current;k.current=!1;q||c?.()},'),
-    'XK desktop branch must use Base UI arb with touch onDesktopClick suppression'
+    mainCode.includes('F.createElement(Rtb,{disabled:d,onPointerDown:q=>{k.current=q.pointerType==="touch"},onPointerCancel:()=>{k.current=!1},onKeyDown:()=>{k.current=!1},onClick:q=>{q.stopPropagation();q=k.current;k.current=!1;q||c?.()},'),
+    'aL desktop branch must use Base UI Rtb with touch onDesktopClick suppression'
   );
 
-  // 1c. Base UI arb uses JF (ignoreMouse: true, event: "mousedown") & cob (mouseOnly: true)
+  // 1c. Base UI Rtb uses OF (ignoreMouse: true, event: "mousedown") & Tqb (mouseOnly: true)
   assert.ok(
-    mainCode.includes('mouseOnly:!0,move:!0,restMs:m,delay:K?{open:m,close:n}:0,triggerElementRef:E,externalTree:z,isClosing:()=>v.select("transitionStatus")==="ending"});y=JF(y,{enabled:!L,event:"mousedown",toggle:!l,ignoreMouse:l,stickIfOpen:!1})'),
-    'Base UI arb must wire mouseOnly hover (cob) + touch mousedown click (JF)'
+    mainCode.includes('mouseOnly:!0,move:!0,restMs:m,delay:J?{open:m,close:n}:0,triggerElementRef:D,externalTree:z,isClosing:()=>v.select("transitionStatus")==="ending"});y=OF(y,{enabled:!M,event:"mousedown",toggle:!l,ignoreMouse:l,stickIfOpen:!1})'),
+    'Base UI Rtb must wire mouseOnly hover (Tqb) + touch mousedown click (OF)'
   );
 
-  // 1d. Model Picker effortGroup (Google Account + grouped BYOK ::effort=), Orchestrator, and SK selection
+  // 1d. Model Picker effortGroup (Google Account + grouped BYOK ::effort=), Orchestrator, and WK selection
   assert.ok(
     mainCode.includes('"data-testid":"model-selector-effort-group-row","data-model-base":v.effortGroup.base'),
-    'nPd effortGroup must render model-selector-effort-group-row'
+    'nRd effortGroup must render model-selector-effort-group-row'
   );
   assert.ok(
     mainCode.includes('"data-testid":"model-selector-effort-group","data-model-base":v.effortGroup.base'),
-    'nPd effortGroup must render model-selector-effort-group label'
+    'nRd effortGroup must render model-selector-effort-group label'
   );
   assert.ok(
     mainCode.includes('"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator"'),
-    'nPd orchestrator must render model-selector-orchestrator'
+    'nRd orchestrator must render model-selector-orchestrator'
   );
   assert.ok(
     mainCode.includes('^(agy-byok::.+?)::effort=(none|minimal|low|medium|high|xhigh|max)$'),
     'BYOK ::effort= grouping must feed into the effortGroup index'
   );
   assert.ok(
-    mainCode.includes('var kGb={side:"flip",align:"shift",fallbackAxisSide:"end"}'),
-    'Desktop submenu OK positioner must flip/shift within viewport bounds'
+    mainCode.includes('var EJb={side:"flip",align:"shift",fallbackAxisSide:"end"}'),
+    'Desktop submenu SK positioner must flip/shift within viewport bounds'
   );
 }
 
