@@ -424,9 +424,12 @@ function makeBaseState(overrides) {
     serverStatus: 'running',
     activeModelId: 'qwen3-4b',
     activeContextSize: 8192,
+    totalRamMb: 7577,
+    availRamMb: 1331,
     recentLog: 'llama-server ready',
     downloadedModels: [
       { id: 'qwen3-4b', displayName: 'Qwen3 4B', quant: 'Q4_K_M', sizeMb: 2500 },
+      { id: 'qwen3-1.7b', displayName: 'Qwen3 1.7B', quant: 'Q4_K_M', sizeMb: 1055 },
       { id: 'llama-3b', displayName: 'Llama 3.2 3B', quant: 'Q4_K_M', sizeMb: 2020 },
     ],
   });
@@ -441,6 +444,10 @@ function makeBaseState(overrides) {
   h.win.__agAiModels.openModal(null, 'local');
 
   assert.ok(h.body.querySelector('[data-agy-hf-local-model="qwen3-4b"]'));
+  const qwen17Card = h.body.querySelector('[data-agy-hf-local-model="qwen3-1.7b"]');
+  assert.ok(qwen17Card, 'qwen3-1.7b downloaded card must render');
+  assert.ok(!qwen17Card.textContent.includes('Too Large'), '1.03 GB model on 7.4 GB total / 1.3 GB avail device must not show Too Large');
+  assert.ok(qwen17Card.textContent.includes('Tight RAM'), '1.03 GB model on 1.3 GB avail device should show Tight RAM');
   h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').click();
   assert.deepStrictEqual(calls.find((c) => c[0] === 'start'), ['start', 'tok-hf-123', 'llama-3b']);
 

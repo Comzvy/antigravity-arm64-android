@@ -698,6 +698,82 @@ public final class GeminiWireTranslatorTest {
                         .getJSONObject("content").getJSONArray("parts").length());
     }
 
+    private static void testNormalizeSchemaTypesCoercesProtoStringsAndPreservesProps() throws Exception {
+        JSONObject raw = new JSONObject()
+                .put("type", "OBJECT")
+                .put("nullable", true)
+                .put("propertyOrdering", new JSONArray().put("steps").put("createdAt"))
+                .put("minProperties", "0")
+                .put("maxProperties", "-5")
+                .put("properties", new JSONObject()
+                        .put("steps", new JSONObject()
+                                .put("type", "ARRAY")
+                                .put("maxItems", "12")
+                                .put("minItems", "1")
+                                .put("format", "enum")
+                                .put("items", new JSONObject()
+                                        .put("type", "STRING")
+                                        .put("maxLength", "256")
+                                        .put("minLength", "abc")))
+                        .put("score", new JSONObject()
+                                .put("type", "NUMBER")
+                                .put("minimum", "0")
+                                .put("maximum", "100")
+                                .put("multipleOf", "0.5")
+                                .put("format", "float"))
+                        .put("badMult", new JSONObject()
+                                .put("type", "INTEGER")
+                                .put("format", "int32")
+                                .put("multipleOf", "0"))
+                        .put("createdAt", new JSONObject()
+                                .put("type", "STRING")
+                                .put("format", "date-time"))
+                        .put("conflict", new JSONObject()
+                                .put("type", "ARRAY")
+                                .put("minItems", "5")
+                                .put("maxItems", "2"))
+                        // Tool properties literally named like schema keywords must be preserved
+                        .put("nullable", new JSONObject().put("type", "BOOLEAN"))
+                        .put("maxItems", new JSONObject().put("type", "INTEGER"))
+                        .put("format", new JSONObject().put("type", "STRING")));
+
+        JSONObject norm = (JSONObject) GeminiWireTranslator.normalizeSchemaTypes(raw);
+        assertEq("root type lowercased", "object", norm.getString("type"));
+        assertFalse("root nullable omitted", norm.has("nullable"));
+        assertFalse("root propertyOrdering omitted", norm.has("propertyOrdering"));
+        assertTrue("minProperties coerced to Number", norm.get("minProperties") instanceof Number);
+        assertEq("minProperties value", 0L, ((Number) norm.get("minProperties")).longValue());
+        assertFalse("negative maxProperties omitted", norm.has("maxProperties"));
+
+        JSONObject props = norm.getJSONObject("properties");
+        JSONObject steps = props.getJSONObject("steps");
+        assertTrue("maxItems coerced to Number", steps.get("maxItems") instanceof Number);
+        assertEq("maxItems value", 12L, ((Number) steps.get("maxItems")).longValue());
+        assertTrue("minItems coerced to Number", steps.get("minItems") instanceof Number);
+        assertEq("minItems value", 1L, ((Number) steps.get("minItems")).longValue());
+        assertFalse("proto format=enum omitted", steps.has("format"));
+        assertEq("nested maxLength coerced", 256L, ((Number) steps.getJSONObject("items").get("maxLength")).longValue());
+        assertFalse("invalid minLength omitted", steps.getJSONObject("items").has("minLength"));
+
+        JSONObject score = props.getJSONObject("score");
+        assertEq("minimum coerced", 0L, ((Number) score.get("minimum")).longValue());
+        assertEq("maximum coerced", 100L, ((Number) score.get("maximum")).longValue());
+        assertEq("multipleOf coerced", 0.5, ((Number) score.get("multipleOf")).doubleValue());
+        assertFalse("proto format=float omitted", score.has("format"));
+
+        JSONObject badMult = props.getJSONObject("badMult");
+        assertFalse("proto format=int32 omitted", badMult.has("format"));
+        assertFalse("zero multipleOf omitted", badMult.has("multipleOf"));
+
+        assertEq("standard format date-time preserved", "date-time", props.getJSONObject("createdAt").getString("format"));
+        assertFalse("conflicting maxItems dropped", props.getJSONObject("conflict").has("maxItems"));
+        assertEq("minItems kept on conflict", 5L, ((Number) props.getJSONObject("conflict").get("minItems")).longValue());
+
+        assertTrue("property named nullable preserved", props.has("nullable"));
+        assertTrue("property named maxItems preserved", props.has("maxItems"));
+        assertTrue("property named format preserved", props.has("format"));
+    }
+
     public static void main(String[] args) throws Exception {
         testExplicitJsonNullFieldsNeverEmitLiteralNull();
         testZeroUsageTriggersFallbackAndPositiveUsagePreserved();
@@ -714,6 +790,7 @@ public final class GeminiWireTranslatorTest {
         testStripUnsupportedMediaForTextOnlyModel();
         testSanitizeOpenAiMessagesNullAndObjectArgsHardening();
         testOpenAiSseErrorChunkedNameAndOverflowGuards();
+        testNormalizeSchemaTypesCoercesProtoStringsAndPreservesProps();
         System.out.println("GeminiWireTranslatorTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

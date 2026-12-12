@@ -155,8 +155,12 @@ public final class GeminiWireTranslator {
         return t.toLowerCase(Locale.US);
     }
 
-    /** Recursively normalizes Gemini uppercase {@code type} fields in a JSON Schema tree. */
+    /** Recursively normalizes Gemini protobuf JSON Schema nodes for strict OpenAI/llama.cpp validators. */
     public static Object normalizeSchemaTypes(Object node) {
+        return normalizeSchemaTypes(node, false);
+    }
+
+    private static Object normalizeSchemaTypes(Object node, boolean isPropertiesMap) {
         try {
             if (node instanceof JSONObject) {
                 JSONObject src = (JSONObject) node;
@@ -165,14 +169,48 @@ public final class GeminiWireTranslator {
                 while (keys.hasNext()) {
                     String k = keys.next();
                     Object v = src.get(k);
+                    if (isPropertiesMap) {
+                        dst.put(k, normalizeSchemaTypes(v, false));
+                        continue;
+                    }
                     if ("type".equals(k) && v instanceof String) {
                         dst.put(k, normalizeJsonSchemaType((String) v));
-                    } else if ("nullable".equals(k)) {
-                        // Omit Gemini-specific nullable flag when forwarding to strict OpenAI/Anthropic schemas
+                    } else if ("nullable".equals(k) || "propertyOrdering".equals(k)) {
+                        // Omit Gemini-specific schema flags when forwarding to strict OpenAI/Anthropic/llama.cpp schemas
                         continue;
+                    } else if ("format".equals(k) && v instanceof String) {
+                        String fmtLower = ((String) v).trim().toLowerCase(Locale.US);
+                        if ("enum".equals(fmtLower) || "int32".equals(fmtLower) || "int64".equals(fmtLower)
+                                || "uint32".equals(fmtLower) || "uint64".equals(fmtLower)
+                                || "float".equals(fmtLower) || "double".equals(fmtLower)) {
+                            continue;
+                        }
+                        dst.put(k, v);
+                    } else if ("maxItems".equals(k) || "minItems".equals(k)
+                            || "maxLength".equals(k) || "minLength".equals(k)
+                            || "maxProperties".equals(k) || "minProperties".equals(k)) {
+                        Long parsedInt = parseNonNegativeInteger(v);
+                        if (parsedInt != null) {
+                            dst.put(k, parsedInt.longValue());
+                        }
+                    } else if ("minimum".equals(k) || "maximum".equals(k)
+                            || "exclusiveMinimum".equals(k) || "exclusiveMaximum".equals(k)
+                            || "multipleOf".equals(k)) {
+                        Number parsedNum = parseFiniteNumber(v);
+                        if (parsedNum != null && (!"multipleOf".equals(k) || parsedNum.doubleValue() > 0.0)) {
+                            dst.put(k, parsedNum);
+                        }
+                    } else if (("properties".equals(k) || "$defs".equals(k) || "definitions".equals(k))
+                            && v instanceof JSONObject) {
+                        dst.put(k, normalizeSchemaTypes(v, true));
                     } else {
-                        dst.put(k, normalizeSchemaTypes(v));
+                        dst.put(k, normalizeSchemaTypes(v, false));
                     }
+                }
+                if (!isPropertiesMap) {
+                    dropConflictingMaxBound(dst, "minItems", "maxItems");
+                    dropConflictingMaxBound(dst, "minLength", "maxLength");
+                    dropConflictingMaxBound(dst, "minProperties", "maxProperties");
                 }
                 return dst;
             }
@@ -180,13 +218,87 @@ public final class GeminiWireTranslator {
                 JSONArray src = (JSONArray) node;
                 JSONArray dst = new JSONArray();
                 for (int i = 0; i < src.length(); i++) {
-                    dst.put(normalizeSchemaTypes(src.get(i)));
+                    dst.put(normalizeSchemaTypes(src.get(i), false));
                 }
                 return dst;
             }
         } catch (Exception ignored) {
         }
         return node;
+    }
+
+    private static void dropConflictingMaxBound(JSONObject obj, String minKey, String maxKey) {
+        if (obj.has(minKey) && obj.has(maxKey)) {
+            long minVal = obj.optLong(minKey, Long.MIN_VALUE);
+            long maxVal = obj.optLong(maxKey, Long.MAX_VALUE);
+            if (minVal > maxVal) {
+                obj.remove(maxKey);
+            }
+        }
+    }
+
+    private static Long parseNonNegativeInteger(Object v) {
+        if (v == null || v == JSONObject.NULL) return null;
+        if (v instanceof Integer || v instanceof Long || v instanceof Short || v instanceof Byte) {
+            long n = ((Number) v).longValue();
+            return n >= 0L ? Long.valueOf(n) : null;
+        }
+        if (v instanceof Double || v instanceof Float) {
+            double d = ((Number) v).doubleValue();
+            if (!Double.isFinite(d) || d < 0.0 || Math.rint(d) != d || d > Long.MAX_VALUE) return null;
+            return Long.valueOf((long) d);
+        }
+        if (v instanceof String) {
+            String s = ((String) v).trim();
+            if (s.isEmpty()) return null;
+            try {
+                long n = Long.parseLong(s);
+                return n >= 0L ? Long.valueOf(n) : null;
+            } catch (NumberFormatException ignored) {
+                try {
+                    double d = Double.parseDouble(s);
+                    if (!Double.isFinite(d) || d < 0.0 || Math.rint(d) != d || d > Long.MAX_VALUE) return null;
+                    return Long.valueOf((long) d);
+                } catch (NumberFormatException ignored2) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Number parseFiniteNumber(Object v) {
+        if (v == null || v == JSONObject.NULL) return null;
+        if (v instanceof Integer || v instanceof Long || v instanceof Short || v instanceof Byte) {
+            return Long.valueOf(((Number) v).longValue());
+        }
+        if (v instanceof Double || v instanceof Float) {
+            double d = ((Number) v).doubleValue();
+            if (!Double.isFinite(d)) return null;
+            if (Math.rint(d) == d && d >= Long.MIN_VALUE && d <= Long.MAX_VALUE) {
+                return Long.valueOf((long) d);
+            }
+            return Double.valueOf(d);
+        }
+        if (v instanceof String) {
+            String s = ((String) v).trim();
+            if (s.isEmpty()) return null;
+            try {
+                return Long.valueOf(Long.parseLong(s));
+            } catch (NumberFormatException ignored) {
+                try {
+                    double d = Double.parseDouble(s);
+                    if (!Double.isFinite(d)) return null;
+                    if (Math.rint(d) == d && d >= Long.MIN_VALUE && d <= Long.MAX_VALUE) {
+                        return Long.valueOf((long) d);
+                    }
+                    return Double.valueOf(d);
+                } catch (NumberFormatException ignored2) {
+                    return null;
+                }
+            }
+        }
+        return null;
     }
 
     private static String extractPartsText(JSONArray parts) {

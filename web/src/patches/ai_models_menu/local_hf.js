@@ -124,16 +124,13 @@ function normalizeCompatibility(rawCompat, fileMb, totalRamMb, availRamMb) {
   }
   if (!level) {
     var mb = Number(fileMb || 0);
-    var est = estimatedRamMb > 0 ? estimatedRamMb : (mb > 0 ? mb * 1.25 + 600 : 0);
-    var refRam = Number(availRamMb || 0) > 0 ? Number(availRamMb) : Number(totalRamMb || 0);
-    if (refRam > 0 && est > 0) {
-      if (est <= refRam * 0.78) {
-        level = 'compatible';
-      } else if (est <= refRam * 1.08) {
-        level = 'tight';
-      } else {
-        level = 'too_large';
-      }
+    var est = estimatedRamMb > 0 ? estimatedRamMb : (mb > 0 ? Math.round(mb * 1.25) + 512 : 0);
+    var total = Number(totalRamMb || 0);
+    var avail = Number(availRamMb || 0);
+    if (total > 0 && est > total * 0.78) {
+      level = 'too_large';
+    } else if ((total > 0 && est > total * 0.58) || (avail > 0 && est > avail)) {
+      level = 'tight';
     } else {
       level = 'compatible';
     }
