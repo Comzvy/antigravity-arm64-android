@@ -373,6 +373,220 @@ public final class AndroidBridge {
         return true;
     }
 
+    /** Returns redacted Local Hugging Face / llama.cpp state JSON (never exposes raw hfToken). */
+    @JavascriptInterface
+    public String getLocalLlmState(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.ai.local.LocalLlmManager.getStateJson(appContext).toString();
+    }
+
+    /** Starts installing llama-cpp (and optional GPU backend) via pkg and streams events to WebView. */
+    @JavascriptInterface
+    public void installLocalLlmRuntime(String token, final String backend) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        com.agy.ai.local.LocalLlmManager.installRuntimeAsync(
+                appContext,
+                backend,
+                new com.agy.ai.local.LocalLlmManager.EventEmitter() {
+                    @Override
+                    public void onEvent(org.json.JSONObject event) {
+                        emitLocalLlmEvent(event != null ? event.toString() : "{}");
+                    }
+                });
+    }
+
+    /** Searches Hugging Face Hub GGUF repositories asynchronously. */
+    @JavascriptInterface
+    public void searchHuggingFaceModels(String token, final String requestId, final String query) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String hfToken = com.agy.ai.local.LocalModelStore.getHfToken(appContext);
+                org.json.JSONObject res = com.agy.ai.local.HuggingFaceCatalog.searchModels(query, hfToken);
+                dispatchLocalLlmJs(
+                        "window.__onAgLocalLlmSearchResult && window.__onAgLocalLlmSearchResult("
+                                + org.json.JSONObject.quote(requestId != null ? requestId : "")
+                                + ", " + res.toString() + ");");
+            }
+        }, "AgyHfSearch");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Lists GGUF files in a Hugging Face repository with compatibility metadata asynchronously. */
+    @JavascriptInterface
+    public void listHuggingFaceRepoFiles(String token, final String requestId, final String repoId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String hfToken = com.agy.ai.local.LocalModelStore.getHfToken(appContext);
+                com.agy.ai.local.LocalModelStore.DeviceResources dev =
+                        com.agy.ai.local.LocalModelStore.readDeviceResources(appContext);
+                org.json.JSONObject res = com.agy.ai.local.HuggingFaceCatalog.listRepoGgufFiles(
+                        repoId, hfToken, dev.totalRamMb, dev.availRamMb, dev.freeStorageMb);
+                dispatchLocalLlmJs(
+                        "window.__onAgLocalLlmFilesResult && window.__onAgLocalLlmFilesResult("
+                                + org.json.JSONObject.quote(requestId != null ? requestId : "")
+                                + ", " + res.toString() + ");");
+            }
+        }, "AgyHfFiles");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Starts a resumable GGUF download and streams progress/completion events to WebView. */
+    @JavascriptInterface
+    public void downloadLocalLlmModel(String token, final String specJson) {
+        if (!matchesNativeBridgeToken(token)) {
+            return;
+        }
+        org.json.JSONObject spec;
+        try {
+            spec = new org.json.JSONObject(specJson != null ? specJson : "{}");
+        } catch (Exception e) {
+            emitLocalLlmEvent("{\"type\":\"download_error\",\"error\":\"Invalid download spec JSON\"}");
+            return;
+        }
+        com.agy.ai.local.LocalModelStore.downloadModelAsync(
+                appContext,
+                spec,
+                new com.agy.ai.local.LocalModelStore.DownloadListener() {
+                    @Override
+                    public void onProgress(String modelId, long downloadedBytes, long totalBytes, double bytesPerSec) {
+                        try {
+                            org.json.JSONObject ev = new org.json.JSONObject();
+                            ev.put("type", "download_progress");
+                            ev.put("modelId", modelId);
+                            ev.put("downloadedBytes", downloadedBytes);
+                            ev.put("totalBytes", totalBytes);
+                            ev.put("bytesPerSec", bytesPerSec);
+                            emitLocalLlmEvent(ev.toString());
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    @Override
+                    public void onComplete(String modelId, org.json.JSONObject modelRecord) {
+                        com.agy.ai.local.LocalLlmManager.syncAiProfile(appContext);
+                        try {
+                            org.json.JSONObject ev = new org.json.JSONObject();
+                            ev.put("type", "download_complete");
+                            ev.put("modelId", modelId);
+                            ev.put("model", modelRecord);
+                            emitLocalLlmEvent(ev.toString());
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    @Override
+                    public void onError(String modelId, String error, boolean cancelled) {
+                        try {
+                            org.json.JSONObject ev = new org.json.JSONObject();
+                            ev.put("type", cancelled ? "download_cancelled" : "download_error");
+                            ev.put("modelId", modelId);
+                            ev.put("error", error != null ? error : "Download failed");
+                            emitLocalLlmEvent(ev.toString());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+    }
+
+    /** Cancels an in-flight local model download. */
+    @JavascriptInterface
+    public boolean cancelLocalLlmDownload(String token, String modelId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        return com.agy.ai.local.LocalModelStore.cancelDownload(modelId);
+    }
+
+    /** Deletes a downloaded local GGUF model (stopping the server first if active) and re-syncs AI profile. */
+    @JavascriptInterface
+    public boolean deleteLocalLlmModel(String token, String modelId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        org.json.JSONObject state = com.agy.ai.local.LocalLlmManager.getStateJson(appContext);
+        org.json.JSONObject server = state.optJSONObject("server");
+        if (server != null && modelId != null && modelId.trim().equals(server.optString("loadedModelId", ""))) {
+            com.agy.ai.local.LocalLlmManager.stopServer();
+        }
+        boolean deleted = com.agy.ai.local.LocalModelStore.deleteModel(appContext, modelId);
+        com.agy.ai.local.LocalLlmManager.syncAiProfile(appContext);
+        return deleted;
+    }
+
+    /** Starts llama-server with the requested model ID (or activeModelId if blank). */
+    @JavascriptInterface
+    public String startLocalLlmServer(String token, String modelId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.ai.local.LocalLlmManager.startServer(appContext, modelId).toString();
+    }
+
+    /** Stops the running llama-server process. */
+    @JavascriptInterface
+    public boolean stopLocalLlmServer(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        com.agy.ai.local.LocalLlmManager.stopServer();
+        return true;
+    }
+
+    /** Saves local LLM settings (preserving existing hfToken on blank input unless clearHfToken=true). */
+    @JavascriptInterface
+    public String saveLocalLlmSettings(String token, String settingsJson) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        try {
+            org.json.JSONObject patch = new org.json.JSONObject(settingsJson != null ? settingsJson : "{}");
+            com.agy.ai.local.LocalModelStore.updateSettings(appContext, patch);
+            com.agy.ai.local.LocalLlmManager.syncAiProfile(appContext);
+            return com.agy.ai.local.LocalLlmManager.getStateJson(appContext).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + org.json.JSONObject.quote(e.getMessage() != null ? e.getMessage() : "Invalid settings JSON") + "}";
+        }
+    }
+
+    private void emitLocalLlmEvent(String jsonPayload) {
+        String safeJson = (jsonPayload != null && !jsonPayload.trim().isEmpty()) ? jsonPayload : "{}";
+        dispatchLocalLlmJs("window.__onAgLocalLlmEvent && window.__onAgLocalLlmEvent(" + safeJson + ");");
+    }
+
+    private void dispatchLocalLlmJs(final String script) {
+        final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+        if (act == null) {
+            return;
+        }
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                android.webkit.WebView wv = act.getWebView();
+                if (wv == null) {
+                    return;
+                }
+                try {
+                    wv.evaluateJavascript(script, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     /** Returns safe multi-account Google OAuth status JSON (never exposes raw tokens). */
     @JavascriptInterface
     public String getGoogleAccounts(String token) {

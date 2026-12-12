@@ -297,6 +297,10 @@ public final class CoreServerService extends Service {
         if (browserCdpRouter != null) {
             browserCdpRouter.stop();
         }
+        try {
+            com.agy.ai.local.LocalLlmManager.stopServer();
+        } catch (Throwable ignored) {
+        }
         // Intentional stop: the watchdog must not treat the exit as a crash.
         if (supervisor != null) {
             supervisor.stop();
