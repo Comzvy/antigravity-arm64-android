@@ -152,6 +152,13 @@ public final class CoreServerService extends Service {
         supervisor.start();
 
         startBackgroundDaemon();
+        com.agy.ai.CloudCodeHybridProxy.setLocalModelLoader(
+                new com.agy.ai.CloudCodeHybridProxy.LocalModelLoader() {
+                    @Override
+                    public boolean ensureLoaded(android.content.Context ctx, String modelId, int timeoutMs) {
+                        return com.agy.ai.local.LocalLlmManager.ensureModelLoadedForRequest(ctx, modelId, timeoutMs);
+                    }
+                });
     }
 
     /**
