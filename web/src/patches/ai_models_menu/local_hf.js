@@ -17,6 +17,10 @@ var localHfState = {
   runtimeStatusMsg: '',
   runtimeStatusErr: false,
   serverLogOpen: false,
+  serverStarting: false,
+  startingModelId: '',
+  serverStartTimer: null,
+  deletingModels: {},
   searchQuery: '',
   searchLoading: false,
   searchError: '',
@@ -164,6 +168,230 @@ function getSettingsFromState(data) {
   };
 }
 
+function getRuntimeInfo(data) {
+  var rt = (data && data.runtime && typeof data.runtime === 'object') ? data.runtime : {};
+  var installed = (data && data.runtimeInstalled !== undefined)
+    ? Boolean(data.runtimeInstalled)
+    : Boolean(rt.installed);
+  var installing = (data && data.runtimeInstalling !== undefined)
+    ? Boolean(data.runtimeInstalling)
+    : Boolean(rt.installing);
+  var availableBackends = ['cpu', 'vulkan', 'opencl'];
+  if (data && Array.isArray(data.availableBackends) && data.availableBackends.length > 0) {
+    availableBackends = data.availableBackends;
+  } else if (rt.backends && typeof rt.backends === 'object') {
+    var list = [];
+    ['cpu', 'vulkan', 'opencl'].forEach(function (b) {
+      if (rt.backends[b]) list.push(b);
+    });
+    availableBackends = list.length > 0 ? list : ['cpu'];
+  }
+  return {
+    installed: installed,
+    installing: installing,
+    availableBackends: availableBackends
+  };
+}
+
+function getDownloadedModels(data) {
+  if (data && Array.isArray(data.downloadedModels)) return data.downloadedModels;
+  if (data && Array.isArray(data.models)) return data.models;
+  return [];
+}
+
+function getCuratedModels(data) {
+  if (data && Array.isArray(data.curatedModels)) return data.curatedModels;
+  if (data && Array.isArray(data.catalog)) return data.catalog;
+  if (data && Array.isArray(data.curated)) return data.curated;
+  return [];
+}
+
+function resolveModelDisplayName(data, modelId) {
+  var id = String(modelId || '');
+  if (!id) return '';
+  var downloaded = getDownloadedModels(data);
+  for (var i = 0; i < downloaded.length; i++) {
+    var m = downloaded[i];
+    if (!m) continue;
+    if (String(m.id || m.modelId || '') === id) {
+      return String(m.displayName || m.name || m.filename || id);
+    }
+  }
+  return id;
+}
+
+function getServerInfo(data) {
+  var srv = (data && data.server && typeof data.server === 'object') ? data.server : {};
+  var rawState = '';
+  if (data && (data.serverStatus || data.status)) {
+    rawState = String(data.serverStatus || data.status).toLowerCase();
+  } else if (srv.state) {
+    rawState = String(srv.state).toLowerCase();
+  } else if (srv.running) {
+    rawState = 'running';
+  } else {
+    rawState = 'stopped';
+  }
+  var running = rawState === 'running' || Boolean(srv.running);
+  var activeModelId = String(
+    (data && data.activeModelId)
+    || srv.loadedModelId
+    || (data && data.settings && data.settings.activeModelId)
+    || ''
+  );
+  var activeModelName = String((data && data.activeModelName) || '');
+  if (!activeModelName && activeModelId) {
+    activeModelName = resolveModelDisplayName(data, activeModelId);
+  }
+  var activeContextSize = Number(
+    (data && (data.activeContextSize || data.activeNCtx))
+    || srv.effectiveContextSize
+    || (data && data.settings && data.settings.contextSize)
+    || (data && data.contextSize)
+    || 0
+  );
+  return {
+    state: rawState,
+    running: running,
+    activeModelId: activeModelId,
+    activeModelName: activeModelName,
+    activeContextSize: activeContextSize,
+    loadedBackend: String(srv.loadedBackend || (data && data.loadedBackend) || ''),
+    lastError: String(srv.lastError || (data && data.lastError) || '')
+  };
+}
+
+function applyServerStatusSnapshot(statusObj, modelIdHint) {
+  if (!statusObj || typeof statusObj !== 'object') return;
+  if (!localHfState.data || typeof localHfState.data !== 'object') {
+    localHfState.data = {};
+  }
+  var data = localHfState.data;
+  var prevSrv = (data.server && typeof data.server === 'object') ? data.server : {};
+  var nextSrv = {};
+  var pk;
+  for (pk in prevSrv) {
+    if (Object.prototype.hasOwnProperty.call(prevSrv, pk)) nextSrv[pk] = prevSrv[pk];
+  }
+  for (pk in statusObj) {
+    if (Object.prototype.hasOwnProperty.call(statusObj, pk)) nextSrv[pk] = statusObj[pk];
+  }
+  if (!nextSrv.loadedModelId && modelIdHint) {
+    nextSrv.loadedModelId = String(modelIdHint);
+  }
+  data.server = nextSrv;
+  if (nextSrv.state !== undefined) {
+    data.serverStatus = String(nextSrv.state);
+  } else if (nextSrv.running !== undefined) {
+    data.serverStatus = nextSrv.running ? 'running' : 'stopped';
+  }
+  if (nextSrv.loadedModelId !== undefined) {
+    data.activeModelId = String(nextSrv.loadedModelId || '');
+  }
+  if (nextSrv.effectiveContextSize !== undefined) {
+    data.activeContextSize = Number(nextSrv.effectiveContextSize || 0);
+  }
+}
+
+function clearServerStartTimer() {
+  if (localHfState.serverStartTimer !== null) {
+    try { clearTimeout(localHfState.serverStartTimer); } catch (_) {}
+    localHfState.serverStartTimer = null;
+  }
+}
+
+function scheduleServerStartWatchdog(modelId) {
+  clearServerStartTimer();
+  var watchedModelId = String(modelId || '');
+  try {
+    localHfState.serverStartTimer = setTimeout(function () {
+      localHfState.serverStartTimer = null;
+      if (!localHfState.serverStarting) return;
+      if (watchedModelId && localHfState.startingModelId && localHfState.startingModelId !== watchedModelId) {
+        return;
+      }
+      if (isLocalModalOpen()) {
+        fetchLocalLlmState(false);
+      } else {
+        localHfState.serverStarting = false;
+        localHfState.startingModelId = '';
+      }
+    }, 95000);
+  } catch (_) {
+    localHfState.serverStartTimer = null;
+  }
+}
+
+function notifyLocalModelCatalogChanged() {
+  if (typeof window.__agUserStatusRefresh === 'function') {
+    try {
+      var r1 = window.__agUserStatusRefresh();
+      if (r1 && typeof r1.catch === 'function') r1.catch(function () {});
+    } catch (_) {}
+  }
+  if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.refreshCatalog === 'function') {
+    try {
+      var r2 = window.__agGoogleAccounts.refreshCatalog();
+      if (r2 && typeof r2.catch === 'function') r2.catch(function () {});
+    } catch (_) {}
+  }
+}
+
+function deriveLocalModelId(repoId, filename) {
+  var r = String(repoId || '').trim();
+  var f = String(filename || '').trim();
+  if (!r || !f) return '';
+  var base = f.replace(/\.gguf$/i, '');
+  var slug = (r + '--' + base).toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  return slug.length > 140 ? slug.slice(0, 140) : slug;
+}
+
+function reconcileActiveDownloadKey(modelId, ev) {
+  var id = String(modelId || '');
+  if (!id) return null;
+  var existing = localHfState.activeDownloads[id] || null;
+  var evRepo = String((ev && (ev.repoId || (ev.model && ev.model.repoId))) || '');
+  var evFile = String((ev && (ev.filename || (ev.model && ev.model.filename))) || '');
+  var keys = Object.keys(localHfState.activeDownloads);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (k === id) continue;
+    var dl = localHfState.activeDownloads[k];
+    if (!dl) continue;
+    var matchesDerived = dl._derivedModelId && dl._derivedModelId === id;
+    var matchesPair = evRepo && evFile && dl.repoId === evRepo && dl.filename === evFile;
+    if (matchesDerived || matchesPair) {
+      if (!existing) existing = dl;
+      delete localHfState.activeDownloads[k];
+    }
+  }
+  return existing;
+}
+
+function isModelDownloading(repoId, filename) {
+  var r = String(repoId || '');
+  var f = String(filename || '');
+  var derived = deriveLocalModelId(r, f);
+  var slashKey = (r && f) ? (r + '/' + f) : '';
+  var keys = Object.keys(localHfState.activeDownloads);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    var dl = localHfState.activeDownloads[k];
+    if (!dl) continue;
+    if ((slashKey && k === slashKey) || (derived && (k === derived || dl._derivedModelId === derived))) {
+      return true;
+    }
+    if (r && f && dl.repoId === r && dl.filename === f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function nextLocalReqId(prefix) {
   localHfState.reqCounter += 1;
   return String(prefix || 'hf') + '_' + Date.now() + '_' + localHfState.reqCounter;
@@ -196,8 +424,30 @@ function fetchLocalLlmState(skipRender) {
     setLocalStatus('err', 'Failed to read local engine state: ' + res.error);
   }
   if (parsed && typeof parsed === 'object') {
+    if (parsed.ok === false) {
+      localHfState.loaded = true;
+      setLocalStatus('err', String(parsed.error || 'Failed to read local engine state.'));
+      if (!skipRender) rerenderLocalHf();
+      return parsed;
+    }
     localHfState.data = parsed;
     localHfState.loaded = true;
+    var rt = getRuntimeInfo(parsed);
+    localHfState.runtimeInstalling = rt.installing;
+    var srv = getServerInfo(parsed);
+    if (srv.state === 'starting') {
+      localHfState.serverStarting = true;
+      if (srv.activeModelId) {
+        localHfState.startingModelId = srv.activeModelId;
+      }
+      if (localHfState.serverStartTimer === null) {
+        scheduleServerStartWatchdog(localHfState.startingModelId);
+      }
+    } else {
+      localHfState.serverStarting = false;
+      localHfState.startingModelId = '';
+      clearServerStartTimer();
+    }
     var settings = getSettingsFromState(parsed);
     if (!localHfState.settingsDraft) {
       localHfState.selectedBackend = settings.backend || 'cpu';
@@ -240,8 +490,18 @@ function rerenderLocalHf() {
 function updateActiveDownloadProgressInDom(modelId, dl) {
   var bodyEl = localHfState.activeBodyEl;
   if (!bodyEl || !isLocalModalOpen()) return false;
-  var selector = '[data-agy-hf-dl-card="' + String(modelId).replace(/"/g, '\\"') + '"]';
-  var card = typeof bodyEl.querySelector === 'function' ? bodyEl.querySelector(selector) : null;
+  var targetId = String(modelId || '');
+  var card = null;
+  if (typeof bodyEl.querySelectorAll === 'function') {
+    var cards = bodyEl.querySelectorAll('[data-agy-hf-dl-card]');
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i] && typeof cards[i].getAttribute === 'function'
+          && cards[i].getAttribute('data-agy-hf-dl-card') === targetId) {
+        card = cards[i];
+        break;
+      }
+    }
+  }
   if (!card) return false;
 
   var pct = computeDownloadPercent(dl);
@@ -284,18 +544,20 @@ function formatDownloadMeta(dl, pct) {
 }
 
 function handleLocalLlmEvent(rawEvent) {
-  if (!isLocalModalOpen()) return;
   var ev = parseJsonSafe(rawEvent);
   if (!ev || typeof ev !== 'object') return;
   var kind = String(ev.type || ev.event || ev.kind || '');
+  var modalOpen = isLocalModalOpen();
 
   if (kind === 'download_progress' || kind === 'downloadProgress') {
     var modelId = String(ev.modelId || ev.id || '');
     if (modelId) {
-      var prev = localHfState.activeDownloads[modelId] || {};
+      var prev = reconcileActiveDownloadKey(modelId, ev) || {};
+      var hadExisting = Boolean(localHfState.activeDownloads[modelId]);
       var merged = {
         modelId: modelId,
-        displayName: ev.displayName || prev.displayName || ev.filename || modelId,
+        repoId: ev.repoId || prev.repoId || '',
+        displayName: ev.displayName || prev.displayName || ev.filename || prev.filename || modelId,
         filename: ev.filename || prev.filename || '',
         downloadedBytes: ev.downloadedBytes !== undefined ? ev.downloadedBytes : (ev.bytesDownloaded !== undefined ? ev.bytesDownloaded : prev.downloadedBytes),
         totalBytes: ev.totalBytes !== undefined ? ev.totalBytes : prev.totalBytes,
@@ -303,8 +565,8 @@ function handleLocalLlmEvent(rawEvent) {
         progress: ev.progress,
         status: ev.status || 'downloading'
       };
-      var hadExisting = Boolean(localHfState.activeDownloads[modelId]);
       localHfState.activeDownloads[modelId] = merged;
+      if (!modalOpen) return;
       if (hadExisting && updateActiveDownloadProgressInDom(modelId, merged)) {
         return;
       }
@@ -314,27 +576,40 @@ function handleLocalLlmEvent(rawEvent) {
   }
 
   if (kind === 'download_complete' || kind === 'downloadComplete') {
-    if (ev.modelId) delete localHfState.activeDownloads[String(ev.modelId)];
-    setLocalStatus('ok', 'Download complete: ' + (ev.displayName || ev.filename || ev.modelId || 'model'));
-    fetchLocalLlmState(false);
+    if (ev.modelId) {
+      reconcileActiveDownloadKey(ev.modelId, ev);
+      delete localHfState.activeDownloads[String(ev.modelId)];
+    }
+    var doneLabel = (ev.model && (ev.model.displayName || ev.model.filename))
+      || ev.displayName || ev.filename || ev.modelId || 'model';
+    setLocalStatus('ok', 'Download complete: ' + doneLabel);
+    notifyLocalModelCatalogChanged();
+    if (modalOpen) fetchLocalLlmState(false);
     return;
   }
 
   if (kind === 'download_cancelled' || kind === 'downloadCancelled') {
-    if (ev.modelId) delete localHfState.activeDownloads[String(ev.modelId)];
+    if (ev.modelId) {
+      reconcileActiveDownloadKey(ev.modelId, ev);
+      delete localHfState.activeDownloads[String(ev.modelId)];
+    }
     setLocalStatus('ok', 'Download cancelled.');
-    fetchLocalLlmState(false);
+    if (modalOpen) fetchLocalLlmState(false);
     return;
   }
 
   if (kind === 'download_error' || kind === 'downloadError') {
-    if (ev.modelId) delete localHfState.activeDownloads[String(ev.modelId)];
+    if (ev.modelId) {
+      reconcileActiveDownloadKey(ev.modelId, ev);
+      delete localHfState.activeDownloads[String(ev.modelId)];
+    }
     setLocalStatus('err', String(ev.error || ev.message || 'Download failed.'));
-    fetchLocalLlmState(false);
+    if (modalOpen) fetchLocalLlmState(false);
     return;
   }
 
-  if (kind === 'runtime_install_progress' || kind === 'runtimeProgress') {
+  if (kind === 'install_start' || kind === 'install_log'
+      || kind === 'runtime_install_progress' || kind === 'runtimeProgress') {
     localHfState.runtimeInstalling = true;
     var chunk = String(ev.line || ev.message || ev.output || '');
     if (chunk) {
@@ -345,46 +620,130 @@ function handleLocalLlmEvent(rawEvent) {
     }
     localHfState.runtimeStatusMsg = chunk || 'Installing llama.cpp...';
     localHfState.runtimeStatusErr = false;
-    rerenderLocalHf();
+    if (modalOpen) rerenderLocalHf();
     return;
   }
 
-  if (kind === 'runtime_install_complete' || kind === 'runtimeInstalled') {
+  if (kind === 'install_done' || kind === 'runtime_install_complete' || kind === 'runtimeInstalled') {
     localHfState.runtimeInstalling = false;
     localHfState.runtimeStatusMsg = 'llama.cpp installed successfully.';
     localHfState.runtimeStatusErr = false;
     setLocalStatus('ok', 'llama.cpp runtime is ready.');
-    fetchLocalLlmState(false);
+    if (modalOpen) fetchLocalLlmState(false);
     return;
   }
 
-  if (kind === 'runtime_install_error' || kind === 'runtimeError') {
+  if (kind === 'install_error' || kind === 'runtime_install_error' || kind === 'runtimeError') {
     localHfState.runtimeInstalling = false;
     var rErr = String(ev.error || ev.message || 'Runtime installation failed.');
     localHfState.runtimeStatusMsg = rErr;
     localHfState.runtimeStatusErr = true;
     setLocalStatus('err', rErr);
-    fetchLocalLlmState(false);
+    if (modalOpen) fetchLocalLlmState(false);
     return;
   }
 
-  if (kind === 'server_started' || kind === 'server_stopped' || kind === 'server_error' || kind === 'state_changed') {
-    if (kind === 'server_error') {
-      setLocalStatus('err', String(ev.error || ev.message || 'Server error.'));
-    } else if (kind === 'server_started') {
-      setLocalStatus('ok', 'Local model server is running.');
-    } else if (kind === 'server_stopped') {
-      setLocalStatus('ok', 'Local model server stopped.');
+  if (kind === 'server_starting') {
+    var startModelId = String(ev.modelId || localHfState.startingModelId || '');
+    var rtMode = String(ev.runtimeMode || '');
+    localHfState.serverStarting = true;
+    if (startModelId) {
+      localHfState.startingModelId = startModelId;
     }
-    fetchLocalLlmState(false);
+    applyServerStatusSnapshot({
+      state: 'starting',
+      running: false,
+      loadedModelId: startModelId,
+      loadedBackend: rtMode
+    }, startModelId);
+    var startName = resolveModelDisplayName(localHfState.data, startModelId) || 'local model';
+    setLocalStatus('ok', 'Starting ' + startName + (rtMode ? (' (' + rtMode + ')') : '') + '...');
+    scheduleServerStartWatchdog(startModelId);
+    if (modalOpen) rerenderLocalHf();
+    return;
+  }
+
+  if (kind === 'server_started') {
+    var startedModelId = String(
+      ev.modelId
+      || (ev.status && ev.status.loadedModelId)
+      || localHfState.startingModelId
+      || ''
+    );
+    localHfState.serverStarting = false;
+    localHfState.startingModelId = '';
+    clearServerStartTimer();
+    if (ev.status && typeof ev.status === 'object') {
+      applyServerStatusSnapshot(ev.status, startedModelId);
+    } else {
+      applyServerStatusSnapshot({
+        state: 'running',
+        running: true,
+        loadedModelId: startedModelId,
+        lastError: ''
+      }, startedModelId);
+    }
+    setLocalStatus('ok', 'Local model server is running.');
+    notifyLocalModelCatalogChanged();
+    if (modalOpen) fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'server_error') {
+    var errMsg = String(ev.error || ev.message || 'Server error.');
+    var evModelId = String(ev.modelId || '');
+    if (evModelId && localHfState.serverStarting && localHfState.startingModelId
+        && evModelId !== localHfState.startingModelId) {
+      // Stale error from a previous model start attempt: still reconcile state cleanly.
+      setLocalStatus('err', errMsg);
+      if (modalOpen) fetchLocalLlmState(false);
+      return;
+    }
+    localHfState.serverStarting = false;
+    localHfState.startingModelId = '';
+    clearServerStartTimer();
+    applyServerStatusSnapshot({
+      state: 'error',
+      running: false,
+      lastError: errMsg
+    }, evModelId);
+    setLocalStatus('err', errMsg);
+    if (modalOpen) fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'server_stopped') {
+    localHfState.serverStarting = false;
+    localHfState.startingModelId = '';
+    clearServerStartTimer();
+    applyServerStatusSnapshot({
+      state: 'stopped',
+      running: false,
+      loadedModelId: ''
+    }, '');
+    setLocalStatus('ok', 'Local model server stopped.');
+    notifyLocalModelCatalogChanged();
+    if (modalOpen) fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'state_changed') {
+    if (modalOpen) fetchLocalLlmState(false);
   }
 }
 
-function handleLocalLlmSearchResult(rawPayload) {
-  if (!isLocalModalOpen()) return;
-  var res = parseJsonSafe(rawPayload);
+function handleLocalLlmSearchResult(arg1, arg2) {
+  var reqId = '';
+  var res = null;
+  if (arg2 !== undefined) {
+    reqId = String(arg1 || '');
+    res = parseJsonSafe(arg2);
+  } else {
+    res = parseJsonSafe(arg1);
+    reqId = (res && res.requestId) ? String(res.requestId) : '';
+  }
   if (!res || typeof res !== 'object') return;
-  if (localHfState.searchRequestId && res.requestId && String(res.requestId) !== localHfState.searchRequestId) {
+  if (localHfState.searchRequestId && reqId && reqId !== localHfState.searchRequestId) {
     return;
   }
   localHfState.searchLoading = false;
@@ -396,17 +755,33 @@ function handleLocalLlmSearchResult(rawPayload) {
     var list = Array.isArray(res.results) ? res.results : (Array.isArray(res.models) ? res.models : []);
     localHfState.searchResults = list;
   }
-  rerenderLocalHf();
+  if (isLocalModalOpen()) rerenderLocalHf();
 }
 
-function handleLocalLlmFilesResult(rawPayload) {
-  if (!isLocalModalOpen()) return;
-  var res = parseJsonSafe(rawPayload);
+function handleLocalLlmFilesResult(arg1, arg2) {
+  var reqId = '';
+  var res = null;
+  if (arg2 !== undefined) {
+    reqId = String(arg1 || '');
+    res = parseJsonSafe(arg2);
+  } else {
+    res = parseJsonSafe(arg1);
+    reqId = (res && res.requestId) ? String(res.requestId) : '';
+  }
   if (!res || typeof res !== 'object') return;
   var repoId = String(res.repoId || '');
+  if (!repoId && reqId) {
+    var knownRepos = Object.keys(localHfState.repoFilesReqIds);
+    for (var i = 0; i < knownRepos.length; i++) {
+      if (localHfState.repoFilesReqIds[knownRepos[i]] === reqId) {
+        repoId = knownRepos[i];
+        break;
+      }
+    }
+  }
   if (!repoId) return;
   var expectedReq = localHfState.repoFilesReqIds[repoId];
-  if (expectedReq && res.requestId && String(res.requestId) !== expectedReq) {
+  if (expectedReq && reqId && reqId !== expectedReq) {
     return;
   }
   localHfState.repoFilesLoading[repoId] = false;
@@ -417,7 +792,7 @@ function handleLocalLlmFilesResult(rawPayload) {
     localHfState.repoFilesError[repoId] = '';
     localHfState.repoFilesById[repoId] = Array.isArray(res.files) ? res.files : [];
   }
-  rerenderLocalHf();
+  if (isLocalModalOpen()) rerenderLocalHf();
 }
 
 function installLocalHfWindowHooks() {
@@ -433,19 +808,19 @@ function installLocalHfWindowHooks() {
   };
 
   var prevSearch = window.__onAgLocalLlmSearchResult;
-  window.__onAgLocalLlmSearchResult = function (payload) {
+  window.__onAgLocalLlmSearchResult = function (arg1, arg2) {
     if (typeof prevSearch === 'function') {
       try { prevSearch.apply(this, arguments); } catch (_) {}
     }
-    handleLocalLlmSearchResult(payload);
+    handleLocalLlmSearchResult(arg1, arg2);
   };
 
   var prevFiles = window.__onAgLocalLlmFilesResult;
-  window.__onAgLocalLlmFilesResult = function (payload) {
+  window.__onAgLocalLlmFilesResult = function (arg1, arg2) {
     if (typeof prevFiles === 'function') {
       try { prevFiles.apply(this, arguments); } catch (_) {}
     }
-    handleLocalLlmFilesResult(payload);
+    handleLocalLlmFilesResult(arg1, arg2);
   };
 }
 
@@ -483,8 +858,11 @@ function renderEngineSection(body, data) {
   head.appendChild(title);
 
   var dev = getDeviceInfo(data);
-  var runtimeInstalled = Boolean(data && data.runtimeInstalled);
-  var serverStatus = String((data && (data.serverStatus || data.status)) || 'stopped').toLowerCase();
+  var rt = getRuntimeInfo(data);
+  var srv = getServerInfo(data);
+  var runtimeInstalled = rt.installed;
+  var isStarting = localHfState.serverStarting || srv.state === 'starting';
+  var serverStatus = isStarting ? 'starting' : srv.state;
 
   if (runtimeInstalled) {
     var statusLabel = 'Stopped';
@@ -547,9 +925,7 @@ function renderEngineSection(body, data) {
     var backendSel = document.createElement('select');
     backendSel.className = 'agy-ai-select agy-hf-backend-select';
     backendSel.setAttribute('aria-label', 'Inference Backend');
-    var availBackends = (data && Array.isArray(data.availableBackends) && data.availableBackends.length > 0)
-      ? data.availableBackends
-      : ['cpu', 'vulkan', 'opencl'];
+    var availBackends = rt.availableBackends;
     ['cpu', 'vulkan', 'opencl'].forEach(function (b) {
       var opt = makeSelectOption(b, b.toUpperCase() + (availBackends.indexOf(b) === -1 && b !== 'cpu' ? ' (optional)' : ''), localHfState.selectedBackend === b);
       backendSel.appendChild(opt);
@@ -589,16 +965,35 @@ function renderEngineSection(body, data) {
       rMsg.textContent = localHfState.runtimeStatusMsg;
       card.appendChild(rMsg);
     }
+    if (localHfState.runtimeLog) {
+      var installLogPre = document.createElement('pre');
+      installLogPre.className = 'agy-hf-log';
+      installLogPre.textContent = localHfState.runtimeLog;
+      card.appendChild(installLogPre);
+    }
   } else {
-    var activeModelId = String((data && data.activeModelId) || '');
-    var activeCtx = Number((data && (data.activeContextSize || data.activeNCtx || data.contextSize)) || 0);
+    var activeModelId = isStarting
+      ? String(localHfState.startingModelId || srv.activeModelId || '')
+      : srv.activeModelId;
+    var activeModelLabel = isStarting
+      ? (resolveModelDisplayName(data, activeModelId) || activeModelId)
+      : (srv.activeModelName || activeModelId);
+    var activeCtx = srv.activeContextSize;
     var srvInfo = document.createElement('div');
     srvInfo.className = 'agy-hf-server-meta';
     var mText = document.createElement('span');
     mText.className = 'agy-ai-hint';
-    mText.textContent = activeModelId
-      ? ('Active Model: ' + (data.activeModelName || activeModelId) + (activeCtx > 0 ? (' · n_ctx ' + activeCtx) : ''))
-      : 'No model loaded in memory.';
+    if (isStarting) {
+      mText.textContent = 'Starting: ' + (activeModelLabel || 'local model') + '...';
+    } else if (srv.running && activeModelId) {
+      mText.textContent = 'Active Model: ' + activeModelLabel + (activeCtx > 0 ? (' · n_ctx ' + activeCtx) : '');
+    } else if (serverStatus === 'error' && srv.lastError) {
+      mText.textContent = 'Last Error: ' + srv.lastError;
+    } else if (activeModelId) {
+      mText.textContent = 'Active Model: ' + activeModelLabel + (activeCtx > 0 ? (' · n_ctx ' + activeCtx) : '');
+    } else {
+      mText.textContent = 'No model loaded in memory.';
+    }
     srvInfo.appendChild(mText);
 
     if (serverStatus === 'running' || serverStatus === 'starting') {
@@ -609,10 +1004,22 @@ function renderEngineSection(body, data) {
       stopBtn.textContent = 'Stop Server';
       stopBtn.addEventListener('click', function () {
         var stopRes = callLocalBridge('stopLocalLlmServer');
-        if (stopRes.error) {
+        if (!stopRes.available) {
+          setLocalStatus('err', 'Native Android bridge unavailable.');
+          rerenderLocalHf();
+        } else if (stopRes.error) {
           setLocalStatus('err', 'Stop server failed: ' + stopRes.error);
+          rerenderLocalHf();
+        } else if (stopRes.value === false) {
+          setLocalStatus('err', 'Failed to stop local server.');
+          rerenderLocalHf();
         } else {
+          localHfState.serverStarting = false;
+          localHfState.startingModelId = '';
+          clearServerStartTimer();
+          applyServerStatusSnapshot({ state: 'stopped', running: false, loadedModelId: '' }, '');
           setLocalStatus('ok', 'Stopping local server...');
+          notifyLocalModelCatalogChanged();
           fetchLocalLlmState(false);
         }
       });
@@ -679,9 +1086,18 @@ function renderDownloadedSection(body, data) {
       cancelBtn.setAttribute('data-agy-hf-cancel-dl', modelId);
       cancelBtn.textContent = 'Cancel';
       cancelBtn.addEventListener('click', function () {
-        callLocalBridge('cancelLocalLlmDownload', modelId);
-        delete localHfState.activeDownloads[modelId];
-        setLocalStatus('ok', 'Cancelling download...');
+        var cRes = callLocalBridge('cancelLocalLlmDownload', modelId);
+        if (cRes.available && !cRes.error && cRes.value === false && dl._derivedModelId && dl._derivedModelId !== modelId) {
+          cRes = callLocalBridge('cancelLocalLlmDownload', dl._derivedModelId);
+        }
+        if (!cRes.available) {
+          setLocalStatus('err', 'Native Android bridge unavailable.');
+        } else if (cRes.error) {
+          setLocalStatus('err', 'Cancel download failed: ' + cRes.error);
+        } else {
+          delete localHfState.activeDownloads[modelId];
+          setLocalStatus('ok', 'Cancelling download...');
+        }
         rerenderLocalHf();
       });
       dlHead.appendChild(cancelBtn);
@@ -705,9 +1121,12 @@ function renderDownloadedSection(body, data) {
     });
   }
 
-  var downloaded = (data && Array.isArray(data.downloadedModels)) ? data.downloadedModels : [];
-  var activeModelId = String((data && data.activeModelId) || '');
-  var serverRunning = String((data && (data.serverStatus || data.status)) || '').toLowerCase() === 'running';
+  var downloaded = getDownloadedModels(data);
+  var srv = getServerInfo(data);
+  var activeModelId = srv.activeModelId;
+  var isStarting = localHfState.serverStarting || srv.state === 'starting';
+  var effectiveStartingId = String(localHfState.startingModelId || (isStarting ? activeModelId : ''));
+  var serverRunning = srv.running && !isStarting;
 
   if (downloaded.length === 0 && dlKeys.length === 0) {
     var empty = document.createElement('div');
@@ -731,23 +1150,82 @@ function renderDownloadedSection(body, data) {
       top.appendChild(nameEl);
 
       var isLoaded = serverRunning && activeModelId === id;
+      var isStartingThis = isStarting && effectiveStartingId === id;
       var actions = document.createElement('div');
       actions.className = 'agy-hf-item-actions';
 
       var startBtn = document.createElement('button');
       startBtn.type = 'button';
-      startBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (isLoaded ? '' : ' agy-ai-btn-primary');
+      startBtn.className = 'agy-ai-btn agy-ai-btn-sm' + ((isLoaded || isStarting) ? '' : ' agy-ai-btn-primary');
       startBtn.setAttribute('data-agy-hf-start-model', id);
-      startBtn.disabled = isLoaded;
-      startBtn.textContent = isLoaded ? 'Loaded' : 'Load';
+      startBtn.disabled = isLoaded || isStarting;
+      startBtn.textContent = isStartingThis ? 'Starting...' : (isLoaded ? 'Loaded' : 'Load');
       startBtn.addEventListener('click', function () {
+        if (localHfState.serverStarting) return;
         var r = callLocalBridge('startLocalLlmServer', id);
+        if (!r.available) {
+          setLocalStatus('err', 'Native Android bridge unavailable.');
+          rerenderLocalHf();
+          return;
+        }
         if (r.error) {
           setLocalStatus('err', 'Failed to load model: ' + r.error);
-        } else {
-          setLocalStatus('ok', 'Loading ' + (m.displayName || id) + '...');
-          fetchLocalLlmState(false);
+          rerenderLocalHf();
+          return;
         }
+        var parsed = parseJsonSafe(r.value);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.ok === false) {
+            localHfState.serverStarting = false;
+            localHfState.startingModelId = '';
+            clearServerStartTimer();
+            setLocalStatus('err', String(parsed.error || 'Failed to start local model server.'));
+            rerenderLocalHf();
+            return;
+          }
+          if (parsed.starting === true) {
+            var targetId = String(parsed.modelId || id);
+            localHfState.serverStarting = true;
+            localHfState.startingModelId = targetId;
+            applyServerStatusSnapshot({
+              state: 'starting',
+              running: false,
+              loadedModelId: targetId
+            }, targetId);
+            setLocalStatus('ok', 'Starting ' + (m.displayName || targetId) + '...');
+            scheduleServerStartWatchdog(targetId);
+            rerenderLocalHf();
+            return;
+          }
+          if (parsed.alreadyRunning === true) {
+            localHfState.serverStarting = false;
+            localHfState.startingModelId = '';
+            clearServerStartTimer();
+            if (parsed.status && typeof parsed.status === 'object') {
+              applyServerStatusSnapshot(parsed.status, id);
+            }
+            setLocalStatus('ok', (m.displayName || id) + ' is already running.');
+            notifyLocalModelCatalogChanged();
+            fetchLocalLlmState(false);
+            return;
+          }
+          // Backwards-compatible synchronous { ok: true, status: {...} } response
+          localHfState.serverStarting = false;
+          localHfState.startingModelId = '';
+          clearServerStartTimer();
+          if (parsed.status && typeof parsed.status === 'object') {
+            applyServerStatusSnapshot(parsed.status, id);
+          } else {
+            applyServerStatusSnapshot({ state: 'running', running: true, loadedModelId: id }, id);
+          }
+          setLocalStatus('ok', 'Local model server is running.');
+          notifyLocalModelCatalogChanged();
+          fetchLocalLlmState(false);
+          return;
+        }
+        // Backwards-compatible non-JSON/void bridge mock
+        setLocalStatus('ok', 'Loading ' + (m.displayName || id) + '...');
+        fetchLocalLlmState(false);
       });
       actions.appendChild(startBtn);
 
@@ -755,13 +1233,30 @@ function renderDownloadedSection(body, data) {
       delBtn.type = 'button';
       delBtn.className = 'agy-ai-btn agy-ai-btn-sm';
       delBtn.setAttribute('data-agy-hf-delete-model', id);
-      delBtn.textContent = 'Delete';
+      delBtn.disabled = Boolean(localHfState.deletingModels[id]);
+      delBtn.textContent = localHfState.deletingModels[id] ? 'Deleting...' : 'Delete';
       delBtn.addEventListener('click', function () {
+        if (localHfState.deletingModels[id]) return;
+        localHfState.deletingModels[id] = true;
         var r = callLocalBridge('deleteLocalLlmModel', id);
-        if (r.error) {
+        delete localHfState.deletingModels[id];
+        if (!r.available) {
+          setLocalStatus('err', 'Native Android bridge unavailable.');
+          rerenderLocalHf();
+        } else if (r.error) {
           setLocalStatus('err', 'Failed to delete model: ' + r.error);
+          rerenderLocalHf();
+        } else if (r.value === false) {
+          setLocalStatus('err', 'Failed to delete ' + (m.displayName || id) + '.');
+          rerenderLocalHf();
         } else {
+          if (localHfState.startingModelId === id) {
+            localHfState.serverStarting = false;
+            localHfState.startingModelId = '';
+            clearServerStartTimer();
+          }
           setLocalStatus('ok', 'Deleted ' + (m.displayName || id) + '.');
+          notifyLocalModelCatalogChanged();
           fetchLocalLlmState(false);
         }
       });
@@ -793,7 +1288,7 @@ function renderDownloadedSection(body, data) {
 }
 
 function isModelDownloaded(data, repoId, filename) {
-  var downloaded = (data && Array.isArray(data.downloadedModels)) ? data.downloadedModels : [];
+  var downloaded = getDownloadedModels(data);
   return downloaded.some(function (m) {
     if (!m) return false;
     if (filename && m.repoId === repoId && m.filename === filename) return true;
@@ -803,6 +1298,12 @@ function isModelDownloaded(data, repoId, filename) {
 }
 
 function triggerDownload(spec) {
+  if (!spec || typeof spec !== 'object') return;
+  if (isModelDownloading(spec.repoId, spec.filename)) {
+    setLocalStatus('ok', 'Download already in progress: ' + (spec.displayName || spec.filename || spec.repoId));
+    rerenderLocalHf();
+    return;
+  }
   var res = callLocalBridge('downloadLocalLlmModel', JSON.stringify(spec));
   if (!res.available) {
     setLocalStatus('err', 'Native Android bridge unavailable.');
@@ -811,14 +1312,18 @@ function triggerDownload(spec) {
   } else {
     setLocalStatus('ok', 'Started download: ' + (spec.displayName || spec.filename || spec.repoId));
     var id = String(spec.modelId || (spec.repoId + '/' + spec.filename));
-    if (!localHfState.activeDownloads[id]) {
+    var derivedId = deriveLocalModelId(spec.repoId, spec.filename);
+    if (!localHfState.activeDownloads[id] && (!derivedId || !localHfState.activeDownloads[derivedId])) {
       localHfState.activeDownloads[id] = {
         modelId: id,
+        repoId: spec.repoId || '',
         displayName: spec.displayName || spec.filename || spec.repoId,
         filename: spec.filename || '',
         downloadedBytes: 0,
         totalBytes: Number(spec.sizeBytes || 0) || (Number(spec.sizeMb || 0) * 1024 * 1024),
-        percent: 0
+        percent: 0,
+        _optimistic: true,
+        _derivedModelId: derivedId
       };
     }
   }
@@ -1013,12 +1518,13 @@ function renderGallerySection(body, data) {
                 fRow.appendChild(fInfo);
 
                 var dlDone = isModelDownloaded(data, repoId, fname);
+                var dlActive = !dlDone && isModelDownloading(repoId, fname);
                 var fBtn = document.createElement('button');
                 fBtn.type = 'button';
-                fBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (dlDone ? '' : ' agy-ai-btn-primary');
+                fBtn.className = 'agy-ai-btn agy-ai-btn-sm' + ((dlDone || dlActive) ? '' : ' agy-ai-btn-primary');
                 fBtn.setAttribute('data-agy-hf-download-file', repoId + '/' + fname);
-                fBtn.disabled = dlDone;
-                fBtn.textContent = dlDone ? 'Downloaded' : 'Download';
+                fBtn.disabled = dlDone || dlActive;
+                fBtn.textContent = dlDone ? 'Downloaded' : (dlActive ? 'Downloading...' : 'Download');
                 fBtn.addEventListener('click', function () {
                   triggerDownload({
                     repoId: repoId,
@@ -1043,9 +1549,7 @@ function renderGallerySection(body, data) {
       });
     }
   } else {
-    var curated = (data && Array.isArray(data.curatedModels))
-      ? data.curatedModels
-      : ((data && Array.isArray(data.curated)) ? data.curated : []);
+    var curated = getCuratedModels(data);
     if (curated.length === 0) {
       var noCur = document.createElement('div');
       noCur.className = 'agy-ai-hint';
@@ -1068,12 +1572,13 @@ function renderGallerySection(body, data) {
         cHead.appendChild(cTitle);
 
         var downloaded = Boolean(c.downloaded) || isModelDownloaded(data, repoId, filename);
+        var downloading = !downloaded && isModelDownloading(repoId, filename);
         var cBtn = document.createElement('button');
         cBtn.type = 'button';
-        cBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (downloaded ? '' : ' agy-ai-btn-primary');
+        cBtn.className = 'agy-ai-btn agy-ai-btn-sm' + ((downloaded || downloading) ? '' : ' agy-ai-btn-primary');
         cBtn.setAttribute('data-agy-hf-download-curated', repoId);
-        cBtn.disabled = downloaded;
-        cBtn.textContent = downloaded ? 'Downloaded' : 'Download';
+        cBtn.disabled = downloaded || downloading;
+        cBtn.textContent = downloaded ? 'Downloaded' : (downloading ? 'Downloading...' : 'Download');
         cBtn.addEventListener('click', function () {
           triggerDownload({
             repoId: repoId,
@@ -1169,12 +1674,18 @@ function renderSettingsSection(body, data) {
     card.appendChild(wrap);
   }
 
-  addSelectField('Context Window', 'data-agy-hf-ctx', [
+  var ctxOptions = [
     { value: 4096, label: '4096 tokens' },
     { value: 8192, label: '8192 tokens' },
     { value: 16384, label: '16384 tokens' },
     { value: 32768, label: '32768 tokens' }
-  ], draft.contextSize, function (v) { draft.contextSize = Number(v); });
+  ];
+  var draftCtxNum = Number(draft.contextSize || 8192);
+  if (isFinite(draftCtxNum) && draftCtxNum > 0
+      && !ctxOptions.some(function (o) { return o.value === draftCtxNum; })) {
+    ctxOptions.unshift({ value: draftCtxNum, label: draftCtxNum + ' tokens' });
+  }
+  addSelectField('Context Window', 'data-agy-hf-ctx', ctxOptions, draftCtxNum, function (v) { draft.contextSize = Number(v); });
 
   addSelectField('KV Cache Quant', 'data-agy-hf-kv', [
     { value: 'q8_0', label: 'q8_0 (Balanced)' },
@@ -1225,6 +1736,9 @@ function renderSettingsSection(body, data) {
   tokInput.className = 'agy-ai-input';
   tokInput.setAttribute('data-agy-hf-token', '1');
   tokInput.autocomplete = 'off';
+  tokInput.spellcheck = false;
+  tokInput.setAttribute('autocapitalize', 'off');
+  tokInput.setAttribute('autocorrect', 'off');
   tokInput.placeholder = base.hasHfToken && !localHfState.settingsTokenClear
     ? 'Token saved — leave blank to keep'
     : 'hf_... (optional, for gated models)';
@@ -1278,15 +1792,19 @@ function renderSettingsSection(body, data) {
     localHfState.settingsSaving = true;
     var res = callLocalBridge('saveLocalLlmSettings', JSON.stringify(payload));
     localHfState.settingsSaving = false;
+    var parsedRes = parseJsonSafe(res.value);
     if (!res.available) {
       setLocalStatus('err', 'Native Android bridge unavailable.');
     } else if (res.error) {
       setLocalStatus('err', 'Failed to save settings: ' + res.error);
+    } else if (parsedRes && parsedRes.ok === false) {
+      setLocalStatus('err', 'Failed to save settings: ' + String(parsedRes.error || 'Unknown error'));
     } else {
       draft.hfToken = '';
       localHfState.settingsTokenClear = false;
       localHfState.settingsDraft = null;
       setLocalStatus('ok', 'Local engine settings saved.');
+      notifyLocalModelCatalogChanged();
       fetchLocalLlmState(false);
       return;
     }
@@ -1337,9 +1855,16 @@ function renderLocalHfTab(body, ctx) {
 }
 
 function cleanupLocalHfTab() {
+  clearServerStartTimer();
+  if (localHfState.settingsDraft && typeof localHfState.settingsDraft === 'object') {
+    localHfState.settingsDraft.hfToken = '';
+  }
   localHfState.activeCtx = null;
   localHfState.activeBodyEl = null;
   localHfState.loaded = false;
   localHfState.settingsDraft = null;
   localHfState.settingsTokenClear = false;
+  localHfState.serverStarting = false;
+  localHfState.startingModelId = '';
+  localHfState.deletingModels = {};
 }

@@ -486,39 +486,6 @@ function openAiModelsModal(initialProvider, initialTab) {
   });
 
   function onOrchBridgeReady() {
-    if (activeTab === 'local') {
-      footerHint.textContent = 'On-device GGUF via llama.cpp';
-      footer.appendChild(footerHint);
-
-      var localFooterBtns = document.createElement('div');
-      localFooterBtns.className = 'agy-ai-row';
-      localFooterBtns.style.width = 'auto';
-
-      var refreshBtn = document.createElement('button');
-      refreshBtn.type = 'button';
-      refreshBtn.className = 'agy-ai-btn';
-      refreshBtn.setAttribute('data-agy-hf-refresh', '1');
-      refreshBtn.textContent = 'Refresh';
-      refreshBtn.addEventListener('click', function () {
-        if (typeof refreshLocalHfTab === 'function') {
-          refreshLocalHfTab();
-        }
-      });
-      localFooterBtns.appendChild(refreshBtn);
-
-      var closeBtn = document.createElement('button');
-      closeBtn.type = 'button';
-      closeBtn.className = 'agy-ai-btn agy-ai-btn-primary';
-      closeBtn.setAttribute('data-agy-hf-close', '1');
-      closeBtn.textContent = 'Close';
-      closeBtn.addEventListener('click', dismissSheet);
-      localFooterBtns.appendChild(closeBtn);
-
-      footer.appendChild(localFooterBtns);
-      shell.appendChild(footer);
-      return;
-    }
-
     if (activeTab === 'orchestrator') {
       render();
     }

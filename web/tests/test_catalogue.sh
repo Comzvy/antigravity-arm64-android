@@ -246,6 +246,7 @@ function createMiniDom() {
   docEl.appendChild(head);
   docEl.appendChild(body);
 
+  const docListeners = new Map();
   const doc = {
     readyState: 'complete',
     activeElement: null,
@@ -258,8 +259,18 @@ function createMiniDom() {
     getElementById: (id) => docEl.querySelector('#' + id),
     querySelector: (sel) => docEl.querySelector(sel),
     querySelectorAll: (sel) => docEl.querySelectorAll(sel),
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) return;
+      docListeners.set(ev, docListeners.get(ev).filter((f) => f !== fn));
+    },
+    dispatchEvent: (ev) => {
+      const list = (docListeners.get(ev.type) || []).slice();
+      for (const fn of list) fn(ev);
+    },
   };
   return { doc, head, body };
 }
@@ -1196,6 +1207,55 @@ function flushMicrotasks() {
     await flushMicrotasks();
     assert.ok(h.bridgeCalls.some((c) => c.fn === 'uninstallCatalogueItem' && c.id === 'my-skill' && c.isPlugin === false),
       'M20: rejected store.uninstallSkill must still fall back to uninstallCatalogueItemViaBridge');
+    cat.closeModal();
+  }
+
+  {
+    // 7d. 0bd3a25 L1 + L2: Filter sheet focus management & activeClearBtn safeRender()
+    const h = createHarness();
+    const cat = h.win.__agCatalogue;
+    cat.openModal('skills');
+    await flushMicrotasks();
+
+    const filterBtn = h.body.querySelector('[data-agy-cat-filter-btn="1"]');
+    assert.ok(filterBtn, 'L2: filter button must exist');
+    filterBtn.click();
+
+    const filterSheet = h.body.querySelector('[data-agy-cat-filter-sheet="1"]');
+    assert.ok(filterSheet, 'L2: filter sheet must open');
+    assert.ok(
+      h.doc.activeElement && (h.doc.activeElement === filterSheet || filterSheet.contains(h.doc.activeElement)),
+      'L2: opening filter sheet must move focus into the sheet'
+    );
+
+    // Close via Escape and verify focus restores to connected filterBtn
+    h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.strictEqual(h.body.querySelector('[data-agy-cat-filter-sheet="1"]'), null, 'L2: Escape closes filter sheet');
+    assert.strictEqual(h.doc.activeElement, filterBtn, 'L2: closing filter sheet must restore focus to filterBtn');
+
+    // Open again, select a non-all category option, verify active filter pill & connected filterBtn focus
+    filterBtn.click();
+    const nonAllOpt = h.body.querySelectorAll('[data-agy-filter-key]').find((o) => o.getAttribute('data-agy-filter-key') !== 'all');
+    assert.ok(nonAllOpt, 'L1/L2: non-all filter option must exist');
+    nonAllOpt.click();
+
+    const activePill = h.body.querySelector('[data-agy-cat-active-filter="1"]');
+    assert.ok(activePill, 'L1: active filter pill must render after selecting a category');
+    const newFilterBtn = h.body.querySelector('[data-agy-cat-filter-btn="1"]');
+    assert.strictEqual(h.doc.activeElement, newFilterBtn, 'L2: focus preserved on filterBtn after option select');
+
+    // Click activeClearBtn -> clears filter cleanly via safeRender()
+    const clearBtn = h.body.querySelector('[data-agy-cat-filter-clear="1"]');
+    assert.ok(clearBtn, 'L1: active filter clear button must exist');
+    clearBtn.click();
+    assert.strictEqual(h.body.querySelector('[data-agy-cat-active-filter="1"]'), null, 'L1: clicking clear removes active filter pill');
+
+    // Static check: activeClearBtn uses safeRender(), not bare render()
+    const clearIdx = catalogueCode.indexOf("data-agy-cat-filter-clear");
+    assert.ok(clearIdx > 0, 'L1: activeClearBtn marker found in bundle');
+    const clearSnippet = catalogueCode.slice(clearIdx, clearIdx + 300);
+    assert.ok(clearSnippet.includes('safeRender()'), 'L1: activeClearBtn click handler must call safeRender()');
+
     cat.closeModal();
   }
 

@@ -4,16 +4,49 @@ set -euo pipefail
 WEB_DIR="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
 LOCAL_HF_SRC="$WEB_DIR/src/patches/ai_models_menu/local_hf.js"
+MODAL_SRC="$WEB_DIR/src/patches/ai_models_menu/modal.js"
 STYLES_SRC="$WEB_DIR/src/patches/ai_models_menu/styles.js"
 BUNDLE="$WEB_DIR/generated/patches/ai_models_menu.js"
+
+# Auto-build bundle if missing or stale
+need_build=0
+if [ ! -f "$BUNDLE" ]; then
+    need_build=1
+else
+    for srcf in "$WEB_DIR/src/patches/ai_models_menu/"*.js; do
+        if [ "$srcf" -nt "$BUNDLE" ]; then
+            need_build=1
+            break
+        fi
+    done
+fi
+if [ "$need_build" -eq 1 ]; then
+    bash "$WEB_DIR/build.sh" >/dev/null
+fi
 
 # 1. Static guards
 if grep -Fq 'innerHTML' "$LOCAL_HF_SRC"; then
     echo "Security regression: innerHTML found in $LOCAL_HF_SRC" >&2
     exit 1
 fi
+if grep -Fq 'insertAdjacentHTML' "$LOCAL_HF_SRC"; then
+    echo "Security regression: insertAdjacentHTML found in $LOCAL_HF_SRC" >&2
+    exit 1
+fi
+if grep -Fq 'localStorage' "$LOCAL_HF_SRC"; then
+    echo "Privacy regression: localStorage found in $LOCAL_HF_SRC" >&2
+    exit 1
+fi
+if grep -Eq 'console\.(log|warn|error|info|debug)' "$LOCAL_HF_SRC"; then
+    echo "Privacy regression: console.* found in $LOCAL_HF_SRC" >&2
+    exit 1
+fi
 if grep -Fq ':has(' "$STYLES_SRC"; then
     echo "CSS compat regression: :has( selector found in $STYLES_SRC" >&2
+    exit 1
+fi
+if ! grep -Fq 'top: 0; right: 0; bottom: 0; left: 0; inset: 0;' "$STYLES_SRC"; then
+    echo "CSS compat regression: missing top/right/bottom/left fallback before inset: 0 in $STYLES_SRC" >&2
     exit 1
 fi
 
@@ -188,6 +221,9 @@ function createHarness(android) {
   const docEl = new MiniElement('html');
   docEl.appendChild(head);
   docEl.appendChild(body);
+  const winListeners = new Map();
+  let nextTimerId = 1;
+  const activeTimers = new Map();
   const doc = {
     readyState: 'complete',
     head,
@@ -205,8 +241,18 @@ function createHarness(android) {
     __AG_NATIVE_BRIDGE_TOKEN__: 'tok-hf-123',
     Android: android,
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) return;
+      winListeners.set(ev, winListeners.get(ev).filter((f) => f !== fn));
+    },
+    dispatchEvent: (ev) => {
+      const list = (winListeners.get(ev.type) || []).slice();
+      for (const fn of list) fn(ev);
+    },
     matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
   };
   const ctx = {
@@ -214,8 +260,12 @@ function createHarness(android) {
     document: doc,
     localStorage: win.localStorage,
     console,
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => { activeTimers.delete(id); },
     setInterval: () => 1,
     clearInterval: () => {},
     requestAnimationFrame: (fn) => fn(),
@@ -223,7 +273,7 @@ function createHarness(android) {
   };
   vm.createContext(ctx);
   vm.runInContext(code, ctx);
-  return { win, doc, body };
+  return { win, doc, body, activeTimers };
 }
 
 function makeBaseState(overrides) {
@@ -424,6 +474,283 @@ function makeBaseState(overrides) {
   const h = createHarness(undefined);
   h.win.__agAiModels.openModal(null, 'local');
   assert.ok(h.body.textContent.includes('unavailable'), 'Missing bridge notice must be shown');
+}
+
+// Test 5: Real nested Java LocalLlmManager.getStateJson() schema, 2-arg HF callbacks, Java install_* events, and onOrchBridgeReady safety
+{
+  const calls = [];
+  let nestedState = {
+    ok: true,
+    runtime: {
+      installed: false,
+      installing: false,
+      binaryPath: '/usr/bin/llama-server',
+      backends: { cpu: true, vulkan: true, opencl: false },
+    },
+    server: {
+      state: 'stopped',
+      running: false,
+      port: 11435,
+      baseUrl: 'http://127.0.0.1:11435/v1',
+      loadedModelId: '',
+      loadedBackend: '',
+      effectiveContextSize: 0,
+      lastError: '',
+    },
+    settings: {
+      contextSize: 6144,
+      kvCacheQuant: 'q8_0',
+      backend: 'cpu',
+      idleTimeoutSec: 300,
+      compactLocalPrompt: true,
+      activeModelId: '',
+      hasHfToken: false,
+    },
+    device: { totalRamMb: 12288, availRamMb: 7168, freeStorageMb: 32768, cpuCores: 8 },
+    catalog: [
+      {
+        id: 'unsloth/Qwen3-4B-GGUF',
+        repoId: 'unsloth/Qwen3-4B-GGUF',
+        filename: 'Qwen3-4B-Q4_K_M.gguf',
+        displayName: 'Qwen3 4B',
+        sizeMb: 2500,
+        quantization: 'Q4_K_M',
+        recommended: true,
+        compatibility: { level: 'compatible', estimatedRamMb: 3600 },
+      },
+    ],
+    models: [
+      {
+        id: 'unsloth-qwen3-1.7b-gguf-qwen3-1.7b-q4_k_m',
+        repoId: 'unsloth/Qwen3-1.7B-GGUF',
+        filename: 'Qwen3-1.7B-Q4_K_M.gguf',
+        displayName: 'Qwen3 1.7B',
+        sizeMb: 1110,
+        quantization: 'Q4_K_M',
+      },
+    ],
+    activeDownloads: [],
+  };
+
+  const h = createHarness({
+    getAiConfig: () => JSON.stringify({ enabled: true, profiles: [] }),
+    getLocalLlmState: () => JSON.stringify(nestedState),
+    installLocalLlmRuntime: (tok, backend) => { calls.push(['install', tok, backend]); },
+    searchHuggingFaceModels: (tok, reqId, q) => { calls.push(['search', tok, reqId, q]); },
+    listHuggingFaceRepoFiles: (tok, reqId, repoId) => { calls.push(['files', tok, reqId, repoId]); },
+  });
+  h.win.__agAiModels.openModal(null, 'local');
+
+  // Regression guard: orchestrator bridge events must NOT throw ReferenceError on Local HF tab
+  assert.doesNotThrow(() => {
+    h.win.dispatchEvent({ type: 'agy:orchestrator-bridge-ready' });
+    h.win.dispatchEvent({ type: 'agy:hybrid-orch-changed' });
+  }, 'onOrchBridgeReady must not throw on Local HF tab');
+
+  assert.ok(h.body.textContent.includes('7.0 GB / 12.0 GB'), 'Nested device RAM rendered');
+  assert.ok(h.body.querySelector('[data-agy-hf-curated="unsloth/Qwen3-4B-GGUF"]'), 'Nested catalog[] curated model rendered');
+  assert.ok(h.body.querySelector('[data-agy-hf-local-model="unsloth-qwen3-1.7b-gguf-qwen3-1.7b-q4_k_m"]'), 'Nested models[] downloaded model rendered');
+
+  // Custom contextSize (6144) preserved in settings select
+  h.body.querySelector('.agy-hf-settings-toggle').click();
+  const ctxSel = h.body.querySelector('[data-agy-hf-ctx="1"]');
+  assert.ok(ctxSel && ctxSel.children.some((o) => o.value === '6144' && o.selected), 'Custom contextSize option preserved');
+
+  // Java install_start / install_log / install_done events
+  h.win.__onAgLocalLlmEvent({ type: 'install_start', message: 'Running: pkg install llama-cpp' });
+  assert.ok(h.body.querySelector('[data-agy-hf-install-runtime="1"]').disabled, 'Install button disabled during install_start');
+  h.win.__onAgLocalLlmEvent({ type: 'install_log', message: 'Unpacking llama-cpp...' });
+  assert.ok(h.body.textContent.includes('Unpacking llama-cpp...'), 'Install log rendered');
+  nestedState.runtime.installed = true;
+  h.win.__onAgLocalLlmEvent({ type: 'install_done', ok: true, backend: 'cpu' });
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-install-runtime="1"]'), null, 'Install CTA replaced after install_done');
+
+  // 2-argument Java callbacks for search and files (including error without repoId)
+  const searchInput = h.body.querySelector('[data-agy-hf-search="1"]');
+  searchInput.value = 'gemma';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput });
+  h.body.querySelector('[data-agy-hf-search-btn="1"]').click();
+  const sCall = calls.find((c) => c[0] === 'search');
+  h.win.__onAgLocalLlmSearchResult(sCall[2], {
+    ok: true,
+    models: [{ repoId: 'unsloth/gemma-3-4b-it-GGUF', downloads: 500, likes: 12, gated: false }],
+  });
+  assert.ok(h.body.querySelector('[data-agy-hf-repo="unsloth/gemma-3-4b-it-GGUF"]'), '2-arg search result rendered');
+
+  h.body.querySelector('[data-agy-hf-inspect-repo="unsloth/gemma-3-4b-it-GGUF"]').click();
+  const fCall = calls.find((c) => c[0] === 'files');
+  h.win.__onAgLocalLlmFilesResult(fCall[2], { ok: false, error: 'HTTP 403 gated repo', files: [] });
+  assert.ok(h.body.textContent.includes('HTTP 403 gated repo'), '2-arg files error without repoId resolved by requestId');
+}
+
+// Test 6: Async startLocalLlmServer contract (starting -> server_starting -> server_error -> retry -> server_started, alreadyRunning, sync compat, timer cleanup, catalog refresh)
+{
+  let refreshUserCount = 0;
+  let refreshCatalogCount = 0;
+  let startResponse = null;
+  let state = {
+    ok: true,
+    runtime: { installed: true, installing: false, backends: { cpu: true } },
+    server: { state: 'stopped', running: false, loadedModelId: '', effectiveContextSize: 0, lastError: '' },
+    settings: { contextSize: 8192, kvCacheQuant: 'q8_0', backend: 'cpu', idleTimeoutSec: 300, compactLocalPrompt: true, hasHfToken: false },
+    device: { totalRamMb: 8192, availRamMb: 5120, freeStorageMb: 20480 },
+    catalog: [],
+    models: [
+      { id: 'qwen3-4b', displayName: 'Qwen3 4B', quant: 'Q4_K_M', sizeMb: 2500 },
+      { id: 'llama-3b', displayName: 'Llama 3.2 3B', quant: 'Q4_K_M', sizeMb: 2020 },
+    ],
+    activeDownloads: [],
+  };
+
+  const h = createHarness({
+    getAiConfig: () => JSON.stringify({ enabled: true, profiles: [] }),
+    getLocalLlmState: () => JSON.stringify(state),
+    startLocalLlmServer: (tok, id) => {
+      assert.strictEqual(tok, 'tok-hf-123');
+      return typeof startResponse === 'function' ? startResponse(id) : JSON.stringify(startResponse);
+    },
+    stopLocalLlmServer: () => {
+      state.server.state = 'stopped';
+      state.server.running = false;
+      state.server.loadedModelId = '';
+      return true;
+    },
+  });
+  h.win.__agUserStatusRefresh = () => { refreshUserCount++; return Promise.reject(new Error('ignored')); };
+  h.win.__agGoogleAccounts = { refreshCatalog: () => { refreshCatalogCount++; } };
+  h.win.__agAiModels.openModal(null, 'local');
+
+  // 6a. Immediate error {ok:false, error:...}
+  startResponse = { ok: false, error: 'Model file missing' };
+  h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').click();
+  assert.ok(h.body.textContent.includes('Model file missing'), 'Immediate start error shown');
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').disabled, false, 'Button remains enabled after immediate error');
+  assert.strictEqual(h.activeTimers.size, 0, 'No watchdog timer armed on immediate error');
+
+  // 6b. Async start -> starting:true -> server_starting -> server_error
+  startResponse = { ok: true, starting: true, modelId: 'llama-3b' };
+  h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').click();
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').textContent, 'Starting...', 'Target button shows Starting...');
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').disabled, true, 'Target button disabled while starting');
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').disabled, true, 'Other model button disabled while starting');
+  assert.ok(h.body.querySelector('[data-agy-hf-stop-server="1"]'), 'Stop Server available while starting');
+  assert.strictEqual(h.activeTimers.size, 1, 'Watchdog timer armed while starting');
+
+  state.server.state = 'starting';
+  state.server.loadedModelId = 'llama-3b';
+  h.win.__onAgLocalLlmEvent({ type: 'server_starting', modelId: 'llama-3b', runtimeMode: 'cpu' });
+  assert.ok(h.body.textContent.includes('Starting Llama 3.2 3B (cpu)...'), 'server_starting updates status with runtimeMode');
+
+  state.server.state = 'error';
+  state.server.running = false;
+  state.server.lastError = 'Out of memory';
+  h.win.__onAgLocalLlmEvent({ type: 'server_error', ok: false, modelId: 'llama-3b', error: 'Out of memory' });
+  assert.ok(h.body.textContent.includes('Out of memory'), 'server_error displays error');
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').disabled, false, 'Button re-enabled after server_error');
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').textContent, 'Load', 'Button label reset to Load after server_error');
+  assert.strictEqual(h.activeTimers.size, 0, 'Watchdog timer cleared on server_error');
+
+  // 6c. Async start -> server_started refreshes UI & Model Picker
+  startResponse = { ok: true, starting: true, modelId: 'llama-3b' };
+  h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').click();
+  assert.strictEqual(h.activeTimers.size, 1);
+
+  state.server = { state: 'running', running: true, loadedModelId: 'llama-3b', effectiveContextSize: 8192, lastError: '' };
+  h.win.__onAgLocalLlmEvent({
+    type: 'server_started',
+    ok: true,
+    modelId: 'llama-3b',
+    status: state.server,
+  });
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').textContent, 'Loaded', 'Model shows Loaded on server_started');
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').disabled, true);
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').disabled, false, 'Other model Load button enabled after server_started');
+  assert.strictEqual(h.activeTimers.size, 0, 'Watchdog timer cleared on server_started');
+  assert.ok(refreshUserCount >= 1 && refreshCatalogCount >= 1, 'Model Picker & catalog refreshed on server_started');
+
+  // 6d. alreadyRunning response
+  const prevRefreshes = refreshUserCount;
+  startResponse = { ok: true, alreadyRunning: true, status: state.server };
+  h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').click();
+  assert.ok(h.body.textContent.includes('already running'), 'alreadyRunning message shown');
+  assert.strictEqual(h.activeTimers.size, 0, 'No timer armed on alreadyRunning');
+  assert.ok(refreshUserCount > prevRefreshes, 'Refresh triggered on alreadyRunning');
+
+  // 6e. Backwards-compatible synchronous {ok:true, status:{...}} without starting:true
+  state.server = { state: 'running', running: true, loadedModelId: 'qwen3-4b', effectiveContextSize: 8192, lastError: '' };
+  startResponse = { ok: true, status: state.server };
+  h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').click();
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').textContent, 'Loaded', 'Sync mock response transitions to Loaded');
+  assert.strictEqual(h.activeTimers.size, 0, 'No timer armed on sync response');
+
+  // 6f. Closing modal while starting clears watchdog timer cleanly (zero timer leaks)
+  startResponse = { ok: true, starting: true, modelId: 'llama-3b' };
+  h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').click();
+  assert.strictEqual(h.activeTimers.size, 1, 'Watchdog timer active before close');
+  h.body.querySelector('[data-agy-hf-close="1"]').click();
+  assert.strictEqual(h.activeTimers.size, 0, 'Watchdog timer cleared on modal close');
+}
+
+// Test 7: Optimistic download slug reconciliation, selector-injection safety, download_complete refresh, and saveLocalLlmSettings {ok:false}
+{
+  let refreshCount = 0;
+  let dlCalls = 0;
+  const state = makeBaseState({ runtimeInstalled: true });
+  const h = createHarness({
+    getAiConfig: () => JSON.stringify({ enabled: true, profiles: [] }),
+    getLocalLlmState: () => JSON.stringify(state),
+    downloadLocalLlmModel: () => { dlCalls++; },
+    saveLocalLlmSettings: () => JSON.stringify({ ok: false, error: 'Disk full' }),
+  });
+  h.win.__agUserStatusRefresh = () => { refreshCount++; };
+  h.win.__agAiModels.openModal(null, 'local');
+
+  // Trigger curated download -> button disables with Downloading..., second click prevented
+  const curBtn = h.body.querySelector('[data-agy-hf-download-curated="unsloth/Qwen3-4B-GGUF"]');
+  curBtn.click();
+  assert.strictEqual(dlCalls, 1);
+  const curBtnAfter = h.body.querySelector('[data-agy-hf-download-curated="unsloth/Qwen3-4B-GGUF"]');
+  assert.strictEqual(curBtnAfter.disabled, true, 'Curated download button disabled while downloading');
+  assert.strictEqual(curBtnAfter.textContent, 'Downloading...', 'Curated button text shows Downloading...');
+
+  // Native Java emits derived slug modelId -> optimistic key reconciled without duplicate cards
+  h.win.__onAgLocalLlmEvent({
+    type: 'download_progress',
+    modelId: 'unsloth-qwen3-4b-gguf-qwen3-4b-q4_k_m',
+    downloadedBytes: 500 * 1024 * 1024,
+    totalBytes: 2500 * 1024 * 1024,
+  });
+  assert.strictEqual(h.body.querySelectorAll('[data-agy-hf-dl-card]').length, 1, 'Optimistic download reconciled to single card');
+
+  // Special characters in modelId must not throw CSS selector SyntaxError
+  assert.doesNotThrow(() => {
+    h.win.__onAgLocalLlmEvent({
+      type: 'download_progress',
+      modelId: 'weird"\\]id[x]',
+      downloadedBytes: 100,
+      totalBytes: 200,
+    });
+    h.win.__onAgLocalLlmEvent({
+      type: 'download_progress',
+      modelId: 'weird"\\]id[x]',
+      downloadedBytes: 150,
+      totalBytes: 200,
+    });
+  }, 'Untrusted modelId must not break DOM progress lookup');
+
+  // download_complete triggers __agUserStatusRefresh
+  h.win.__onAgLocalLlmEvent({
+    type: 'download_complete',
+    modelId: 'unsloth-qwen3-4b-gguf-qwen3-4b-q4_k_m',
+    model: { displayName: 'Qwen3 4B', repoId: 'unsloth/Qwen3-4B-GGUF', filename: 'Qwen3-4B-Q4_K_M.gguf' },
+  });
+  assert.ok(refreshCount >= 1, 'download_complete must trigger __agUserStatusRefresh');
+
+  // saveLocalLlmSettings {ok:false} displays error instead of claiming saved
+  h.body.querySelector('.agy-hf-settings-toggle').click();
+  h.body.querySelector('[data-agy-hf-save-settings="1"]').click();
+  assert.ok(h.body.textContent.includes('Disk full'), 'saveLocalLlmSettings {ok:false} error must be shown');
+  assert.ok(!h.body.textContent.includes('Local engine settings saved.'), 'Must not claim saved on ok:false');
 }
 EOF
 echo "test_local_hf_ui: ALL TESTS PASSED"
