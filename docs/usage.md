@@ -59,6 +59,37 @@ agy-fix-paths
 2. Browse the 4 tabs (**Installed**, **Plugins**, **Skills**, **MCP**) featuring **18 non-Marketplace plugins**, **48 curated skills**, and **29 Android-ARM64-safe MCP servers** with automatic 15-category filter chips.
 3. Install, configure, toggle, or uninstall extensions and MCP servers (`~/.gemini/config/mcp_config.json`, secret-redacted) anytime from the **Installed** tab (bi-directionally synced with Customizations and live ConnectRPC MCP state).
 
+### MCP servers that run through `npx` (`Error: "npx" is not installed or not on PATH`)
+
+MCP clients spawn servers with a minimal environment — usually no `LD_LIBRARY_PATH`, and a `PATH` that may only contain `/system/bin`. Under that environment both `npx` and `#!/usr/bin/env node` shebangs fail (`CANNOT LINK EXECUTABLE ... library "libz.so.1" not found`), so any catalogue entry whose command is `npx` cannot start.
+
+Install the server globally and point the MCP entry at the launcher wrapper instead:
+
+```bash
+pkg install nodejs npm
+npm install -g @modelcontextprotocol/server-github
+```
+
+Then set `command` to `$PREFIX/bin/agy-mcp-github` (shipped in `env/overlay/bin/`), keeping the token in `env`:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "/data/user/0/com.agy/files/usr/bin/agy-mcp-github",
+      "args": [],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_...",
+        "PATH": "/data/user/0/com.agy/files/usr/bin:/system/bin"
+      }
+    }
+  }
+}
+```
+
+`agy-mcp-github` derives `PREFIX` from its own location, exports `PATH`/`LD_LIBRARY_PATH`/`TMPDIR`, points Node at the bundled CA store (`$PREFIX/etc/tls/cert.pem`) so HTTPS calls do not fail with `unable to get local issuer certificate`, and execs `node` on the server entrypoint directly. The same pattern applies to other `npx`-based MCP servers — only the global package name and entrypoint path change.
+
+
 ## 7. Background Tasks (`agy-daemon`), Notifications (`agy-notify`) & Backups (`agy-upgrade`)
 
 Schedule persistent jobs that run under the foreground service even when the screen is off:
