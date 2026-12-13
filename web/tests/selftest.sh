@@ -2807,6 +2807,56 @@ grep -Fq '@supports not (color: color-mix(in srgb, red, red))' "$TMP/web/generat
 grep -Fq -- '--color-overlay-default: rgba(0, 0, 0, 0.5)' "$TMP/web/generated/patches/web_optimizations.js" || {
     echo "L1 regression: --color-overlay-default fallback missing in web_optimizations.js" >&2; exit 1; }
 
+# V7 regression: no onboarding card may keep the fixed 480px width. Upstream ships two
+# variants of the same card (`items-center` and `items-stretch`); both must be rewritten,
+# and `w-[480px] max-w-full` covers all four upstream card classes while ignoring the
+# unrelated `max-w-[480px]` / `w-[480px] rounded-xl` usages.
+if grep -Fq 'w-[480px] max-w-full' "$TMP/web/generated/main.js"; then
+    echo "V7 regression: onboarding card still 480px wide (items-stretch variant not patched)" >&2
+    exit 1
+fi
+grep -Fq 'w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-stretch gap-4 mb-4' \
+    "$TMP/web/generated/main.js" || {
+    echo "V7 regression: items-stretch onboarding card variant missing from generated/main.js" >&2; exit 1; }
+
+# V19 regression: every `inset:` in the hand-written patch CSS must be preceded by the four
+# longhand properties (Chrome 87 has no `inset` shorthand). `ai_models_menu` is the reference.
+if command -v python3 >/dev/null 2>&1; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$TMP/web/src/patches" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+bad = []
+for dirpath, _dirnames, filenames in os.walk(root):
+    for name in sorted(filenames):
+        if not name.endswith('.js'):
+            continue
+        path = os.path.join(dirpath, name)
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+        for idx, line in enumerate(lines):
+            if 'inset:' not in line:
+                continue
+            prev = lines[idx - 1] if idx > 0 else ''
+            # The longhands may sit on the same declaration line (as in ai_models_menu) or
+            # on the line directly above it; either way they must precede the shorthand.
+            scope = prev + ' ' + line
+            if not all(prop + ':' in scope for prop in ('top', 'right', 'bottom', 'left')):
+                bad.append('%s:%d %s' % (os.path.relpath(path, root), idx + 1, line.strip()))
+if bad:
+    print('V19 regression: `inset:` without top/right/bottom/left fallback:', file=sys.stderr)
+    for entry in bad:
+        print('  ' + entry, file=sys.stderr)
+    sys.exit(1)
+PYEOF
+fi
+
+# V21 regression: the hand-written patch CSS must stay `:has()`-free (RELEASE_NOTES claims it).
+if grep -rn -- ':has(' "$TMP/web/src/patches" >/dev/null 2>&1; then
+    echo "V21 regression: ':has(' found in hand-written patch CSS" >&2
+    grep -rn -- ':has(' "$TMP/web/src/patches" >&2
+    exit 1
+fi
+
 bash "$TMP/web/tests/test_context_quota_byok.sh" "$TMP/web" "$ROOT"
 bash "$TMP/web/tests/test_remote_byok.sh" "$TMP/web"
 bash "$TMP/web/tests/test_agent_notifications.sh" "$TMP/web"

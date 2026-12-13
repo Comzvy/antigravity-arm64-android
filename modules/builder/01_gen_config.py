@@ -94,8 +94,28 @@ def main():
         content = f.read()
 
     content = content.replace('${applicationId}', app_id)
-    content = re.sub(r'android:versionName="[^"]+"', f'android:versionName="{app_version_name}"', content)
-    content = re.sub(r'android:versionCode="[^"]+"', f'android:versionCode="{app_version_code}"', content)
+    # The version attributes in app/src/main/AndroidManifest.xml are placeholders
+    # (see the comment at the head of that file): config/app.env is authoritative.
+    # Rewrite fail-closed - if an attribute is missing or malformed, the template
+    # was edited into something that would ship a stale version silently.
+    content, name_subs = re.subn(
+        r'android:versionName="[^"]*"', f'android:versionName="{app_version_name}"', content
+    )
+    content, code_subs = re.subn(
+        r'android:versionCode="[^"]*"', f'android:versionCode="{app_version_code}"', content
+    )
+    if name_subs != 1 or code_subs != 1:
+        raise SystemExit(
+            f"[ERROR] {src_manifest}: expected exactly one android:versionName and one "
+            f"android:versionCode attribute (got versionName={name_subs}, versionCode={code_subs}). "
+            "Refusing to emit a manifest whose version was not rewritten from config/app.env."
+        )
+    if f'android:versionName="{app_version_name}"' not in content or \
+       f'android:versionCode="{app_version_code}"' not in content:
+        raise SystemExit(
+            f"[ERROR] {src_manifest}: version rewrite to {app_version_name}/{app_version_code} "
+            "did not take effect."
+        )
 
     if is_dev:
         content = content.replace('package="com.agy"', 'package="com.agy.dev"')

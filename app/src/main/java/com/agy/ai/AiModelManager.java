@@ -8,7 +8,6 @@ import android.widget.Toast;
 
 import com.agy.BuildConfig;
 import com.agy.ui.MainActivity;
-import com.agy.util.AtomicFileWriter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -28,8 +27,9 @@ import java.util.Map;
 
 /**
  * Manages AI Provider configurations, multi-profile API Keys, automatic failover,
- * and custom model catalogs. Synchronizes user settings to $HOME/.antigravity/settings.json
- * and injects AGY_LLM_GATEWAY_* / GEMINI_API_KEY environment variables into language_server.
+ * and custom model catalogs. Injects AGY_LLM_GATEWAY_* / GEMINI_API_KEY environment
+ * variables into language_server (the only channel language_server reads its gateway
+ * configuration from; it has no settings file of its own).
  */
 public final class AiModelManager {
 
@@ -40,7 +40,6 @@ public final class AiModelManager {
     private static final String KEY_SLOT_MAP_JSON = "byok_slot_map_v1";
     static final String BYOK_SETUP_MODEL_ID = "byok-setup-required";
     static final String BYOK_ORCHESTRATOR_MODEL_ID = "gemini-pro-orchestrator-hybrid";
-    static final String BYOK_SETUP_MODEL_LABEL = "Configure API Key (BYOK)";
     static final String BYOK_SETUP_ERROR = "No API key configured yet. Open Settings -> Account -> "
             + "AI Models & API Keys to add your API key (BYOK), or sign in with Google.";
     private static volatile boolean coreRunningInGatewayMode = false;
@@ -85,7 +84,6 @@ public final class AiModelManager {
         try {
             Context appContext = context.getApplicationContext();
             ensureHealthLoaded(appContext);
-            boolean hybridMode = isHybridModeActive(appContext);
             synchronized (AiModelManager.class) {
                 JSONObject oldCfg = getConfig(appContext);
                 Map<String, AiProfileStore.ProfileSpec> oldById = new HashMap<>();
@@ -118,7 +116,6 @@ public final class AiModelManager {
 
                 SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 prefs.edit().putString(KEY_CONFIG_JSON, merged.toString()).commit();
-                syncSettingsFileLocked(appContext, merged, hybridMode);
                 return true;
             }
         } catch (Exception e) {
@@ -664,16 +661,16 @@ public final class AiModelManager {
     }
 
     /**
-     * Writes $HOME/.antigravity/settings.json and injects environment variables
-     * before language_server starts.
+     * Injects AGY_LLM_GATEWAY_* / GEMINI_API_KEY environment variables before
+     * language_server starts.
      */
     public static void applyEnvironment(Context context, Map<String, String> env) {
         applyEnvironment(context, env, LAUNCH_USE_LOCAL_PROXY_OVERRIDE.get());
     }
 
     /**
-     * Writes $HOME/.antigravity/settings.json and injects environment variables using a
-     * pre-resolved CloudCode proxy routing decision from {@code CoreLauncher.launch()}.
+     * Injects environment variables using a pre-resolved CloudCode proxy routing
+     * decision from {@code CoreLauncher.launch()}.
      */
     public static void applyEnvironment(Context context, Map<String, String> env, boolean useLocalCloudCodeProxy) {
         applyEnvironment(context, env, Boolean.valueOf(useLocalCloudCodeProxy));
@@ -688,7 +685,6 @@ public final class AiModelManager {
             Boolean resolvedUseLocalProxy = null;
             synchronized (AiModelManager.class) {
                 JSONObject cfg = getConfig(appContext);
-                syncSettingsFileLocked(appContext, cfg, hybridMode);
 
                 int gwPort = resolveGatewayPort(appContext);
                 boolean enabled = cfg.optBoolean("enabled", false);
@@ -804,120 +800,6 @@ public final class AiModelManager {
 
     private static boolean isKeylessAllowedProvider(String pid) {
         return AiProfileStore.isKeylessAllowed(pid);
-    }
-
-    /**
-     * Synchronizes $HOME/.antigravity/settings.json for language_server Tier 1 model discovery
-     * and gateway configuration.
-     */
-    public static void syncSettingsFile(Context context, JSONObject cfg) {
-        boolean hybridMode = isHybridModeActive(context);
-        syncSettingsFileLocked(context, cfg, hybridMode);
-    }
-
-    private static synchronized void syncSettingsFileLocked(Context context, JSONObject cfg, boolean hybridMode) {
-        try {
-            File homeDir = context.getFilesDir();
-            File agyDir = new File(homeDir, ".antigravity");
-            if (!agyDir.exists() && !agyDir.mkdirs()) {
-                Log.w(TAG, "Could not create " + agyDir.getAbsolutePath());
-                return;
-            }
-            File settingsFile = new File(agyDir, "settings.json");
-
-            if (hybridMode) {
-                if (settingsFile.isFile()) {
-                    JSONObject disabledRoot = new JSONObject();
-                    JSONObject gw = new JSONObject();
-                    gw.put("enabled", false);
-                    disabledRoot.put("gateway", gw);
-                    AtomicFileWriter.writeText(settingsFile, disabledRoot.toString(2) + "\n");
-                }
-                return;
-            }
-
-            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
-            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
-                    usable, allSpecs, cfg.optString("activeProfileId", ""));
-            boolean autoFailover = cfg.optBoolean("autoFailover", true);
-            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
-                    || "multi".equals(cfg.optString("activeProvider", ""));
-
-            JSONObject settingsRoot = new JSONObject();
-            JSONObject gatewayObj = new JSONObject();
-            JSONObject headersObj = new JSONObject();
-            JSONArray modelList = new JSONArray();
-
-            int gwPort = resolveGatewayPort(context);
-            boolean byokReady = cfg.optBoolean("enabled", false) && !usable.isEmpty();
-
-            if (!byokReady) {
-                // No-Login setup gateway: lets language_server authenticate without Google.
-                gatewayObj.put("enabled", true);
-                gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
-                gatewayObj.put("wireProtocol", "openai");
-                gatewayObj.put("routeWebFetch", false);
-                headersObj.put("Authorization", "Bearer agy-local-byok-setup");
-                gatewayObj.put("customHeaders", headersObj);
-            } else if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
-                gatewayObj.put("enabled", true);
-                gatewayObj.put("url", "http://127.0.0.1:" + gwPort);
-                gatewayObj.put("wireProtocol", "genai");
-                gatewayObj.put("routeWebFetch", false);
-                headersObj.put("x-goog-api-key", "agy-local-genai-router");
-                gatewayObj.put("customHeaders", headersObj);
-                appendProfileModels(modelList, activeSpec, false);
-            } else if (multiMode) {
-                gatewayObj.put("enabled", true);
-                gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
-                gatewayObj.put("wireProtocol", "openai");
-                gatewayObj.put("routeWebFetch", false);
-                headersObj.put("Authorization", "Bearer agy-local-multi-router");
-                gatewayObj.put("customHeaders", headersObj);
-
-                // Advertise the Hybrid Orchestrator so BYOK-only (no Google) setups can pair models.
-                if (shouldAdvertiseByokOrchestrator(true, usable.size())) {
-                    modelList.put(buildGatewayModelEntry(
-                            BYOK_ORCHESTRATOR_MODEL_ID, "Hybrid Orchestrator", true, 1048576L, 65536L));
-                }
-                for (AiProfileStore.ProfileSpec spec : usable) {
-                    appendProfileModels(modelList, spec, true);
-                }
-            } else {
-                gatewayObj.put("enabled", true);
-                gatewayObj.put("url", "http://127.0.0.1:" + gwPort + "/v1");
-                gatewayObj.put("wireProtocol", "openai");
-                gatewayObj.put("routeWebFetch", false);
-                headersObj.put("Authorization", "Bearer agy-local-router");
-                gatewayObj.put("customHeaders", headersObj);
-
-                if (shouldAdvertiseByokOrchestrator(true, usable.size())) {
-                    modelList.put(buildGatewayModelEntry(
-                            BYOK_ORCHESTRATOR_MODEL_ID, "Hybrid Orchestrator", true, 1048576L, 65536L));
-                }
-                if (activeSpec != null) {
-                    appendProfileModels(modelList, activeSpec, false);
-                }
-            }
-
-            // Ensure at least one model entry exists so Tier 1 validation succeeds
-            if (modelList.length() == 0) {
-                modelList.put(buildGatewayModelEntry(
-                        BYOK_SETUP_MODEL_ID, BYOK_SETUP_MODEL_LABEL, false, 128000L, 4096L));
-            }
-
-            JSONObject modelsObj = new JSONObject();
-            modelsObj.put("list", modelList);
-
-            settingsRoot.put("gateway", gatewayObj);
-            settingsRoot.put("models", modelsObj);
-
-            AtomicFileWriter.writeText(settingsFile, settingsRoot.toString(2) + "\n");
-            Log.i(TAG, "Synced ~/.antigravity/settings.json with " + modelList.length() + " model(s)");
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to sync settings.json: " + e.getMessage());
-        }
     }
 
     static void appendProfileModels(JSONArray modelList,
@@ -2561,7 +2443,6 @@ public final class AiModelManager {
         try {
             Context appContext = context.getApplicationContext();
             ensureHealthLoaded(appContext);
-            boolean hybridMode = isHybridModeActive(appContext);
             final JSONObject ev = new JSONObject();
             synchronized (AiModelManager.class) {
                 JSONObject cfg = getConfig(appContext);
@@ -2573,7 +2454,6 @@ public final class AiModelManager {
 
                 SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 prefs.edit().putString(KEY_CONFIG_JSON, cfg.toString()).commit();
-                syncSettingsFileLocked(appContext, cfg, hybridMode);
             }
 
             long nowMs = System.currentTimeMillis();

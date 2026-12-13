@@ -195,6 +195,8 @@ public final class SidecarAuthProxy {
 
     private final ConcurrentHashMap<Integer, String> tokenByPort = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, String> cookieByPort = new ConcurrentHashMap<>();
+    /** Ports the UI has actually opened a sidecar on (seeded by a token-bearing navigation). */
+    private final java.util.Set<Integer> registeredSidecarPorts = ConcurrentHashMap.newKeySet();
 
     public WebResourceResponse intercept(WebResourceRequest request, int corePort, int gwPort) {
         if (request == null || request.getUrl() == null) {
@@ -225,7 +227,17 @@ public final class SidecarAuthProxy {
         if (urlToken == null || urlToken.trim().isEmpty()) {
             urlToken = findHeaderCaseInsensitive(reqHeaders, "X-Sidecar-Token");
         }
-        if (urlToken != null && !urlToken.trim().isEmpty()) {
+        boolean hasPresentedToken = urlToken != null && !urlToken.trim().isEmpty();
+        boolean alreadyRegistered = registeredSidecarPorts.contains(port);
+
+        // Allowlist: a port becomes a sidecar target only after this WebView presented a sidecar
+        // token to it AND that port answered like a real sidecar gateway (session cookie). Any
+        // other loopback service on the device is never proxied, even if a script in the trusted
+        // origin crafts a request to it.
+        if (!alreadyRegistered && !hasPresentedToken) {
+            return null;
+        }
+        if (hasPresentedToken) {
             putBounded(tokenByPort, port, urlToken.trim());
         }
 
@@ -264,7 +276,16 @@ public final class SidecarAuthProxy {
             int status = conn.getResponseCode();
             String reason = sanitizeReasonPhrase(status, conn.getResponseMessage());
 
-            captureSetCookies(conn, port);
+            boolean capturedCookie = captureSetCookies(conn, port);
+            // Register only after the port answered a token-bearing request like a real sidecar:
+            // it issued a session cookie, or it served a document navigation with the token
+            // (the way sidecar iframes are opened). A port that rejects the token, or is not an
+            // HTML sidecar UI, is never added to the allowlist.
+            boolean tokenAcceptedDocument = status >= 200 && status < 400
+                    && isLikelyHtmlNavigation(reqHeaders, uri.getPath());
+            if (!alreadyRegistered && hasPresentedToken && (capturedCookie || tokenAcceptedDocument)) {
+                registerSidecarPort(port);
+            }
 
             String[] ctParts = parseContentTypeHeader(conn.getContentType(), uri.getPath());
             String mime = ctParts[0];
@@ -362,11 +383,19 @@ public final class SidecarAuthProxy {
         }
     }
 
-    private void captureSetCookies(HttpURLConnection conn, int port) {
+    private void registerSidecarPort(int port) {
+        if (registeredSidecarPorts.size() >= MAX_TRACKED_PORTS) {
+            registeredSidecarPorts.clear();
+        }
+        registeredSidecarPorts.add(port);
+    }
+
+    private boolean captureSetCookies(HttpURLConnection conn, int port) {
         Map<String, List<String>> hdrs = conn.getHeaderFields();
         if (hdrs == null) {
-            return;
+            return false;
         }
+        boolean captured = false;
         String current = cookieByPort.get(port);
         for (Map.Entry<String, List<String>> entry : hdrs.entrySet()) {
             String name = entry.getKey();
@@ -381,12 +410,14 @@ public final class SidecarAuthProxy {
                 String nv = extractCookieNameValue(raw);
                 if (!nv.isEmpty()) {
                     current = mergeCookieHeader(current, nv);
+                    captured = true;
                 }
             }
         }
         if (current != null && !current.isEmpty()) {
             putBounded(cookieByPort, port, current);
         }
+        return captured;
     }
 
     private static void putBounded(ConcurrentHashMap<Integer, String> map, int port, String val) {
@@ -595,8 +626,29 @@ public final class SidecarAuthProxy {
         return "localhost".equals(h) || "127.0.0.1".equals(h);
     }
 
+    /**
+     * Ports this app itself listens on (core HTTPS, system gateway, remote relay, BYOK desktop
+     * bridge, CDP router, ...). None of them may ever be treated as a sidecar target.
+     */
+    private static final int[] APP_RESERVED_PORTS = {
+            45157, 45158, 45159, 45161, 45162, 45164, 45166, 45168, 45169, 45170
+    };
+
+    /**
+     * Cheap pre-filter for a sidecar target: a valid, non-privileged loopback port that is not one
+     * of this app's own listeners. The authoritative allowlist is the per-WebView set of ports the
+     * UI has actually opened (see {@link #intercept}); this only rejects obvious non-sidecars.
+     */
     public static boolean isAllowedSidecarPort(int port, int corePort, int gwPort) {
-        return port > 0 && port <= 65535 && port != corePort && port != gwPort;
+        if (port <= 0 || port > 65535 || port == corePort || port == gwPort) {
+            return false;
+        }
+        for (int reserved : APP_RESERVED_PORTS) {
+            if (port == reserved) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

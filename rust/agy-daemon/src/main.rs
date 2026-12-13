@@ -28,6 +28,12 @@ const WEBHOOK_MAX_CONCURRENT: usize = 8;
 const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_HASH_MAX_BYTES: u64 = 64 * 1024; // 64 KiB for same-tick content change detection
 const SHUTDOWN_WORKER_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Default per-task watchdog budget. Override with `AGY_TASK_TIMEOUT_SECS`
+/// (0 disables the watchdog). A task that exceeds it is killed, not left
+/// burning a worker thread forever.
+const DEFAULT_TASK_TIMEOUT_SECS: u64 = 3600;
+const TASK_TIMEOUT_ENV: &str = "AGY_TASK_TIMEOUT_SECS";
+const TASK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -500,6 +506,182 @@ fn wake_antigravity_app(paths: &Paths) {
     }
 }
 
+/// Result of one bounded task execution.
+struct TaskOutcome {
+    success: bool,
+    output: String,
+    timed_out: bool,
+}
+
+/// Per-task watchdog budget, resolved from `AGY_TASK_TIMEOUT_SECS`.
+/// Unset/blank/invalid falls back to the default; `0` disables the watchdog.
+fn task_timeout() -> Option<Duration> {
+    let default = Some(Duration::from_secs(DEFAULT_TASK_TIMEOUT_SECS));
+    match env::var(TASK_TIMEOUT_ENV) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return default;
+            }
+            match trimmed.parse::<u64>() {
+                Ok(0) => None,
+                Ok(secs) => Some(Duration::from_secs(secs)),
+                Err(_) => default,
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+/// Terminates a task and everything it spawned. The child is started with
+/// `setsid()`, so it leads its own process group and `kill(-pgid, ..)` reaches
+/// grandchildren (shell pipelines, watchers) that would otherwise survive.
+fn kill_task_tree(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    unsafe {
+        kill(-pid, 15); // SIGTERM to the whole group
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if unsafe { kill(-pid, 0) } != 0 {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    unsafe {
+        kill(-pid, 9); // SIGKILL escalates for tasks ignoring SIGTERM
+    }
+}
+
+/// Joins a pipe-draining thread, giving up after `grace` so a grandchild that
+/// escaped the process group cannot pin the worker thread forever.
+fn join_reader(handle: Option<thread::JoinHandle<String>>, grace: Duration) -> String {
+    let Some(h) = handle else {
+        return String::new();
+    };
+    let deadline = Instant::now() + grace;
+    while !h.is_finished() {
+        if Instant::now() >= deadline {
+            return String::new();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    h.join().unwrap_or_default()
+}
+
+/// Runs `cmd` under a watchdog. stdout/stderr are still fully collected; when
+/// `timeout` elapses the process group is killed and `timed_out` is reported
+/// instead of blocking the worker thread forever.
+fn run_with_timeout(cmd: &mut Command, timeout: Option<Duration>) -> TaskOutcome {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return TaskOutcome {
+                success: false,
+                output: format!("Execution error: {}", e),
+                timed_out: false,
+            };
+        }
+    };
+    let child_pid = child.id() as i32;
+
+    let drain = |pipe: Option<std::process::ChildStdout>| {
+        pipe.map(|p| {
+            thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = BufReader::new(p).read_to_string(&mut buf);
+                buf
+            })
+        })
+    };
+    let drain_err = |pipe: Option<std::process::ChildStderr>| {
+        pipe.map(|p| {
+            thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = BufReader::new(p).read_to_string(&mut buf);
+                buf
+            })
+        })
+    };
+    let out_handle = drain(child.stdout.take());
+    let err_handle = drain_err(child.stderr.take());
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {}
+            Err(e) => {
+                kill_task_tree(child_pid);
+                return TaskOutcome {
+                    success: false,
+                    output: format!("Execution error: {}", e),
+                    timed_out: false,
+                };
+            }
+        }
+        if let Some(limit) = timeout {
+            if start.elapsed() >= limit {
+                timed_out = true;
+                kill_task_tree(child_pid);
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+        thread::sleep(TASK_POLL_INTERVAL);
+    };
+
+    let mut combined = join_reader(out_handle, Duration::from_secs(2));
+    let err_s = join_reader(err_handle, Duration::from_secs(2));
+    if !err_s.trim().is_empty() {
+        if !combined.trim().is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&err_s);
+    }
+
+    if timed_out {
+        let limit_note = timeout
+            .map(|t| {
+                if t.as_secs() >= 1 {
+                    format!("{}s", t.as_secs())
+                } else {
+                    format!("{}ms", t.as_millis())
+                }
+            })
+            .unwrap_or_else(|| "configured".to_string());
+        let note = format!(
+            "[TIMEOUT] Task exceeded the {} limit and was killed (process group {}).",
+            limit_note, child_pid
+        );
+        if combined.trim().is_empty() {
+            combined = note;
+        } else {
+            combined.push('\n');
+            combined.push_str(&note);
+        }
+    }
+
+    TaskOutcome {
+        success: !timed_out && status.map(|s| s.success()).unwrap_or(false),
+        output: combined.trim().to_string(),
+        timed_out,
+    }
+}
+
 fn execute_task_sync(
     paths: &Paths,
     task: &Json,
@@ -561,23 +743,15 @@ fn execute_task_sync(
         cmd.env("AGY_PROJECT_DIR", &project);
     }
 
-    let (success, output) = match cmd.output() {
-        Ok(out) => {
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            let err_s = String::from_utf8_lossy(&out.stderr);
-            if !err_s.is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                combined.push_str(&err_s);
-            }
-            (out.status.success(), combined.trim().to_string())
-        }
-        Err(e) => (false, format!("Execution error: {}", e)),
-    };
+    let timeout = task_timeout();
+    let outcome = run_with_timeout(&mut cmd, timeout);
+    let success = outcome.success;
+    let output = outcome.output;
 
     let duration = (now_secs_i64() - start_t).max(0);
-    let status_str = if success {
+    let status_str = if outcome.timed_out {
+        "Timed out"
+    } else if success {
         "Completed successfully"
     } else {
         "Failed"
@@ -611,9 +785,16 @@ fn execute_task_sync(
                     for t in &mut all_tasks {
                         if t.get_str("id") == Some(&task_id) {
                             if let Some(obj) = t.as_obj_mut() {
+                                let run_status = if outcome.timed_out {
+                                    "timeout"
+                                } else if success {
+                                    "success"
+                                } else {
+                                    "failed"
+                                };
                                 obj.insert(
                                     "last_run_status".into(),
-                                    Json::Str(if success { "success" } else { "failed" }.into()),
+                                    Json::Str(run_status.into()),
                                 );
                                 obj.insert("last_run_duration".into(), Json::Num(duration as f64));
                                 obj.insert("last_run_ts".into(), Json::Num(now_secs_f64()));
@@ -2635,7 +2816,13 @@ fn print_help() {
            agy-daemon stop | restart | status\n\
            agy-daemon task add|list|remove|pause|resume|run-now|logs [options]\n\
            agy-daemon add|list|remove|clear [options]\n\
-           agy-daemon --version | -V | --help | -h"
+           agy-daemon --version | -V | --help | -h\n\
+         \n\
+         Environment:\n\
+           AGY_TASK_TIMEOUT_SECS   Watchdog limit per task execution (default 3600).\n\
+                                   A task that exceeds it is killed together with its\n\
+                                   process group and reported as \"timeout\".\n\
+                                   0 disables the watchdog."
     );
 }
 
@@ -2709,6 +2896,86 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_shell() -> String {
+        if Path::new("/system/bin/sh").is_file() {
+            "/system/bin/sh".to_string()
+        } else {
+            "/bin/sh".to_string()
+        }
+    }
+
+    #[test]
+    fn task_timeout_defaults_and_env_override() {
+        // Default applies when the variable is absent.
+        env::remove_var(TASK_TIMEOUT_ENV);
+        assert_eq!(task_timeout(), Some(Duration::from_secs(DEFAULT_TASK_TIMEOUT_SECS)));
+
+        // Explicit seconds win.
+        env::set_var(TASK_TIMEOUT_ENV, "45");
+        assert_eq!(task_timeout(), Some(Duration::from_secs(45)));
+
+        // 0 disables the watchdog; junk falls back to the default.
+        env::set_var(TASK_TIMEOUT_ENV, "0");
+        assert_eq!(task_timeout(), None);
+        env::set_var(TASK_TIMEOUT_ENV, "not-a-number");
+        assert_eq!(task_timeout(), Some(Duration::from_secs(DEFAULT_TASK_TIMEOUT_SECS)));
+        env::set_var(TASK_TIMEOUT_ENV, "  ");
+        assert_eq!(task_timeout(), Some(Duration::from_secs(DEFAULT_TASK_TIMEOUT_SECS)));
+        env::remove_var(TASK_TIMEOUT_ENV);
+    }
+
+    #[test]
+    fn run_with_timeout_collects_output_and_status() {
+        let mut cmd = Command::new(test_shell());
+        cmd.args(["-c", "echo out; echo err 1>&2; exit 3"]);
+        let res = run_with_timeout(&mut cmd, Some(Duration::from_secs(30)));
+        assert!(!res.timed_out);
+        assert!(!res.success);
+        assert!(res.output.contains("out"), "output: {}", res.output);
+        assert!(res.output.contains("err"), "output: {}", res.output);
+    }
+
+    #[test]
+    fn run_with_timeout_kills_stuck_task_and_reports_timeout() {
+        let mut cmd = Command::new(test_shell());
+        // A task that would never finish on its own.
+        cmd.args(["-c", "echo started; exec sleep 120"]);
+        let start = Instant::now();
+        let res = run_with_timeout(&mut cmd, Some(Duration::from_millis(300)));
+        let elapsed = start.elapsed();
+        assert!(res.timed_out, "task should have been killed");
+        assert!(!res.success);
+        assert!(elapsed < Duration::from_secs(10), "took {:?}", elapsed);
+        assert!(res.output.contains("started"), "output: {}", res.output);
+        assert!(res.output.contains("[TIMEOUT]"), "output: {}", res.output);
+    }
+
+    #[test]
+    fn run_with_timeout_leaves_no_orphan_and_allows_next_task() {
+        let marker = env::temp_dir().join(format!("agy_daemon_watchdog_{}", process::id()));
+        let _ = fs::remove_file(&marker);
+        let marker_str = marker.to_string_lossy().into_owned();
+
+        // The shell backgrounds a grandchild that would write the marker after
+        // 3s; killing the process group must prevent that write.
+        let mut cmd = Command::new(test_shell());
+        cmd.args(["-c", &format!("( sleep 3; echo leaked > '{}' ) & sleep 120", marker_str)]);
+        let res = run_with_timeout(&mut cmd, Some(Duration::from_millis(300)));
+        assert!(res.timed_out);
+
+        thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists(), "grandchild survived the watchdog kill");
+        let _ = fs::remove_file(&marker);
+
+        // A subsequent task still runs normally after the timeout.
+        let mut next = Command::new(test_shell());
+        next.args(["-c", "echo after-ok"]);
+        let ok = run_with_timeout(&mut next, Some(Duration::from_secs(30)));
+        assert!(!ok.timed_out);
+        assert!(ok.success, "next task failed: {}", ok.output);
+        assert!(ok.output.contains("after-ok"));
+    }
 
     #[test]
     fn validates_android_app_id_strictly() {

@@ -86,6 +86,54 @@ jobs:
         with:
           python-version: '3.11'
 
+      # V11: the full module suites (modules/builder especially) exercise the signing, dex and
+      # packaging paths, so the test job needs the same pinned toolchain as the build job instead
+      # of skipping those tests silently.
+      - name: Install Android Build Tools & Hydrate Pinned Tool Jars
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y aapt zipalign apksigner file zip unzip gzip
+          mkdir -p tools
+          if [ ! -f "tools/android.jar" ]; then
+            echo "[CI] Fetching pinned android.jar (API 34)..."
+            curl -fsSL --retry 3 -o /tmp/platform-34.zip "$PLATFORM_34_URL"
+            echo "${PLATFORM_34_SHA1}  /tmp/platform-34.zip" | sha1sum -c -
+            python3 -B -c "import zipfile, shutil; z=zipfile.ZipFile('/tmp/platform-34.zip'); n=[x for x in z.namelist() if x.endswith('/android.jar')][0]; shutil.copyfileobj(z.open(n), open('tools/android.jar','wb'))"
+            rm -f /tmp/platform-34.zip
+          fi
+          echo "${ANDROID_JAR_SHA256}  tools/android.jar" | sha256sum -c -
+          if [ ! -f "tools/r8.jar" ]; then
+            echo "[CI] Fetching pinned r8.jar..."
+            curl -fsSL --retry 3 -o tools/r8.jar "$R8_JAR_URL"
+          fi
+          echo "${R8_JAR_SHA256}  tools/r8.jar" | sha256sum -c -
+          # modules/builder's signing test needs a keystore; without one it would silently skip.
+          if [ ! -f "tools/debug.keystore" ]; then
+            echo "[CI] Generating debug keystore..."
+            keytool -genkey -v -keystore tools/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          # V11: modules/core and modules/patches suites bundle the pristine runtime, so the
+          # release archive must be present before the suites run.
+          mkdir -p modules/core/pristine
+          if [ ! -f "modules/core/pristine/language_server.tar.gz" ]; then
+            LANGUAGE_SERVER_SHA256="$(python3 -B -c 'import json; print(json.load(open("modules/core/spec/checksums.json"))["binary"]["sha256"])')"
+            if ! [[ "$LANGUAGE_SERVER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid language_server sha256 in modules/core/spec/checksums.json" >&2
+              exit 1
+            fi
+            echo "[CI] Downloading Antigravity Linux ARM64 language_server..."
+            curl -fsSL --retry 3 -o /tmp/language_server "$LANGUAGE_SERVER_URL"
+            echo "${LANGUAGE_SERVER_SHA256}  /tmp/language_server" | sha256sum -c -
+            chmod 0755 /tmp/language_server
+            tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
+            rm -f /tmp/language_server
+          fi
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
@@ -222,38 +270,27 @@ jobs:
           done < <(find modules -name "*.sh" -print0)
           echo "[OK] Bash syntax check passed"
 
-          # Run self-contained Python unit test suites (no language_server binary or Android /system/bin/am)
-          for test_file in \
-            modules/io/tests/test_*.py \
-            modules/env/tests/test_*.py \
-            modules/core/tests/test_manifest.py \
-            modules/core/tests/test_shims.py \
-            modules/patches/tests/test_byte_replacer.py \
-            modules/patches/tests/test_elf_scanner.py \
-            modules/patches/tests/test_pclntab_scanner.py \
-            modules/patches/tests/test_pidfd.py \
-            modules/patches/tests/test_plugin_cli.py \
-            modules/patches/tests/test_prepare_runtime.py \
-            modules/patches/tests/test_pty_shell.py \
-            modules/patches/tests/test_syscalls_fail_closed.py; do
-            echo "--> Running $test_file"
-            PYTHONDONTWRITEBYTECODE=1 python3 -B "$test_file"
+          # V11: run every module suite through its own run_all.sh instead of a hand-maintained
+          # subset, so no test file is silently left out of CI.
+          for suite in modules/core modules/patches modules/io modules/env modules/builder; do
+            echo "--> Running $suite/tests/run_all.sh"
+            PYTHONDONTWRITEBYTECODE=1 bash "$suite/tests/run_all.sh"
           done
 
-          # Pure-Python builder unit tests that do not require aapt/r8.jar
-          PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
-          import sys, unittest
-          sys.path.insert(0, "modules/builder/tests")
-          import test_builder
-          suite = unittest.TestSuite([
-              test_builder.TestBuilder("test_python_zipalign"),
-              test_builder.TestBuilder("test_python_zipalign_data_descriptor"),
-              test_builder.TestBuilder("test_01_gen_config_build_dir"),
-              test_builder.TestBuilder("test_05_stage_app_assets"),
-          ])
-          res = unittest.TextTestRunner(verbosity=2).run(suite)
-          sys.exit(0 if res.wasSuccessful() else 1)
-          '
+          # V11: unittest discovery as a second net for modules/builder (catches tests that a
+          # run_all.sh glob could miss). Requires the aapt/apksigner/r8.jar/android.jar toolchain.
+          echo "--> Running python3 -m unittest discover -s modules/builder/tests"
+          if ! PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s modules/builder/tests -t modules/builder/tests -v > /tmp/builder_discover.log 2>&1; then
+            cat /tmp/builder_discover.log
+            echo "::error::modules/builder test suite failed" >&2
+            exit 1
+          fi
+          cat /tmp/builder_discover.log
+          # Surface skipped tests instead of letting them disappear quietly.
+          if grep -q 'skipped' /tmp/builder_discover.log; then
+            echo "::warning::modules/builder tests were skipped in CI; a skipped build path is an unverified build path."
+            grep 'skipped' /tmp/builder_discover.log >&2 || true
+          fi
 
       - name: Hydrate Pinned Env Bootstrap & Run Env Tests
         run: |
@@ -550,7 +587,9 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [test, build]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # V2: a push is only a release when it is a tag push; workflow_dispatch stays allowed for
+    # first-time releases of a new tag (guarded by the "Refuse To Overwrite Published Tag" step).
+    if: (github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -558,6 +597,35 @@ jobs:
       attestations: write
 
     steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # V2: never republish an already-published tag from a non-tag ref (e.g. workflow_dispatch
+      # on main), which used to overwrite the existing release in place with APKs from HEAD.
+      - name: Refuse To Overwrite Published Tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" = "$TAG" ]; then
+            echo "[OK] Releasing the tag that triggered this run: $TAG"
+            exit 0
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Refusing to publish: tag $TAG already exists and this run was not triggered by that tag (ref_type=$REF_TYPE ref_name=$REF_NAME). Delete the tag first or release a new version from config/app.env." >&2
+            exit 1
+          fi
+          echo "[OK] Tag $TAG does not exist yet; this dispatch creates a new release."
+
       - name: Download Build Artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

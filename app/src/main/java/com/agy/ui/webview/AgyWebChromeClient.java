@@ -31,6 +31,15 @@ public final class AgyWebChromeClient extends WebChromeClient {
     private final boolean remoteRelayScoped;
     private final int scopedRemoteRelayPort;
 
+    /** Upper bound for how long a pending chooser may keep content:// access enabled. */
+    private static final long CHOOSER_ACCESS_TIMEOUT_MS = 5 * 60 * 1000L;
+
+    /**
+     * Identifies the most recent chooser request, so a stale timeout cannot revoke the
+     * access granted to a newer one.
+     */
+    private int chooserGeneration;
+
     public AgyWebChromeClient(PopupWindowHandler popupHandler, FileChooserCallback fileChooserCallback) {
         this(popupHandler, fileChooserCallback, false, -1);
     }
@@ -87,10 +96,76 @@ public final class AgyWebChromeClient extends WebChromeClient {
     @Override
     public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback,
                                       FileChooserParams fileChooserParams) {
+        // WebSettingsFactory keeps content:// access off by default; it is granted only for
+        // the lifetime of one chooser request, because the picker hands back content:// URIs
+        // that the page can only load while that access is enabled.
+        final int generation = ++chooserGeneration;
+        WebSettingsFactory.setFileChooserAccess(webView, true);
+        scheduleChooserAccessReset(webView, generation);
+        ValueCallback<Uri[]> scoped =
+                new ScopedFileChooserCallback(webView, filePathCallback, this, generation);
         if (fileChooserCallback != null) {
-            return fileChooserCallback.onShowFileChooser(webView, filePathCallback, fileChooserParams);
+            boolean handled = fileChooserCallback.onShowFileChooser(webView, scoped, fileChooserParams);
+            if (!handled) {
+                WebSettingsFactory.setFileChooserAccess(webView, false);
+            }
+            return handled;
         }
-        return super.onShowFileChooser(webView, filePathCallback, fileChooserParams);
+        boolean handled = super.onShowFileChooser(webView, scoped, fileChooserParams);
+        if (!handled) {
+            WebSettingsFactory.setFileChooserAccess(webView, false);
+        }
+        return handled;
+    }
+
+    /** Last-resort reset so a chooser whose callback never fires cannot leave access on. */
+    private void scheduleChooserAccessReset(final WebView webView, final int generation) {
+        if (webView == null) {
+            return;
+        }
+        webView.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (generation == chooserGeneration) {
+                    WebSettingsFactory.setFileChooserAccess(webView, false);
+                }
+            }
+        }, CHOOSER_ACCESS_TIMEOUT_MS);
+    }
+
+    /**
+     * Turns content:// access off again as soon as the picker delivers (or cancels).
+     * A superseded request (one cancelled when a newer chooser opens) must not revoke the
+     * access that the newer request granted, hence the generation check.
+     */
+    private static final class ScopedFileChooserCallback implements ValueCallback<Uri[]> {
+
+        private final WebView webView;
+        private final ValueCallback<Uri[]> delegate;
+        private final AgyWebChromeClient owner;
+        private final int generation;
+        private boolean delivered;
+
+        ScopedFileChooserCallback(WebView webView, ValueCallback<Uri[]> delegate,
+                                  AgyWebChromeClient owner, int generation) {
+            this.webView = webView;
+            this.delegate = delegate;
+            this.owner = owner;
+            this.generation = generation;
+        }
+
+        @Override
+        public void onReceiveValue(Uri[] value) {
+            if (!delivered) {
+                delivered = true;
+                if (generation == owner.chooserGeneration) {
+                    WebSettingsFactory.setFileChooserAccess(webView, false);
+                }
+            }
+            if (delegate != null) {
+                delegate.onReceiveValue(value);
+            }
+        }
     }
 
     /**

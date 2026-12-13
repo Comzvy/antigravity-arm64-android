@@ -2,6 +2,12 @@
 """
 align.py - 4-byte APK ZipAlign utility.
 Uses system zipalign if available; otherwise falls back to pure Python 4-byte ZIP alignment.
+
+`.so` entries are always aligned to a 16 KiB (16384 byte) page, because Android 15+
+devices may use 16 KiB pages and an uncompressed `lib/**/*.so` mapped from a 4 KiB
+aligned offset faults at load time. The 16 KiB alignment is *proven* on the output
+(the entry data offsets are re-read from the written archive); if it cannot be
+proven, alignment fails closed instead of shipping a silently misaligned APK.
 """
 import sys
 import os
@@ -10,12 +16,61 @@ import struct
 import subprocess
 import zipfile
 
+# Android 15+ 16 KiB page size. Uncompressed .so entries must start on a multiple
+# of this offset so the loader can mmap them directly.
+SO_ALIGNMENT = 16384
+
 
 def align_with_binary(in_apk, out_apk, alignment=4):
-    if shutil.which("zipalign"):
+    """Align via the system zipalign, requesting 16 KiB pages for .so entries."""
+    if not shutil.which("zipalign"):
+        return False
+    # `-p` page-aligns uncompressed .so entries; `-P 16384` selects the 16 KiB page
+    # size (zipalign defaults to 4096, which is not enough for 16 KiB-page devices).
+    # Older zipalign builds lack -P, so fall back to plain -p and let
+    # verify_alignment() decide whether the result is actually usable.
+    res = subprocess.run(
+        ["zipalign", "-f", "-p", "-P", str(SO_ALIGNMENT), str(alignment), in_apk, out_apk],
+        capture_output=True,
+    )
+    if res.returncode != 0:
         res = subprocess.run(["zipalign", "-f", "-p", str(alignment), in_apk, out_apk], capture_output=True)
-        return res.returncode == 0
-    return False
+    return res.returncode == 0
+
+
+def verify_alignment(apk_path, alignment=4):
+    """Prove the alignment of every stored (uncompressed) entry in apk_path.
+
+    Returns (ok, problems) where problems lists human-readable violations.
+    `.so` entries must start on a SO_ALIGNMENT boundary; every other stored entry
+    on `alignment`. Compressed entries are not mmapped and are skipped.
+    """
+    problems = []
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zin, open(apk_path, "rb") as fin:
+            for info in zin.infolist():
+                if info.compress_type != 0:
+                    continue
+                fin.seek(info.header_offset)
+                hdr = fin.read(30)
+                if len(hdr) < 30:
+                    problems.append(f"{info.filename}: truncated local header")
+                    continue
+                sig, _ver, _flag, _method, _t, _d, _crc, _cs, _us, nlen, elen = struct.unpack(
+                    "<IHHHHHIIIHH", hdr
+                )
+                if sig != 0x04034b50:
+                    problems.append(f"{info.filename}: invalid local header signature {sig:#x}")
+                    continue
+                data_offset = info.header_offset + 30 + nlen + elen
+                required = SO_ALIGNMENT if info.filename.endswith(".so") else alignment
+                if data_offset % required != 0:
+                    problems.append(
+                        f"{info.filename}: data offset {data_offset} not aligned to {required} bytes"
+                    )
+    except (zipfile.BadZipFile, OSError) as exc:
+        problems.append(f"cannot inspect {apk_path}: {exc}")
+    return (not problems), problems
 
 
 def dostime(dt):
@@ -47,8 +102,8 @@ def align_with_python(in_apk, out_apk, alignment=4):
             # Seek to start of raw payload
             fin.seek(info.header_offset + 30 + nlen + elen)
 
-            # Android SO alignment: 4096 bytes for .so, 4 bytes for others
-            entry_align = 4096 if (info.filename.endswith(".so") and info.compress_type == 0) else alignment
+            # Android SO alignment: 16 KiB for .so (Android 15+ pages), 4 bytes for others
+            entry_align = SO_ALIGNMENT if (info.filename.endswith(".so") and info.compress_type == 0) else alignment
 
             local_header_offset = fout.tell()
             filename_bytes = info.filename.encode("utf-8")
@@ -146,6 +201,12 @@ def align_with_python(in_apk, out_apk, alignment=4):
             0
         )
         fout.write(eocd)
+
+    ok, problems = verify_alignment(out_apk, alignment)
+    if not ok:
+        for problem in problems[:10]:
+            print(f"[ERROR] {problem}", file=sys.stderr)
+        return False
     return True
 
 
@@ -163,10 +224,24 @@ def main():
         sys.exit(1)
 
     if align_with_binary(in_apk, out_apk, alignment):
-        print(f"[OK] ZipAligned using binary: {out_apk}")
+        ok, problems = verify_alignment(out_apk, alignment)
+        if ok:
+            print(f"[OK] ZipAligned using binary: {out_apk}")
+        else:
+            # zipalign succeeded but did not produce 16 KiB .so pages (old build
+            # without -P). Redo it with the pure Python aligner, which enforces it.
+            print("[WARN] zipalign output failed alignment proof; re-aligning in Python:", file=sys.stderr)
+            for problem in problems[:5]:
+                print(f"[WARN]   {problem}", file=sys.stderr)
+            if not align_with_python(in_apk, out_apk, alignment):
+                print(f"[ERROR] Could not prove 16 KiB .so alignment for {out_apk}", file=sys.stderr)
+                sys.exit(1)
+            print(f"[OK] ZipAligned using Python aligner: {out_apk}")
+    elif align_with_python(in_apk, out_apk, alignment):
+        print(f"[OK] ZipAligned using Python aligner (zipalign unavailable): {out_apk}")
     else:
-        align_with_python(in_apk, out_apk, alignment)
-        print(f"[OK] ZipAligned using Python 4-byte aligner: {out_apk}")
+        print(f"[ERROR] ZipAlign failed for {out_apk} (alignment not proven)", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

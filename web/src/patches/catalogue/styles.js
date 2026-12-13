@@ -11,7 +11,7 @@ function ensureCatalogueStyles() {
   style.id = CATALOGUE_STYLE_ID;
   style.textContent = [
     '.agy-cat-backdrop {',
-    '  position: fixed; inset: 0; z-index: 99999;',
+    '  position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 99999;',
     '  background: rgba(0, 0, 0, 0.56);',
     '  backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);',
     '  display: flex; align-items: center; justify-content: center;',
@@ -141,7 +141,7 @@ function ensureCatalogueStyles() {
     '  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;',
     '}',
     '.agy-cat-filter-backdrop {',
-    '  position: fixed; inset: 0; z-index: 100001;',
+    '  position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 100001;',
     '  background: rgba(0, 0, 0, 0.48);',
     '  display: flex; align-items: flex-end; justify-content: center;',
     '  padding: 0; box-sizing: border-box;',

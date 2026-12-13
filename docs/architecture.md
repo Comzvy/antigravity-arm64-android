@@ -109,6 +109,22 @@ flowchart LR
 - **Token-Gated Bridge, Env CSRF & Redacted Logs:** `AndroidBridge` authenticates mutating calls using constant-time `MessageDigest.isEqual` checks, core CSRF tokens pass via `ANTIGRAVITY_SERVER_CSRF_TOKEN` (never exposed in `/proc/<pid>/cmdline`), and `LogRedactor` / `libagy_native.so` scrub secrets before writing diagnostic logs.
 - **Local Credential Vaults & Release Provenance:** BYOK keys stay in Android `SharedPreferences` (`agy_ai_models_prefs`, never `localStorage`), Google OAuth tokens stay in `0600` private storage (`agy-google-accounts.json`), and official releases (`v2.38.3+`) are signed with the RSA-4096 production key and attested via GitHub SLSA provenance (`gh attestation verify`). See [`.github/SECURITY.md`](../.github/SECURITY.md) for reporting vulnerabilities and full security controls.
 
+## WebView Floor
+
+The shipped web layer is built from the upstream `main.js` + `compiled_tailwind.css` bundle and is **not** transpiled or polyfilled (`minSdk 24`, but `minSdk` says nothing about the WebView revision, which updates independently through the Play Store). The bundle therefore hard-requires **Android System WebView / Chrome ≥ 119**:
+
+| Feature | Count in shipped bundle | Minimum WebView |
+| :--- | :--- | :--- |
+| `Promise.withResolvers()` | 1 (`main.js`, hot RPC path) | **119** |
+| `oklch()` colors | 121 (`compiled_tailwind.css`) | 111 |
+| `@layer` rules | 9 (`compiled_tailwind.css`) | 99 |
+| `:has()` selectors | 91 (`compiled_tailwind.css`, no `@supports` guard) | 105 |
+| `@property` | 81 (`compiled_tailwind.css`) | 85 |
+| `color-mix()` | 1143 (`compiled_tailwind.css`) | 111 |
+| `Object.hasOwn()`, `.at()`, `replaceAll()`, `findLast()`, `AbortSignal.timeout()` | 143 (`main.js`) | 92–103 |
+
+WebView 119 is the binding constraint: below it `PostMessageTransport.unary` throws `TypeError` on the first RPC. Below 99 every `@layer` block is dropped and the workbench renders unstyled; below 111 `oklch()`/nesting are lost. There is currently **no** startup version check and **no** polyfill/shim, so an outdated WebView fails at runtime instead of at launch. Any guard (`WebViewCompat.getCurrentWebViewPackage` at boot, or an ES2022 shim loaded before `main.js`) belongs to the Android host in `app/`; the web layer only documents the floor here.
+
 ## Project Structure
 
 | Directory | Purpose | Module Docs |

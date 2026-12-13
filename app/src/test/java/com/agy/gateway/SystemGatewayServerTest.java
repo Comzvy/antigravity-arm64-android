@@ -89,8 +89,27 @@ public final class SystemGatewayServerTest {
         assertTrue("gateway logs requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/logs"));
         assertTrue("gateway commands requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/commands?limit=5"));
         assertTrue("gateway crash requires auth", SystemGatewayServer.isGatewayAuthRequiredPath("/gateway/crash"));
-        assertFalse("/v1/models does not require gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/v1/models"));
+        // V1: inference and model-discovery routes are gated exactly like /gateway*.
+        assertTrue("/v1/models requires gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/v1/models"));
+        assertTrue("/models requires gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/models"));
+        assertTrue("/v1/chat/completions requires gateway token",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/v1/chat/completions"));
+        assertTrue("/chat/completions requires gateway token",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/chat/completions"));
+        assertTrue("/v1/messages requires gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/v1/messages"));
+        assertTrue("/messages requires gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/messages"));
+        assertTrue("/v1beta/models requires gateway token",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/v1beta/models"));
+        assertTrue("/v1beta/models/gemini:generateContent requires gateway token",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/v1beta/models/gemini-2.5-flash:generateContent"));
+        assertTrue("query string does not bypass the gate",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/v1/models?pageSize=100"));
         assertFalse("/cloudcode/s1 does not require gateway token", SystemGatewayServer.isGatewayAuthRequiredPath("/cloudcode/s1"));
+        // Bare /v1 is the inference surface root, so it is gated as well.
+        assertTrue("bare /v1 requires gateway token",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/v1"));
+        assertTrue("bare /v1beta requires gateway token",
+                SystemGatewayServer.isGatewayAuthRequiredPath("/v1beta"));
 
         Map<String, String> clean = new LinkedHashMap<>();
         clean.put("Host", "127.0.0.1:45160");
@@ -111,6 +130,14 @@ public final class SystemGatewayServerTest {
         assertTrue("constantTimeEquals match", SystemGatewayServer.constantTimeEquals(t1, new String(t1)));
         assertFalse("constantTimeEquals mismatch", SystemGatewayServer.constantTimeEquals(t1, t2));
         assertFalse("constantTimeEquals null", SystemGatewayServer.constantTimeEquals(t1, null));
+
+        // V1: MessageDigest.isEqual based comparison, including the unequal-length case.
+        assertTrue("matchesGatewayToken match", SystemGatewayServer.matchesGatewayToken(t1, new String(t1)));
+        assertFalse("matchesGatewayToken mismatch", SystemGatewayServer.matchesGatewayToken(t1, t2));
+        assertFalse("matchesGatewayToken null provided", SystemGatewayServer.matchesGatewayToken(t1, null));
+        assertFalse("matchesGatewayToken null expected", SystemGatewayServer.matchesGatewayToken(null, t1));
+        assertFalse("matchesGatewayToken prefix", SystemGatewayServer.matchesGatewayToken(t1, t1.substring(1)));
+        assertFalse("matchesGatewayToken empty", SystemGatewayServer.matchesGatewayToken(t1, ""));
     }
 
     private static void testFallbackPortCandidatesAvoidRemoteRelay() throws Exception {
@@ -209,6 +236,44 @@ public final class SystemGatewayServerTest {
                 String resp = sendRawHttp(port, rawReq);
                 assertContains("401 without token", "HTTP/1.1 401 Unauthorized", resp);
             }
+
+            // 1b. V1: /v1* inference and model-discovery routes must 401 without the token,
+            // and must be reachable (not 401) once the correct token is presented.
+            String[] v1Protected = {
+                    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n",
+                    "GET /v1beta/models HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n",
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nContent-Length: 2\r\n\r\n{}",
+                    "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nContent-Length: 2\r\n\r\n{}",
+                    "POST /v1beta/models/gemini-2.5-flash:generateContent HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nContent-Length: 2\r\n\r\n{}"
+            };
+            for (String rawReq : v1Protected) {
+                String resp = sendRawHttp(port, rawReq);
+                assertContains("v1 route 401 without token", "HTTP/1.1 401 Unauthorized", resp);
+                assertFalse("v1 route leaks no model list", resp.contains("\"object\":\"list\""));
+            }
+
+            // Wrong token is rejected on the v1 surfaces too.
+            String badV1 = sendRawHttp(port,
+                    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nX-Agy-Gateway-Token: deadbeef\r\n\r\n");
+            assertContains("v1 401 on wrong token", "HTTP/1.1 401 Unauthorized", badV1);
+
+            // Bearer form of the same token is accepted (core-side clients).
+            String bearerV1 = sendRawHttp(port,
+                    "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nAuthorization: Bearer " + token + "\r\n\r\n");
+            assertContains("200 with bearer token", "HTTP/1.1 200 OK", bearerV1);
+
+            // An empty token file must fail closed instead of authorizing everyone.
+            SystemGatewayServer unreadable = new SystemGatewayServer(
+                    new File(tmpDir, "no-such-dir"), null, null, 0);
+            assertFalse("fail-closed when token is unpublished",
+                    unreadable.isAuthorizedGatewayRequest(null, null, null));
+            assertFalse("fail-closed rejects empty token",
+                    unreadable.isAuthorizedGatewayRequest("", "", ""));
 
             // 2. Wrong token returns 401
             String badTokResp = sendRawHttp(port,

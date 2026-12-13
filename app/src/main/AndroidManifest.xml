@@ -1,4 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  SOURCE TEMPLATE - NOT THE SHIPPED MANIFEST.
+
+  android:versionCode / android:versionName below are PLACEHOLDERS and are always
+  rewritten from config/app.env (APP_VERSION_CODE / APP_VERSION_NAME) by
+  modules/builder/01_gen_config.py, which writes build/AndroidManifest.xml. That
+  generated copy - not this file - is what 02_r_java.sh / 06_package.sh consume
+  (see build_apk.sh: TARGET_MANIFEST=$BUILD_DIR/AndroidManifest.xml).
+
+  01_gen_config.py fails closed if either attribute is missing here, so do not
+  delete them. Do not treat the literals as the current version either: read
+  config/app.env. Bumping them "to match" only re-creates the staleness this
+  comment exists to prevent.
+-->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.agy"
     android:versionCode="17"

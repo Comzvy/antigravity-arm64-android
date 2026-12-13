@@ -7,7 +7,13 @@ use std::process::{self, Command, Stdio};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BACKUP_ROOT: &str = "/storage/emulated/0/Documents/antigravity-backup";
+/// Backup archives are written under `$HOME` (app-private, mode 0700) rather
+/// than world-readable shared storage, because they contain the agent brain,
+/// conversation history and package manifests.
+const BACKUP_DIR_NAME: &str = "agy-backups";
+/// Legacy shared-storage location, kept only for reading old backups on
+/// `restore`/`list` so existing archives stay reachable.
+const LEGACY_BACKUP_ROOT: &str = "/storage/emulated/0/Documents/antigravity-backup";
 
 const SECRET_EXCLUDE_PATTERNS: &[&str] = &[
     "*oauth*",
@@ -31,10 +37,11 @@ fn is_shared_storage_path(path: &Path) -> bool {
 
 fn parse_backup_args(args: &[String]) -> Result<(Option<String>, bool), String> {
     let mut dest: Option<String> = None;
-    let mut exclude_secrets = false;
+    let mut exclude_secrets = true;
     for arg in args {
         match arg.as_str() {
             "--exclude-secrets" => exclude_secrets = true,
+            "--include-secrets" => exclude_secrets = false,
             s if s.starts_with('-') => {
                 return Err(format!("Unknown backup option: {}", s));
             }
@@ -51,10 +58,11 @@ fn parse_backup_args(args: &[String]) -> Result<(Option<String>, bool), String> 
 
 fn parse_apply_args(args: &[String]) -> Result<(String, bool), String> {
     let mut apk: Option<String> = None;
-    let mut exclude_secrets = false;
+    let mut exclude_secrets = true;
     for arg in args {
         match arg.as_str() {
             "--exclude-secrets" => exclude_secrets = true,
+            "--include-secrets" => exclude_secrets = false,
             s if s.starts_with('-') => {
                 return Err(format!("Unknown apply option: {}", s));
             }
@@ -67,9 +75,36 @@ fn parse_apply_args(args: &[String]) -> Result<(String, bool), String> {
         }
     }
     let apk_path = apk.ok_or_else(|| {
-        "Missing APK path. Usage: agy-upgrade apply [--exclude-secrets] <path_to_apk>".to_string()
+        "Missing APK path. Usage: agy-upgrade apply [--include-secrets] <path_to_apk>".to_string()
     })?;
     Ok((apk_path, exclude_secrets))
+}
+
+/// Default backup location: `$HOME/agy-backups`, app-private.
+fn default_backup_root() -> PathBuf {
+    let (home, _) = resolve_home_and_prefix();
+    home.join(BACKUP_DIR_NAME)
+}
+
+/// Creates `dir` (recursively) and restricts it to the owner (0700), because
+/// archives hold the agent brain and conversation history.
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Archives are created 0600 so they are not group/world readable.
+fn restrict_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 fn build_backup_tar_args(
@@ -1006,15 +1041,16 @@ fn usage() {
 Antigravity Safe Upgrade & State Preservation Manager (agy-upgrade)
 
 Usage:
-  agy-upgrade backup [--exclude-secrets] [destination.tar.gz]
+  agy-upgrade backup [--include-secrets] [destination.tar.gz]
                                             Create a backup of agent brain, skills, rules, and
-                                            user package manifests. Pass --exclude-secrets to
-                                            omit credential/token files and shell history.
+                                            user package manifests. Credential/token files and
+                                            shell history are excluded by default; pass
+                                            --include-secrets to archive them anyway.
   agy-upgrade restore [backup.tar.gz]       Restore agent brain, skills, and reinstall user packages.
-  agy-upgrade apply [--exclude-secrets] <path_to_apk>
+  agy-upgrade apply [--include-secrets] <path_to_apk>
                                             Safe 1-step upgrade: backs up current state, then
                                             installs new APK via pm install -r.
-  agy-upgrade list                          List all available backups in external storage.
+  agy-upgrade list                          List all available backups (default: $HOME/agy-backups).
   agy-upgrade status                        Display current agent memory, skills, and package stats.
   agy-upgrade --version | -V                Show version information."
     );
@@ -1022,13 +1058,17 @@ Usage:
 
 fn cmd_backup(dest_arg: Option<&str>, exclude_secrets: bool) -> i32 {
     let (home, prefix) = resolve_home_and_prefix();
-    let backup_root = PathBuf::from(BACKUP_ROOT);
+    let backup_root = default_backup_root();
     let dest = dest_arg
         .map(PathBuf::from)
         .unwrap_or_else(|| backup_root.join(format!("backup_{}.tar.gz", format_timestamp_tag())));
     if dest_arg.is_none() {
-        if let Err(e) = fs::create_dir_all(&backup_root) {
-            eprintln!("[ERROR] Cannot create backup directory {}: {}", BACKUP_ROOT, e);
+        if let Err(e) = ensure_private_dir(&backup_root) {
+            eprintln!(
+                "[ERROR] Cannot create backup directory {}: {}",
+                backup_root.display(),
+                e
+            );
             return 1;
         }
     }
@@ -1096,7 +1136,7 @@ fn cmd_backup(dest_arg: Option<&str>, exclude_secrets: bool) -> i32 {
             eprintln!(
                 "[SECURITY WARNING] Backing up ~/.gemini in plaintext to {}{}.\n\
                  This archive may contain OAuth tokens, Google account credentials, and API keys.\n\
-                 Protect or delete the archive after migration, or pass --exclude-secrets to omit credential files.",
+                 Protect or delete the archive after migration, or drop --include-secrets to omit credential files.",
                 dest.display(),
                 if is_shared_storage_path(&dest) {
                     " (world-accessible shared storage)"
@@ -1127,10 +1167,12 @@ fn cmd_backup(dest_arg: Option<&str>, exclude_secrets: bool) -> i32 {
         eprintln!("[ERROR] {}", e);
         return 1;
     }
+    restrict_file(&dest);
 
     let latest = backup_root.join("latest.tar.gz");
     if dest != latest && backup_root.is_dir() {
         let _ = fs::copy(&dest, &latest);
+        restrict_file(&latest);
     }
     let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
     println!(
@@ -1148,7 +1190,14 @@ fn cmd_restore(src_arg: Option<&str>) -> i32 {
     let (home, _) = resolve_home_and_prefix();
     let src = src_arg
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(BACKUP_ROOT).join("latest.tar.gz"));
+        .unwrap_or_else(|| {
+            let primary = default_backup_root().join("latest.tar.gz");
+            if primary.is_file() {
+                primary
+            } else {
+                PathBuf::from(LEGACY_BACKUP_ROOT).join("latest.tar.gz")
+            }
+        });
     if !src.is_file() {
         eprintln!("[ERROR] Backup archive not found: {}", src.display());
         return 1;
@@ -1226,8 +1275,14 @@ fn cmd_apply(apk_arg: &str, exclude_secrets: bool) -> i32 {
     println!("  AGY IN-PLACE SAFE UPGRADE");
     println!("============================================================");
     println!(">>> Step 1/3: Creating pre-update safeguard backup...");
-    let pre_backup = PathBuf::from(BACKUP_ROOT)
+    let pre_backup = default_backup_root()
         .join(format!("pre_update_{}.tar.gz", format_timestamp_tag()));
+    if let Some(parent) = pre_backup.parent() {
+        if let Err(e) = ensure_private_dir(parent) {
+            eprintln!("[ERROR] Cannot create backup directory: {}", e);
+            return 1;
+        }
+    }
     let backup_rc = cmd_backup(Some(&pre_backup.to_string_lossy()), exclude_secrets);
     if backup_rc != 0 {
         return backup_rc;
@@ -1292,30 +1347,38 @@ fn cmd_apply(apk_arg: &str, exclude_secrets: bool) -> i32 {
 }
 
 fn cmd_list() -> i32 {
-    println!("Available Backups in {}:", BACKUP_ROOT);
-    println!("------------------------------------------------------------");
-    let mut items: Vec<(String, u64)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(BACKUP_ROOT) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gz") {
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                items.push((name, size));
+    let roots: Vec<PathBuf> = vec![default_backup_root(), PathBuf::from(LEGACY_BACKUP_ROOT)];
+    let mut any = false;
+    for root in &roots {
+        let mut items: Vec<(String, u64)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gz") {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    items.push((name, size));
+                }
+            }
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("Available Backups in {}:", root.display());
+        println!("------------------------------------------------------------");
+        if items.is_empty() {
+            println!("No backups found yet.");
+        } else {
+            any = true;
+            for (name, size) in items {
+                println!("  {:<38} {}", name, format_human_size(size));
             }
         }
     }
-    items.sort_by(|a, b| b.0.cmp(&a.0));
-    if items.is_empty() {
+    if !any {
         println!("No backups found yet.");
-    } else {
-        for (name, size) in items {
-            println!("  {:<38} {}", name, format_human_size(size));
-        }
     }
     println!("------------------------------------------------------------");
     0
@@ -1713,14 +1776,23 @@ mod tests {
     #[test]
     fn parse_backup_and_apply_args_handle_exclude_secrets_and_reject_unknown() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(parse_backup_args(&s(&[])), Ok((None, false)));
+        // Secrets are excluded by default (V23); --include-secrets opts back in.
+        assert_eq!(parse_backup_args(&s(&[])), Ok((None, true)));
         assert_eq!(
             parse_backup_args(&s(&["/tmp/a.tar.gz"])),
-            Ok((Some("/tmp/a.tar.gz".into()), false))
+            Ok((Some("/tmp/a.tar.gz".into()), true))
         );
         assert_eq!(
             parse_backup_args(&s(&["--exclude-secrets"])),
             Ok((None, true))
+        );
+        assert_eq!(
+            parse_backup_args(&s(&["--include-secrets"])),
+            Ok((None, false))
+        );
+        assert_eq!(
+            parse_backup_args(&s(&["--include-secrets", "/tmp/a.tar.gz"])),
+            Ok((Some("/tmp/a.tar.gz".into()), false))
         );
         assert_eq!(
             parse_backup_args(&s(&["--exclude-secrets", "/tmp/a.tar.gz"])),
@@ -1737,12 +1809,66 @@ mod tests {
             parse_apply_args(&s(&["--exclude-secrets", "/tmp/app.apk"])),
             Ok(("/tmp/app.apk".into(), true))
         );
+        assert_eq!(
+            parse_apply_args(&s(&["/tmp/app.apk"])),
+            Ok(("/tmp/app.apk".into(), true))
+        );
+        assert_eq!(
+            parse_apply_args(&s(&["--include-secrets", "/tmp/app.apk"])),
+            Ok(("/tmp/app.apk".into(), false))
+        );
         assert!(parse_apply_args(&s(&[])).is_err());
         assert!(parse_apply_args(&s(&["--bad-flag", "a.apk"])).is_err());
 
         assert!(is_shared_storage_path(Path::new("/storage/emulated/0/Documents/x.tar.gz")));
         assert!(is_shared_storage_path(Path::new("/sdcard/Download/x.tar.gz")));
         assert!(!is_shared_storage_path(Path::new("/data/user/0/com.agy/files/x.tar.gz")));
+    }
+
+    #[test]
+    fn default_backup_root_is_private_home_directory() {
+        let root = default_backup_root();
+        assert!(
+            !is_shared_storage_path(&root),
+            "backup root must not live on world-readable shared storage: {}",
+            root.display()
+        );
+        assert!(root.ends_with(BACKUP_DIR_NAME));
+        let (home, _) = resolve_home_and_prefix();
+        assert_eq!(root, home.join(BACKUP_DIR_NAME));
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_0700_directory() {
+        let root = env::temp_dir().join(format!("agy_upgrade_privdir_{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("a").join("b");
+        ensure_private_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700, got {:o}", mode);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restrict_file_sets_0600() {
+        let dir = env::temp_dir().join(format!("agy_upgrade_privfile_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("backup.tar.gz");
+        fs::write(&f, b"x").unwrap();
+        restrict_file(&f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1793,7 +1919,7 @@ mod tests {
         assert!(!listed.contains(".elevenlabs_api_key"), "leaked api key: {}", listed);
         assert!(!listed.contains(".bash_history"), "leaked history: {}", listed);
 
-        // Default (exclude_secrets = false) stays backward-compatible and includes all files.
+        // Default (exclude_secrets = false) is opt-in via --include-secrets and keeps everything.
         let full_tar = root.join("full.tar.gz");
         let items_full = vec![
             ".gemini".to_string(),

@@ -147,13 +147,30 @@ echo "  [OK] $JNILIBS_DIR/libagy_native.so ($(stat -c%s "$JNILIBS_DIR/libagy_nat
 # ---------------------------------------------------------------------------
 # Fail-closed ELF verification of every shipped artifact
 # ---------------------------------------------------------------------------
-# 1. NEEDED only libc.so / libdl.so / libm.so / liblog.so (Bionic-only)
-# 2. zero DT_RPATH / DT_RUNPATH tags
-# 3. zero ARMv8.1+ LSE atomics (SIGILL on ARMv8.0-A silicon that does not run
-#    the liblse_compat.so emulator)
-# 4. every PT_LOAD aligned to 0x4000 (16 KiB segments, Android 15+ 16 KiB pages)
-# 5. PT_GNU_STACK present and non-executable
-# 6. PT_GNU_RELRO present + BIND_NOW (full RELRO)
+# Two artifact classes, because two different toolchains produce them and they
+# are held to different invariants:
+#
+#   rust  - the 4 Rust binaries + libagy_native.so. Linked by us for Bionic:
+#           NEEDED limited to libc/libdl/libm/liblog, ZERO ARMv8.1+ LSE atomics
+#           (they run without the liblse_compat.so emulator), PT_LOAD 0x4000.
+#   glibc - every prebuilt glibc ELF we ship: modules/core/glibc/* (loader +
+#           libs) and, when already staged, the runtime tree (the patched
+#           liblanguage_server.so core, libloader.so). LSE atomics are EXPECTED
+#           here (liblse_compat.so traps and emulates them) and PT_LOAD is
+#           0x10000 (64 KiB) upstream.
+#
+# Both classes, without exception:
+#   1. zero DT_RPATH / DT_RUNPATH tags
+#   2. every PT_LOAD aligned to at least the class alignment, as a multiple of it
+#   3. PT_GNU_STACK present and non-executable
+#   4. PT_GNU_RELRO present (full RELRO); BIND_NOW additionally for rust
+#
+# Previously only the 5 Rust artifacts were checked, so modules/core/glibc/* (13
+# ELF) and liblanguage_server.so - the files that actually break on 16 KiB pages
+# - were shipped unverified. 05_stage_assets.py re-verifies the staged runtime
+# tree, so the core binary is covered even though it does not exist yet here.
+RUST_ALIGN=0x4000      # 16 KiB - Rust/JNI, Android 15+ 16 KiB pages
+GLIBC_ALIGN=0x10000    # 64 KiB - prebuilt glibc runtime (loader, libs, core)
 READELF_BIN=""
 if [ -n "$NDK_TOOLCHAIN_BIN" ] && [ -x "$NDK_TOOLCHAIN_BIN/llvm-readelf" ]; then
     READELF_BIN="$NDK_TOOLCHAIN_BIN/llvm-readelf"
@@ -185,18 +202,35 @@ LSE_RE='^(ldadd|ldclr|ldeor|ldset|ldsmax|ldsmin|ldumax|ldumin|stadd|stclr|steor|
 
 ELF_FAILURES=0
 verify_artifact() {
-    local artifact="$1" name dyn phdrs bad_deps rpath_tags disasm_stats insn_count lse_count load_count align_bad stack_line stack_exec
+    local artifact="$1" class="$2"
+    local name dyn phdrs disasm_stats insn_count lse_count load_count align_bad
+    local stack_line stack_exec align_req seg_align
     name="$(basename "$artifact")"
+    case "$class" in
+        rust)  align_req="$RUST_ALIGN" ;;
+        glibc) align_req="$GLIBC_ALIGN" ;;
+        *)     echo "[ERROR] verify_artifact: unknown artifact class '$class' for $name" >&2
+               ELF_FAILURES=$((ELF_FAILURES + 1)); return ;;
+    esac
     dyn="$("$READELF_BIN" -dW "$artifact")"
     phdrs="$("$READELF_BIN" -lW "$artifact")"
 
-    bad_deps="$(printf '%s\n' "$dyn" | grep '(NEEDED)' | grep -vE '\[(libc|libdl|libm|liblog)\.so\]' || true)"
+    # 1. Class-specific dependency hygiene. The Rust/JNI artifacts must link Bionic
+    #    only; the glibc runtime may only link DSOs we actually ship (anything else
+    #    would fail to resolve inside the APK's assets tree).
+    local bad_deps
+    if [ "$class" = "rust" ]; then
+        bad_deps="$(printf '%s\n' "$dyn" | grep '(NEEDED)' | grep -vE '\[(libc|libdl|libm|liblog)\.so\]' || true)"
+    else
+        bad_deps="$(printf '%s\n' "$dyn" | grep '(NEEDED)' | grep -vE '\[(libc\.so\.6|libdl\.so\.2|libm\.so\.6|libpthread\.so\.0|librt\.so\.1|libresolv\.so\.2|libgcc_s\.so\.1|libnss_dns\.so\.2|libnss_files\.so\.2|ld-linux-aarch64\.so\.1)\]' || true)"
+    fi
     if [ -n "$bad_deps" ]; then
-        echo "[ERROR] Unexpected shared library dependency in $name:" >&2
+        echo "[ERROR] Unexpected shared library dependency in $name ($class class):" >&2
         echo "$bad_deps" >&2
         ELF_FAILURES=$((ELF_FAILURES + 1))
     fi
 
+    local rpath_tags
     rpath_tags="$(printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' || true)"
     if [ -n "$rpath_tags" ]; then
         echo "[ERROR] $name carries RPATH/RUNPATH (must be none; rebuild through the DT_RUNPATH scrub wrapper):" >&2
@@ -204,34 +238,51 @@ verify_artifact() {
         ELF_FAILURES=$((ELF_FAILURES + 1))
     fi
 
-    # Match disassembly instruction lines ("  12084:\tmnemonic\toperands") in mawk/gawk.
-    disasm_stats="$("$OBJDUMP_BIN" -d --no-show-raw-insn "$artifact" \
-        | awk -v re="$LSE_RE" '
-            $1 ~ /^[0-9a-fA-F]+:$/ {
-                insns++
-                m = tolower($2)
-                if (m ~ re) lse++
-            }
-            END { printf "%d %d\n", insns + 0, lse + 0 }
-        ')"
-    insn_count="${disasm_stats%% *}"
-    lse_count="${disasm_stats##* }"
-    if [ "${insn_count:-0}" -eq 0 ]; then
-        echo "[ERROR] $name produced 0 disassembled instructions via $OBJDUMP_BIN (wrong-architecture objdump?)" >&2
-        ELF_FAILURES=$((ELF_FAILURES + 1))
-    elif [ "${lse_count:-0}" -ne 0 ]; then
-        echo "[ERROR] $name contains $lse_count ARMv8.1+ LSE atomic instruction(s) (SIGILL on ARMv8.0-A):" >&2
-        "$OBJDUMP_BIN" -d --no-show-raw-insn "$artifact" \
-            | awk -v re="$LSE_RE" '$1 ~ /^[0-9a-fA-F]+:$/ && tolower($2) ~ re { print }' \
-            | head -n 5 >&2
-        ELF_FAILURES=$((ELF_FAILURES + 1))
+    # 2. LSE atomics are only forbidden in the Rust/JNI class: the prebuilt glibc
+    #    DSOs and the Go core contain ARMv8.1+ atomics by design and are covered
+    #    by the liblse_compat.so SIGILL emulator.
+    if [ "$class" = "rust" ]; then
+        # Match disassembly instruction lines ("  12084:\tmnemonic\toperands") in mawk/gawk.
+        disasm_stats="$("$OBJDUMP_BIN" -d --no-show-raw-insn "$artifact" \
+            | awk -v re="$LSE_RE" '
+                $1 ~ /^[0-9a-fA-F]+:$/ {
+                    insns++
+                    m = tolower($2)
+                    if (m ~ re) lse++
+                }
+                END { printf "%d %d\n", insns + 0, lse + 0 }
+            ')"
+        insn_count="${disasm_stats%% *}"
+        lse_count="${disasm_stats##* }"
+        if [ "${insn_count:-0}" -eq 0 ]; then
+            echo "[ERROR] $name produced 0 disassembled instructions via $OBJDUMP_BIN (wrong-architecture objdump?)" >&2
+            ELF_FAILURES=$((ELF_FAILURES + 1))
+        elif [ "${lse_count:-0}" -ne 0 ]; then
+            echo "[ERROR] $name contains $lse_count ARMv8.1+ LSE atomic instruction(s) (SIGILL on ARMv8.0-A):" >&2
+            "$OBJDUMP_BIN" -d --no-show-raw-insn "$artifact" \
+                | awk -v re="$LSE_RE" '$1 ~ /^[0-9a-fA-F]+:$/ && tolower($2) ~ re { print }' \
+                | head -n 5 >&2
+            ELF_FAILURES=$((ELF_FAILURES + 1))
+        fi
     fi
 
+    # 3. Per-class PT_LOAD alignment: the align value must be a non-zero multiple
+    #    of the class requirement (Rust/JNI 0x4000, glibc 0x10000).
     load_count="$(printf '%s\n' "$phdrs" | awk '$1 == "LOAD" { c++ } END { print c + 0 }')"
-    align_bad="$(printf '%s\n' "$phdrs" | awk '$1 == "LOAD" { if ($NF != "0x4000") print }')"
+    align_bad=""
+    while IFS= read -r seg_align; do
+        [ -n "$seg_align" ] || continue
+        if ! [[ "$seg_align" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            align_bad="${align_bad}unaligned(no align column): $seg_align"$'\n'
+            continue
+        fi
+        if [ $((seg_align)) -eq 0 ] || [ $((seg_align % align_req)) -ne 0 ]; then
+            align_bad="${align_bad}$seg_align is not a multiple of $align_req"$'\n'
+        fi
+    done < <(printf '%s\n' "$phdrs" | awk '$1 == "LOAD" { print $NF }')
     if [ "${load_count:-0}" -eq 0 ] || [ -n "$align_bad" ]; then
-        echo "[ERROR] $name has missing or non-0x4000 (16 KiB) aligned PT_LOAD segment(s):" >&2
-        [ -n "$align_bad" ] && echo "$align_bad" >&2
+        echo "[ERROR] $name ($class) has missing or non-$align_req aligned PT_LOAD segment(s):" >&2
+        [ -n "$align_bad" ] && printf '%s' "$align_bad" >&2
         ELF_FAILURES=$((ELF_FAILURES + 1))
     fi
 
@@ -250,22 +301,73 @@ verify_artifact() {
         echo "[ERROR] $name has no PT_GNU_RELRO segment (full RELRO required)" >&2
         ELF_FAILURES=$((ELF_FAILURES + 1))
     fi
-    if ! printf '%s\n' "$dyn" | grep -q 'BIND_NOW'; then
+    # BIND_NOW is enforced for the artifacts we link ourselves; a few upstream
+    # glibc DSOs (libgcc_s.so.1) are shipped without it.
+    if [ "$class" = "rust" ] && ! printf '%s\n' "$dyn" | grep -q 'BIND_NOW'; then
         echo "[ERROR] $name was not linked with -z now (BIND_NOW missing)" >&2
         ELF_FAILURES=$((ELF_FAILURES + 1))
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Discover EVERY shipped ELF, not just the five Rust artifacts.
+# ---------------------------------------------------------------------------
+is_elf() {
+    [ -f "$1" ] || return 1
+    local magic
+    magic="$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')"
+    [ "$magic" = "7f454c46" ]
+}
+
+GLIBC_ARTIFACTS=()
+CORE_GLIBC_DIR="$PROJECT_ROOT/modules/core/glibc"
+if [ ! -d "$CORE_GLIBC_DIR" ]; then
+    echo "[ERROR] Missing bundled glibc runtime directory: $CORE_GLIBC_DIR" >&2
+    exit 1
+fi
+while IFS= read -r candidate; do
+    if is_elf "$candidate"; then
+        GLIBC_ARTIFACTS+=("$candidate")
+    fi
+done < <(find "$CORE_GLIBC_DIR" -maxdepth 1 -type f | sort)
+
+# The patched core and libloader.so only exist after 05_stage_assets.py has run.
+# Verify them whenever a staging tree is present (re-runs, CI re-verification);
+# 05_stage_assets.py performs the same check on a cold build.
+STAGED_ELF_FOUND=0
+for staged_dir in "$PROJECT_ROOT/build/staging/assets/runtime/bin" \
+                  "$PROJECT_ROOT/build/staging/assets/runtime/lib"; do
+    [ -d "$staged_dir" ] || continue
+    while IFS= read -r candidate; do
+        if is_elf "$candidate"; then
+            GLIBC_ARTIFACTS+=("$candidate")
+            STAGED_ELF_FOUND=$((STAGED_ELF_FOUND + 1))
+        fi
+    done < <(find "$staged_dir" -maxdepth 1 -type f | sort)
+done
+if [ "$STAGED_ELF_FOUND" -eq 0 ]; then
+    echo "  [*] No staged runtime yet (00_build_rust runs before 05_stage_assets); the core binary is verified at staging time."
+fi
+if [ "${#GLIBC_ARTIFACTS[@]}" -eq 0 ]; then
+    echo "[ERROR] No glibc ELF artifacts discovered under $CORE_GLIBC_DIR - refusing to ship an unverified runtime." >&2
+    exit 1
+fi
+
 for artifact in "${ARTIFACTS[@]}"; do
-    verify_artifact "$artifact"
+    verify_artifact "$artifact" rust
+done
+for artifact in "${GLIBC_ARTIFACTS[@]}"; do
+    verify_artifact "$artifact" glibc
 done
 
 if [ "$ELF_FAILURES" -ne 0 ]; then
     echo "[ERROR] ELF verification failed with $ELF_FAILURES violation(s) - refusing to ship these binaries." >&2
     exit 1
 fi
-echo "  [OK] Verified ELF hygiene ($READELF_BIN/$OBJDUMP_BIN) on ${#ARTIFACTS[@]} artifacts:"
-echo "       Bionic-only NEEDED | 0 RPATH/RUNPATH | 0 LSE atomics | PT_LOAD 0x4000 | non-exec stack | full RELRO"
+echo "  [OK] Verified ELF hygiene ($READELF_BIN/$OBJDUMP_BIN) on ${#ARTIFACTS[@]} Rust/JNI + ${#GLIBC_ARTIFACTS[@]} glibc artifact(s):"
+echo "       rust : Bionic-only NEEDED | 0 LSE atomics | PT_LOAD $RUST_ALIGN | BIND_NOW"
+echo "       glibc: glibc NEEDED | LSE allowed (liblse_compat.so) | PT_LOAD $GLIBC_ALIGN"
+echo "       both : 0 RPATH/RUNPATH | non-exec stack | PT_GNU_RELRO"
 
 # Refresh env/dist/env if overlay changed and bootstrap inputs exist
 if [ -f "$PROJECT_ROOT/env/build.sh" ] && { [ -f "$PROJECT_ROOT/env/bootstrap/bootstrap.tar.gz" ] || [ -f "$PROJECT_ROOT/env/bootstrap/bootstrap-aarch64.zip" ]; }; then

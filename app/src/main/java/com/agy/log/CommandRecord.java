@@ -36,7 +36,7 @@ public final class CommandRecord {
         try {
             obj.put("id", id);
             obj.put("time", timestamp);
-            obj.put("cmd", cmd);
+            obj.put("cmd", LogRedactor.redact(cmd));
             obj.put("exit_code", exitCode);
             obj.put("duration_ms", durationMs);
             obj.put("stdout", LogRedactor.redact(stdout));

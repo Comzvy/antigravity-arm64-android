@@ -46,7 +46,10 @@ public final class WebSettingsFactory {
         // The app document uses its pinned HTTPS loopback origin; file:// access
         // and HTTP mixed content are not needed and expand the bridge attack surface.
         settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true); // Needed for content:// file-picker results.
+        // Content access is only needed while a file chooser is in flight; keep it off
+        // by default so the app origin cannot read arbitrary content:// providers.
+        // The chooser path re-enables it through setFileChooserAccess(...).
+        settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
@@ -63,6 +66,21 @@ public final class WebSettingsFactory {
             } catch (Exception e) {
                 Log.w(TAG, "setOffscreenPreRaster failed", e);
             }
+        }
+    }
+
+    /**
+     * Scoped content:// access for the file-chooser window only: enable before
+     * launching the picker, disable again once the result has been delivered.
+     */
+    public static void setFileChooserAccess(WebView view, boolean allowed) {
+        if (view == null) {
+            return;
+        }
+        try {
+            view.getSettings().setAllowContentAccess(allowed);
+        } catch (Throwable t) {
+            Log.w(TAG, "setAllowContentAccess(" + allowed + ") failed", t);
         }
     }
 

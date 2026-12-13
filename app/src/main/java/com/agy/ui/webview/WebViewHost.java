@@ -35,6 +35,10 @@ public final class WebViewHost {
         this.oauth = oauth;
         this.bridge = bridge;
         this.webView = WebViewFactory.create(context, bridge, theme);
+        // The bundled UI needs a modern Chromium; report an old engine instead of
+        // letting it fail silently. Never blocks, never throws, warns once per install.
+        // Checked after creation so the WebView provider is guaranteed to be loaded.
+        WebViewCompatCheck.checkAndWarnOnce(context);
         this.webView.setWebChromeClient(new AgyWebChromeClient(
                 new PopupWindowHandler(context, oauth), fileChooserCallback));
         this.webView.setWebViewClient(new AgyWebViewClient(

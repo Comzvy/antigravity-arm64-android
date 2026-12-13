@@ -20,6 +20,32 @@ import os
 import re
 
 
+# BYOK custom-API-key models occupy the numeric placeholder range 2500..2649
+# (`PLACEHOLDER_M1500`..`PLACEHOLDER_M1649`). `2650` (`PLACEHOLDER_M1650`) is the
+# synthetic Hybrid Orchestrator row, which is NOT a BYOK model and is matched by
+# modelId instead (see the `_agOrchOpt.value===2650` Cloud Remote guard).
+#
+# Emitted JS snippets must all derive their range from this single predicate, so a
+# future widening/narrowing cannot drift between call sites (audit V20).
+#
+# DELIBERATE EXCEPTION: the `_agIsByokOpt` predicate in `patch_hybrid_models` uses
+# `2500..2650` on purpose. It feeds the Cloud Remote auto-seed guard, which must
+# also cover the synthetic Hybrid Orchestrator enum value 2650; the 2500..2649
+# range is used by the picker/filter predicates, which must NOT treat the
+# orchestrator row as a BYOK profile. `web/tests/test_context_quota_byok.sh:296`
+# locks both behaviours, so do not collapse them.
+BYOK_VALUE_MIN = 2500
+BYOK_VALUE_MAX = 2649
+
+
+def _byok_value_range_js(expr):
+    """JS expression: true when `expr.value` is a BYOK placeholder id (2500..2649)."""
+    return (
+        f'(typeof {expr}.value==="number"&&{expr}.value>={BYOK_VALUE_MIN}'
+        f'&&{expr}.value<={BYOK_VALUE_MAX})'
+    )
+
+
 def patch_appearance(content):
     if "Desktop Mode" in content or "ag_desktop_mode" in content:
         print("[web-patch] Desktop Mode toggle already present in main.js")
@@ -214,9 +240,15 @@ def patch_voice_input(content):
 def patch_onboarding_layout(content):
     modified = False
 
+    # Upstream ships TWO onboarding card variants that differ only in the flex
+    # alignment of their children (`items-center` for the SSO card, `items-stretch`
+    # for the sign-in card). Both are 480px wide and both must be rewritten, or the
+    # card that is skipped still overflows a 360-430px portrait viewport.
     for old_cls, new_cls in [
         ('className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-[480px] max-w-full max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-center gap-4 mb-4"',
          'className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-center gap-4 mb-4"'),
+        ('className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-[480px] max-w-full max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-stretch gap-4 mb-4"',
+         'className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-stretch gap-4 mb-4"'),
         ('className:"w-[480px] max-w-full min-h-0 max-h-full flex flex-col overflow-hidden p-6"',
          'className:"w-full max-w-[440px] box-border min-h-0 max-h-full flex flex-col overflow-hidden p-6"'),
         ('className:"w-[480px] max-w-full p-6"',
@@ -1066,7 +1098,9 @@ def patch_hybrid_models(content):
         'if(l)return F.createElement(SQd,{refreshModels:c});'
         '/*__agHybridModelsPatch*/'
         'var _isLocalHf=o=>!!(o&&typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::local-huggingface::")===0);'
-        'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649)));'
+        'var _isByok=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||'
+        + _byok_value_range_js("o")
+        + '));'
         'var _gGroups=[],_byokOpts=[],_localHfOpts=[];'
         'q.forEach(x=>{var _go=[];(x.options||[]).forEach(o=>{if(_isLocalHf(o)){_localHfOpts.push(_agCloud?{...o,disabled:!0,tagTitle:"Local / Desktop only",tagDescription:"Local HF models run offline on Android and are unavailable on Cloud Remote."}:o)}else if(_isByok(o)){_byokOpts.push(_agCloud?{...o,disabled:!0,tagTitle:"Local / Desktop only",tagDescription:"Custom API Key (BYOK) models run locally on Android or via Paired Remote Desktop and are unavailable on Cloud Remote."}:o)}else{_go.push(o)}});if(_go.length>0)_gGroups.push({...x,options:_go})});'
         'var _agRemote=!!window.__APP_CONFIG__?.isRemoteControl;'
@@ -1099,7 +1133,9 @@ def patch_hybrid_models(content):
         print("[web-patch] WARNING: cmd pattern did not match in main.js", file=sys.stderr)
 
     locked_target = 'function pRd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||PU(d)?!0:(b.push(d),!1))})),locked:b}}'
-    locked_repl = 'function pRd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||PU(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)||(typeof d.value==="number"&&d.value>=2500&&d.value<=2649)?!0:(b.push(d),!1))})),locked:b}}'
+    locked_repl = ('function pRd(a){var b=[];return{available:a.map(c=>({...c,options:c.options.filter(d=>d.disabled!==!0||!d.tagTitle?.trim()||d.isCustom||PU(d)||(typeof d.modelId==="string"&&d.modelId.indexOf("agy-byok::")===0)||'
+        + _byok_value_range_js("d")
+        + '?!0:(b.push(d),!1))})),locked:b}}')
     if locked_target in content:
         content = content.replace(locked_target, locked_repl, 1)
         modified = True
@@ -1204,7 +1240,9 @@ def patch_hybrid_orchestrator(content):
         '_hp=_showHyb?p(_hm.plannerOpt):void 0,_hpVal=_showHyb?_hm.plannerOpt?.value:void 0,'
         '_he=_showHyb?(_hm.executorGroupKey??p(_hm.executorOpt)):void 0,_heVal=_showHyb?_hm.executorOpt?.value:void 0,'
         '_roleTag=(isP,isE)=>isP||isE?F.createElement("span",{className:"shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded-full "+(isP?"bg-blue-500/15 text-blue-600 dark:text-blue-400":"bg-emerald-500/15 text-emerald-600 dark:text-emerald-400")},isP&&isE?"Plan+Exec":(isP?"Planner":"Executor")):null,'
-        '_isB=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649))),'
+        '_isB=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||'
+        + _byok_value_range_js("o")
+        + ')),'
         '_isBR=v=>v.kind==="model"?_isB(v.option):[...v.group.byEffort.values()].some(_isB),'
         '_gR=[],_bR=[];a.forEach(v=>{(_isBR(v)?_bR:_gR).push(v)});var _showB=!(_hideByok&&_gR.length>0);'
         'var _rr=v=>{if(v.kind==="model"||k){var u=v.kind==="family"&&d!==void 0&&r===v.groupKey;let B=v.kind==="family"?u?d:v.group.byEffort.get(KU(b,k?void 0:c,v.groupKey)??v.group.efforts[0])??v.group.byEffort.get(v.group.efforts[0]):v.option;if(!B)return null;u=v.kind==="family"?v.groupKey:v.option.value;var x=v.kind==="family"?v.group.base:k?Uzc(v.option,b,!0):v.option.label;let _isFam=v.kind==="family",C=_isFam?q===v.groupKey:v.option.value===c?.value;v=v.kind==="family"?VU(C?c?.iconDetails:void 0,B.iconDetails,...Array.from(v.group.byEffort.values(),D=>D.iconDetails)):VU(v.option.iconDetails);let _ib=_isB(B),_cb=_cloudBlk&&_ib,_isP=_showHyb&&(_isFam?_hp===u:B.value===_hpVal),_isE=_showHyb&&(_isFam?_he===u:B.value===_heVal),_rt=_roleTag(_isP,_isE),_cn=[(t?"gap-1.5!":""),((_ib||_rt)?"justify-between gap-2":"")].filter(Boolean).join(" ")||void 0;return F.createElement(TK,{key:u,"data-testid":"orchestrator-picker-row","data-model-label":x,selected:C,disabled:_cb,className:_cn,onClick:D=>{if(_cb)return;n("model",D.currentTarget);f(B);m()}},F.createElement("span",{className:"flex items-center gap-1.5 min-w-0 flex-1"},F.createElement(WU,{iconDetails:v,reserveSlot:t}),F.createElement("span",{className:"min-w-0 flex-1",style:_agCl,title:x},_agDl(x))),(_ib||_rt)&&F.createElement("span",{className:"shrink-0 inline-flex items-center gap-1"},_rt,_ib&&F.createElement("span",{className:"text-[10px] px-1 rounded border opacity-65"},_cb?"Local / Desktop only":"API Key")))}var y=v.group,_cbFam=_cloudBlk&&_isBR(v);v=v.groupKey;u=q===v;var z=KU(b,c,v)??y.efforts[0];x=y.byEffort.get(z);x=VU(x?.iconDetails,...Array.from(y.byEffort.values(),B=>B.iconDetails));var A=B=>{var C=y.byEffort.get(B);return C?NU(B,b,C):B},_isP=_showHyb&&_hp===v,_isE=_showHyb&&_he===v,_rt=_roleTag(_isP,_isE);return F.createElement($K,{key:v,title:y.base},F.createElement(aL,{selected:u,disabled:_cbFam,"data-testid":"orchestrator-picker-row","data-model-base":y.base,onDesktopClick:()=>{if(_cbFam)return;var B=y.byEffort.get(z);B&&(n("model"),f(B),m())}},F.createElement(WU,{iconDetails:x,reserveSlot:t}),F.createElement("span",{className:"min-w-0 flex-1 text-left",style:_agCl,title:y.base},_agDl(y.base)),F.createElement("span",{className:"shrink-0 whitespace-nowrap opacity-70"},_cbFam?"Local / Desktop only":A(z)),_rt),F.createElement(SK,{side:"right",align:"start",collisionBoundary:h,className:"min-w-40"},F.createElement(VK,{value:u?z:"",onValueChange:B=>{if(_cbFam)return;if(B=y.byEffort.get(B))n("effort_level"),f(B),m()}},y.efforts.map(B=>F.createElement(WK,{key:B,value:B},F.createElement("span",{"data-testid":"orchestrator-picker-effort","data-effort":B},A(B)))))))};'
@@ -1240,7 +1278,9 @@ def patch_hybrid_orchestrator(content):
         '_agEffP=(_agPVal!==H.Model.UNSPECIFIED?_agPlanners.find(o=>o.value===_agPVal):void 0)||A||_agPlanners[0],'
         '_agEffE=(_agEVal!==H.Model.UNSPECIFIED?_agExecutors.find(o=>o.value===_agEVal):void 0)||QU(_agExecutors,"executor",u)||_agExecutors[0],'
         '_agHybCfg=(()=>{try{var _r=localStorage.getItem("agy_hybrid_orchestrator_v1");return _r?JSON.parse(_r):null}catch(_){return null}})(),'
-        '_agIsBOpt=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||(typeof o.value==="number"&&o.value>=2500&&o.value<=2649))),'
+        '_agIsBOpt=o=>!!(o&&((typeof o.modelId==="string"&&o.modelId.indexOf("agy-byok::")===0)||'
+        + _byok_value_range_js("o")
+        + ')),'
         '_agHybOn=(_agHybCfg&&typeof _agHybCfg.enabled==="boolean")?_agHybCfg.enabled:((_agPVal!==H.Model.UNSPECIFIED&&_agIsBOpt(_agEffP))||(_agEVal!==H.Model.UNSPECIFIED&&_agIsBOpt(_agEffE))),'
         'C=(0,F.useMemo)(()=>m?q:q.map(K=>{if(h)var J=Qzc(K.options,\n'
         't);else{var M=K.options;J=GU.has(t);let N=new Set,O=[];for(let Q of M){M=IU(Q,t);let P=M!==void 0?t.get(M):void 0;M===void 0||!P||P.size<2?O.push(Q):N.has(M)||(N.add(M),O.push(J&&Q.disabled?P.values().next().value??Q:Q))}J=O}return{...K,options:z?Yzc(J):J}}),[q,t,h,z,m]),D=a.supportsCustomModels??!1,E=a.showCustomModelHeader??!1,G=(0,F.useMemo)(()=>C.some(K=>K.options.some(J=>!!YU({model:J,selectedModel:a.selectedModel,effortIndex:t,hideThinkingEffort:h,isBestOfNEnabled:m,collapseOrchestrators:z}).iconDetails))||\n'
@@ -1881,7 +1921,9 @@ def patch_context_quota_indicator(content):
         '[c,d]=(0,F.useState)(!1),f=dNd(),g=(0,F.useCallback)(l=>{l&&f();d(l)},[f]),'
         '_isMobSheet=DK()||(u7b()<2&&CK()),'
         '_isLocalHf=!!(_mc&&typeof _mc.modelId==="string"&&_mc.modelId.indexOf("agy-byok::local-huggingface::")===0),'
-        '_isByok=!!(_mc&&((typeof _mc.modelId==="string"&&_mc.modelId.indexOf("agy-byok::")===0)||(typeof _mc.value==="number"&&_mc.value>=2500&&_mc.value<=2649))),'
+        '_isByok=!!(_mc&&((typeof _mc.modelId==="string"&&_mc.modelId.indexOf("agy-byok::")===0)||'
+        + _byok_value_range_js("_mc")
+        + ')),'
         '_frac=a?a.usedFraction:0,h=a?Math.round(a.usedFraction*100):0,k=String(h),'
         '_aria=a?(a.compactedSinceLastCall?"Context window about "+k+"% full, compacted since the last response":"Context window "+k+"% full"):"Context window and model quota";'
         'if(typeof window!=="undefined"&&_mc&&typeof _mc.modelId==="string"){window.__agActiveModelId=_mc.modelId;if(a)(window.__agConvModelIds=window.__agConvModelIds||{})[a]=_mc.modelId}'
@@ -2021,6 +2063,20 @@ def verify_patched_content(content):
         (
             "onboarding:card_1",
             'className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-center gap-4 mb-4"' in content,
+        ),
+        (
+            # Second upstream variant of the same card, differing only in `items-stretch`.
+            # Asserting `items-center` alone let this one stay 480px wide (V7).
+            "onboarding:card_1_stretch",
+            'className:"relative border border-border bg-card rounded-2xl shadow-sm !bg-card/90 w-full max-w-[440px] box-border max-h-[440px] overflow-y-auto [scrollbar-gutter:stable_both-edges] p-6 flex flex-col items-stretch gap-4 mb-4"' in content,
+        ),
+        (
+            # Any onboarding card still carrying the fixed 480px width would overflow a
+            # 360-430px portrait viewport. `w-[480px] max-w-full` matches all four upstream
+            # card variants and deliberately ignores unrelated `max-w-[480px]` /
+            # `w-[480px] rounded-xl` usages elsewhere in the bundle.
+            "onboarding:no_fixed_480px_cards",
+            "w-[480px] max-w-full" not in content,
         ),
         (
             "onboarding:card_2",

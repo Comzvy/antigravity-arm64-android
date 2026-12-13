@@ -14,6 +14,7 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -23,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -50,6 +52,10 @@ public final class SystemGatewayServer {
     private static final long START_READY_TIMEOUT_MS = 2000L;
     static final int CLIENT_INPUT_BUFFER_BYTES = 8192;
     public static final String HEADER_GATEWAY_TOKEN = "X-Agy-Gateway-Token";
+    static final String HEADER_AUTHORIZATION = "Authorization";
+    static final String HEADER_GOOG_API_KEY = "x-goog-api-key";
+    private static final String BEARER_PREFIX = "Bearer ";
+    private static final int MAX_TOKEN_FILE_BYTES = 4096;
 
     private static final Runnable TUNNEL_ACTIVITY_CALLBACK = new Runnable() {
         @Override
@@ -63,6 +69,13 @@ public final class SystemGatewayServer {
     private final Context context;
     private final File filesDir;
     private final String gatewayToken;
+    /**
+     * Token published in {@code logs/gateway.token} (0600) and required on every
+     * non-CONNECT/non-{@code http://} route. {@code null} until {@link #start()} has
+     * successfully published it: while {@code null} every gated request is rejected
+     * (fail-closed) instead of being allowed through.
+     */
+    private volatile String publishedGatewayToken;
     private volatile int port;
     private final GatewayDispatcher dispatcher;
     private final LogRingBuffer logBuffer;
@@ -209,11 +222,47 @@ public final class SystemGatewayServer {
                 // Write the 0600 gateway token atomically before publishing the port file.
                 File tokenFile = new File(logsDir, "gateway.token");
                 writeSecretFileAtomic(tokenFile, gatewayToken + "\n");
+                // Fail-closed: the request gate only trusts the token that is actually readable
+                // from the 0600 file. If it cannot be read back, every gated route is rejected.
+                publishedGatewayToken = readPublishedToken(baseDir);
+                if (publishedGatewayToken == null) {
+                    logWarn("gateway.token is unreadable; every authenticated gateway route will be rejected");
+                }
                 File pFile = new File(logsDir, "gateway.port");
                 com.agy.util.AtomicFileWriter.writeText(pFile, String.valueOf(boundPort) + "\n");
             }
         } catch (Throwable t) {
             logWarn("Failed to publish gateway state files: " + t.getMessage());
+        }
+    }
+
+    /**
+     * Reads back the token written to {@code logs/gateway.token}, so request authentication is
+     * anchored on the same 0600 file the CLI bridge reads. Returns {@code null} when the file is
+     * missing, empty or unreadable; callers must treat that as "deny" (fail-closed).
+     */
+    private static String readPublishedToken(File baseDir) {
+        if (baseDir == null) {
+            return null;
+        }
+        File tokenFile = new File(new File(baseDir, "logs"), "gateway.token");
+        if (!tokenFile.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(tokenFile)) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+            byte[] buf = new byte[128];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+                if (baos.size() > MAX_TOKEN_FILE_BYTES) {
+                    return null;
+                }
+            }
+            String token = new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
+            return token.isEmpty() ? null : token;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -325,6 +374,8 @@ public final class SystemGatewayServer {
             boolean isChunked = false;
             boolean hasNonEmptyOrigin = false;
             String providedGatewayToken = null;
+            String providedBearerToken = null;
+            String providedApiKeyToken = null;
             Map<String, String> headersMap = new LinkedHashMap<>();
             String line;
             while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
@@ -337,6 +388,14 @@ public final class SystemGatewayServer {
                         hasNonEmptyOrigin = true;
                     } else if (HEADER_GATEWAY_TOKEN.equalsIgnoreCase(hName)) {
                         providedGatewayToken = hVal;
+                    } else if (HEADER_AUTHORIZATION.equalsIgnoreCase(hName)) {
+                        // Core-side clients pass the same token as a Bearer credential.
+                        if (hVal.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
+                            providedBearerToken = hVal.substring(BEARER_PREFIX.length()).trim();
+                        }
+                    } else if (HEADER_GOOG_API_KEY.equalsIgnoreCase(hName)) {
+                        // Native GenAI wire protocol sends the gateway key here.
+                        providedApiKeyToken = hVal;
                     }
                 }
                 String lowerLine = line.toLowerCase(Locale.US);
@@ -377,6 +436,15 @@ public final class SystemGatewayServer {
                 } finally {
                     CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_GATEWAY_REQUEST);
                 }
+                return;
+            }
+
+            // Authenticate BEFORE any route dispatch so model discovery and inference cannot be
+            // reached without the 0600 gateway token. CONNECT and absolute-URI (http://) proxying
+            // above are deliberately exempt: they are transport, not gateway routes.
+            if (isGatewayAuthRequiredPath(path)
+                    && !isAuthorizedGatewayRequest(providedGatewayToken, providedBearerToken, providedApiKeyToken)) {
+                writeJsonHttpResponse(out, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
                 return;
             }
 
@@ -445,13 +513,6 @@ public final class SystemGatewayServer {
                     CoreServerService.releaseWakeLease(WakeLockHolder.LEASE_AI_STREAM);
                 }
                 return;
-            }
-
-            if (isGatewayAuthRequiredPath(path)) {
-                if (!constantTimeEquals(gatewayToken, providedGatewayToken)) {
-                    writeJsonHttpResponse(out, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
-                    return;
-                }
             }
 
             if (path.startsWith("/gateway/status")) {
@@ -588,8 +649,50 @@ public final class SystemGatewayServer {
         return payloadBytes;
     }
 
+    /**
+     * True for every route that requires {@link #HEADER_GATEWAY_TOKEN}: all gateway routes plus the
+     * inference/model-discovery surfaces ({@code /v1/*}, {@code /v1beta/*} and their bare aliases).
+     * CONNECT and absolute-URI {@code http://} proxying never reach this check.
+     */
     static boolean isGatewayAuthRequiredPath(String path) {
-        return path != null && path.startsWith("/gateway");
+        if (path == null) {
+            return false;
+        }
+        String p = path;
+        int query = p.indexOf('?');
+        if (query >= 0) {
+            p = p.substring(0, query);
+        }
+        return p.startsWith("/gateway")
+                || p.equals("/v1") || p.startsWith("/v1/")
+                || p.equals("/v1beta") || p.startsWith("/v1beta/")
+                || p.startsWith("/models")
+                || p.startsWith("/chat/completions")
+                || p.startsWith("/messages");
+    }
+
+    /**
+     * Fail-closed request authorization: the expected token is the one actually readable from
+     * {@code logs/gateway.token}. While that file is unreadable nothing is authorized.
+     */
+    boolean isAuthorizedGatewayRequest(String headerToken, String bearerToken, String apiKeyToken) {
+        String expected = publishedGatewayToken;
+        if (expected == null || expected.isEmpty()) {
+            return false;
+        }
+        return matchesGatewayToken(expected, headerToken)
+                || matchesGatewayToken(expected, bearerToken)
+                || matchesGatewayToken(expected, apiKeyToken);
+    }
+
+    /** Constant-time comparison of a presented token against the expected one. */
+    static boolean matchesGatewayToken(String expected, String provided) {
+        if (expected == null || provided == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                provided.getBytes(StandardCharsets.UTF_8));
     }
 
     static boolean hasNonEmptyOriginHeader(Map<String, String> headers) {

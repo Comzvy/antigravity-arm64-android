@@ -7,6 +7,7 @@ import tempfile
 import zipfile
 import zlib
 import struct
+import re
 import shutil
 import sys
 import os
@@ -413,6 +414,210 @@ class TestBuilder(unittest.TestCase):
             self.assertNotIn("__pycache__", dirnames)
             for fname in filenames:
                 self.assertFalse(fname.endswith((".pyc", ".pyo")), f"Unexpected bytecode file: {fname}")
+
+    # ------------------------------------------------------------------
+    # V22: .so entries must be aligned to 16 KiB (Android 15+ pages), and
+    # alignment must be PROVEN on the output or fail closed.
+    # ------------------------------------------------------------------
+    def test_python_zipalign_so_uses_16k_pages(self):
+        self.assertEqual(align.SO_ALIGNMENT, 16384, "Android 15+ requires 16 KiB .so pages")
+
+        raw_zip = os.path.join(self.tmp_dir, "raw16k.apk")
+        aligned_zip = os.path.join(self.tmp_dir, "aligned16k.apk")
+        with zipfile.ZipFile(raw_zip, "w") as z:
+            z.writestr("lib/arm64-v8a/libagy_native.so", b"\x7fELF" + b"A" * 100001, compress_type=zipfile.ZIP_STORED)
+            z.writestr("lib/arm64-v8a/libother.so", b"\x7fELF" + b"B" * 3333, compress_type=zipfile.ZIP_STORED)
+            z.writestr("assets/plain.txt", b"hello" * 7, compress_type=zipfile.ZIP_STORED)
+
+        self.assertTrue(align.align_with_python(raw_zip, aligned_zip, alignment=4))
+        ok, problems = align.verify_alignment(aligned_zip, alignment=4)
+        self.assertTrue(ok, problems)
+
+        with zipfile.ZipFile(aligned_zip, "r") as z:
+            self.assertIsNone(z.testzip())
+            for info in z.infolist():
+                if not info.filename.endswith(".so"):
+                    continue
+                data_offset = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
+                self.assertEqual(
+                    data_offset % 16384, 0,
+                    f"{info.filename} at offset {data_offset} is not 16 KiB aligned",
+                )
+
+    def test_verify_alignment_fails_closed_on_misaligned_apk(self):
+        raw_zip = os.path.join(self.tmp_dir, "misaligned.apk")
+        with zipfile.ZipFile(raw_zip, "w") as z:
+            z.writestr("lib/arm64-v8a/libagy_native.so", b"\x7fELF" + b"A" * 5000, compress_type=zipfile.ZIP_STORED)
+        ok, problems = align.verify_alignment(raw_zip, alignment=4)
+        self.assertFalse(ok, "unaligned .so must not pass the alignment proof")
+        self.assertTrue(any("not aligned to 16384" in p for p in problems), problems)
+
+    def test_verify_alignment_rejects_corrupt_archive(self):
+        bogus = os.path.join(self.tmp_dir, "not-a-zip.apk")
+        with open(bogus, "wb") as f:
+            f.write(b"this is not a zip file")
+        ok, problems = align.verify_alignment(bogus, alignment=4)
+        self.assertFalse(ok)
+        self.assertTrue(problems)
+
+    # ------------------------------------------------------------------
+    # V8: staging must be byte-identical to web/generated, or fail closed.
+    # ------------------------------------------------------------------
+    def _load_stage_module(self):
+        import importlib.util
+        stage_path = os.path.join(BUILDER_DIR, "05_stage_assets.py")
+        spec = importlib.util.spec_from_file_location("stage_assets_v8", stage_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_web_generated_parity_gate(self):
+        mod = self._load_stage_module()
+        web_src = os.path.join(self.tmp_dir, "web_src")
+        web_dst = os.path.join(self.tmp_dir, "web_dst")
+        os.makedirs(os.path.join(web_src, "generated", "patches"))
+        os.makedirs(os.path.join(web_dst, "generated", "patches"))
+        for root, payload in (
+            (web_src, b"main bundle v2"),
+            (web_dst, b"main bundle v2"),
+        ):
+            with open(os.path.join(root, "generated", "main.js"), "wb") as f:
+                f.write(payload)
+            with open(os.path.join(root, "generated", "patches", "catalogue.js"), "wb") as f:
+                f.write(b"catalogue v2")
+
+        # Identical trees pass and report the bundle count.
+        self.assertEqual(mod.verify_web_generated_parity(web_src, web_dst), 2)
+
+        # A stale bundle (older, shorter payload) must be rejected.
+        with open(os.path.join(web_dst, "generated", "patches", "catalogue.js"), "wb") as f:
+            f.write(b"catalogue v1")
+        with self.assertRaises(RuntimeError) as ctx:
+            mod.verify_web_generated_parity(web_src, web_dst)
+        self.assertIn("sha256 mismatch", str(ctx.exception))
+        self.assertIn("patches/catalogue.js", str(ctx.exception))
+
+        # Restore parity, then check missing / extra files are both caught.
+        with open(os.path.join(web_dst, "generated", "patches", "catalogue.js"), "wb") as f:
+            f.write(b"catalogue v2")
+        self.assertEqual(mod.verify_web_generated_parity(web_src, web_dst), 2)
+
+        os.unlink(os.path.join(web_dst, "generated", "patches", "catalogue.js"))
+        with self.assertRaises(RuntimeError) as ctx:
+            mod.verify_web_generated_parity(web_src, web_dst)
+        self.assertIn("missing from staging", str(ctx.exception))
+
+        with open(os.path.join(web_dst, "generated", "patches", "catalogue.js"), "wb") as f:
+            f.write(b"catalogue v2")
+        with open(os.path.join(web_dst, "generated", "orphan.js"), "wb") as f:
+            f.write(b"no longer built")
+        with self.assertRaises(RuntimeError) as ctx:
+            mod.verify_web_generated_parity(web_src, web_dst)
+        self.assertIn("stale in staging", str(ctx.exception))
+
+    def test_staged_elf_alignment_gate(self):
+        mod = self._load_stage_module()
+        runtime = os.path.join(self.tmp_dir, "runtime")
+        os.makedirs(os.path.join(runtime, "lib"))
+        # A non-ELF file must be ignored, not fail.
+        with open(os.path.join(runtime, "lib", "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("not an elf\n")
+
+        # No ELF at all -> fail closed (an empty/omitted runtime must not pass).
+        with self.assertRaises(RuntimeError):
+            mod.verify_staged_elf_alignment(runtime)
+
+        # Minimal synthetic ELF64 LE with one PT_LOAD at the requested p_align.
+        def write_elf(path, p_align):
+            e_ident = bytearray(64)
+            e_ident[0:4] = b"\x7fELF"
+            e_ident[4] = 2      # ELFCLASS64
+            e_ident[5] = 1      # ELFDATA2LSB
+            e_ident[6] = 1      # EV_CURRENT
+            struct.pack_into("<Q", e_ident, 32, 64)   # e_phoff
+            struct.pack_into("<H", e_ident, 54, 56)   # e_phentsize
+            struct.pack_into("<H", e_ident, 56, 1)    # e_phnum
+            phdr = bytearray(56)
+            struct.pack_into("<I", phdr, 0, 1)        # PT_LOAD
+            struct.pack_into("<Q", phdr, 48, p_align)  # p_align
+            with open(path, "wb") as f:
+                f.write(bytes(e_ident) + bytes(phdr))
+
+        elf_path = os.path.join(runtime, "lib", "libc.so.6")
+        write_elf(elf_path, 0x10000)
+        self.assertEqual(mod.verify_staged_elf_alignment(runtime), 1)
+
+        # 4 KiB alignment (the Android 15+ page-size bug) must be rejected.
+        write_elf(elf_path, 0x1000)
+        with self.assertRaises(RuntimeError) as ctx:
+            mod.verify_staged_elf_alignment(runtime)
+        self.assertIn("16 KiB", str(ctx.exception))
+
+        # A truncated ELF must fail closed rather than be skipped.
+        with open(elf_path, "wb") as f:
+            f.write(b"\x7fELF" + b"\x00" * 8)
+        with self.assertRaises(RuntimeError):
+            mod.verify_staged_elf_alignment(runtime)
+
+    # ------------------------------------------------------------------
+    # V24: the manifest version is always rewritten from config/app.env, and
+    # the rewrite fails closed if the template loses either attribute.
+    # ------------------------------------------------------------------
+    def test_manifest_version_rewritten_from_config(self):
+        import subprocess
+        project_root = os.path.abspath(os.path.join(BUILDER_DIR, "..", ".."))
+        build_dir = os.path.join(self.tmp_dir, "build_version")
+        res = subprocess.run(
+            [sys.executable, os.path.join(BUILDER_DIR, "01_gen_config.py"), build_dir],
+            capture_output=True, text=True, cwd=project_root,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        env = {}
+        with open(os.path.join(project_root, "config", "app.env"), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip()
+        expected_code = env["APP_VERSION_CODE"]
+        expected_name = env["APP_VERSION_NAME"]
+
+        with open(os.path.join(build_dir, "AndroidManifest.xml"), "r", encoding="utf-8") as f:
+            manifest = f.read()
+        self.assertIn(f'android:versionCode="{expected_code}"', manifest)
+        self.assertIn(f'android:versionName="{expected_name}"', manifest)
+        # The source template's placeholders must never survive into the build copy.
+        self.assertNotIn('android:versionCode="17"', manifest)
+        self.assertNotIn('android:versionName="2.4.1"', manifest)
+
+        # Fail closed: a template with the version attributes stripped must abort.
+        src_manifest = os.path.join(project_root, "app", "src", "main", "AndroidManifest.xml")
+        with open(src_manifest, "r", encoding="utf-8") as f:
+            original = f.read()
+        stripped = re.sub(r'\s*android:versionCode="[^"]*"', "", original)
+        stripped = re.sub(r'\s*android:versionName="[^"]*"', "", stripped)
+        try:
+            with open(src_manifest, "w", encoding="utf-8") as f:
+                f.write(stripped)
+            bad = subprocess.run(
+                [sys.executable, os.path.join(BUILDER_DIR, "01_gen_config.py"),
+                 os.path.join(self.tmp_dir, "build_bad_version")],
+                capture_output=True, text=True, cwd=project_root,
+            )
+            self.assertNotEqual(bad.returncode, 0, "manifest without version attributes must be rejected")
+            self.assertIn("expected exactly one android:versionName", bad.stderr)
+        finally:
+            with open(src_manifest, "w", encoding="utf-8") as f:
+                f.write(original)
+
+    def test_manifest_template_documents_the_rewrite(self):
+        project_root = os.path.abspath(os.path.join(BUILDER_DIR, "..", ".."))
+        with open(os.path.join(project_root, "app", "src", "main", "AndroidManifest.xml"), "r", encoding="utf-8") as f:
+            head = f.read(2000)
+        self.assertIn("SOURCE TEMPLATE", head)
+        self.assertIn("01_gen_config.py", head)
+        self.assertIn("config/app.env", head)
 
 
 if __name__ == "__main__":

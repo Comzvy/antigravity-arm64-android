@@ -10,7 +10,9 @@
 #     })();
 # Non-iife bundles are copied verbatim (fragments share plain scope). Blank
 # lines are ignored; `#` and `;` start a comment. Idempotent: generated/ is
-# rebuilt from scratch, then every file is `node --check`ed when node exists.
+# rebuilt from scratch, then every file is `node --check`ed. A missing node is a
+# hard failure unless ALLOW_MISSING_NODE=1, since that check is the only syntax
+# validation the bundles receive.
 #
 set -euo pipefail
 
@@ -195,7 +197,15 @@ if command -v node >/dev/null 2>&1; then
     done
     node --check "$GEN_DIR/main.js" || die "node --check failed: generated/main.js"
 else
-    printf 'node not found; skipped node --check\n'
+    # `node --check` is the ONLY syntax validation the 17 generated bundles get
+    # (`05_stage_assets.py` only looks at this script's exit code), so a missing
+    # node must be a hard failure rather than a silent success. Opt out explicitly
+    # with ALLOW_MISSING_NODE=1 when a syntax-unchecked build is really wanted.
+    if [ "${ALLOW_MISSING_NODE:-0}" = "1" ]; then
+        printf 'node not found; skipped node --check (ALLOW_MISSING_NODE=1)\n'
+    else
+        die "node not found; refusing to ship unvalidated bundles (set ALLOW_MISSING_NODE=1 to override)"
+    fi
 fi
 
 exit 0

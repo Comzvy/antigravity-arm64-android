@@ -38,7 +38,25 @@ trap cleanup EXIT
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
 NC='\033[0m'
+
+# ---------------------------------------------------------------------------
+# Skip accounting (V9). A skipped step is NOT a passing step: the previous
+# banner below was unconditional, so losing the whole 32-suite Java block (the
+# `[SKIP]` paths) still printed "ALL MODULES ... PASSING!" and exited 0.
+# Every skip must be recorded here and reflected in the final verdict.
+# ---------------------------------------------------------------------------
+SKIP_COUNT=0
+SKIP_REASONS=()
+JAVA_TESTS_SKIPPED=0
+record_skip() {
+    local reason="$1"
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    SKIP_REASONS+=("$reason")
+    echo -e "${YELLOW}[SKIP] ${reason}${NC}"
+}
 
 echo -e "\n${BLUE}================================================================${NC}"
 echo -e "${BLUE}  ANTIGRAVITY V2 - FULL MODULAR TEST SUITE (Level 999999+1)     ${NC}"
@@ -226,10 +244,12 @@ if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
             fi
         done
         if [ -z "$ANDROID_JSON_LOCAL" ]; then
-            echo "[SKIP] Unable to fetch android-json.jar from any mirror (offline?); set ANDROID_JSON_JAR or place tools/android-json.jar to run Java tests offline."
+            record_skip "Java unit tests: unable to fetch android-json.jar from any mirror (offline?); set ANDROID_JSON_JAR or place tools/android-json.jar"
+            JAVA_TESTS_SKIPPED=1
         fi
     else
-        echo "[SKIP] curl not available and tools/android-json.jar absent; skipping pure-JVM Android Java unit tests."
+        record_skip "Java unit tests: curl not available and tools/android-json.jar absent"
+        JAVA_TESTS_SKIPPED=1
     fi
 
     if [ -n "$ANDROID_JSON_LOCAL" ]; then
@@ -260,7 +280,8 @@ if [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$ANDROID_JAR" ]; then
         )
     fi
 else
-    echo "[SKIP] Pure-JVM Android Java unit tests skipped (javac/java or tools/android.jar not found)"
+    record_skip "Java unit tests: javac/java or tools/android.jar not found"
+    JAVA_TESTS_SKIPPED=1
 fi
 
 echo -e "\n${BLUE}>>> [11/12] Testing rust workspace (cargo test)...${NC}"
@@ -276,6 +297,27 @@ fi
 echo -e "\n${BLUE}>>> [12/12] Running Live E2E Server & Runtime Test...${NC}"
 bash "$PROJECT_ROOT/modules/runner/test_e2e.sh"
 
+# ---------------------------------------------------------------------------
+# Final verdict (V9). The 32 pure-JVM Android Java suites are a required part of
+# this run: if they did not run, the green banner below would certify work that
+# never happened. Fail unless the operator explicitly opts out.
+# ---------------------------------------------------------------------------
+if [ "$JAVA_TESTS_SKIPPED" -eq 1 ] && [ "${AGY_ALLOW_JAVA_SKIP:-0}" != "1" ]; then
+    echo -e "\n${RED}================================================================${NC}"
+    echo -e "${RED}  FAILED: pure-JVM Android Java test suites did NOT run.        ${NC}"
+    echo -e "${RED}  Install javac/java + tools/android.jar (or set ANDROID_JSON_JAR),${NC}"
+    echo -e "${RED}  or re-run with AGY_ALLOW_JAVA_SKIP=1 to accept the gap.       ${NC}"
+    echo -e "${RED}================================================================${NC}\n"
+    exit 1
+fi
+
 echo -e "\n${GREEN}================================================================${NC}"
-echo -e "${GREEN}  ALL MODULES IN ANTIGRAVITY V2 FULLY VERIFIED AND PASSING!     ${NC}"
+if [ "$SKIP_COUNT" -gt 0 ]; then
+    echo -e "${YELLOW}  PASSED WITH $SKIP_COUNT SKIP(S) - NOT FULLY VERIFIED          ${NC}"
+    for skip_reason in "${SKIP_REASONS[@]}"; do
+        echo -e "${YELLOW}    - $skip_reason${NC}"
+    done
+else
+    echo -e "${GREEN}  ALL MODULES IN ANTIGRAVITY V2 FULLY VERIFIED AND PASSING!     ${NC}"
+fi
 echo -e "${GREEN}================================================================${NC}\n"

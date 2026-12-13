@@ -32,13 +32,9 @@ public class AppFileProvider extends ContentProvider {
         if (!file.exists()) {
             throw new FileNotFoundException("File not found: " + file.getAbsolutePath());
         }
-        int fileMode = ParcelFileDescriptor.MODE_READ_ONLY;
-        if ("w".equalsIgnoreCase(mode) || "wt".equalsIgnoreCase(mode)) {
-            fileMode = ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_CREATE;
-        } else if ("rw".equalsIgnoreCase(mode) || "rwt".equalsIgnoreCase(mode)) {
-            fileMode = ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE;
-        }
-        return ParcelFileDescriptor.open(file, fileMode);
+        // Read-only provider: this is an export channel for the app's own files, so write and
+        // create modes ("w"/"wt"/"rw"/"rwt") are never honoured for a granted content:// URI.
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override
@@ -193,14 +189,39 @@ public class AppFileProvider extends ContentProvider {
                     || isSameOrInside(new File(filesDir, "logs/agent_browser.state"), canonical)) {
                 return true;
             }
+            // MCP server definitions carry API keys in "env"/"headers", and the whole
+            // antigravity-app state directory holds conversation and credential data.
+            if (isSameOrInside(new File(filesDir, ".gemini/config/mcp_config.json"), canonical)
+                    || isSameOrInside(new File(filesDir, ".gemini/antigravity-app"), canonical)) {
+                return true;
+            }
+        }
+        if (isInsideLogFile(canonical, filesDir) || isInsideLogFile(canonical, appDataDir)) {
+            return true;
         }
 
         String baseName = new File(canonical).getName();
         return matchesSensitiveFileName(baseName, "agy-google-accounts.json")
                 || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token")
+                || matchesSensitiveFileName(baseName, "mcp_config.json")
                 || matchesSensitiveFileName(baseName, "gateway.token")
                 || matchesSensitiveFileName(baseName, "agent_browser.state")
                 || matchesSensitiveFileName(baseName, "DevToolsActivePort");
+    }
+
+    /**
+     * True for {@code <root>/logs/*.log}: core/daemon logs contain account ids, tool output and
+     * redacted-but-still-sensitive operational detail, so they are never exported.
+     */
+    private static boolean isInsideLogFile(String canonical, File root) throws IOException {
+        if (root == null) {
+            return false;
+        }
+        if (!isSameOrInside(new File(root, "logs"), canonical)) {
+            return false;
+        }
+        String lower = canonical.toLowerCase(java.util.Locale.US);
+        return lower.endsWith(".log");
     }
 
     private static boolean matchesSensitiveFileName(String baseName, String target) {
