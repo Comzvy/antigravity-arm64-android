@@ -305,6 +305,11 @@ function buildCatalogModelEntry({
   tagTitle,
   disabled,
 }) {
+  const effectiveMaxTokens = maxTokens > 0 ? maxTokens : 128000;
+  const desiredMaxOutputTokens = maxOutputTokens > 0 ? maxOutputTokens : 16384;
+  // language_server computes MaxTokenLimit = contextWindow - 40000 and requires MaxTokenLimit <= contextWindow - maxOutputTokens,
+  // so the published maxOutputTokens must never exceed 40000; hard cap it at 32768 (and never above the context window).
+  const effectiveMaxOutputTokens = Math.min(desiredMaxOutputTokens, effectiveMaxTokens, 32768);
   const info = {
     displayName,
     model: modelEnumName,
@@ -313,8 +318,8 @@ function buildCatalogModelEntry({
     supportsThinking: Boolean(supportsThinking),
     supportsImages: true,
     recommended: true,
-    maxTokens: maxTokens > 0 ? maxTokens : 128000,
-    maxOutputTokens: maxOutputTokens > 0 ? maxOutputTokens : 16384,
+    maxTokens: effectiveMaxTokens,
+    maxOutputTokens: effectiveMaxOutputTokens,
     quotaInfo: {
       remainingFraction: disabled ? 0.0 : 1.0,
     },
@@ -535,7 +540,7 @@ export function injectHybridModelsIntoCatalog(root, { config, slotMap, health, r
       modelEnumName: orchEnum,
       supportsThinking: true,
       maxTokens: 1048576,
-      maxOutputTokens: 65536,
+      maxOutputTokens: 32768,
       tagTitle: 'Hybrid',
       disabled: false,
     });

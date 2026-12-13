@@ -48,6 +48,12 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 - Streaming & transport resilience: separate streaming (`300s`) / inference (`300s`) / metadata (`60s`) timeouts; `KeepAliveSSLSocketFactory` delegating kernel `TCP_KEEPIDLE=30s` / `TCP_KEEPINTVL=10s` / `TCP_KEEPCNT=3` / `TCP_USER_TIMEOUT=60s` tuning to `com.agy.net.TcpKeepAlive`; RFC 9112 chunked SSE framing across Pure and Hybrid BYOK streams (`0\r\n\r\n` emitted strictly on clean EOF); BYOK `StreamMetrics` abort logging; `CommitTrackingOutputStream` (preventing post-header 502 injection and post-header failover); single pre-header retry on transient socket resets (`openWithPreHeaderRetry`); and `ClientDisconnectWatcher` to abort upstream calls on cancel.
 - Wire translation: Gemini ↔ OpenAI/Anthropic `/v1/messages` (`functionResponse` arriving on a `model` turn is emitted as `role:"tool"` right after the assistant `tool_calls`), with approximate fallback `usageMetadata` synthesis when OpenAI/Anthropic upstreams omit token usage.
 
+#### Published Token Limits (BYOK)
+
+- Published/stored `maxOutputTokens` is hard-capped at `32768` (`AiModelManager.capPublishedMaxOutputTokens`, never above the paired `maxTokens`, `16384` fallback when unset): `language_server` requires `maxOutputTokens <= 40000`, because `MaxTokenLimit = contextWindow - 40000` must fit under `contextWindow - maxOutputTokens`.
+- Applied on all four publish paths: catalog builder (`CloudCodeHybridProxy.buildCatalogModelEntry` + the synthetic Hybrid Orchestrator entry), Gemini `/v1beta/models` discovery into the stored profile, the `~/.antigravity/settings.json` / gateway `/v1/models` list (`appendProfileModels` / `buildGatewayModelEntry`), and `/v1beta/models` served by `SystemGatewayServer` (`buildLocalGenAiModelsListJson`).
+- Request-time `max_tokens` selection (`clampLocalMaxTokens`, `convertOpenAiToAnthropicRequest`) is intentionally uncapped here; it only reads the capped values above.
+
 ### `com.agy.gateway`
 **Classes:** `SystemGatewayServer`, `LoopbackHttpProxy`, `GatewayDispatcher`, `handlers/*`
 

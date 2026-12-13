@@ -1777,6 +1777,123 @@ public final class HybridProxyTest {
         assertEq("catalog maxOutputTokens clamped <= maxTokens", 4096L, clampedCat.getLong("maxOutputTokens"));
     }
 
+    /**
+     * language_server computes MaxTokenLimit = contextWindow - 40000 and refuses to build the
+     * cascade unless MaxTokenLimit <= contextWindow - MaxOutputTokens, i.e. the published
+     * maxOutputTokens must stay <= 40000. A LiteLLM endpoint advertising 1048576/1048576 used to
+     * produce the real failure:
+     * "config.MaxTokenLimit (1008576) cannot exceed ... context window limit (1048576) minus ...
+     *  MaxOutputTokens (1048576)".
+     */
+    private static void testCatalogMaxOutputTokensLanguageServerCap() throws Exception {
+        // Case 1: pathological 1048576/1048576 (the real LiteLLM ai.appverse.id case).
+        org.json.JSONObject huge = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "LiteLLM Huge", "MODEL_PLACEHOLDER_M210", true, true,
+                1048576L, 1048576L, "API Key", false);
+        assertEq("huge ctx maxTokens stays 1048576", 1048576L, huge.getLong("maxTokens"));
+        assertEq("huge maxOutputTokens capped at 32768", 32768L, huge.getLong("maxOutputTokens"));
+        assertEq("huge: MaxTokenLimit fits ctx - maxOutputTokens",
+                Boolean.TRUE,
+                1048576L - 40000L <= 1048576L - huge.getLong("maxOutputTokens"));
+
+        // Case 2: sane values pass through untouched.
+        org.json.JSONObject normal = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "Sane", "MODEL_PLACEHOLDER_M211", false, true, 8192L, 4096L, "API Key", false);
+        assertEq("8192/4096 maxOutputTokens unchanged", 4096L, normal.getLong("maxOutputTokens"));
+        assertEq("8192/4096 maxTokens unchanged", 8192L, normal.getLong("maxTokens"));
+
+        // Case 3: maxOutputTokens <= 0 falls back to 16384 (cap is a no-op at 16384).
+        org.json.JSONObject zeroOut = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "ZeroOut", "MODEL_PLACEHOLDER_M212", false, true, 16384L, 0L, "API Key", false);
+        assertEq("16384/0 falls back to 16384", 16384L, zeroOut.getLong("maxOutputTokens"));
+        assertEq("16384/0 maxTokens unchanged", 16384L, zeroOut.getLong("maxTokens"));
+
+        // Case 4: the synthetic Hybrid Orchestrator entry (maxTokens 1048576, maxOutputTokens 32768).
+        org.json.JSONObject orch = CloudCodeHybridProxy.buildCatalogModelEntry(
+                "Orchestrator",
+                "MODEL_PLACEHOLDER_M" + AiProfileStore.BYOK_ORCHESTRATOR_SLOT,
+                true, true, 1048576L, 32768L, "Hybrid", false);
+        assertEq("orchestrator maxOutputTokens == 32768", 32768L, orch.getLong("maxOutputTokens"));
+        assertEq("orchestrator maxTokens stays 1048576", 1048576L, orch.getLong("maxTokens"));
+
+        // Case 4b: guard the production call site itself, so the 65536 regression cannot come back
+        // even though the builder would clamp it anyway.
+        java.nio.file.Path src = java.nio.file.Paths.get("app/src/main/java/com/agy/ai/CloudCodeHybridProxy.java");
+        if (java.nio.file.Files.isRegularFile(src)) {
+            String text = new String(java.nio.file.Files.readAllBytes(src), java.nio.charset.StandardCharsets.UTF_8);
+            int idx = text.indexOf("gemini-pro-orchestrator-hybrid");
+            String orchRegion = idx >= 0 ? text.substring(idx, Math.min(text.length(), idx + 700)) : "";
+            assertEq("orchestrator call site publishes 32768L", Boolean.TRUE,
+                    orchRegion.contains("32768L"));
+        }
+
+        // Case 5: discovered-profile path (AiModelManager.parseOpenAiOrAnthropicModelArray) must
+        // publish the same cap so stored profiles never ask upstream for 1M output tokens.
+        org.json.JSONArray arr = new org.json.JSONArray();
+        arr.put(new org.json.JSONObject()
+                .put("id", "litellm-1m")
+                .put("max_input_tokens", 1048576L)
+                .put("max_output_tokens", 1048576L));
+        arr.put(new org.json.JSONObject()
+                .put("id", "small-out")
+                .put("context_length", 8192L)
+                .put("max_output_tokens", 4096L));
+        org.json.JSONArray discovered = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(arr, discovered, false, false, 0L);
+        assertEq("profile 1M maxTokens stays 1048576", 1048576L,
+                discovered.getJSONObject(0).getLong("maxTokens"));
+        assertEq("profile 1M maxOutputTokens capped at 32768", 32768L,
+                discovered.getJSONObject(0).getLong("maxOutputTokens"));
+        assertEq("profile 8192/4096 maxOutputTokens unchanged", 4096L,
+                discovered.getJSONObject(1).getLong("maxOutputTokens"));
+    }
+
+    /**
+     * Guards {@link AiModelManager#capPublishedMaxOutputTokens(long, long)}, the single helper now
+     * used by every secondary publisher (gateway settings.json model list, Gemini /v1beta/models
+     * discovery, buildLocalGenAiModelsListJson, built-in provider templates).
+     */
+    private static void testCapPublishedMaxOutputTokensHelper() throws Exception {
+        assertEq("cap 1M/1M -> 32768", 32768L,
+                AiModelManager.capPublishedMaxOutputTokens(1048576L, 1048576L));
+        assertEq("cap 65536/1048576 -> 32768 (2.5 Pro outputTokenLimit)", 32768L,
+                AiModelManager.capPublishedMaxOutputTokens(65536L, 1048576L));
+        assertEq("cap 100000/200000 -> 32768 (o4-mini template)", 32768L,
+                AiModelManager.capPublishedMaxOutputTokens(100000L, 200000L));
+        assertEq("cap 100000/1048576 -> 32768", 32768L,
+                AiModelManager.capPublishedMaxOutputTokens(100000L, 1048576L));
+        assertEq("cap 0/8192 -> 8192 (16384 fallback clamped by maxTokens)", 8192L,
+                AiModelManager.capPublishedMaxOutputTokens(0L, 8192L));
+        assertEq("cap 4096/8192 unchanged", 4096L,
+                AiModelManager.capPublishedMaxOutputTokens(4096L, 8192L));
+        assertEq("cap 16384/16384 unchanged", 16384L,
+                AiModelManager.capPublishedMaxOutputTokens(16384L, 16384L));
+        assertEq("cap <=0 falls back to 16384", 16384L,
+                AiModelManager.capPublishedMaxOutputTokens(0L, 1048576L));
+        assertEq("cap never exceeds small maxTokens", 4096L,
+                AiModelManager.capPublishedMaxOutputTokens(1048576L, 4096L));
+        assertEq("cap <=0 maxTokens falls back to 128000 floor", 32768L,
+                AiModelManager.capPublishedMaxOutputTokens(1048576L, 0L));
+
+        // Every secondary publisher must route through the helper (settings.json / gateway model
+        // list, Gemini discovery, buildLocalGenAiModelsListJson, built-in templates).
+        java.nio.file.Path mmSrc = java.nio.file.Paths.get("app/src/main/java/com/agy/ai/AiModelManager.java");
+        if (java.nio.file.Files.isRegularFile(mmSrc)) {
+            String text = new String(java.nio.file.Files.readAllBytes(mmSrc), java.nio.charset.StandardCharsets.UTF_8);
+            assertEq("helper defined", Boolean.TRUE, text.contains("capPublishedMaxOutputTokens(long maxOutputTokens, long maxTokens)"));
+            assertEq("gateway entry uses helper", Boolean.TRUE,
+                    text.contains("entry.put(\"maxOutputTokens\", capPublishedMaxOutputTokens("));
+            assertEq("gemini discovery uses helper", Boolean.TRUE,
+                    text.contains("mObj.put(\"maxOutputTokens\", capPublishedMaxOutputTokens("));
+            assertEq("genai list uses helper", Boolean.TRUE,
+                    text.contains("item.put(\"outputTokenLimit\", capPublishedMaxOutputTokens("));
+            assertEq("makeModel template uses helper", Boolean.TRUE,
+                    text.contains("m.put(\"maxOutputTokens\", capPublishedMaxOutputTokens("));
+            assertEq("no raw outputTokenLimit publish left", Boolean.FALSE,
+                    text.contains("mObj.put(\"maxOutputTokens\", item.optLong(\"outputTokenLimit\""));
+        }
+    }
+
     private static void testPostEnsureLoadedContextRefreshAndAdaptive400Retry() throws Exception {
         final java.util.concurrent.atomic.AtomicInteger liveCtx = new java.util.concurrent.atomic.AtomicInteger(0);
         final java.util.List<String> capturedBodies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
@@ -2077,6 +2194,8 @@ public final class HybridProxyTest {
         testPostEnsureLoadedContextRefreshAndAdaptive400Retry();
         testCountTokensBase64StripAndLocalCompactedScaling();
         testPureByokCatalogFloorAndCapabilitiesSyncGuard();
+        testCatalogMaxOutputTokensLanguageServerCap();
+        testCapPublishedMaxOutputTokensHelper();
         testBoundedGatewayExecutor();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }

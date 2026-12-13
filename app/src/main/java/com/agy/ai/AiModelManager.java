@@ -947,9 +947,21 @@ public final class AiModelManager {
                     finalDisp,
                     m.optBoolean("supportsThinking", false),
                     catalogMaxTokens,
-                    m.optLong("maxOutputTokens", defaultMaxOut)
+                    capPublishedMaxOutputTokens(m.optLong("maxOutputTokens", defaultMaxOut), catalogMaxTokens)
             ));
         }
+    }
+
+    /**
+     * language_server computes MaxTokenLimit = contextWindow - 40000 and requires
+     * MaxTokenLimit <= contextWindow - maxOutputTokens, i.e. maxOutputTokens <= 40000.
+     * Every published/stored maxOutputTokens is therefore hard-capped at 32768 and never
+     * above the model's maxTokens; <= 0 falls back to 16384.
+     */
+    static long capPublishedMaxOutputTokens(long maxOutputTokens, long maxTokens) {
+        long effectiveMaxTokens = maxTokens > 0L ? maxTokens : 128000L;
+        long desired = maxOutputTokens > 0L ? maxOutputTokens : 16384L;
+        return Math.min(Math.min(desired, effectiveMaxTokens), 32768L);
     }
 
     private static JSONObject buildGatewayModelEntry(String modelId, String displayName,
@@ -960,7 +972,7 @@ public final class AiModelManager {
         entry.put("displayName", displayName.isEmpty() ? modelId : displayName);
         entry.put("supportsThinking", supportsThinking);
         entry.put("maxTokens", maxTokens > 0 ? maxTokens : 128000L);
-        entry.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 16384L);
+        entry.put("maxOutputTokens", capPublishedMaxOutputTokens(maxOutputTokens, maxTokens));
         if (supportsThinking) {
             entry.put("thinkingBudget", 16384L);
         }
@@ -1192,8 +1204,10 @@ public final class AiModelManager {
                         mObj.put("displayName", disp);
                         mObj.put("supportsThinking", thinking);
                         mObj.put("enabled", true);
-                        mObj.put("maxTokens", item.optLong("inputTokenLimit", 1048576L));
-                        mObj.put("maxOutputTokens", item.optLong("outputTokenLimit", 65536L));
+                        long gInputLimit = item.optLong("inputTokenLimit", 1048576L);
+                        mObj.put("maxTokens", gInputLimit);
+                        mObj.put("maxOutputTokens", capPublishedMaxOutputTokens(
+                                item.optLong("outputTokenLimit", 65536L), gInputLimit));
                         JSONArray gEfforts = new JSONArray();
                         if (thinking) {
                             String nLower = name.toLowerCase(java.util.Locale.US);
@@ -1446,7 +1460,8 @@ public final class AiModelManager {
             long fallbackOut = isLoopback ? loopbackDefaultOut : defaultOut;
             long rawMaxOut = firstPositiveLong(item,
                     "max_output_tokens", "max_completion_tokens", "maxOutputTokens");
-            long effectiveMaxOut = Math.min(rawMaxOut > 0L ? rawMaxOut : fallbackOut, effectiveMaxTokens);
+            // language_server requires maxOutputTokens <= 40000 (MaxTokenLimit = ctx - 40000 must fit), so hard-cap at 32768.
+            long effectiveMaxOut = Math.min(Math.min(rawMaxOut > 0L ? rawMaxOut : fallbackOut, effectiveMaxTokens), 32768L);
 
             boolean supportsImages;
             if (item.has("supportsImages")) {
@@ -3427,8 +3442,10 @@ public final class AiModelManager {
                         JSONObject item = new JSONObject();
                         item.put("name", rawId.startsWith("models/") ? rawId : "models/" + rawId);
                         item.put("displayName", m.optString("displayName", rawId));
-                        item.put("inputTokenLimit", m.optLong("maxTokens", 1048576L));
-                        item.put("outputTokenLimit", m.optLong("maxOutputTokens", 65536L));
+                        long pInputLimit = m.optLong("maxTokens", 1048576L);
+                        item.put("inputTokenLimit", pInputLimit);
+                        item.put("outputTokenLimit", capPublishedMaxOutputTokens(
+                                m.optLong("maxOutputTokens", 65536L), pInputLimit));
                         JSONArray methods = new JSONArray();
                         methods.put("generateContent");
                         methods.put("streamGenerateContent");
@@ -3928,7 +3945,7 @@ public final class AiModelManager {
         m.put("supportsThinking", supportsThinking);
         m.put("enabled", enabled);
         m.put("maxTokens", maxTokens);
-        m.put("maxOutputTokens", maxOutputTokens);
+        m.put("maxOutputTokens", capPublishedMaxOutputTokens(maxOutputTokens, maxTokens));
         return m;
     }
 }

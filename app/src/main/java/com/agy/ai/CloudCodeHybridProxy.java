@@ -1361,7 +1361,7 @@ public final class CloudCodeHybridProxy {
                         orchEnum,
                         true,
                         1048576L,
-                        65536L,
+                        32768L,
                         "Hybrid",
                         false
                 );
@@ -1443,7 +1443,8 @@ public final class CloudCodeHybridProxy {
                                              boolean disabled) throws Exception {
         long effectiveMaxTokens = maxTokens > 0 ? maxTokens : 128000L;
         long rawMaxOut = maxOutputTokens > 0 ? maxOutputTokens : 16384L;
-        long effectiveMaxOut = Math.min(rawMaxOut, effectiveMaxTokens);
+        // language_server requires maxOutputTokens <= 40000 (MaxTokenLimit = ctx - 40000 must fit), so hard-cap at 32768.
+        long effectiveMaxOut = Math.min(Math.min(rawMaxOut, effectiveMaxTokens), 32768L);
         JSONObject info = new JSONObject();
         info.put("displayName", displayName);
         info.put("model", modelEnumName);

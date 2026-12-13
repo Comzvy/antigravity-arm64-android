@@ -74,6 +74,7 @@ import {
 import {
   createHybridProxyServer,
   decodeEncodedBuffer,
+  injectHybridModelsIntoCatalog,
   normalizeLoopbackHost,
   redactSecrets,
   sanitizeCustomHeaders,
@@ -554,6 +555,74 @@ async function run() {
     assert.ok(evicted.slot >= BYOK_PLACEHOLDER_START && evicted.slot < BYOK_PLACEHOLDER_MAX);
     assert.equal(slotMap['agy-byok::auto::pinned'], 1505);
     assert.equal(Object.keys(slotMap).length, BYOK_PLACEHOLDER_MAX - BYOK_PLACEHOLDER_START);
+  });
+
+  await test('Catalog maxOutputTokens <= 32768 for language_server cascade (desktop + shipped byok-proxy.mjs)', async () => {
+    // language_server computes MaxTokenLimit = contextWindow - 40000 and refuses to build the
+    // cascade unless MaxTokenLimit <= contextWindow - maxOutputTokens, so a catalog entry
+    // publishing maxOutputTokens 1048576 for a 1048576-token model is rejected with:
+    // "config.MaxTokenLimit (1008576) cannot exceed ... context window limit (1048576) minus ...
+    //  MaxOutputTokens (1048576)".
+    const shippedProxyPath = path.resolve(__dirname, '../../app/src/main/assets/remote/byok-proxy.mjs');
+    const shipped = await import(pathToFileURL(shippedProxyPath).href);
+
+    const mkConfig = () => ({
+      schemaVersion: 2,
+      enabled: true,
+      multiProviderMode: false,
+      activeProfileId: 'prof_litellm',
+      autoFailover: true,
+      profiles: [
+        {
+          id: 'prof_litellm',
+          name: 'LiteLLM',
+          providerId: 'custom',
+          apiKey: 'sk-litellm-test',
+          baseUrl: 'https://ai.appverse.id/v1',
+          wireProtocol: 'openai',
+          enabled: true,
+          priority: 0,
+          models: [
+            { modelId: 'litellm-1m', displayName: 'LiteLLM 1M', enabled: true, maxTokens: 1048576, maxOutputTokens: 1048576 },
+            { modelId: 'sane', displayName: 'Sane', enabled: true, maxTokens: 8192, maxOutputTokens: 4096 },
+            { modelId: 'zero-out', displayName: 'ZeroOut', enabled: true, maxTokens: 16384, maxOutputTokens: 0 },
+          ],
+        },
+      ],
+    });
+
+    for (const [label, inject, keyPrefix] of [
+      ['desktop-lib', injectHybridModelsIntoCatalog, 'agy-byok::auto::'],
+      ['byok-proxy.mjs', shipped.injectHybridModelsIntoCatalog, 'agy-byok::auto::'],
+    ]) {
+      const root = {
+        models: { 'gemini-2.5-pro-high': { displayName: 'Gemini 2.5 Pro (High)', model: 'MODEL_PLACEHOLDER_M26' } },
+        agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: ['gemini-2.5-pro-high'] }] }],
+      };
+      const { injectedIds } = inject(root, { config: mkConfig(), slotMap: {}, health: new AiProfileHealth(), runtimeState: {} });
+      assert.ok(injectedIds.length >= 3, `${label}: BYOK entries injected`);
+
+      const huge = root.models[`${keyPrefix}litellm-1m`];
+      assert.ok(huge, `${label}: 1M model injected`);
+      assert.equal(huge.maxTokens, 1048576, `${label}: maxTokens stays 1048576`);
+      assert.equal(huge.maxOutputTokens, 32768, `${label}: maxOutputTokens capped at 32768`);
+      assert.ok(
+        huge.maxTokens - 40000 <= huge.maxTokens - huge.maxOutputTokens,
+        `${label}: MaxTokenLimit fits contextWindow - maxOutputTokens`,
+      );
+
+      const sane = root.models[`${keyPrefix}sane`];
+      assert.equal(sane.maxOutputTokens, 4096, `${label}: 8192/4096 maxOutputTokens unchanged`);
+      assert.equal(sane.maxTokens, 8192, `${label}: 8192/4096 maxTokens unchanged`);
+
+      const zeroOut = root.models[`${keyPrefix}zero-out`];
+      assert.equal(zeroOut.maxOutputTokens, 16384, `${label}: 16384/0 falls back to 16384`);
+
+      const orch = root.models[BYOK_ORCHESTRATOR_MODEL_ID];
+      assert.ok(orch, `${label}: synthetic Orchestrator injected`);
+      assert.equal(orch.maxOutputTokens, 32768, `${label}: Orchestrator maxOutputTokens == 32768`);
+      assert.equal(orch.maxTokens, 1048576, `${label}: Orchestrator maxTokens stays 1048576`);
+    }
   });
 
   await test('AiProfileHealth failure classification, reset parsing, and candidate chain failover order', async () => {
