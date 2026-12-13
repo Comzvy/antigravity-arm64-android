@@ -1836,6 +1836,7 @@ function openCatalogueModal(initialTab) {
       activeLabelBtn.type = 'button';
       activeLabelBtn.className = 'agy-cat-active-filter-label';
       activeLabelBtn.textContent = activeFilterObj.label + ' (' + activeFilterObj.count + ')';
+      activeLabelBtn.title = activeLabelBtn.textContent;
       activeLabelBtn.addEventListener('click', function () {
         openCatalogueFilterSheet();
       });

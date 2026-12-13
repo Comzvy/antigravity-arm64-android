@@ -125,7 +125,7 @@ function ensureGaStyles() {
     '  display: grid; grid-template-columns: minmax(0, 1fr) 56px 76px; align-items: center; gap: 8px;',
     '  font-size: var(--text-xs, 10.5px); line-height: 1.3;',
     '}',
-    '.agy-ga-quota-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--foreground, inherit); }',
+    '.agy-ga-quota-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--foreground, inherit); }',
     '.agy-ga-quota-bar { width: 56px; height: 5px; border-radius: 999px; background: var(--secondary, rgba(128,128,128,0.2)); overflow: hidden; }',
     '.agy-ga-quota-fill { height: 100%; border-radius: 999px; transition: width 0.2s ease; }',
     '.agy-ga-quota-fill.high { background: var(--success, #22c55e); }',

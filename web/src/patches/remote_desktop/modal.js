@@ -317,6 +317,7 @@ function openRemoteModal(autoStartScanner, opts) {
         urlLine.className = 'agy-remote-byok-url';
         urlLine.setAttribute('data-testid', 'agy-remote-byok-active-url');
         urlLine.textContent = 'Endpoint: ' + maskByokUrlForDisplay(byokState.activeUrl);
+        urlLine.title = urlLine.textContent;
         meta.appendChild(urlLine);
       }
       card.appendChild(meta);
@@ -719,6 +720,7 @@ function openRemoteModal(autoStartScanner, opts) {
     dTxt.textContent = (connectingUuid && connectingUuid === wsState.uuid)
       ? 'Connecting...'
       : (connectedIsOffline ? ((wsState.name || 'Desktop') + ' (Offline)') : desktopTabLabel);
+    dTxt.title = dTxt.textContent;
     desktopTab.appendChild(dDot);
     desktopTab.appendChild(dTxt);
     desktopTab.addEventListener('click', function () {
@@ -824,6 +826,7 @@ function openRemoteModal(autoStartScanner, opts) {
         var sub = document.createElement('span');
         sub.className = 'agy-remote-card-id';
         sub.textContent = inst.version ? ('Antigravity v' + inst.version) : inst.uuid.slice(0, 12);
+        sub.title = sub.textContent;
 
         var goBtn = document.createElement('button');
         goBtn.type = 'button';
@@ -1038,6 +1041,7 @@ function openRemoteModal(autoStartScanner, opts) {
         var uTxt = document.createElement('span');
         uTxt.className = 'agy-remote-card-id';
         uTxt.textContent = itemUuid || item.url || '';
+        uTxt.title = uTxt.textContent;
 
         var btns = document.createElement('div');
         btns.className = 'agy-remote-row';

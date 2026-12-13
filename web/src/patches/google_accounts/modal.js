@@ -204,6 +204,7 @@ function buildQuotaBreakdown(acct) {
     var name = document.createElement('span');
     name.className = 'agy-ga-quota-name';
     name.textContent = formatQuotaLabel(m.label);
+    name.title = name.textContent;
 
     var pct = typeof m.remainingPercent === 'number' ? m.remainingPercent : -1;
     var bar = document.createElement('div');

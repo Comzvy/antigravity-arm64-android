@@ -26,12 +26,14 @@ function createPickerButton(opts) {
   var valSpan = document.createElement('span');
   valSpan.className = 'agy-ai-picker-val';
   valSpan.textContent = opts.label || '';
+  if (opts.label) valSpan.title = opts.label;
   btn.appendChild(valSpan);
 
   if (opts.badge) {
     var bSpan = document.createElement('span');
     bSpan.className = opts.badgeCls || 'agy-orch-src-badge';
     bSpan.textContent = opts.badge;
+    bSpan.title = opts.badge;
     btn.appendChild(bSpan);
   }
 
@@ -208,11 +210,13 @@ function openOptionSheet(config) {
         var lbl = document.createElement('div');
         lbl.className = 'agy-picker-item-label';
         lbl.textContent = ch.label || '';
+        if (ch.label) lbl.title = ch.label;
         main.appendChild(lbl);
         if (ch.sub) {
           var subEl = document.createElement('div');
           subEl.className = 'agy-picker-item-sub';
           subEl.textContent = ch.sub;
+          subEl.title = ch.sub;
           main.appendChild(subEl);
         }
         cBtn.appendChild(main);
@@ -279,11 +283,13 @@ function openOptionSheet(config) {
         var lbl = document.createElement('div');
         lbl.className = 'agy-picker-item-label';
         lbl.textContent = it.label || '';
+        if (it.label) lbl.title = it.label;
         main.appendChild(lbl);
         if (it.sub) {
           var subEl = document.createElement('div');
           subEl.className = 'agy-picker-item-sub';
           subEl.textContent = it.sub;
+          subEl.title = it.sub;
           main.appendChild(subEl);
         }
         rowBtn.appendChild(main);
@@ -296,12 +302,14 @@ function openOptionSheet(config) {
             var eSpan = document.createElement('span');
             eSpan.className = 'agy-picker-effort-hint';
             eSpan.textContent = rightHint;
+            eSpan.title = rightHint;
             rWrap.appendChild(eSpan);
           }
           if (it.badge) {
             var bdg = document.createElement('span');
             bdg.className = it.badgeCls || 'agy-orch-src-badge';
             bdg.textContent = it.badge;
+            bdg.title = it.badge;
             rWrap.appendChild(bdg);
           }
           if (hasChildren) {
@@ -550,10 +558,66 @@ function openAiModelsModal(initialProvider, initialTab) {
 
   function isProfileUsable(p) {
     if (!p) return false;
+    if (isManagedLocalProfile(p)) {
+      return Boolean(p.baseUrl && p.baseUrl.trim());
+    }
     var hasKey = Boolean(p.apiKey && p.apiKey.trim());
     var hasCh = hasCustomHeadersConfigured(p);
     if (hasKey || hasCh) return true;
     return isKeylessProviderId(p.providerId) && Boolean(p.baseUrl && p.baseUrl.trim());
+  }
+
+  function syncManagedLocalProfilesFromFresh(targetCfg, freshCfg) {
+    if (!targetCfg || !Array.isArray(targetCfg.profiles)) return;
+    var freshProfiles = (freshCfg && Array.isArray(freshCfg.profiles)) ? freshCfg.profiles : [];
+    var freshLocalMap = {};
+    var freshLocalOrder = [];
+    freshProfiles.forEach(function (fp) {
+      if (isManagedLocalProfile(fp)) {
+        freshLocalMap[fp.id] = fp;
+        freshLocalOrder.push(fp.id);
+      }
+    });
+    var seen = {};
+    var merged = [];
+    targetCfg.profiles.forEach(function (p) {
+      if (!p) return;
+      if (isManagedLocalProfile(p)) {
+        var fresh = freshLocalMap[p.id];
+        if (!fresh) return;
+        seen[p.id] = true;
+        var updated = JSON.parse(JSON.stringify(fresh));
+        if (profilesDirty && typeof p.enabled === 'boolean') {
+          updated.enabled = p.enabled;
+        }
+        merged.push(updated);
+      } else {
+        merged.push(p);
+      }
+    });
+    freshLocalOrder.forEach(function (fid) {
+      if (!seen[fid]) {
+        merged.push(JSON.parse(JSON.stringify(freshLocalMap[fid])));
+      }
+    });
+    targetCfg.profiles = merged;
+  }
+
+  function reloadFreshConfigFromBridge(forceFull) {
+    var fresh = loadAiConfig();
+    if (!Array.isArray(fresh.profiles)) fresh.profiles = [];
+    if (forceFull || !profilesDirty) {
+      cfg = fresh;
+      if (!hybridMode && !cfg.enabled) {
+        cfg.enabled = true;
+      }
+      if (editingProfileId && !cfg.profiles.some(function (p) { return p && p.id === editingProfileId; })) {
+        editingProfileId = cfg.activeProfileId || (cfg.profiles[0] ? cfg.profiles[0].id : '');
+      }
+    } else {
+      syncManagedLocalProfilesFromFresh(cfg, fresh);
+    }
+    health = getAiProfileHealthFromBridge();
   }
 
   function hasCustomHeadersConfigured(p) {
@@ -729,6 +793,10 @@ function openAiModelsModal(initialProvider, initialTab) {
   function saveProfilesConfig() {
     if (isSaving) return;
 
+    // Reconcile fresh managed local profiles (e.g. written by LocalLlmManager.syncAiProfile)
+    // so saving Profiles/Edit never overwrites downloaded Local HF models or flags with a stale snapshot.
+    syncManagedLocalProfilesFromFresh(cfg, loadAiConfig());
+
     var validProfiles = cfg.profiles.filter(isProfileUsable);
     if (cfg.enabled && validProfiles.length === 0) {
       setStatus('err', 'Configure at least 1 profile with an API Key (or Base URL for Custom endpoints) first.');
@@ -824,7 +892,7 @@ function openAiModelsModal(initialProvider, initialTab) {
 
     var tabDefs = [
       { id: 'profiles', label: 'Profiles (' + cfg.profiles.length + ')' },
-      { id: 'edit', label: 'Edit Profile' },
+      { id: 'edit', label: 'Edit', title: 'Edit Profile' },
       { id: 'orchestrator', label: 'Orchestrator' },
       { id: 'local', label: 'Local HF' }
     ];
@@ -834,10 +902,14 @@ function openAiModelsModal(initialProvider, initialTab) {
       btn.type = 'button';
       btn.className = 'agy-ai-tab' + (activeTab === td.id ? ' active' : '');
       btn.textContent = td.label;
+      btn.title = td.title || td.label;
       btn.addEventListener('click', function () {
         if (activeTab === td.id) return;
         activeTab = td.id;
         statusMsg = '';
+        if (td.id !== 'local') {
+          reloadFreshConfigFromBridge(false);
+        }
         if (td.id === 'edit' && cfg.profiles.length === 0) {
           ensureAtLeastOneProfile();
           profilesDirty = true;
@@ -1422,9 +1494,14 @@ function openAiModelsModal(initialProvider, initialTab) {
       testAllBtn.textContent = isTestingAll ? 'Testing...' : 'Test All';
       testAllBtn.addEventListener('click', function () {
         if (isTestingAll) return;
-        var targets = cfg.profiles.filter(function (p) { return p && p.enabled !== false && isProfileUsable(p); });
+        var targets = cfg.profiles.filter(function (p) {
+          return p && p.enabled !== false && isProfileUsable(p) && !isManagedLocalProfile(p);
+        });
         if (targets.length === 0) {
-          setStatus('err', 'No enabled profiles with an API key or Base URL to test.');
+          var hasManagedLocal = cfg.profiles.some(function (p) { return p && p.enabled !== false && isManagedLocalProfile(p); });
+          setStatus('err', hasManagedLocal
+            ? 'No enabled cloud/API profiles to test (Local HF is managed in the Local HF tab).'
+            : 'No enabled profiles with an API key or Base URL to test.');
           return;
         }
         isTestingAll = true;
@@ -1592,8 +1669,9 @@ function openAiModelsModal(initialProvider, initialTab) {
 
     cfg.profiles.forEach(function (p, idx) {
       if (!p) return;
+      var isManagedLocal = isManagedLocalProfile(p);
       var pill = getProfilePillInfo(p);
-      var isEditing = curProf && curProf.id === p.id;
+      var isEditing = !isManagedLocal && curProf && curProf.id === p.id;
       var isActive = cfg.activeProfileId === p.id;
 
       var card = document.createElement('div');
@@ -1602,7 +1680,16 @@ function openAiModelsModal(initialProvider, initialTab) {
         + (isActive && !pill.hardBlocked ? ' active-prof' : '')
         + (pill.hardBlocked ? ' agy-ai-prof-card-exhausted' : '')
         + (p.enabled === false ? ' disabled-prof' : '');
+      if (isManagedLocal) {
+        card.setAttribute('data-agy-managed-local-card', p.id);
+      }
       card.addEventListener('click', function () {
+        if (isManagedLocal) {
+          activeTab = 'local';
+          statusMsg = '';
+          render();
+          return;
+        }
         editingProfileId = p.id;
         showKey = false;
         showCustomHeaders = false;
@@ -1621,7 +1708,7 @@ function openAiModelsModal(initialProvider, initialTab) {
       var enCb = document.createElement('input');
       enCb.type = 'checkbox';
       enCb.checked = p.enabled !== false;
-      enCb.title = 'Include in auto-failover pool';
+      enCb.title = isManagedLocal ? 'Enable Local HF models' : 'Include in auto-failover pool';
       enCb.addEventListener('click', function (ev) { ev.stopPropagation(); });
       enCb.addEventListener('change', function (ev) {
         p.enabled = ev.target.checked;
@@ -1644,11 +1731,15 @@ function openAiModelsModal(initialProvider, initialTab) {
       nameEl.className = 'agy-ai-prof-name';
       nameEl.setAttribute('data-agy-prof-name', p.id);
       nameEl.textContent = p.name || p.providerId;
+      nameEl.title = p.name || p.providerId || '';
 
       var provMeta = PROVIDER_META[p.providerId] || { shortName: p.providerId };
       var subEl = document.createElement('div');
       subEl.className = 'agy-ai-prof-sub';
-      subEl.textContent = provMeta.shortName + ' • ' + maskApiKey(p.apiKey);
+      subEl.textContent = isManagedLocal
+        ? 'Local HF • Managed by Local HF tab'
+        : (provMeta.shortName + ' • ' + maskApiKey(p.apiKey));
+      subEl.title = subEl.textContent;
 
       metaBox.appendChild(nameEl);
       metaBox.appendChild(subEl);
@@ -1659,7 +1750,7 @@ function openAiModelsModal(initialProvider, initialTab) {
 
       var pillSpan = document.createElement('span');
       pillSpan.className = 'agy-ai-pill ' + pill.cls;
-      pillSpan.textContent = pill.label;
+      pillSpan.textContent = isManagedLocal && pill.cls === 'ready' ? 'Managed Local' : pill.label;
       if (pill.untilMs > 0) {
         pillSpan.setAttribute('data-agy-cd-until', String(pill.untilMs));
         pillSpan.setAttribute('data-agy-cd-prefix', pill.prefix);
@@ -1685,28 +1776,44 @@ function openAiModelsModal(initialProvider, initialTab) {
           ev.stopPropagation();
           if (pill.hardBlocked) return;
           cfg.activeProfileId = p.id;
-          editingProfileId = p.id;
+          if (!isManagedLocal) editingProfileId = p.id;
           profilesDirty = true;
           render();
         });
         right.appendChild(setActBtn);
       }
 
-      var editBtn = document.createElement('button');
-      editBtn.type = 'button';
-      editBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-      editBtn.textContent = 'Edit';
-      editBtn.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-        editingProfileId = p.id;
-        showKey = false;
-        showCustomHeaders = false;
-        showProviderPicker = false;
-        modelFilterQuery = '';
-        activeTab = 'edit';
-        render();
-      });
-      right.appendChild(editBtn);
+      if (isManagedLocal) {
+        var manageLocalBtn = document.createElement('button');
+        manageLocalBtn.type = 'button';
+        manageLocalBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        manageLocalBtn.setAttribute('data-agy-manage-local-hf', '1');
+        manageLocalBtn.textContent = 'Local HF';
+        manageLocalBtn.title = 'Manage downloaded GGUF models and local engine settings in the Local HF tab';
+        manageLocalBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          activeTab = 'local';
+          statusMsg = '';
+          render();
+        });
+        right.appendChild(manageLocalBtn);
+      } else {
+        var editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          editingProfileId = p.id;
+          showKey = false;
+          showCustomHeaders = false;
+          showProviderPicker = false;
+          modelFilterQuery = '';
+          activeTab = 'edit';
+          render();
+        });
+        right.appendChild(editBtn);
+      }
 
       if (idx > 0) {
         var upBtn = document.createElement('button');
@@ -1742,42 +1849,44 @@ function openAiModelsModal(initialProvider, initialTab) {
         right.appendChild(dnBtn);
       }
 
-      var copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-      copyBtn.textContent = 'Copy';
-      copyBtn.title = 'Duplicate profile';
-      copyBtn.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-        var cloned = cloneProfile(p, cfg.profiles);
-        cfg.profiles.push(cloned);
-        editingProfileId = cloned.id;
-        profilesDirty = true;
-        activeTab = 'edit';
-        render();
-      });
-      right.appendChild(copyBtn);
-
-      if (cfg.profiles.length > 1) {
-        var delProfBtn = document.createElement('button');
-        delProfBtn.type = 'button';
-        delProfBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-        delProfBtn.textContent = 'Delete';
-        delProfBtn.title = 'Delete profile';
-        delProfBtn.addEventListener('click', function (ev) {
+      if (!isManagedLocal) {
+        var copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+        copyBtn.textContent = 'Copy';
+        copyBtn.title = 'Duplicate profile';
+        copyBtn.addEventListener('click', function (ev) {
           ev.stopPropagation();
-          cfg.profiles.splice(idx, 1);
+          var cloned = cloneProfile(p, cfg.profiles);
+          cfg.profiles.push(cloned);
+          editingProfileId = cloned.id;
           profilesDirty = true;
-          if (cfg.activeProfileId === p.id) {
-            var nextEn = cfg.profiles.find(function (x) { return x && x.enabled !== false; }) || cfg.profiles[0];
-            cfg.activeProfileId = nextEn ? nextEn.id : '';
-          }
-          if (editingProfileId === p.id) {
-            editingProfileId = cfg.profiles[0] ? cfg.profiles[0].id : '';
-          }
+          activeTab = 'edit';
           render();
         });
-        right.appendChild(delProfBtn);
+        right.appendChild(copyBtn);
+
+        if (cfg.profiles.length > 1) {
+          var delProfBtn = document.createElement('button');
+          delProfBtn.type = 'button';
+          delProfBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+          delProfBtn.textContent = 'Delete';
+          delProfBtn.title = 'Delete profile';
+          delProfBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            cfg.profiles.splice(idx, 1);
+            profilesDirty = true;
+            if (cfg.activeProfileId === p.id) {
+              var nextEn = cfg.profiles.find(function (x) { return x && x.enabled !== false; }) || cfg.profiles[0];
+              cfg.activeProfileId = nextEn ? nextEn.id : '';
+            }
+            if (editingProfileId === p.id) {
+              editingProfileId = cfg.profiles[0] ? cfg.profiles[0].id : '';
+            }
+            render();
+          });
+          right.appendChild(delProfBtn);
+        }
       }
 
       card.appendChild(right);
@@ -1875,6 +1984,36 @@ function openAiModelsModal(initialProvider, initialTab) {
     switcherRow.appendChild(profPickBtn);
     switcherRow.appendChild(newProfBtn);
     body.appendChild(switcherRow);
+
+    if (isManagedLocalProfile(curProf)) {
+      var managedSec = document.createElement('div');
+      managedSec.className = 'agy-ai-section';
+      managedSec.setAttribute('data-agy-managed-local-edit-guard', '1');
+      var mLbl = document.createElement('div');
+      mLbl.className = 'agy-ai-label';
+      mLbl.textContent = 'Managed by Local HF Tab';
+      var mHint = document.createElement('div');
+      mHint.className = 'agy-ai-hint';
+      mHint.textContent = 'This profile is automatically synced by the local llama.cpp runtime. Manage models, context window, reasoning budget, and tool limits in the Local HF tab to avoid corrupting local settings.';
+      var mBtnRow = document.createElement('div');
+      mBtnRow.className = 'agy-ai-row';
+      var openLocalBtn = document.createElement('button');
+      openLocalBtn.type = 'button';
+      openLocalBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+      openLocalBtn.setAttribute('data-agy-open-local-hf-tab', '1');
+      openLocalBtn.textContent = 'Open Local HF Tab';
+      openLocalBtn.addEventListener('click', function () {
+        activeTab = 'local';
+        statusMsg = '';
+        render();
+      });
+      mBtnRow.appendChild(openLocalBtn);
+      managedSec.appendChild(mLbl);
+      managedSec.appendChild(mHint);
+      managedSec.appendChild(mBtnRow);
+      body.appendChild(managedSec);
+      return;
+    }
 
     // Credentials & Endpoint Section
     var keySec = document.createElement('div');
@@ -2278,17 +2417,28 @@ function openAiModelsModal(initialProvider, initialTab) {
       var mName = document.createElement('div');
       mName.className = 'agy-ai-model-name';
       mName.textContent = m.displayName || m.modelId;
+      mName.title = m.displayName || m.modelId || '';
       var mId = document.createElement('div');
       mId.className = 'agy-ai-model-id';
       var ctxLabel = formatTokenCount(m.maxTokens);
       var effortsText = (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length > 0)
         ? ('Efforts: ' + m.supportedEfforts.map(formatEffortLabelJs).join(', '))
         : '';
-      mId.textContent = m.modelId
-        + (ctxLabel ? ' • ' + ctxLabel : '')
-        + (effortsText ? ' • ' + effortsText : '');
+      var mIdTxt = document.createElement('bdi');
+      mIdTxt.className = 'agy-ai-model-id-txt';
+      mIdTxt.textContent = m.modelId || '';
+      mId.appendChild(mIdTxt);
+      mId.title = m.modelId || '';
       info.appendChild(mName);
       info.appendChild(mId);
+      var mMetaText = [ctxLabel, effortsText].filter(Boolean).join(' • ');
+      if (mMetaText) {
+        var mMeta = document.createElement('div');
+        mMeta.className = 'agy-ai-model-meta';
+        mMeta.textContent = mMetaText;
+        mMeta.title = mMetaText;
+        info.appendChild(mMeta);
+      }
 
       left.appendChild(cb);
       left.appendChild(info);
@@ -2776,6 +2926,7 @@ function openAiModelsModal(initialProvider, initialTab) {
       sVal.textContent = effOpt
         ? (sMeta && sMeta.effortLabel ? (sMeta.baseName + ' (' + sMeta.effortLabel + ')') : effOpt.label)
         : 'Auto';
+      sVal.title = sVal.textContent;
       var sBadge = document.createElement('span');
       sBadge.className = 'agy-orch-src-badge ' + (effOpt ? (effOpt.isByok ? 'byok' : 'google') : '');
       sBadge.textContent = effOpt ? (effOpt.isByok ? 'Custom API Key' : 'Google Account') : 'Auto';

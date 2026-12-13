@@ -173,7 +173,8 @@ function ensureVoiceHud() {
       "  100% { box-shadow: 0 0 0 0 transparent; }",
       "}",
       ".agy-voice-hud-text {",
-      "  flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
+      "  flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical;",
+      "  -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;",
       "}"
     ].join("\n");
     (document.head || document.documentElement).appendChild(st);
