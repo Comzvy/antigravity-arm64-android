@@ -38,18 +38,28 @@ function invalidateAccountsCache() {
   cachedAccountsAt = 0;
 }
 
+function schedulePendingBannerRefresh() {
+  if (typeof document !== 'undefined' && typeof document.getElementById === 'function' &&
+      typeof GA_BANNER_ID === 'string' && document.getElementById(GA_BANNER_ID) &&
+      typeof refreshGoogleAccountsUi === 'function') {
+    setTimeout(function () { refreshGoogleAccountsUi(true); }, 0);
+  }
+}
+
 function installCacheInvalidationListeners() {
   try {
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') {
           invalidateAccountsCache();
+          schedulePendingBannerRefresh();
         }
       });
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('agy:host-resume', function () {
         invalidateAccountsCache();
+        schedulePendingBannerRefresh();
       });
     }
   } catch (_) {}
@@ -665,6 +675,10 @@ function onUserStatus(userStatus, _store, agentService, refreshFn, helpers) {
   setTimeout(function () {
     try {
       if (myGen !== quotaGeneration) return;
+      var wasPending = !!(cachedAccountsState && cachedAccountsState.pendingAddAccount);
+      if (wasPending) {
+        invalidateAccountsCache();
+      }
       var active = getActiveAccountFromBridge();
       var incomingEmail = (userStatus.email || '').trim();
       if (active && active.email && incomingEmail && incomingEmail.toLowerCase() !== active.email.toLowerCase()) {
@@ -681,7 +695,7 @@ function onUserStatus(userStatus, _store, agentService, refreshFn, helpers) {
       };
       if (Date.now() < suppressPassiveQuotaUntilMs && latestQuotaBuckets.length === 0) {
         if (typeof refreshGoogleAccountsUi === 'function') {
-          refreshGoogleAccountsUi();
+          refreshGoogleAccountsUi(wasPending);
         }
         return;
       }
@@ -689,7 +703,7 @@ function onUserStatus(userStatus, _store, agentService, refreshFn, helpers) {
       refreshLiveQuota(false);
 
       if (typeof refreshGoogleAccountsUi === 'function') {
-        refreshGoogleAccountsUi();
+        refreshGoogleAccountsUi(wasPending);
       }
     } catch (_) {}
   }, 0);

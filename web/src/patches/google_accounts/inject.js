@@ -6,6 +6,7 @@
 var GA_CARD_MARKER = 'data-agy-google-accounts-card';
 var GA_LOGIN_BTN_MARKER = 'data-agy-google-accounts-login-btn';
 var GA_BANNER_ID = 'agy-google-accounts-banner';
+var pendingBannerPollTimer = 0;
 
 function getSummaryText(data) {
   var accounts = Array.isArray(data.accounts) ? data.accounts : [];
@@ -83,14 +84,36 @@ function findSettingsStack(el) {
   return null;
 }
 
+function stopPendingBannerPoll() {
+  if (pendingBannerPollTimer) {
+    clearInterval(pendingBannerPollTimer);
+    pendingBannerPollTimer = 0;
+  }
+}
+
+function startPendingBannerPoll() {
+  if (pendingBannerPollTimer) return;
+  pendingBannerPollTimer = setInterval(function () {
+    if (typeof document === 'undefined' || !document.getElementById(GA_BANNER_ID)) {
+      stopPendingBannerPoll();
+      return;
+    }
+    if (document.visibilityState !== 'hidden') {
+      refreshGoogleAccountsUi(true);
+    }
+  }, 2000);
+}
+
 function updateFloatingBanner(data) {
   var existing = document.getElementById(GA_BANNER_ID);
   var showPending = !!(data && data.pendingAddAccount);
 
   if (!showPending) {
+    stopPendingBannerPoll();
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
     return;
   }
+  startPendingBannerPoll();
 
   ensureGaStyles();
   if (!existing) {
