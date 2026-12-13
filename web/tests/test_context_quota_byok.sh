@@ -26,6 +26,12 @@ grep -Fq '__agCloudRemoteByokFilterPatch' "$WEB_DIR/generated/main.js" || {
     echo "__agCloudRemoteByokFilterPatch missing from generated/main.js" >&2; exit 1; }
 grep -Fq 'Local / Desktop only' "$WEB_DIR/generated/main.js" || {
     echo "'Local / Desktop only' label missing from generated/main.js" >&2; exit 1; }
+grep -Fq '(_isLoc()?12E4:2E4)' "$WEB_DIR/generated/main.js" || {
+    echo "Local HF 120s stream stall watchdog widening missing from generated/main.js" >&2; exit 1; }
+grep -Fq '"local-hf-section-header"' "$WEB_DIR/generated/main.js" || {
+    echo "Local HF Model Picker section missing from generated/main.js" >&2; exit 1; }
+grep -Fq '_isLocalHf?"Local HF":"Custom API Key"' "$WEB_DIR/generated/main.js" || {
+    echo "Local HF badge in context indicator missing from generated/main.js" >&2; exit 1; }
 
 # 3. Verify Java BYOK usageMetadata enhancements (when repo app/ is accessible)
 if [ -f "$REPO_ROOT/app/src/main/java/com/agy/ai/GeminiWireTranslator.java" ]; then
@@ -871,6 +877,102 @@ async function run() {
       assert.ok(!v.includes(passphrase), `passphrase leaked into localStorage[${k}]`);
     }
   }
+
+  // -------------------------------------------------------------------------
+  // D. Local HF watchdog threshold (120s local vs 20s cloud) & model classification
+  // -------------------------------------------------------------------------
+  {
+    const patchedMain = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
+    assert.ok(patchedMain.includes('window.__agConvModelIds'), 'ERd/gNd must record per-conversation modelId');
+    assert.ok(patchedMain.includes('(_isLoc()?12E4:2E4)'), 'Watchdog must use 120s for Local HF and 20s for cloud');
+    assert.ok(patchedMain.includes('groupName:"Local HF"'), 'sRd must group Local HF models separately from Custom API Key');
+    assert.ok(patchedMain.includes('_isLocalHf?"Local HF":"Custom API Key"'), 'gNd must label Local HF models as Local HF');
+
+    // Verify exact predicate behavior matches patched expression
+    const isLocalHf = (o) => !!(o && typeof o.modelId === 'string' && o.modelId.indexOf('agy-byok::local-huggingface::') === 0);
+    const stallThresholdMs = (convId, convMap, activeModelId) => {
+      const m = (convMap && convMap[convId]) || activeModelId || '';
+      return (typeof m === 'string' && m.indexOf('agy-byok::local-huggingface::') === 0) ? 12e4 : 2e4;
+    };
+    assert.equal(isLocalHf({ modelId: 'agy-byok::local-huggingface::qwen3-1.7b' }), true);
+    assert.equal(isLocalHf({ modelId: 'agy-byok::openai::gpt-4o' }), false);
+    assert.equal(stallThresholdMs('c1', { c1: 'agy-byok::local-huggingface::qwen3-1.7b' }, ''), 120000);
+    assert.equal(stallThresholdMs('c2', { c2: 'agy-byok::openai::gpt-4o' }, 'agy-byok::local-huggingface::qwen3-1.7b'), 20000);
+    assert.equal(stallThresholdMs('c3', {}, 'agy-byok::local-huggingface::qwen3-4b'), 120000);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// E. Hybrid Orchestrator auto-pick ranking (BYOK planner/executor)
+// ---------------------------------------------------------------------------
+{
+  const modalSrc = fs.readFileSync(path.join(webDir, 'src/patches/ai_models_menu/modal.js'), 'utf8');
+  const fnMatch = modalSrc.match(/function pickPreferredOrchOption\(list, wantByok\) \{[\s\S]*?\n    \}/);
+  assert.ok(fnMatch, 'pickPreferredOrchOption must exist in modal.js');
+  const makePicker = (oState) => new Function('oState', `return (${fnMatch[0]});`)(oState);
+
+  // Kimi-style effort entry (supportedEfforts [low,high], defaultEffort high) vs a
+  // plain DeepSeek entry with no effort variant. The plain entry must win.
+  const kimi = { value: 2501, modelId: 'agy-byok::tokenplan::kimi', isByok: true, effort: 'high', defaultEffort: 'high' };
+  const deepseek = { value: 2502, modelId: 'agy-byok::tokenplan::deepseek', isByok: true, effort: '', defaultEffort: '' };
+  const googlePro = { value: 1001, modelId: 'gemini-2.5-pro', isByok: false, effort: 'high', defaultEffort: 'high' };
+
+  const pickNoSelection = makePicker({ selectedModelId: '' });
+  assert.equal(pickNoSelection([kimi, deepseek], true), deepseek,
+    'A plain BYOK entry must outrank an effort variant when no chat model is selected');
+
+  // The model actually in use must win over both.
+  const pickKimi = makePicker({ selectedModelId: kimi.modelId });
+  assert.equal(pickKimi([deepseek, kimi], true), kimi,
+    'The currently selected BYOK model must win even if it is an effort variant');
+  const pickDeepseek = makePicker({ selectedModelId: deepseek.modelId });
+  assert.equal(pickDeepseek([kimi, deepseek], true), deepseek,
+    'The currently selected plain BYOK model must win over an effort variant');
+
+  // Google-side ranking must stay unchanged (defaultEffort still ranks first).
+  const googleLow = { value: 1002, modelId: 'gemini-2.5-flash', isByok: false, effort: 'low', defaultEffort: '' };
+  assert.equal(pickNoSelection([googleLow, googlePro], false), googlePro,
+    'Google-side ranking must still prefer the defaultEffort variant');
+  assert.equal(pickNoSelection([kimi, deepseek], false), null,
+    'A Google-side pick must never return a BYOK option');
+}
+
+// ---------------------------------------------------------------------------
+// F. Hybrid Orchestrator saved-pair replay is one-shot and success-gated
+// ---------------------------------------------------------------------------
+{
+  const patchedMain = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
+  assert.ok(patchedMain.includes('window.__agHybReplayDone'),
+    'Replay must be latched so a failed write cannot re-arm every effect tick');
+  const replay = patchedMain.slice(patchedMain.indexOf('window.__agHybReplayDone'),
+    patchedMain.indexOf('window.__agHybReplayDone') + 900);
+  assert.ok(replay.includes('window.__agHybReplayDone=!0'),
+    'Replay latch must be set before the await');
+  assert.ok(replay.includes('if(!_ok)return'),
+    'Replay must dispatch only when setModels resolves truthy (setModels resolves false, never rejects)');
+
+  // Behavioral model of the guard: at most one dispatch even when setModels fails.
+  // Modelled synchronously (top-level block, so no await here).
+  let dispatches = 0;
+  const runReplay = (state, setModelsSync) => {
+    const win = state.win;
+    if (win.__agHybReplayDone) return;
+    const cfg = state.cfg;
+    if (!(cfg && cfg.enabled === true && state.pv === 0 && state.ev === 0)) return;
+    const pp = Number(cfg.plannerValue || 0), pe = Number(cfg.executorValue || 0);
+    if (!pp && !pe) return;
+    win.__agHybReplayDone = true;
+    if (!setModelsSync(pp, pe)) return;
+    dispatches++;
+  };
+  const failing = { win: {}, cfg: { enabled: true, plannerValue: 2501, executorValue: 2502 }, pv: 0, ev: 0 };
+  for (let i = 0; i < 5; i++) runReplay(failing, () => false);
+  assert.equal(dispatches, 0, 'A failing setModels must never dispatch (no loop)');
+  const succeeding = { win: {}, cfg: { enabled: true, plannerValue: 2501, executorValue: 2502 }, pv: 0, ev: 0 };
+  for (let i = 0; i < 5; i++) runReplay(succeeding, () => true);
+  assert.equal(dispatches, 1, 'Replay must dispatch exactly once across repeated effect runs');
+  runReplay({ win: {}, cfg: { enabled: false, plannerValue: 2501, executorValue: 2502 }, pv: 0, ev: 0 }, () => true);
+  assert.equal(dispatches, 1, 'Replay must not resurrect a pair after Hybrid was turned OFF');
 }
 
 run().then(() => {

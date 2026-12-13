@@ -2748,10 +2748,26 @@ function openAiModelsModal(initialProvider, initialTab) {
     function pickPreferredOrchOption(list, wantByok) {
       var cand = list.filter(function (o) { return o && (!!o.isByok === wantByok); });
       if (cand.length === 0) return null;
-      return cand.find(function (o) { return o.effort && o.defaultEffort && o.effort === o.defaultEffort; })
+      var byEffort = function (o) { return !o.effort || o.effort === 'none'; };
+      if (!wantByok) {
+        return cand.find(function (o) { return o.effort && o.defaultEffort && o.effort === o.defaultEffort; })
+          || cand.find(function (o) { return o.effort === 'high'; })
+          || cand.find(function (o) { return o.effort === 'medium'; })
+          || cand.find(function (o) { return o.effort && o.effort !== 'none'; })
+          || cand[0];
+      }
+      // BYOK: prefer the model actually in use, then a plain entry with no effort
+      // variant, and only then effort variants (which would otherwise win just for
+      // declaring a defaultEffort and silently replace the user's chosen model).
+      var selectedId = oState.selectedModelId || '';
+      var sel = selectedId
+        ? cand.find(function (o) { return o.modelId === selectedId; })
+        : null;
+      if (sel) return sel;
+      return cand.find(byEffort)
+        || cand.find(function (o) { return o.effort && o.defaultEffort && o.effort === o.defaultEffort; })
         || cand.find(function (o) { return o.effort === 'high'; })
         || cand.find(function (o) { return o.effort === 'medium'; })
-        || cand.find(function (o) { return o.effort && o.effort !== 'none'; })
         || cand[0];
     }
 
