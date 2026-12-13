@@ -233,8 +233,7 @@ public final class GoogleAccountManager {
             state.pendingAddAccount = true;
             saveStateLocked(app, state);
 
-            File tokenFile = OAuthTokenStore.tokenFile(app);
-            if (tokenFile != null && tokenFile.exists() && !tokenFile.delete()) {
+            if (!OAuthTokenStore.deleteTokenFiles(app)) {
                 Log.w(TAG, "Could not delete disk token file before adding account");
             }
             Log.i(TAG, "Starting add-account flow (previous=" + state.previousAccountId + ")");
@@ -317,8 +316,7 @@ public final class GoogleAccountManager {
             state.pendingAddAccount = false;
             state.activeAccountId = "";
             saveStateLocked(app, state);
-            File tokenFile = OAuthTokenStore.tokenFile(app);
-            if (tokenFile != null && tokenFile.exists() && !tokenFile.delete()) {
+            if (!OAuthTokenStore.deleteTokenFiles(app)) {
                 Log.w(TAG, "Could not delete disk token file when entering BYOK mode");
             }
         }
@@ -600,10 +598,7 @@ public final class GoogleAccountManager {
                         replacement.lastUsedAtMs = now;
                         needRestart = true;
                     } else {
-                        File tf = OAuthTokenStore.tokenFile(app);
-                        if (tf != null && tf.exists()) {
-                            tf.delete();
-                        }
+                        OAuthTokenStore.deleteTokenFiles(app);
                         needRestart = true;
                     }
                 }
@@ -679,33 +674,45 @@ public final class GoogleAccountManager {
     }
 
     private static String readDiskTokenLocked(Context app) {
-        File file = OAuthTokenStore.tokenFile(app);
-        if (file == null || !file.isFile() || file.length() == 0L) {
-            return "";
+        for (File file : new File[]{
+                OAuthTokenStore.unifiedTokenFile(app),
+                OAuthTokenStore.legacyTokenFile(app)
+        }) {
+            if (file == null || !file.isFile() || file.length() == 0L) {
+                continue;
+            }
+            try (FileInputStream in = new FileInputStream(file)) {
+                String raw = IoUtil.readAll(in, "UTF-8");
+                if (raw != null && GoogleAccountPool.isValidTokenJson(raw)) {
+                    return raw;
+                }
+            } catch (Exception ignored) {
+            }
         }
-        try (FileInputStream in = new FileInputStream(file)) {
-            String raw = IoUtil.readAll(in, "UTF-8");
-            return raw != null ? raw : "";
-        } catch (Exception e) {
-            return "";
-        }
+        return "";
     }
 
     private static boolean writeDiskTokenLocked(Context app, String tokenJson) {
         if (!GoogleAccountPool.isValidTokenJson(tokenJson)) {
             return false;
         }
-        File file = OAuthTokenStore.tokenFile(app);
-        if (file == null) {
+        File unified = OAuthTokenStore.unifiedTokenFile(app);
+        if (unified == null) {
             return false;
         }
         try {
-            File parent = file.getParentFile();
+            File parent = unified.getParentFile();
             if (parent != null && !parent.exists()) {
                 parent.mkdirs();
             }
-            AtomicFileWriter.writeText(file, tokenJson);
-            applyPrivateMode(file);
+            AtomicFileWriter.writeText(unified, tokenJson);
+            applyPrivateMode(unified);
+            // Keep legacy path consistent if it exists (or remove stale copy).
+            File legacy = OAuthTokenStore.legacyTokenFile(app);
+            if (legacy != null && legacy.exists() && !legacy.delete()) {
+                AtomicFileWriter.writeText(legacy, tokenJson);
+                applyPrivateMode(legacy);
+            }
             return true;
         } catch (Exception e) {
             Log.w(TAG, "Failed to write disk OAuth token: " + e.getMessage());

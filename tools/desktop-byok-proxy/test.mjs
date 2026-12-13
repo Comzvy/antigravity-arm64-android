@@ -2538,11 +2538,9 @@ async function run() {
 
     // 5. Placeholder catalog enums (MODEL_PLACEHOLDER_M15xx) must map back to their BYOK key
     let seenModel = '';
-    const mockOk = await startMockServer(async (req, res) => {
-      let body = '';
-      for await (const chunk of req) body += chunk;
+    const mockOk = await startMockServer(async (req, res, bodyStr) => {
       try {
-        seenModel = JSON.parse(body).model || '';
+        seenModel = JSON.parse(bodyStr).model || '';
       } catch {
         seenModel = '';
       }
@@ -2606,6 +2604,30 @@ async function run() {
           });
           assert.equal(badRes.status, 400, `${label}: unmapped placeholder slot fails fast with 400 (not upstream 404)`);
           assert.ok(/Unknown BYOK model slot/i.test(badRes.text), `${label}: unmapped slot returns actionable error`);
+
+          seenModel = '';
+          const prefRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: 'models/agy-byok::p_ph::gpt-4.1',
+              request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+            }),
+          });
+          assert.equal(prefRes.status, 200, `${label}: models/agy-byok:: prefix routes to BYOK profile`);
+          assert.equal(seenModel, 'gpt-4.1', `${label}: models/agy-byok:: sends real upstream model`);
+
+          seenModel = '';
+          const orchRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: 'MODEL_PLACEHOLDER_M1650',
+              request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+            }),
+          });
+          assert.equal(orchRes.status, 200, `${label}: uncached M1650 orchestrator falls back to active BYOK profile`);
+          assert.equal(seenModel, 'gpt-4.1', `${label}: uncached M1650 orchestrator routes to gpt-4.1`);
         } finally {
           await p.stop();
         }

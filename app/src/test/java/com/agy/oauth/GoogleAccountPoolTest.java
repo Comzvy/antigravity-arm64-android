@@ -282,13 +282,64 @@ public final class GoogleAccountPoolTest {
                 GoogleAccountPool.resolveActiveMetadataTarget(state, "alice@gmail.com"));
     }
 
-    public static void main(String[] args) {
+    private static void testUnifiedAndLegacyTokenStoreResolution() throws Exception {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("agy-tokstore-");
+        try {
+            java.io.File filesDir = root.toFile();
+            java.io.File geminiDir = new java.io.File(filesDir, OAuthConstants.TOKEN_DIR);
+            assertTrue("mkdir .gemini", geminiDir.mkdirs());
+
+            java.io.File unified = new java.io.File(geminiDir, OAuthConstants.TOKEN_NAME_UNIFIED);
+            java.io.File legacy = new java.io.File(geminiDir, OAuthConstants.TOKEN_NAME);
+            java.io.File session = new java.io.File(geminiDir, OAuthConstants.TOKEN_NAME_UNIFIED_SESSION);
+
+            assertFalse("empty dir has no token", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+            assertEq("defaults to unified path", unified, OAuthTokenStore.resolveTokenFile(filesDir));
+
+            // Null placeholder in unified must not count as a valid token
+            java.nio.file.Files.write(unified.toPath(), "{\"token\":null}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertFalse("placeholder unified token is false", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+
+            // Legacy valid token works as fallback when unified is placeholder
+            String legacyTok = makeToken("legacy@gmail.com", "acc-l", "ref-l");
+            java.nio.file.Files.write(legacy.toPath(), legacyTok.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertTrue("legacy fallback detected", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+            assertEq("resolves legacy while unified is null placeholder", legacy, OAuthTokenStore.resolveTokenFile(filesDir));
+
+            // Valid unified token takes precedence over legacy
+            String unifiedTok = "{\"token\":{\"access_token\": \"acc-u\",\"refresh_token\": \"ref-u\"},\"unified\":true,\"id_token_email\": \"u@gmail.com\"}";
+            java.nio.file.Files.write(unified.toPath(), unifiedTok.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertTrue("unified token detected", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+            assertEq("prefers unified over legacy", unified, OAuthTokenStore.resolveTokenFile(filesDir));
+
+            // deleteTokenFilesInFilesDir removes unified, legacy, and unified-session
+            java.nio.file.Files.write(session.toPath(), new byte[0]);
+            assertTrue("deleteTokenFilesInFilesDir succeeds", OAuthTokenStore.deleteTokenFilesInFilesDir(filesDir));
+            assertFalse("unified deleted", unified.exists());
+            assertFalse("legacy deleted", legacy.exists());
+            assertFalse("session deleted", session.exists());
+            assertFalse("hasToken false after delete", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+        } finally {
+            for (java.io.File f : new java.io.File[]{
+                    new java.io.File(root.toFile(), ".gemini/" + OAuthConstants.TOKEN_NAME_UNIFIED),
+                    new java.io.File(root.toFile(), ".gemini/" + OAuthConstants.TOKEN_NAME),
+                    new java.io.File(root.toFile(), ".gemini/" + OAuthConstants.TOKEN_NAME_UNIFIED_SESSION),
+                    new java.io.File(root.toFile(), ".gemini"),
+                    root.toFile()
+            }) {
+                f.delete();
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
         testTokenValidationAndEmailExtraction();
         testUpsertDeduplicationAndPriority();
         testCooldownAndCandidateSelection();
         testOAuthPromptAndLogDetection();
         testClaudeGuardAndPerModelSelection();
         testResolveActiveMetadataTarget();
+        testUnifiedAndLegacyTokenStoreResolution();
         System.out.println("GoogleAccountPoolTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

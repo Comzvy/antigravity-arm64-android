@@ -117,6 +117,10 @@ public final class AppFileProviderTest {
             Files.write(accountsTmp, "{}".getBytes(StandardCharsets.UTF_8));
             Path oauthToken = geminiDir.resolve("jetski-standalone-oauth-token");
             Files.write(oauthToken, "tok".getBytes(StandardCharsets.UTF_8));
+            Path oauthTokenUnified = geminiDir.resolve("jetski-standalone-oauth-token-unified");
+            Files.write(oauthTokenUnified, "tok-unified".getBytes(StandardCharsets.UTF_8));
+            Path oauthTokenUnifiedSession = geminiDir.resolve("jetski-standalone-oauth-token-unified-session");
+            Files.write(oauthTokenUnifiedSession, "".getBytes(StandardCharsets.UTF_8));
             Path gwToken = logsDir.resolve("gateway.token");
             Files.write(gwToken, "deadbeef".getBytes(StandardCharsets.UTF_8));
             Path browserState = logsDir.resolve("agent_browser.state");
@@ -159,6 +163,8 @@ public final class AppFileProviderTest {
             assertBlocked(".gemini/agy-google-accounts.json", accountsVault.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked(".gemini/agy-google-accounts.json.tmp", accountsTmp.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("jetski-standalone-oauth-token", oauthToken.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked("jetski-standalone-oauth-token-unified", oauthTokenUnified.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked("jetski-standalone-oauth-token-unified-session", oauthTokenUnifiedSession.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("logs/gateway.token", gwToken.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("logs/agent_browser.state", browserState.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("DevToolsActivePort", devToolsPort.toString(), fFiles, fCache, fAppData, fExt);

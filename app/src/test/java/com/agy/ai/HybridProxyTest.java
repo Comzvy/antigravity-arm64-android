@@ -1434,6 +1434,29 @@ public final class HybridProxyTest {
         assertEq("low slot rejected", -1, CloudCodeHybridProxy.parsePlaceholderSlot("MODEL_PLACEHOLDER_M12"));
         assertEq("garbage rejected", -1, CloudCodeHybridProxy.parsePlaceholderSlot("MODEL_PLACEHOLDER_Mabc"));
         assertEq("null rejected", -1, CloudCodeHybridProxy.parsePlaceholderSlot(null));
+
+        assertEq("normalizeByokModelKey strips models/ prefix",
+                "agy-byok::auto::tokenplan/deepseek-v4.1",
+                CloudCodeHybridProxy.normalizeByokModelKey("models/agy-byok::auto::tokenplan/deepseek-v4.1"));
+        assertEq("normalizeByokModelKey strips resource path prefix",
+                "agy-byok::p1::gpt-4.1",
+                CloudCodeHybridProxy.normalizeByokModelKey("projects/x/locations/y/models/agy-byok::p1::gpt-4.1"));
+        assertEq("normalizeByokModelKey keeps direct key unchanged",
+                "agy-byok::auto::deepseek-chat",
+                CloudCodeHybridProxy.normalizeByokModelKey("  agy-byok::auto::deepseek-chat  "));
+        assertEq("normalizeByokModelKey leaves google model unchanged",
+                "gemini-2.5-pro",
+                CloudCodeHybridProxy.normalizeByokModelKey("gemini-2.5-pro"));
+
+        CloudCodeHybridProxy.setOrchestratorStateForTest(true, false, null);
+        java.io.ByteArrayOutputStream uninitOrchResp = new java.io.ByteArrayOutputStream();
+        byte[] orchBody = "{\"model\":\"MODEL_PLACEHOLDER_M1650\",\"request\":{\"contents\":[]}}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        CloudCodeHybridProxy.handle(null, "POST", "/v1internal:generateContent",
+                new java.util.HashMap<String, String>(), orchBody, null, uninitOrchResp, true);
+        String uninitOrchStr = new String(uninitOrchResp.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEq("uninitialized synthetic orchestrator returns HTTP 400 (never upstream 404)",
+                Boolean.TRUE, uninitOrchStr.startsWith("HTTP/1.1 400 "));
     }
 
     private static void testLoopbackContextDetectionAndModelParsing() throws Exception {

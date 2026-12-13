@@ -5025,6 +5025,30 @@ export function createHybridProxyServer(options = {}) {
     }
   }
 
+  function normalizeByokModelKey(rawModel) {
+    if (typeof rawModel !== 'string') return '';
+    const m = rawModel.trim();
+    const idx = m.indexOf(BYOK_MODEL_PREFIX);
+    if (idx === 0 || (idx > 0 && m[idx - 1] === '/')) {
+      return m.slice(idx);
+    }
+    return m;
+  }
+
+  function resolveFallbackByokKeyFromConfig() {
+    const curState = reloadStateIfNeeded();
+    const cfg = curState.config;
+    if (!cfg) return '';
+    const multiMode = Boolean(cfg.multiProviderMode || cfg.activeProvider === 'multi');
+    const profiles = getUsableProfilesForHybrid(cfg, health);
+    for (const spec of profiles) {
+      if (!spec || !Array.isArray(spec.enabledModelIds) || spec.enabledModelIds.length === 0) continue;
+      const targetPid = !multiMode ? AUTO_PROFILE_ID : spec.id;
+      return makeByokModelKey(targetPid, spec.enabledModelIds[0]);
+    }
+    return '';
+  }
+
   async function handleModelInference(req, res, subPath, plainBodyBuf, signal) {
     let bodyStr = plainBodyBuf.toString('utf8');
     let reqJson = {};
@@ -5034,7 +5058,7 @@ export function createHybridProxyServer(options = {}) {
       reqJson = {};
     }
 
-    let model = typeof reqJson.model === 'string' ? reqJson.model.trim() : '';
+    let model = normalizeByokModelKey(typeof reqJson.model === 'string' ? reqJson.model : '');
     if (
       model === BYOK_ORCHESTRATOR_MODEL_ID ||
       (!runtimeState.hasNativeEnabledOrchestrator && model === 'gemini-pro-orchestrator')
@@ -5052,7 +5076,7 @@ export function createHybridProxyServer(options = {}) {
 
     const placeholderSlot = parsePlaceholderSlot(model);
     if (placeholderSlot === BYOK_ORCHESTRATOR_SLOT) {
-      model = runtimeState.syntheticOrchestratorFallbackModel || model;
+      model = runtimeState.syntheticOrchestratorFallbackModel || BYOK_ORCHESTRATOR_MODEL_ID;
     } else if (placeholderSlot >= 0) {
       const placeholderKey = resolvePlaceholderModelKey(model, reloadStateIfNeeded().slotMap);
       if (!placeholderKey) {
@@ -5064,6 +5088,20 @@ export function createHybridProxyServer(options = {}) {
         return;
       }
       model = placeholderKey;
+    }
+    model = normalizeByokModelKey(model);
+    if (model === BYOK_ORCHESTRATOR_MODEL_ID) {
+      const fallbackByok = resolveFallbackByokKeyFromConfig();
+      if (fallbackByok) {
+        model = fallbackByok;
+      } else {
+        writeHttpJsonError(
+          res,
+          400,
+          'Hybrid Orchestrator has no active fallback model. Refresh models or re-select a model in the Model Picker.',
+        );
+        return;
+      }
     }
 
     if (model.startsWith(BYOK_MODEL_PREFIX)) {

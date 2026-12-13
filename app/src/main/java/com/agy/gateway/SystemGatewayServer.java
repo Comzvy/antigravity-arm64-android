@@ -33,6 +33,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -85,22 +87,81 @@ public final class SystemGatewayServer {
     private static final long EXECUTOR_KEEP_ALIVE_SEC = 60L;
 
     private final ExecutorService executor = createBoundedExecutor();
+    private final ExecutorService tunnelPumpExecutor = createTunnelPumpExecutor();
+
+    /**
+     * Bounded queue that prefers scaling worker threads up to {@link #EXECUTOR_MAX_POOL_SIZE}
+     * before buffering waiting connections. Prevents 4 long-lived {@code CONNECT} tunnels from
+     * starving subsequent HTTPS/OAuth requests inside a 64-slot FIFO queue.
+     */
+    private static final class ScalingQueue extends LinkedBlockingQueue<Runnable> {
+        private volatile ThreadPoolExecutor owner;
+
+        ScalingQueue(int capacity) {
+            super(capacity);
+        }
+
+        void setOwner(ThreadPoolExecutor owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public boolean offer(Runnable r) {
+            ThreadPoolExecutor exec = owner;
+            if (exec != null && exec.getPoolSize() < exec.getMaximumPoolSize()) {
+                return false;
+            }
+            return super.offer(r);
+        }
+
+        boolean forceOffer(Runnable r) {
+            return super.offer(r);
+        }
+    }
 
     public static ThreadPoolExecutor createBoundedExecutor() {
+        ScalingQueue queue = new ScalingQueue(EXECUTOR_QUEUE_CAPACITY);
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 EXECUTOR_CORE_POOL_SIZE,
                 EXECUTOR_MAX_POOL_SIZE,
                 EXECUTOR_KEEP_ALIVE_SEC,
                 TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(EXECUTOR_QUEUE_CAPACITY),
+                queue,
                 r -> {
                     Thread t = new Thread(r, "AgyGatewayWorker");
                     t.setDaemon(true);
                     return t;
                 },
-                new ThreadPoolExecutor.AbortPolicy());
+                new RejectedExecutionHandler() {
+                    @Override
+                    public void rejectedExecution(Runnable r, ThreadPoolExecutor exec) {
+                        if (exec.isShutdown() || !queue.forceOffer(r)) {
+                            throw new RejectedExecutionException("Gateway worker pool saturated");
+                        }
+                    }
+                });
+        queue.setOwner(pool);
         pool.allowCoreThreadTimeOut(true);
         return pool;
+    }
+
+    /**
+     * Dedicated bounded pool for {@code CONNECT} client-to-upstream pumps so tunnel relay
+     * threads never contend with or deadlock against {@link #executor} accept workers.
+     */
+    public static ThreadPoolExecutor createTunnelPumpExecutor() {
+        return new ThreadPoolExecutor(
+                0,
+                EXECUTOR_MAX_POOL_SIZE * 2,
+                EXECUTOR_KEEP_ALIVE_SEC,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "AgyGatewayTunnelPump");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
     }
 
     private volatile boolean running = false;
@@ -345,6 +406,7 @@ public final class SystemGatewayServer {
             dispatcher.releaseResources();
         }
         executor.shutdownNow();
+        tunnelPumpExecutor.shutdownNow();
         logInfo("System Gateway stopped.");
     }
 
@@ -421,7 +483,7 @@ public final class SystemGatewayServer {
 
             if ("CONNECT".equals(method)) {
                 LoopbackHttpProxy.handleConnect(
-                        path, headersMap, sock, in, out, port, executor, TUNNEL_ACTIVITY_CALLBACK);
+                        path, headersMap, sock, in, out, port, tunnelPumpExecutor, TUNNEL_ACTIVITY_CALLBACK);
                 return;
             }
 

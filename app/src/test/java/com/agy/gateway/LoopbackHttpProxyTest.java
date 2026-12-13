@@ -9,8 +9,10 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -807,6 +809,106 @@ public final class LoopbackHttpProxyTest {
         }
     }
 
+    private static void testConcurrentConnectTunnelsDoNotStarveGatewayPool() throws Exception {
+        final int tunnelCount = 8; // Must exceed SystemGatewayServer corePoolSize (4)
+        java.util.concurrent.ThreadPoolExecutor acceptPool = SystemGatewayServer.createBoundedExecutor();
+        java.util.concurrent.ThreadPoolExecutor pumpPool = SystemGatewayServer.createTunnelPumpExecutor();
+        ExecutorService upstreamPool = Executors.newCachedThreadPool();
+        try (ServerSocket upstreamServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+             ServerSocket proxyServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+            final int upstreamPort = upstreamServer.getLocalPort();
+            final int proxyPort = proxyServer.getLocalPort();
+            final CountDownLatch allTunnelsOpen = new CountDownLatch(tunnelCount);
+
+            Thread upstreamAcceptor = new Thread(() -> {
+                for (int i = 0; i < tunnelCount; i++) {
+                    try {
+                        final Socket us = upstreamServer.accept();
+                        upstreamPool.submit(() -> {
+                            try (Socket s = us;
+                                 InputStream in = s.getInputStream();
+                                 OutputStream out = s.getOutputStream()) {
+                                s.setSoTimeout(5000);
+                                String line = readLineAscii(in);
+                                out.write(("ACK:" + line + "\n").getBytes(StandardCharsets.UTF_8));
+                                out.flush();
+                            } catch (IOException ignored) {
+                            }
+                        });
+                    } catch (IOException ignored) {
+                        break;
+                    }
+                }
+            }, "TestUpstreamAccept");
+            upstreamAcceptor.setDaemon(true);
+            upstreamAcceptor.start();
+
+            Thread proxyAcceptor = new Thread(() -> {
+                for (int i = 0; i < tunnelCount; i++) {
+                    try {
+                        final Socket cs = proxyServer.accept();
+                        acceptPool.submit(() -> {
+                            try (Socket s = cs;
+                                 InputStream in = s.getInputStream();
+                                 OutputStream out = s.getOutputStream()) {
+                                String req = readLineAscii(in);
+                                String[] parts = req != null ? req.split(" ") : new String[0];
+                                while (true) {
+                                    String hdr = readLineAscii(in);
+                                    if (hdr == null || hdr.isEmpty()) break;
+                                }
+                                LoopbackHttpProxy.handleConnect(
+                                        parts.length >= 2 ? parts[1] : "",
+                                        null, s, in, out, proxyPort, pumpPool, true, null);
+                            } catch (IOException ignored) {
+                            }
+                        });
+                    } catch (IOException ignored) {
+                        break;
+                    }
+                }
+            }, "TestProxyAccept");
+            proxyAcceptor.setDaemon(true);
+            proxyAcceptor.start();
+
+            List<Socket> clients = new ArrayList<>();
+            try {
+                for (int i = 0; i < tunnelCount; i++) {
+                    Socket c = new Socket(InetAddress.getByName("127.0.0.1"), proxyPort);
+                    c.setSoTimeout(5000);
+                    OutputStream cOut = c.getOutputStream();
+                    InputStream cIn = c.getInputStream();
+                    cOut.write(("CONNECT 127.0.0.1:" + upstreamPort + " HTTP/1.1\r\nHost: 127.0.0.1:"
+                            + upstreamPort + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    cOut.flush();
+                    assertEq("concurrent tunnel #" + i + " 200",
+                            "HTTP/1.1 200 Connection Established", readLineAscii(cIn));
+                    assertEq("concurrent tunnel #" + i + " blank", "", readLineAscii(cIn));
+                    clients.add(c);
+                    allTunnelsOpen.countDown();
+                }
+                assertTrue("all 8 tunnels open simultaneously", allTunnelsOpen.await(5, TimeUnit.SECONDS));
+                // Hold all 8 open simultaneously, then verify every single one pumps data!
+                for (int i = 0; i < tunnelCount; i++) {
+                    Socket c = clients.get(i);
+                    OutputStream cOut = c.getOutputStream();
+                    InputStream cIn = c.getInputStream();
+                    cOut.write(("PING-" + i + "\n").getBytes(StandardCharsets.UTF_8));
+                    cOut.flush();
+                    assertEq("concurrent tunnel #" + i + " echo", "ACK:PING-" + i, readLineAscii(cIn));
+                }
+            } finally {
+                for (Socket c : clients) {
+                    try { c.close(); } catch (IOException ignored) {}
+                }
+            }
+        } finally {
+            acceptPool.shutdownNow();
+            pumpPool.shutdownNow();
+            upstreamPool.shutdownNow();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testInvalidConnectTargetsReturn400();
         testInvalidForwardUrlsReturn400();
@@ -818,6 +920,7 @@ public final class LoopbackHttpProxyTest {
         testHttpForwardProxy();
         testTcpKeepAliveAndConnectTunnelSocketTuning();
         testDualStackFallbackAndSsrfOnEveryAddress();
+        testConcurrentConnectTunnelsDoNotStarveGatewayPool();
         System.out.println("LoopbackHttpProxyTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

@@ -185,6 +185,8 @@ public class AppFileProvider extends ContentProvider {
             if (isSameOrInside(new File(filesDir, "shared_prefs"), canonical)
                     || isSameOrInside(new File(filesDir, ".gemini/agy-google-accounts.json"), canonical)
                     || isSameOrInside(new File(filesDir, ".gemini/jetski-standalone-oauth-token"), canonical)
+                    || isSameOrInside(new File(filesDir, ".gemini/jetski-standalone-oauth-token-unified"), canonical)
+                    || isSameOrInside(new File(filesDir, ".gemini/jetski-standalone-oauth-token-unified-session"), canonical)
                     || isSameOrInside(new File(filesDir, "logs/gateway.token"), canonical)
                     || isSameOrInside(new File(filesDir, "logs/agent_browser.state"), canonical)) {
                 return true;
@@ -203,6 +205,8 @@ public class AppFileProvider extends ContentProvider {
         String baseName = new File(canonical).getName();
         return matchesSensitiveFileName(baseName, "agy-google-accounts.json")
                 || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token")
+                || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token-unified")
+                || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token-unified-session")
                 || matchesSensitiveFileName(baseName, "mcp_config.json")
                 || matchesSensitiveFileName(baseName, "gateway.token")
                 || matchesSensitiveFileName(baseName, "agent_browser.state")

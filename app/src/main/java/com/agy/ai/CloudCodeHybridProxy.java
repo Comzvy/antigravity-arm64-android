@@ -1480,6 +1480,18 @@ public final class CloudCodeHybridProxy {
         return info;
     }
 
+    static String normalizeByokModelKey(String model) {
+        if (model == null) {
+            return "";
+        }
+        String m = model.trim();
+        int idx = m.indexOf(AiProfileStore.BYOK_MODEL_PREFIX);
+        if (idx == 0 || (idx > 0 && m.charAt(idx - 1) == '/')) {
+            return m.substring(idx);
+        }
+        return m;
+    }
+
     static String resolveEffectiveOrchestratorModel(String model, boolean strictOAuthPassthrough) {
         if (model == null) {
             return "";
@@ -1493,6 +1505,25 @@ public final class CloudCodeHybridProxy {
             }
         }
         return model;
+    }
+
+    private static String resolveFallbackByokKeyFromConfig(Context app) {
+        if (app == null) {
+            return null;
+        }
+        try {
+            List<AiProfileStore.ProfileSpec> profiles = AiModelManager.getUsableProfilesForHybrid(app);
+            boolean multiMode = AiModelManager.isMultiProviderMode(app);
+            for (AiProfileStore.ProfileSpec spec : profiles) {
+                if (spec == null || spec.enabledModelIds.isEmpty()) {
+                    continue;
+                }
+                String targetPid = !multiMode ? AiProfileStore.AUTO_PROFILE_ID : spec.id;
+                return AiProfileStore.makeByokModelKey(targetPid, spec.enabledModelIds.get(0));
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     /**
@@ -1564,7 +1595,8 @@ public final class CloudCodeHybridProxy {
                                              boolean strictOAuthPassthrough) throws Exception {
         JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
         String originalModel = reqJson.optString("model", "").trim();
-        String model = resolveEffectiveOrchestratorModel(originalModel, strictOAuthPassthrough);
+        String model = resolveEffectiveOrchestratorModel(
+                normalizeByokModelKey(originalModel), strictOAuthPassthrough);
         int placeholderSlot = parsePlaceholderSlot(model);
         if (placeholderSlot == AiProfileStore.BYOK_ORCHESTRATOR_SLOT) {
             model = resolveEffectiveOrchestratorModel("gemini-pro-orchestrator-hybrid", strictOAuthPassthrough);
@@ -1578,6 +1610,17 @@ public final class CloudCodeHybridProxy {
                 return;
             }
             model = placeholderKey;
+        }
+        model = normalizeByokModelKey(model);
+        if ("gemini-pro-orchestrator-hybrid".equals(model)) {
+            String fallbackByok = resolveFallbackByokKeyFromConfig(app);
+            if (fallbackByok != null && !fallbackByok.isEmpty()) {
+                model = fallbackByok;
+            } else {
+                writeHttpJsonError(clientOut, 400,
+                        "Hybrid Orchestrator has no active fallback model. Refresh models or re-select a model in the Model Picker.");
+                return;
+            }
         }
         if (!model.equals(originalModel) && !model.startsWith(AiProfileStore.BYOK_MODEL_PREFIX)) {
             reqJson.put("model", model);

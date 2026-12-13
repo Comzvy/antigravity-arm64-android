@@ -15,12 +15,50 @@ public final class OAuthTokenStore {
     private OAuthTokenStore() {
     }
 
+    public static File unifiedTokenFile(Context context) {
+        return context == null ? null : tokenChild(context.getFilesDir(), OAuthConstants.TOKEN_NAME_UNIFIED);
+    }
+
+    public static File unifiedSessionFile(Context context) {
+        return context == null ? null : tokenChild(context.getFilesDir(), OAuthConstants.TOKEN_NAME_UNIFIED_SESSION);
+    }
+
+    public static File legacyTokenFile(Context context) {
+        return context == null ? null : tokenChild(context.getFilesDir(), OAuthConstants.TOKEN_NAME);
+    }
+
+    private static File tokenChild(File filesDir, String name) {
+        return filesDir == null ? null : new File(new File(filesDir, OAuthConstants.TOKEN_DIR), name);
+    }
+
+    /**
+     * Resolves the active OAuth token file, preferring the v2.40.0+ unified file
+     * ({@code jetski-standalone-oauth-token-unified}) and falling back to the legacy
+     * {@code jetski-standalone-oauth-token} when present.
+     */
     public static File tokenFile(Context context) {
-        if (context == null) {
+        return context == null ? null : resolveTokenFile(context.getFilesDir());
+    }
+
+    static File resolveTokenFile(File filesDir) {
+        if (filesDir == null) {
             return null;
         }
-        return new File(new File(context.getFilesDir(), OAuthConstants.TOKEN_DIR),
-                OAuthConstants.TOKEN_NAME);
+        File unified = tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED);
+        if (hasValidTokenFile(unified)) {
+            return unified;
+        }
+        File legacy = tokenChild(filesDir, OAuthConstants.TOKEN_NAME);
+        if (hasValidTokenFile(legacy)) {
+            return legacy;
+        }
+        if (unified != null && unified.isFile()) {
+            return unified;
+        }
+        if (legacy != null && legacy.isFile()) {
+            return legacy;
+        }
+        return unified;
     }
 
     /**
@@ -31,7 +69,41 @@ public final class OAuthTokenStore {
      * Callers must poll this.
      */
     public static boolean hasToken(Context context) {
-        File file = tokenFile(context);
+        return context != null && hasTokenInFilesDir(context.getFilesDir());
+    }
+
+    static boolean hasTokenInFilesDir(File filesDir) {
+        if (filesDir == null) {
+            return false;
+        }
+        return hasValidTokenFile(tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED))
+                || hasValidTokenFile(tokenChild(filesDir, OAuthConstants.TOKEN_NAME));
+    }
+
+    /** Deletes both unified and legacy token files (and the unified session marker). */
+    public static boolean deleteTokenFiles(Context context) {
+        return context == null || deleteTokenFilesInFilesDir(context.getFilesDir());
+    }
+
+    static boolean deleteTokenFilesInFilesDir(File filesDir) {
+        if (filesDir == null) {
+            return true;
+        }
+        boolean allOk = true;
+        for (String name : new String[]{
+                OAuthConstants.TOKEN_NAME_UNIFIED,
+                OAuthConstants.TOKEN_NAME,
+                OAuthConstants.TOKEN_NAME_UNIFIED_SESSION
+        }) {
+            File f = tokenChild(filesDir, name);
+            if (f != null && f.exists() && !f.delete()) {
+                allOk = false;
+            }
+        }
+        return allOk;
+    }
+
+    private static boolean hasValidTokenFile(File file) {
         if (file == null || !file.isFile() || file.length() == 0) {
             return false;
         }
