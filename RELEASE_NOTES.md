@@ -2,6 +2,19 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.40.4
+
+App release `v2.40.4` (`versionCode 48`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.4` directly.
+
+- **OAuth Token Path Unification (banner never cleared after sign-in):** `OAuthConstants` / `OAuthTokenStore` now recognize the v2.40.0+ unified token (`jetski-standalone-oauth-token-unified`) plus its `-unified-session` companion, preferring unified over the legacy `jetski-standalone-oauth-token` and falling back to whichever file exists, so `hasToken()` sees the token core actually wrote and `pendingAddAccount` is cleared. `GoogleAccountManager` mirrors the write and deletes every variant on add-account/BYOK/remove, and the `AppFileProvider` denylist now also blocks the unified token and session files.
+- **Gateway CONNECT Pool Starvation Fix (`oauth2.googleapis.com` context deadline exceeded):** `SystemGatewayServer` scales its 4..32 worker pool before queueing (`ScalingQueue`), and CONNECT tunnels run on a dedicated bounded `AgyGatewayTunnelPump` pool instead of pinning request workers indefinitely.
+- **BYOK Routing & Orchestrator Hardening:** `normalizeByokModelKey` strips `models/` and resource-path prefixes before `agy-byok::` so prefixed model ids route to BYOK instead of leaking upstream, and a synthetic Orchestrator with no cached fallback now resolves the first usable BYOK profile or fails fast with HTTP 400 instead of surfacing an upstream 404. Applied to both `CloudCodeHybridProxy` and the Node `byok-proxy`.
+- **`agy-mcp-github` Launcher for `npx`-Based MCP Servers:** MCP clients spawn servers with a minimal environment (no `LD_LIBRARY_PATH`, `PATH` possibly only `/system/bin`), so catalogue entries using `npx` failed with *npx is not installed or not on PATH* and bare `node` shebangs died on `libz.so.1`. The new `env/overlay/bin/agy-mcp-github` wrapper derives `PREFIX` from its own path, exports `PATH`/`LD_LIBRARY_PATH`/`TMPDIR`, points Node at the bundled CA bundle (fixes *unable to get local issuer certificate*), and execs `node` on the server entrypoint directly — verified end-to-end against `api.github.com`.
+- **Runtime Binary Refresh:** Rebuilt the prebuilt ARM64 `agy-daemon` (per-task `AGY_TASK_TIMEOUT_SECS` watchdog) and `agy-upgrade` (`--include-secrets` opt-in for credential backups) so the committed overlay binaries match `rust/` HEAD.
+- **Tests:** Added coverage for concurrent CONNECT tunnels through a real socket (`LoopbackHttpProxyTest`), unified/legacy token store resolution (`GoogleAccountPoolTest`), model-key normalization and orchestrator fallback (`HybridProxyTest`), and the `AppFileProvider` denylist.
+
+---
+
 ## v2.40.2
 
 App release `v2.40.2` (`versionCode 46`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.2` directly.
