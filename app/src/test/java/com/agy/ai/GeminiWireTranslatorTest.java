@@ -791,6 +791,288 @@ public final class GeminiWireTranslatorTest {
         testSanitizeOpenAiMessagesNullAndObjectArgsHardening();
         testOpenAiSseErrorChunkedNameAndOverflowGuards();
         testNormalizeSchemaTypesCoercesProtoStringsAndPreservesProps();
+        testCompactOpenAiRequestForLocalTrimsSystemToolsAndHistoryToBudget();
+        testStageCRoleAlternationUserRequestTailKvStabilityAndDefaultClamp();
+        testNormalizeSchemaTypesDeepNestingNoStackOverflow();
+        testOpenAiSseKeepaliveAndNonThinkingFallback();
         System.out.println("GeminiWireTranslatorTest: ALL " + passed + " ASSERTIONS PASSED");
+    }
+
+    private static void testCompactOpenAiRequestForLocalTrimsSystemToolsAndHistoryToBudget() throws Exception {
+        StringBuilder filler = new StringBuilder();
+        for (int i = 0; i < 400; i++) {
+            filler.append("Skill entry ").append(i).append(": detailed description of capability.\n");
+        }
+        String sysText = "<identity>You are Antigravity.</identity>\n"
+                + "<skills>\n" + filler + "</skills>\n"
+                + "<featured_plugins>\n" + filler + "</featured_plugins>\n"
+                + "<slash_commands>/compact /plan</slash_commands>\n"
+                + "<mcp_servers>server-a server-b</mcp_servers>\n"
+                + "<user_rules>Always follow user rules.</user_rules>\n"
+                + "<guidelines>Keep answers concise.</guidelines>";
+
+        JSONArray tools = new JSONArray();
+        for (int i = 0; i < 20; i++) {
+            JSONObject props = new JSONObject();
+            props.put("arg" + i, new JSONObject().put("type", "string").put("description", "desc " + filler.substring(0, 220)));
+            tools.put(new JSONObject()
+                    .put("type", "function")
+                    .put("function", new JSONObject()
+                            .put("name", i == 0 ? "read_file" : "custom_tool_" + i)
+                            .put("description", "Tool desc " + filler.substring(0, 220))
+                            .put("parameters", new JSONObject().put("type", "object").put("properties", props))));
+        }
+
+        JSONArray messages = new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", sysText))
+                .put(new JSONObject().put("role", "user").put("content", "Old turn 1: " + filler.substring(0, 600)))
+                .put(new JSONObject().put("role", "assistant").put("content", "Old reply 1: " + filler.substring(0, 600)))
+                .put(new JSONObject().put("role", "user").put("content", "Latest user question"));
+
+        JSONObject req = new JSONObject()
+                .put("model", "qwen3-1.7b")
+                .put("max_tokens", 4096)
+                .put("tool_choice", "auto")
+                .put("messages", messages)
+                .put("tools", tools);
+
+        GeminiWireTranslator.compactOpenAiRequestForLocal(req, 24, 8192);
+
+        String compactedSys = req.getJSONArray("messages").getJSONObject(0).getString("content");
+        assertTrue("identity preserved", compactedSys.contains("You are Antigravity."));
+        assertTrue("guidelines preserved", compactedSys.contains("Keep answers concise."));
+        assertTrue("skills stripped", !compactedSys.contains("<skills>"));
+        assertTrue("featured_plugins stripped", !compactedSys.contains("<featured_plugins>"));
+        assertTrue("slash_commands stripped", !compactedSys.contains("<slash_commands>"));
+        assertTrue("mcp_servers stripped", !compactedSys.contains("<mcp_servers>"));
+
+        int lastIdx = req.getJSONArray("messages").length() - 1;
+        String latest = req.getJSONArray("messages").getJSONObject(lastIdx).getString("content");
+        assertEq("latest user message retained", "Latest user question", latest);
+
+        int approxTokens = (req.toString().length() + 2) / 3;
+        assertTrue("compacted request fits under 8192 tokens: " + approxTokens, approxTokens < 8192);
+        assertTrue("max_tokens stays positive and safe", req.getInt("max_tokens") >= 256 && req.getInt("max_tokens") < 8192);
+
+        // Verify empty-tool cleanup removes auto/required tool_choice
+        String hugeSys = "<identity>Hi</identity>\n" + filler + filler + filler + filler;
+        JSONObject reqDropTools = new JSONObject()
+                .put("max_tokens", 2048)
+                .put("tool_choice", "auto")
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content", hugeSys))
+                        .put(new JSONObject().put("role", "user").put("content", "Hello")))
+                .put("tools", new JSONArray().put(new JSONObject()
+                        .put("type", "function")
+                        .put("function", new JSONObject()
+                                .put("name", "big_tool")
+                                .put("description", filler.toString())
+                                .put("parameters", new JSONObject().put("type", "object").put("properties", new JSONObject()
+                                        .put("x", new JSONObject().put("type", "string").put("description", filler.toString())))))));
+        GeminiWireTranslator.compactOpenAiRequestForLocal(reqDropTools, 24, 2048);
+        JSONArray remainingTools = reqDropTools.optJSONArray("tools");
+        if (remainingTools == null || remainingTools.length() == 0) {
+            assertTrue("tool_choice removed when tools emptied", !reqDropTools.has("tool_choice"));
+        }
+
+        // Verify 2-arg overload keeps backward compatibility (strips XML blocks without budget drop)
+        JSONObject req2Arg = new JSONObject()
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content", "<identity>Keep</identity><skills>Drop</skills>"))
+                        .put(new JSONObject().put("role", "user").put("content", "Ping")));
+        GeminiWireTranslator.compactOpenAiRequestForLocal(req2Arg, 12);
+        String sys2 = req2Arg.getJSONArray("messages").getJSONObject(0).getString("content");
+        assertTrue("2-arg strips skills", !sys2.contains("<skills>") && sys2.contains("Keep"));
+    }
+
+    private static void testStageCRoleAlternationUserRequestTailKvStabilityAndDefaultClamp() throws Exception {
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 300; i++) {
+            big.append("filler context line ").append(i).append(" with json {\"k\":\"v\",\"idx\":").append(i).append("}\n");
+        }
+
+        // 1. Multi-turn with tool calls: dropping old turn drops COMPLETE turn group,
+        //    never leaves system -> assistant or 0 non-system messages.
+        JSONArray tc1 = new JSONArray().put(new JSONObject()
+                .put("id", "call_old_1")
+                .put("type", "function")
+                .put("function", new JSONObject().put("name", "read_file").put("arguments", "{\"path\":\"a.txt\"}")));
+        JSONArray tc2 = new JSONArray().put(new JSONObject()
+                .put("id", "call_new_2")
+                .put("type", "function")
+                .put("function", new JSONObject().put("name", "read_file").put("arguments", "{\"path\":\"b.txt\"}")));
+        JSONArray msgsMulti = new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", "<identity>Sys</identity>"))
+                .put(new JSONObject().put("role", "user").put("content", "Old user 1 " + big))
+                .put(new JSONObject().put("role", "assistant").put("content", "").put("tool_calls", tc1))
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", "call_old_1").put("content", "old result " + big))
+                .put(new JSONObject().put("role", "assistant").put("content", "old final reply " + big))
+                .put(new JSONObject().put("role", "user").put("content", "Current user request"))
+                .put(new JSONObject().put("role", "assistant").put("content", "").put("tool_calls", tc2))
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", "call_new_2").put("content", "fresh tool result"));
+        JSONObject reqMulti = new JSONObject().put("model", "qwen3-1.7b").put("messages", msgsMulti);
+        // Also omit max_tokens (requestedOut == 0) to verify C4 ALWAYS clamps/sets bounded max_tokens!
+        GeminiWireTranslator.compactOpenAiRequestForLocal(reqMulti, 16, 4096);
+
+        JSONArray outMulti = reqMulti.getJSONArray("messages");
+        assertTrue("at least system + user remain", outMulti.length() >= 2);
+        assertEq("first message is system", "system", outMulti.getJSONObject(0).getString("role"));
+        assertEq("first non-system message is user (never system -> assistant)",
+                "user", outMulti.getJSONObject(1).getString("role"));
+        assertTrue("current user preserved", outMulti.getJSONObject(1).getString("content").contains("Current user request"));
+        assertTrue("max_tokens set & bounded even when omitted",
+                reqMulti.has("max_tokens") && reqMulti.getInt("max_tokens") >= 128 && reqMulti.getInt("max_tokens") < 4096);
+
+        // 2. Single trailing tool exchange with huge payload: never leaves 0 non-system messages!
+        JSONArray msgsSingleTool = new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", "<identity>Sys</identity>"))
+                .put(new JSONObject().put("role", "user").put("content", "Inspect file " + big))
+                .put(new JSONObject().put("role", "assistant").put("content", "").put("tool_calls", tc2))
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", "call_new_2").put("content", "huge output " + big + big));
+        JSONObject reqSingleTool = new JSONObject().put("model", "qwen3-1.7b").put("messages", msgsSingleTool);
+        GeminiWireTranslator.compactOpenAiRequestForLocal(reqSingleTool, 16, 4096);
+        JSONArray outSingle = reqSingleTool.getJSONArray("messages");
+        assertTrue("single tool turn retains >= 2 msgs (never 0 non-system)", outSingle.length() >= 2);
+        assertEq("first non-system is still user", "user", outSingle.getJSONObject(1).getString("role"));
+
+        // 3. <USER_REQUEST> tail preservation when <ADDITIONAL_METADATA> is huge
+        String wrappedUser = "<ADDITIONAL_METADATA>\n" + big + big + big
+                + "</ADDITIONAL_METADATA>\n<CONTEXT_SUMMARY>\n" + big
+                + "</CONTEXT_SUMMARY>\n<USER_REQUEST>\nFix the login timeout bug in AuthService.java please!\n</USER_REQUEST>";
+        JSONObject reqWrapped = new JSONObject()
+                .put("model", "qwen3-1.7b")
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content", "<identity>Sys</identity>"))
+                        .put(new JSONObject().put("role", "user").put("content", wrappedUser)));
+        GeminiWireTranslator.compactOpenAiRequestForLocal(reqWrapped, 16, 4096);
+        String keptUser = reqWrapped.getJSONArray("messages").getJSONObject(1).getString("content");
+        assertTrue("<USER_REQUEST> tag preserved", keptUser.contains("<USER_REQUEST>"));
+        assertTrue("actual user question preserved at tail",
+                keptUser.contains("Fix the login timeout bug in AuthService.java please!"));
+        assertTrue("huge metadata was truncated", keptUser.length() < wrappedUser.length());
+
+        // 4. KV-cache prefix stability: Turn 1 (short) vs Turn 2 (long over budget) produce
+        //    identical compacted system message + tool definitions for same (ctx=8192, maxTools=12).
+        String sysShared = "<identity>Antigravity Local</identity>\n"
+                + "<skills>" + big + "</skills>\n"
+                + "<user_rules>" + big + "</user_rules>\n"
+                + "<guidelines>Be concise and accurate.</guidelines>";
+        JSONArray toolsTemplate = new JSONArray();
+        for (int i = 0; i < 16; i++) {
+            toolsTemplate.put(new JSONObject()
+                    .put("type", "function")
+                    .put("function", new JSONObject()
+                            .put("name", i < 3 ? ("read_file_" + i) : ("extra_tool_" + i))
+                            .put("description", "Long tool description " + big.substring(0, 300))
+                            .put("parameters", new JSONObject().put("type", "object").put("properties",
+                                    new JSONObject().put("p", new JSONObject()
+                                            .put("type", "string")
+                                            .put("description", "Param desc " + big.substring(0, 200)))))));
+        }
+        JSONObject turn1 = new JSONObject()
+                .put("model", "qwen3-1.7b")
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content", sysShared))
+                        .put(new JSONObject().put("role", "user").put("content", "Hi")))
+                .put("tools", new JSONArray(toolsTemplate.toString()));
+        JSONObject turn2 = new JSONObject()
+                .put("model", "qwen3-1.7b")
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content", sysShared))
+                        .put(new JSONObject().put("role", "user").put("content", "Hi"))
+                        .put(new JSONObject().put("role", "assistant").put("content", "Hello! " + big))
+                        .put(new JSONObject().put("role", "user").put("content", "Follow up " + big)))
+                .put("tools", new JSONArray(toolsTemplate.toString()));
+        GeminiWireTranslator.compactOpenAiRequestForLocal(turn1, 12, 8192);
+        GeminiWireTranslator.compactOpenAiRequestForLocal(turn2, 12, 8192);
+        assertEq("KV prefix stability: identical compacted system prompt across turns",
+                turn1.getJSONArray("messages").getJSONObject(0).getString("content"),
+                turn2.getJSONArray("messages").getJSONObject(0).getString("content"));
+        assertEq("KV prefix stability: identical compacted tools across turns",
+                turn1.optJSONArray("tools").toString(),
+                turn2.optJSONArray("tools").toString());
+    }
+
+    private static void testNormalizeSchemaTypesDeepNestingNoStackOverflow() throws Exception {
+        JSONObject root = new JSONObject().put("type", "OBJECT");
+        JSONObject cur = root;
+        for (int i = 0; i < 90; i++) {
+            JSONObject child = new JSONObject().put("type", "OBJECT");
+            cur.put("properties", new JSONObject().put("nested_" + i, child));
+            cur = child;
+        }
+        Object normalized = GeminiWireTranslator.normalizeSchemaTypes(root);
+        assertTrue("deeply nested schema returns JSONObject without StackOverflowError",
+                normalized instanceof JSONObject);
+        assertEq("root type normalized", "object", ((JSONObject) normalized).getString("type"));
+    }
+
+    private static void testOpenAiSseKeepaliveAndNonThinkingFallback() throws Exception {
+        // 1. SSE keepalive emitted during slow prefill & long tool-call buffering
+        long prevInterval = GeminiWireTranslator.sseKeepaliveIntervalMs;
+        GeminiWireTranslator.sseKeepaliveIntervalMs = 50L;
+        try {
+            java.io.PipedOutputStream pos = new java.io.PipedOutputStream();
+            java.io.PipedInputStream pis = new java.io.PipedInputStream(pos);
+            Thread producer = new Thread(() -> {
+                try {
+                    Thread.sleep(160L); // simulate slow CPU prefill before first token
+                    pos.write(("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ka\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                    pos.flush();
+                    Thread.sleep(140L); // simulate long tool-call argument streaming
+                    pos.write(("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                    pos.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+                    pos.close();
+                } catch (Exception ignored) {
+                }
+            });
+            producer.start();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            GeminiWireTranslator.streamOpenAiSseToCloudCode(pis, baos, null, 20, true);
+            producer.join(5000L);
+            String wire = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            assertTrue("SSE keepalive comment emitted during idle prefill/buffering",
+                    wire.contains(": keepalive\n\n"));
+            assertTrue("SSE stream still ends cleanly with terminator", wire.endsWith("0\r\n\r\n"));
+            List<JSONObject> events = extractSseResponses(wire);
+            boolean sawTool = false;
+            for (JSONObject ev : events) {
+                if (ev.toString().contains("\"functionCall\"") && ev.toString().contains("read_file")) {
+                    sawTool = true;
+                }
+            }
+            assertTrue("toolCall still flushed cleanly after keepalives", sawTool);
+        } finally {
+            GeminiWireTranslator.sseKeepaliveIntervalMs = prevInterval;
+        }
+
+        // 2. supportsThinking=false with ONLY reasoning_content falls back to visible text (no blank hang)
+        String thinkOnlySse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1: checking...\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" answer is 42.\"},\"finish_reason\":\"length\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ByteArrayOutputStream thinkOnlyOut = new ByteArrayOutputStream();
+        GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                new ByteArrayInputStream(thinkOnlySse.getBytes(StandardCharsets.UTF_8)),
+                thinkOnlyOut, null, 15, false);
+        String thinkOnlyWire = new String(thinkOnlyOut.toByteArray(), StandardCharsets.UTF_8);
+        assertFalse("supportsThinking=false does not emit hidden thought:true",
+                thinkOnlyWire.contains("\"thought\":true"));
+        assertTrue("supportsThinking=false flushes fallback visible text when content empty",
+                thinkOnlyWire.contains("Step 1: checking... answer is 42."));
+
+        // 3. supportsThinking=false with reasoning_content + normal content emits normal content cleanly
+        String thinkAndAnswerSse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret thought\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{\"content\":\"Final visible answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ByteArrayOutputStream answerOut = new ByteArrayOutputStream();
+        GeminiWireTranslator.streamOpenAiSseToCloudCode(
+                new ByteArrayInputStream(thinkAndAnswerSse.getBytes(StandardCharsets.UTF_8)),
+                answerOut, null, 15, false);
+        String answerWire = new String(answerOut.toByteArray(), StandardCharsets.UTF_8);
+        assertFalse("supportsThinking=false suppresses hidden thought when answer arrives",
+                answerWire.contains("secret thought"));
+        assertTrue("visible answer emitted promptly", answerWire.contains("Final visible answer"));
     }
 }

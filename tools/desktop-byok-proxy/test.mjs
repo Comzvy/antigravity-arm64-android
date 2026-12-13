@@ -2467,6 +2467,84 @@ async function run() {
       await mockBackup.close();
     }
 
+    // 5. Placeholder catalog enums (MODEL_PLACEHOLDER_M15xx) must map back to their BYOK key
+    let seenModel = '';
+    const mockOk = await startMockServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try {
+        seenModel = JSON.parse(body).model || '';
+      } catch {
+        seenModel = '';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }));
+    });
+    try {
+      for (const [label, factory] of [
+        ['desktop-lib', createHybridProxyServer],
+        ['byok-proxy.mjs', shipped.createHybridProxyServer],
+      ]) {
+        seenModel = '';
+        const p = factory({
+          host: '127.0.0.1',
+          port: 0,
+          logger: { info: () => {}, warn: () => {} },
+          initialSlotMap: { 'agy-byok::p_ph::gpt-4.1': 1509 },
+          initialConfig: {
+            schemaVersion: 2,
+            enabled: true,
+            activeProfileId: 'p_ph',
+            autoFailover: false,
+            profiles: [
+              {
+                id: 'p_ph',
+                name: 'Placeholder',
+                providerId: 'openai',
+                apiKey: 'sk-ph-secret-12345',
+                baseUrl: `${mockOk.url}/v1`,
+                wireProtocol: 'openai',
+                enabled: true,
+                priority: 0,
+                models: [{ modelId: 'gpt-4.1', enabled: true }],
+              },
+            ],
+          },
+        });
+        const info = await p.start();
+        try {
+          const okRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: 'MODEL_PLACEHOLDER_M1509',
+              request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+            }),
+          });
+          assert.equal(okRes.status, 200, `${label}: placeholder M1509 routes to the BYOK profile`);
+          assert.ok(
+            !seenModel.toUpperCase().includes('MODEL_PLACEHOLDER'),
+            `${label}: placeholder enum never forwarded upstream (saw "${seenModel}")`,
+          );
+
+          const badRes = await httpRequest(`${info.cloudCodeUrl}/v1internal:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: 'MODEL_PLACEHOLDER_M1599',
+              request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+            }),
+          });
+          assert.equal(badRes.status, 400, `${label}: unmapped placeholder slot fails fast with 400 (not upstream 404)`);
+          assert.ok(/Unknown BYOK model slot/i.test(badRes.text), `${label}: unmapped slot returns actionable error`);
+        } finally {
+          await p.stop();
+        }
+      }
+    } finally {
+      await mockOk.close();
+    }
+
     // 5. Win32 ACL helpers exported cleanly in shipped byok-proxy.mjs
     assert.equal(typeof shipped.enforceWindowsUserOnlyAcl, 'function');
     assert.equal(typeof shipped.windowsAclPrincipal, 'function');

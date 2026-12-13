@@ -149,6 +149,24 @@ public final class LocalLlmTest {
         JSONObject compatLargeStorage = HuggingFaceCatalog.computeCompatibility(2500L * 1024 * 1024, 12288, 9000, 1000);
         assertEquals("compat too_large storage", "too_large", compatLargeStorage.optString("level"));
         assertFalse("storageOk false", compatLargeStorage.optBoolean("storageOk"));
+
+        // Pixel 8a realistic MemAvailable (~2150 MB on 7573 MB RAM): Qwen3-4B must NOT be recommended/safe, Qwen3-1.7B fits
+        JSONObject qwen4bPixel = qwen4b.toJson(7573, 2150, 30000);
+        JSONObject qwen4bCompat = qwen4bPixel.optJSONObject("compatibility");
+        assertTrue("Qwen3-4B compat present", qwen4bCompat != null);
+        assertEquals("Qwen3-4B on 2150MB avail is too_large",
+                "too_large", qwen4bCompat.optString("level"));
+        assertFalse("Qwen3-4B JSON recommended=false when too_large", qwen4bPixel.optBoolean("recommended", true));
+        assertTrue("compatibility includes kvCacheMb",
+                qwen4bCompat.optLong("kvCacheMb", 0L) > 300L);
+
+        HuggingFaceCatalog.CatalogEntry qwen17b = HuggingFaceCatalog.findCuratedByRepo("unsloth/Qwen3-1.7B-GGUF");
+        assertTrue("Qwen3-1.7B curated present", qwen17b != null);
+        JSONObject qwen17bPixel = qwen17b.toJson(7573, 2150, 30000);
+        JSONObject qwen17bCompat = qwen17bPixel.optJSONObject("compatibility");
+        assertTrue("Qwen3-1.7B compat present", qwen17bCompat != null);
+        assertEquals("Qwen3-1.7B on 2150MB avail is compatible",
+                "compatible", qwen17bCompat.optString("level"));
     }
 
     private static void testGgufMagicAndModelSlug() throws Exception {
@@ -195,9 +213,20 @@ public final class LocalLlmTest {
             assertEquals("default idle", 300, initial.optInt("idleTimeoutSec"));
             assertTrue("default compactLocalPrompt", initial.optBoolean("compactLocalPrompt"));
             assertEquals("default maxLocalTools", 24, initial.optInt("maxLocalTools"));
+            assertEquals("default reasoningBudget", 0, initial.optInt("reasoningBudget", -99));
 
             JSONObject largeRam = LocalModelStore.loadConfig(filesDir, 12288);
             assertEquals("default ctx 12GB", 16384, largeRam.optInt("contextSize"));
+
+            JSONObject rbPatch = new JSONObject().put("reasoningBudget", 512);
+            JSONObject afterRb = LocalModelStore.updateSettings(filesDir, rbPatch, 8192);
+            assertEquals("reasoningBudget updated to 512", 512, afterRb.optInt("reasoningBudget"));
+            assertEquals("redacted settings exposes reasoningBudget", 512,
+                    LocalModelStore.toRedactedSettingsJson(afterRb).optInt("reasoningBudget"));
+            JSONObject rbUnlimited = LocalModelStore.updateSettings(filesDir, new JSONObject().put("reasoningBudget", -1), 8192);
+            assertEquals("reasoningBudget -1 unrestricted allowed", -1, rbUnlimited.optInt("reasoningBudget"));
+            JSONObject rbReset = LocalModelStore.updateSettings(filesDir, new JSONObject().put("reasoningBudget", 0), 8192);
+            assertEquals("reasoningBudget reset to 0", 0, rbReset.optInt("reasoningBudget"));
 
             JSONObject setTok = new JSONObject();
             setTok.put("hfToken", "hf_secret_12345");
@@ -384,15 +413,24 @@ public final class LocalLlmTest {
                 "/data/usr/bin/llama-server", 45172, "/data/local_models/m.gguf", "qwen3-4b",
                 8192, 4, "q8_0", "cpu");
         assertTrue("cpu host flag", cpuCmd.contains("--host") && cpuCmd.contains("127.0.0.1"));
+        assertEquals("cpu single slot -np 1", "1", cpuCmd.get(cpuCmd.indexOf("-np") + 1));
+        assertEquals("cpu batch cap -b 512", "512", cpuCmd.get(cpuCmd.indexOf("-b") + 1));
+        assertEquals("cpu ubatch cap -ub 256", "256", cpuCmd.get(cpuCmd.indexOf("-ub") + 1));
         assertTrue("cpu jinja flag", cpuCmd.contains("--jinja"));
         assertTrue("cpu cache-reuse", cpuCmd.contains("--cache-reuse") && cpuCmd.contains("256"));
         assertTrue("cpu flash-attn auto", cpuCmd.contains("--flash-attn") && cpuCmd.contains("auto"));
         assertEquals("cpu ngl 0", "0", cpuCmd.get(cpuCmd.indexOf("-ngl") + 1));
+        assertEquals("default reasoning-budget 0", "0", cpuCmd.get(cpuCmd.indexOf("--reasoning-budget") + 1));
 
         List<String> gpuCmd = LocalLlmManager.buildServerCommand(
                 "/data/usr/bin/llama-server", 45172, "/data/local_models/m.gguf", "qwen3-4b",
-                8192, 4, "q8_0", "vulkan");
+                8192, 4, "q8_0", "vulkan", 1024);
         assertEquals("vulkan ngl 99", "99", gpuCmd.get(gpuCmd.indexOf("-ngl") + 1));
+        assertEquals("explicit reasoning-budget 1024", "1024", gpuCmd.get(gpuCmd.indexOf("--reasoning-budget") + 1));
+        List<String> unlimCmd = LocalLlmManager.buildServerCommand(
+                "/data/usr/bin/llama-server", 45172, "/data/local_models/m.gguf", "qwen3-4b",
+                8192, 4, "q8_0", "cpu", -1);
+        assertEquals("unrestricted reasoning-budget -1", "-1", unlimCmd.get(unlimCmd.indexOf("--reasoning-budget") + 1));
 
         // Idle unload checks
         long now = 1_000_000L;
@@ -438,6 +476,8 @@ public final class LocalLlmTest {
         assertEquals("model maxOutputTokens", 4096, m0.optInt("maxOutputTokens"));
         assertTrue("model supportsThinking", m0.optBoolean("supportsThinking"));
         assertFalse("model supportsImages", m0.optBoolean("supportsImages"));
+        assertTrue("model supportedEfforts array present", m0.optJSONArray("supportedEfforts") != null);
+        assertEquals("model supportedEfforts empty array", 0, m0.optJSONArray("supportedEfforts").length());
 
         // Removing all models removes local-huggingface while preserving other profiles
         JSONObject cleared = LocalLlmManager.buildProfileConfig(synced, localCfg, new JSONArray(), 8192);
@@ -730,29 +770,186 @@ public final class LocalLlmTest {
         assertTrue("contains <\\/ sequence", escaped.contains("<\\/"));
         assertEquals("null payload defaults to {}", "{}", AndroidBridge.escapeJsonForEvaluateJavascript(null));
 
-        // AndroidBridge async startLocalLlmServer token-gated @JavascriptInterface overloads
+        // AndroidBridge async startLocalLlmServer (2-arg) + startLocalLlmServerWithOptions (4-arg, no overload!)
         Method m2 = AndroidBridge.class.getMethod("startLocalLlmServer", String.class, String.class);
         assertTrue("2-arg startLocalLlmServer has @JavascriptInterface",
                 m2.isAnnotationPresent(JavascriptInterface.class));
-        Method m4 = AndroidBridge.class.getMethod("startLocalLlmServer",
+        Method m4 = AndroidBridge.class.getMethod("startLocalLlmServerWithOptions",
                 String.class, String.class, String.class, int.class);
-        assertTrue("4-arg startLocalLlmServer has @JavascriptInterface",
+        assertTrue("4-arg startLocalLlmServerWithOptions has @JavascriptInterface",
                 m4.isAnnotationPresent(JavascriptInterface.class));
+        boolean legacyOverloadExists = false;
+        try {
+            AndroidBridge.class.getMethod("startLocalLlmServer",
+                    String.class, String.class, String.class, int.class);
+            legacyOverloadExists = true;
+        } catch (NoSuchMethodException expected) {
+        }
+        assertFalse("4-arg overloaded startLocalLlmServer eliminated", legacyOverloadExists);
 
         Constructor<AndroidBridge> ctor = AndroidBridge.class.getDeclaredConstructor(com.agy.bridge.ThemeBridge.class);
         ctor.setAccessible(true);
         AndroidBridge bridge = ctor.newInstance(new Object[]{null});
-        JSONObject unauth = new JSONObject(bridge.startLocalLlmServer("bad-token", "m1", "cpu", 4096));
-        assertFalse("unauth startLocalLlmServer rejected", unauth.optBoolean("ok", true));
+        JSONObject unauth = new JSONObject(bridge.startLocalLlmServerWithOptions("bad-token", "m1", "cpu", 4096));
+        assertFalse("unauth startLocalLlmServerWithOptions rejected", unauth.optBoolean("ok", true));
         JSONObject unauth2 = new JSONObject(bridge.startLocalLlmServer("bad-token", "m1"));
         assertFalse("unauth 2-arg startLocalLlmServer rejected", unauth2.optBoolean("ok", true));
         String validToken = bridge.getBlobBridgeToken();
-        JSONObject nullCtxBridge = new JSONObject(bridge.startLocalLlmServer(validToken, "m1", "cpu", 4096));
+        JSONObject nullCtxBridge = new JSONObject(bridge.startLocalLlmServerWithOptions(validToken, "m1", "cpu", 4096));
         assertFalse("valid token with null appContext fails safely", nullCtxBridge.optBoolean("ok", true));
+
+        // Async stopLocalLlmServer returns immediately with {ok:true, stopping:true}
+        JSONObject unauthStop = new JSONObject(bridge.stopLocalLlmServer("bad-token"));
+        assertFalse("unauth stopLocalLlmServer rejected", unauthStop.optBoolean("ok", true));
+        JSONObject okStop = new JSONObject(bridge.stopLocalLlmServer(validToken));
+        assertTrue("async stopLocalLlmServer returns ok=true", okStop.optBoolean("ok", false));
+        assertTrue("async stopLocalLlmServer returns stopping=true", okStop.optBoolean("stopping", false));
+
+        // Async deleteLocalLlmModel rejects bad token and null appContext cleanly
+        JSONObject unauthDel = new JSONObject(bridge.deleteLocalLlmModel("bad-token", "m1"));
+        assertFalse("unauth deleteLocalLlmModel rejected", unauthDel.optBoolean("ok", true));
+        JSONObject nullCtxDel = new JSONObject(bridge.deleteLocalLlmModel(validToken, "m1"));
+        assertFalse("null ctx deleteLocalLlmModel fails safely", nullCtxDel.optBoolean("ok", true));
 
         // Async start with null context returns immediately with ok=false
         JSONObject nullCtxRes = LocalLlmManager.startServerAsync(null, "m1", "cpu", 4096, null);
         assertFalse("null ctx startServerAsync returns ok=false", nullCtxRes.optBoolean("ok", true));
+    }
+
+    private static void testPreflightRamGuardReuseAndProfileDurability() throws Exception {
+        long mb = 1024L * 1024L;
+
+        // 1. KV cache & total RAM estimation scale monotonically with ctx and kvQuant
+        long kv8kQ8 = LocalLlmManager.estimateKvCacheMb(2382L * mb, 8192, "q8_0");
+        long kv32kQ8 = LocalLlmManager.estimateKvCacheMb(2382L * mb, 32768, "q8_0");
+        long kv8kQ4 = LocalLlmManager.estimateKvCacheMb(2382L * mb, 8192, "q4_0");
+        long kv8kF16 = LocalLlmManager.estimateKvCacheMb(2382L * mb, 8192, "f16");
+        assertTrue("32k KV > 8k KV", kv32kQ8 > kv8kQ8 * 3L);
+        assertTrue("f16 KV > q8_0 KV > q4_0 KV", kv8kF16 > kv8kQ8 && kv8kQ8 > kv8kQ4);
+
+        // 2. Pre-flight RAM guard: Qwen3-1.7B at 32768 on Pixel 8a (7573 MB total, 2150 MB avail, 2048 MB swap) auto-clamps
+        LocalLlmManager.RamPreflightResult clampRes = LocalLlmManager.evaluateMemoryPreflight(
+                1057L * mb, 32768, "q8_0", 7573L, 2150L, 2048L);
+        assertTrue("Qwen3-1.7B 32k auto-clamp succeeds", clampRes.ok);
+        assertTrue("Qwen3-1.7B 32k was clamped", clampRes.clamped);
+        assertTrue("clamped ctx < 32768 and >= 4096", clampRes.resolvedCtxSize <= 16384 && clampRes.resolvedCtxSize >= 4096);
+        assertTrue("clamped estimated RAM <= safeBudget", clampRes.estimatedRamMb <= clampRes.safeBudgetMb);
+        assertTrue("clamp warning non-empty", !clampRes.warning.isEmpty());
+
+        // Under tighter live MemAvailable (~1750 MB), Qwen3-1.7B 32k clamps further down to <= 8192
+        LocalLlmManager.RamPreflightResult tightClampRes = LocalLlmManager.evaluateMemoryPreflight(
+                1057L * mb, 32768, "q8_0", 7573L, 1750L, 1024L);
+        assertTrue("Qwen3-1.7B tight auto-clamp succeeds", tightClampRes.ok);
+        assertTrue("Qwen3-1.7B tight clamped <= 8192", tightClampRes.clamped && tightClampRes.resolvedCtxSize <= 8192);
+
+        // 3. Pre-flight RAM guard: Qwen3-4B (2382 MB) on Pixel 8a (2150 MB avail) rejected cleanly BEFORE spawning
+        LocalLlmManager.RamPreflightResult oomRes = LocalLlmManager.evaluateMemoryPreflight(
+                2382L * mb, 32768, "q8_0", 7573L, 2150L, 2048L);
+        assertFalse("Qwen3-4B on 2150MB avail blocked before spawn", oomRes.ok);
+        assertTrue("OOM error mentions RAM/LMK",
+                oomRes.error.contains("RAM") && oomRes.error.contains("LMK"));
+
+        // 4. Pre-flight RAM guard: Qwen3-4B on 12 GB device (7500 MB avail) at 16384 passes unclamped
+        LocalLlmManager.RamPreflightResult okRes = LocalLlmManager.evaluateMemoryPreflight(
+                2382L * mb, 16384, "q8_0", 12288L, 7500L, 4096L);
+        assertTrue("Qwen3-4B on 12GB device passes", okRes.ok);
+        assertFalse("Qwen3-4B on 12GB not clamped", okRes.clamped);
+        assertEquals("Qwen3-4B keeps 16384 ctx", 16384, okRes.resolvedCtxSize);
+
+        // 5. IN_FLIGHT_REQUESTS protects alive server even when probeHealth returns false
+        assertTrue("in-flight > 0 reuses alive server even when probeHealth fails",
+                LocalLlmManager.shouldReuseRunningServer(
+                        true, "qwen3-1.7b", "qwen3-1.7b",
+                        "cpu", "cpu", "cpu",
+                        45172, 45172, false, false,
+                        1, false, false));
+
+        // 6. GPU -> CPU fallback does NOT cause restart loop on subsequent requests
+        assertTrue("vulkan request compatible with cpu fallback from vulkan",
+                LocalLlmManager.isBackendCompatibleWithRunning("vulkan", "cpu", "vulkan"));
+        assertTrue("cpu request compatible with cpu fallback from vulkan",
+                LocalLlmManager.isBackendCompatibleWithRunning("cpu", "cpu", "vulkan"));
+        assertFalse("opencl request not compatible with cpu fallback from vulkan",
+                LocalLlmManager.isBackendCompatibleWithRunning("opencl", "cpu", "vulkan"));
+        assertTrue("shouldReuseRunningServer reuses cpu fallback for vulkan request",
+                LocalLlmManager.shouldReuseRunningServer(
+                        true, "qwen3-1.7b", "qwen3-1.7b",
+                        "vulkan", "cpu", "vulkan",
+                        45172, 45172, true, true,
+                        0, true, false));
+
+        // 7. ensureModelLoadedForRequest (reuseForRequest=true) reuses healthy loaded model even if ctxOverride differed
+        assertTrue("reuseForRequest reuses healthy matching model despite ctxOverride mismatch",
+                LocalLlmManager.shouldReuseRunningServer(
+                        true, "qwen3-1.7b", "qwen3-1.7b",
+                        "cpu", "cpu", "cpu",
+                        45172, 45172, false, false,
+                        0, true, true));
+
+        // 8. AiProfileStore defense-in-depth auto-restores stripped local-huggingface fields
+        JSONObject strippedLocal = new JSONObject()
+                .put("id", LocalLlmManager.LOCAL_PROFILE_ID)
+                .put("name", "Local HF")
+                .put("providerId", "custom")
+                .put("baseUrl", "http://127.0.0.1:45172/v1")
+                .put("wireProtocol", "openai")
+                .put("enabled", true)
+                .put("models", new JSONArray().put(new JSONObject()
+                        .put("modelId", "qwen3-1.7b").put("displayName", "Qwen3 1.7B").put("enabled", true)));
+        JSONObject restoredNorm = AiProfileStore.normalizeProfileJson(strippedLocal, new JSONObject(), 0);
+        assertTrue("normalizeProfileJson restores managedLocalLlm", restoredNorm.optBoolean("managedLocalLlm", false));
+        assertTrue("normalizeProfileJson restores compactLocalPrompt", restoredNorm.optBoolean("compactLocalPrompt", false));
+        assertEquals("normalizeProfileJson restores maxLocalTools=24",
+                AiProfileStore.DEFAULT_MAX_LOCAL_TOOLS, restoredNorm.optInt("maxLocalTools", -1));
+
+        // Respect explicit compactLocalPrompt=false when user intentionally disables it
+        JSONObject explicitFalse = new JSONObject(strippedLocal.toString()).put("compactLocalPrompt", false);
+        JSONObject normExplicitFalse = AiProfileStore.normalizeProfileJson(explicitFalse, new JSONObject(), 0);
+        assertFalse("normalizeProfileJson respects explicit compactLocalPrompt=false",
+                normExplicitFalse.optBoolean("compactLocalPrompt", true));
+        assertTrue("normalizeProfileJson still keeps managedLocalLlm=true",
+                normExplicitFalse.optBoolean("managedLocalLlm", false));
+
+        // extractSpecs also restores missing fields directly on raw stripped JSON
+        List<AiProfileStore.ProfileSpec> restoredSpecs = AiProfileStore.extractSpecs(
+                new JSONObject().put("profiles", new JSONArray().put(strippedLocal)));
+        assertEquals("one restored spec", 1, restoredSpecs.size());
+        assertTrue("extractSpecs restores managedLocalLlm", restoredSpecs.get(0).rawJson.optBoolean("managedLocalLlm", false));
+        assertTrue("extractSpecs restores compactLocalPrompt", restoredSpecs.get(0).rawJson.optBoolean("compactLocalPrompt", false));
+        assertEquals("extractSpecs restores maxLocalTools=24",
+                AiProfileStore.DEFAULT_MAX_LOCAL_TOOLS, restoredSpecs.get(0).rawJson.optInt("maxLocalTools", -1));
+
+        // 9. AiProfileHealth never permanently exhausts local-huggingface on HTTP 400 "insufficient" / context overflow
+        com.agy.ai.AiProfileHealth health = new com.agy.ai.AiProfileHealth();
+        long now = 10_000_000L;
+        com.agy.ai.AiProfileHealth.FailureDecision raw400Insuff = com.agy.ai.AiProfileHealth.classifyHttpFailure(
+                400, "{\"error\":\"insufficient context window\"}", null, 60_000L, now);
+        health.recordFailure(LocalLlmManager.LOCAL_PROFILE_ID, raw400Insuff, now);
+        assertFalse("local-huggingface never hardBlocked on HTTP 400 insufficient",
+                health.isHardBlocked(LocalLlmManager.LOCAL_PROFILE_ID, now + 100L));
+        assertFalse("local-huggingface not in cooldown on HTTP 400 insufficient",
+                health.isInCooldown(LocalLlmManager.LOCAL_PROFILE_ID, now + 100L));
+        com.agy.ai.AiProfileHealth.FailureDecision localProfDecision = com.agy.ai.AiProfileHealth.classifyHttpFailureForProfile(
+                LocalLlmManager.LOCAL_PROFILE_ID, 400, "{\"error\":\"insufficient\"}", null, 60_000L, now);
+        assertFalse("classifyHttpFailureForProfile never permanent for local", localProfDecision.permanent);
+        assertFalse("classifyHttpFailureForProfile never fails over to cloud for local 400", localProfDecision.shouldFailover);
+
+        // Transient 503 on local-huggingface is capped <= MAX_LOCAL_TRANSIENT_COOLDOWN_MS (5s)
+        com.agy.ai.AiProfileHealth.FailureDecision raw503 = com.agy.ai.AiProfileHealth.classifyHttpFailure(
+                503, "Loading model", null, 60_000L, now);
+        health.recordFailure(LocalLlmManager.LOCAL_PROFILE_ID, raw503, now);
+        health.recordFailure(LocalLlmManager.LOCAL_PROFILE_ID, raw503, now);
+        health.recordFailure(LocalLlmManager.LOCAL_PROFILE_ID, raw503, now);
+        assertFalse("local-huggingface 503 cooldown expires after 5s cap",
+                health.isInCooldown(LocalLlmManager.LOCAL_PROFILE_ID,
+                        now + com.agy.ai.AiProfileHealth.MAX_LOCAL_TRANSIENT_COOLDOWN_MS + 1L));
+
+        // Legacy persisted exhausted state for local-huggingface is dropped on restore
+        com.agy.ai.AiProfileHealth restoredHealth = new com.agy.ai.AiProfileHealth();
+        String poisonedPersist = "{\"profiles\":{\"local-huggingface\":{\"status\":\"exhausted\",\"permanent\":true,\"cooldownUntilMs\":9223372036854775807}}}";
+        restoredHealth.loadFromPersistJson(poisonedPersist, now);
+        assertFalse("poisoned persisted local-huggingface cleared on load",
+                restoredHealth.isHardBlocked(LocalLlmManager.LOCAL_PROFILE_ID, now));
     }
 
     public static void main(String[] args) throws Exception {
@@ -766,6 +963,7 @@ public final class LocalLlmTest {
         testCorruptConfigAndHfTokenHardening();
         testHubRedirectValidationAndAuthStripping();
         testPropsCapAndBridgeJsEscaping();
+        testPreflightRamGuardReuseAndProfileDurability();
         System.out.println("LocalLlmTest: " + passed + " assertions passed.");
     }
 }

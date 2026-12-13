@@ -1117,6 +1117,35 @@ export function findModelSupportedEfforts(spec, modelId) {
 }
 
 /**
+ * Extracts the slot from a catalog placeholder enum (`MODEL_PLACEHOLDER_M15xx`), or -1.
+ */
+export function parsePlaceholderSlot(model) {
+  if (typeof model !== 'string') return -1;
+  let m = model.trim();
+  const slash = m.lastIndexOf('/');
+  if (slash >= 0) m = m.slice(slash + 1);
+  m = m.toUpperCase();
+  if (!m.startsWith('MODEL_PLACEHOLDER_M')) return -1;
+  const slot = Number(m.slice('MODEL_PLACEHOLDER_M'.length).trim());
+  if (!Number.isInteger(slot)) return -1;
+  if (slot < BYOK_PLACEHOLDER_START && slot !== BYOK_ORCHESTRATOR_SLOT) return -1;
+  return slot;
+}
+
+/**
+ * Maps a catalog placeholder enum back to its `agy-byok::` model key via the persisted slotMap.
+ * Returns null when the slot has no live mapping (stale slot from an older catalog).
+ */
+export function resolvePlaceholderModelKey(model, slotMap) {
+  const slot = parsePlaceholderSlot(model);
+  if (slot < 0 || !isPlainObject(slotMap)) return null;
+  for (const [k, v] of Object.entries(slotMap)) {
+    if (v === slot) return k;
+  }
+  return null;
+}
+
+/**
  * Sanitizes an imported slotMap keeping only unique integer slots in [1500, 1650).
  */
 export function sanitizeSlotMap(rawSlotMap) {

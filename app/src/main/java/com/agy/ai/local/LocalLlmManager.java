@@ -16,6 +16,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.Charset;
@@ -36,27 +37,41 @@ public final class LocalLlmManager {
 
     private static final String TAG = "LocalLlmManager";
     private static final Charset UTF_8 = Charset.forName("UTF-8");
+    private static final long MB = 1024L * 1024L;
     private static final long MAX_LOG_BYTES = 2L * 1024L * 1024L;
+    private static final int RECENT_LOG_TAIL_BYTES = 16 * 1024;
     private static final int MAX_PROPS_RESPONSE_BYTES = 256 * 1024;
     private static final long IDLE_CHECK_INTERVAL_MS = 30_000L;
     private static final int DEFAULT_START_TIMEOUT_MS = 90_000;
+    private static final int PROBE_HEALTH_STARTUP_READ_TIMEOUT_MS = 1_500;
+    private static final int PROBE_HEALTH_EXISTING_READ_TIMEOUT_MS = 4_000;
+    private static final long INSTALL_LOG_THROTTLE_MS = 200L;
+    private static final int INSTALL_LOG_BATCH_MAX_CHARS = 2048;
 
+    public static final int DEFAULT_BATCH_SIZE = 512;
+    public static final int DEFAULT_UBATCH_SIZE = 256;
     public static final String LOCAL_PROFILE_ID = "local-huggingface";
     public static final String LOCAL_PROFILE_NAME = "Local Hugging Face (llama.cpp)";
 
     private static final Object SERVER_LOCK = new Object();
     private static final AtomicBoolean INSTALLING = new AtomicBoolean(false);
     private static final AtomicBoolean STARTING = new AtomicBoolean(false);
+    private static final AtomicBoolean TRIM_STOPPING = new AtomicBoolean(false);
     private static final AtomicInteger IN_FLIGHT_REQUESTS = new AtomicInteger(0);
 
     private static volatile Process serverProcess;
     private static volatile String loadedModelId = "";
     private static volatile String loadedBackend = "";
+    private static volatile String requestedBackendLoaded = "";
     private static volatile int activePort = LocalModelStore.DEFAULT_PORT;
     private static volatile int effectiveContextSize = 0;
     private static volatile int requestedContextSize = 0;
+    private static volatile int loadedThreads = 0;
+    private static volatile String loadedKvQuant = "";
+    private static volatile int loadedReasoningBudget = LocalModelStore.DEFAULT_REASONING_BUDGET;
     private static volatile String serverState = "stopped"; // stopped | starting | running | error
     private static volatile String lastError = "";
+    private static volatile String lastPreflightWarning = "";
     private static volatile long lastActivityMs = 0L;
     private static volatile long startedAtMs = 0L;
     private static volatile Thread idleWatcherThread;
@@ -165,7 +180,7 @@ public final class LocalLlmManager {
     }
 
     /**
-     * Builds the canonical {@code llama-server} argv list.
+     * Builds the canonical {@code llama-server} argv list with default reasoning budget.
      */
     public static List<String> buildServerCommand(String binaryPath,
                                                   int port,
@@ -175,6 +190,24 @@ public final class LocalLlmManager {
                                                   int threads,
                                                   String kvCacheQuant,
                                                   String backend) {
+        return buildServerCommand(binaryPath, port, modelPath, modelId,
+                contextSize, threads, kvCacheQuant, backend, LocalModelStore.DEFAULT_REASONING_BUDGET);
+    }
+
+    /**
+     * Builds the canonical {@code llama-server} argv list with mobile batch/ubatch caps
+     * and explicit reasoning budget control.
+     */
+    public static List<String> buildServerCommand(String binaryPath,
+                                                  int port,
+                                                  String modelPath,
+                                                  String modelId,
+                                                  int contextSize,
+                                                  int threads,
+                                                  String kvCacheQuant,
+                                                  String backend,
+                                                  int reasoningBudget) {
+        int clampedBudget = clampReasoningBudget(reasoningBudget);
         List<String> cmd = new ArrayList<>();
         cmd.add(binaryPath);
         cmd.add("--host");
@@ -187,6 +220,12 @@ public final class LocalLlmManager {
         cmd.add(modelId);
         cmd.add("-c");
         cmd.add(String.valueOf(contextSize));
+        cmd.add("-np");
+        cmd.add("1");
+        cmd.add("-b");
+        cmd.add(String.valueOf(DEFAULT_BATCH_SIZE));
+        cmd.add("-ub");
+        cmd.add(String.valueOf(DEFAULT_UBATCH_SIZE));
         cmd.add("-t");
         cmd.add(String.valueOf(threads));
         cmd.add("-tb");
@@ -202,7 +241,195 @@ public final class LocalLlmManager {
         cmd.add("auto");
         cmd.add("-ngl");
         cmd.add(isGpuBackend(backend) ? "99" : "0");
+        cmd.add("--reasoning-budget");
+        cmd.add(String.valueOf(clampedBudget));
         return cmd;
+    }
+
+    static int clampReasoningBudget(int budget) {
+        if (budget < -1) {
+            return -1;
+        }
+        if (budget > 32768) {
+            return 32768;
+        }
+        return budget;
+    }
+
+    /**
+     * Estimates KV-cache RAM usage in MB for a given GGUF model size, context window, and KV quantization.
+     */
+    public static long estimateKvCacheMb(long modelSizeBytes, int ctxSize, String kvCacheQuant) {
+        long safeCtx = Math.max(1024, ctxSize);
+        long modelMb = Math.max(1L, (modelSizeBytes + MB - 1L) / MB);
+        double kbPerTokF16 = 88.0d + Math.min(200.0d, modelMb * 0.028d);
+        String q = kvCacheQuant != null ? kvCacheQuant.trim().toLowerCase(Locale.US) : LocalModelStore.DEFAULT_KV_CACHE_QUANT;
+        double quantRatio;
+        if ("f16".equals(q)) {
+            quantRatio = 1.0d;
+        } else if ("q4_0".equals(q)) {
+            quantRatio = 0.28125d;
+        } else {
+            quantRatio = 0.53125d;
+        }
+        double kvMb = (kbPerTokF16 * quantRatio * safeCtx) / 1024.0d;
+        return Math.max(16L, Math.round(kvMb));
+    }
+
+    /**
+     * Estimates total native RSS required (weights + KV cache + 350 MB runtime/compute buffers).
+     */
+    public static long estimateRequiredRamMb(long modelSizeBytes, int ctxSize, String kvCacheQuant) {
+        long modelMb = Math.max(1L, (modelSizeBytes + MB - 1L) / MB);
+        long weightsMb = Math.round(modelMb * 1.05d);
+        long kvMb = estimateKvCacheMb(modelSizeBytes, ctxSize, kvCacheQuant);
+        long runtimeOverheadMb = 350L;
+        return weightsMb + kvMb + runtimeOverheadMb;
+    }
+
+    static final class RamPreflightResult {
+        final boolean ok;
+        final int resolvedCtxSize;
+        final boolean clamped;
+        final long estimatedRamMb;
+        final long safeBudgetMb;
+        final String warning;
+        final String error;
+
+        RamPreflightResult(boolean ok, int resolvedCtxSize, boolean clamped,
+                           long estimatedRamMb, long safeBudgetMb, String warning, String error) {
+            this.ok = ok;
+            this.resolvedCtxSize = resolvedCtxSize;
+            this.clamped = clamped;
+            this.estimatedRamMb = estimatedRamMb;
+            this.safeBudgetMb = safeBudgetMb;
+            this.warning = warning != null ? warning : "";
+            this.error = error != null ? error : "";
+        }
+    }
+
+    /**
+     * Pre-flight RAM/KV guard: auto-clamps {@code requestedCtxSize} down when feasible,
+     * or rejects cleanly before spawning {@code llama-server} to prevent Android {@code lmkd} SIGKILL.
+     */
+    static RamPreflightResult evaluateMemoryPreflight(long modelSizeBytes,
+                                                      int requestedCtxSize,
+                                                      String kvCacheQuant,
+                                                      long totalRamMb,
+                                                      long availRamMb,
+                                                      long swapFreeMb) {
+        int safeReqCtx = clampContextSize(requestedCtxSize);
+        long reqEstMb = estimateRequiredRamMb(modelSizeBytes, safeReqCtx, kvCacheQuant);
+        if (availRamMb <= 0L && totalRamMb <= 0L) {
+            return new RamPreflightResult(true, safeReqCtx, false, reqEstMb, 0L, "", "");
+        }
+
+        long swapHeadroomMb = swapFreeMb > 0L
+                ? Math.min(512L, swapFreeMb / 4L)
+                : (totalRamMb > 0L ? Math.min(256L, totalRamMb / 24L) : 0L);
+
+        long safeBudgetMb;
+        if (availRamMb > 0L) {
+            safeBudgetMb = availRamMb + swapHeadroomMb;
+            if (totalRamMb > 0L) {
+                safeBudgetMb = Math.min(safeBudgetMb, Math.round(totalRamMb * 0.75d));
+            }
+        } else {
+            safeBudgetMb = Math.round(totalRamMb * 0.65d);
+        }
+
+        if (reqEstMb <= safeBudgetMb) {
+            return new RamPreflightResult(true, safeReqCtx, false, reqEstMb, safeBudgetMb, "", "");
+        }
+
+        int[] fallbackCandidates = new int[]{16384, 8192, 4096};
+        for (int cand : fallbackCandidates) {
+            if (cand >= safeReqCtx) {
+                continue;
+            }
+            long candEstMb = estimateRequiredRamMb(modelSizeBytes, cand, kvCacheQuant);
+            if (candEstMb <= safeBudgetMb) {
+                String warn = "Available RAM (~" + availRamMb + " MB) too tight for ctx " + safeReqCtx
+                        + " (~" + reqEstMb + " MB needed); auto-clamped to ctx " + cand
+                        + " (~" + candEstMb + " MB) to prevent LMK Force Close.";
+                return new RamPreflightResult(true, cand, true, candEstMb, safeBudgetMb, warn, "");
+            }
+        }
+
+        int minCtx = Math.min(safeReqCtx, 4096);
+        long minEstMb = estimateRequiredRamMb(modelSizeBytes, minCtx, kvCacheQuant);
+        String err = "RAM tidak cukup / Insufficient RAM to load model (~" + minEstMb
+                + " MB needed at ctx " + minCtx + ", safe budget ~" + safeBudgetMb
+                + " MB from " + availRamMb + " MB available). Choose a smaller model (e.g. Qwen3 1.7B) or close other apps to prevent Android LMK Force Close.";
+        return new RamPreflightResult(false, minCtx, false, minEstMb, safeBudgetMb, "", err);
+    }
+
+    /**
+     * Checks whether a running server's backend satisfies {@code requestedBackend},
+     * accounting for a previous GPU-&gt;CPU fallback so requests do not loop restarting.
+     */
+    static boolean isBackendCompatibleWithRunning(String requestedBackend,
+                                                  String currentLoadedBackend,
+                                                  String currentRequestedBackend) {
+        String req = normalizeRuntimeMode(requestedBackend);
+        String loaded = normalizeRuntimeMode(currentLoadedBackend);
+        String prevReq = normalizeRuntimeMode(currentRequestedBackend);
+        if (req.isEmpty()) {
+            return !loaded.isEmpty();
+        }
+        if (req.equals(loaded)) {
+            return true;
+        }
+        return !prevReq.isEmpty() && req.equals(prevReq) && "cpu".equals(loaded);
+    }
+
+    /**
+     * Pure reuse decision helper protecting active inference from mid-flight kills and
+     * preventing GPU-&gt;CPU fallback restart loops.
+     */
+    static boolean shouldReuseRunningServer(boolean processAlive,
+                                            String targetModelId,
+                                            String currentLoadedModelId,
+                                            String requestedBackend,
+                                            String currentLoadedBackend,
+                                            String currentRequestedBackend,
+                                            int targetPort,
+                                            int currentActivePort,
+                                            boolean ctxMatches,
+                                            boolean launchParamsMatch,
+                                            int inFlight,
+                                            boolean healthOk,
+                                            boolean reuseForRequest) {
+        if (!processAlive || targetModelId == null || !targetModelId.equals(currentLoadedModelId)
+                || targetPort != currentActivePort) {
+            return false;
+        }
+        if (inFlight > 0) {
+            return true;
+        }
+        if (reuseForRequest) {
+            return healthOk;
+        }
+        return isBackendCompatibleWithRunning(requestedBackend, currentLoadedBackend, currentRequestedBackend)
+                && ctxMatches
+                && launchParamsMatch
+                && healthOk;
+    }
+
+    public static boolean isServerRunning() {
+        return isProcessAlive() && "running".equals(serverState);
+    }
+
+    public static String getLoadedModelId() {
+        return isProcessAlive() ? loadedModelId : "";
+    }
+
+    public static int getEffectiveContextSize() {
+        return isProcessAlive() ? effectiveContextSize : 0;
+    }
+
+    public static void updateIdleTimeoutSec(int sec) {
+        idleTimeoutSecCached = Math.max(0, sec);
     }
 
     private static boolean isGpuBackend(String backend) {
@@ -242,8 +469,11 @@ public final class LocalLlmManager {
                 serverState = "stopped";
                 loadedModelId = "";
                 loadedBackend = "";
+                requestedBackendLoaded = "";
                 effectiveContextSize = 0;
                 requestedContextSize = 0;
+                loadedThreads = 0;
+                loadedKvQuant = "";
             }
             server.put("state", serverState);
             server.put("running", running);
@@ -251,14 +481,57 @@ public final class LocalLlmManager {
             server.put("baseUrl", "http://127.0.0.1:" + activePort + "/v1");
             server.put("loadedModelId", loadedModelId);
             server.put("loadedBackend", loadedBackend);
+            server.put("requestedBackend", requestedBackendLoaded);
             server.put("effectiveContextSize", effectiveContextSize);
+            server.put("reasoningBudget", loadedReasoningBudget);
             server.put("inFlightRequests", Math.max(0, IN_FLIGHT_REQUESTS.get()));
             server.put("lastActivityMs", lastActivityMs);
             server.put("startedAtMs", startedAtMs);
             server.put("lastError", lastError);
+            server.put("warning", lastPreflightWarning);
         } catch (Exception ignored) {
         }
         return server;
+    }
+
+    public static String readRecentLogTail(Context ctx, int maxBytes) {
+        if (ctx == null || maxBytes <= 0) {
+            return "";
+        }
+        File logFile = getLogFile(ctx);
+        if (!logFile.isFile() || logFile.length() <= 0L) {
+            return "";
+        }
+        RandomAccessFile raf = null;
+        try {
+            raf = new RandomAccessFile(logFile, "r");
+            long len = raf.length();
+            long start = Math.max(0L, len - maxBytes);
+            int toRead = (int) Math.min((long) maxBytes, len - start);
+            if (toRead <= 0) {
+                return "";
+            }
+            raf.seek(start);
+            byte[] buf = new byte[toRead];
+            raf.readFully(buf);
+            String text = new String(buf, UTF_8);
+            if (start > 0L) {
+                int nl = text.indexOf('\n');
+                if (nl >= 0 && nl + 1 < text.length()) {
+                    text = text.substring(nl + 1);
+                }
+            }
+            return text;
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (raf != null) {
+                try {
+                    raf.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
     }
 
     public static JSONObject getStateJson(Context ctx) {
@@ -278,9 +551,14 @@ public final class LocalLlmManager {
             runtime.put("binaryPath", getLlamaServerBinary(ctx).getAbsolutePath());
             runtime.put("backends", getAvailableBackends(ctx));
 
+            String recentLog = readRecentLogTail(ctx, RECENT_LOG_TAIL_BYTES);
+            JSONObject serverObj = getStatusJsonObject();
+            serverObj.put("recentLog", recentLog);
+
             state.put("ok", true);
             state.put("runtime", runtime);
-            state.put("server", getStatusJsonObject());
+            state.put("server", serverObj);
+            state.put("recentLog", recentLog);
             state.put("settings", LocalModelStore.toRedactedSettingsJson(cfg));
             state.put("device", res.toJson());
             state.put("catalog", HuggingFaceCatalog.getCuratedCatalogJson(
@@ -322,6 +600,10 @@ public final class LocalLlmManager {
                     if (!pkgBin.isFile()) {
                         throw new IOException("Package manager binary not found at " + pkgBin.getAbsolutePath());
                     }
+                    if (isProcessAlive()) {
+                        emitEvent(emitter, "install_log", "Stopping running llama-server before install/upgrade...");
+                        stopServer();
+                    }
                     String installCmd = "pkg update && pkg install llama-cpp"
                             + (extraPkg.isEmpty() ? "" : " " + extraPkg);
                     emitEvent(emitter, "install_start", "Running: " + installCmd);
@@ -340,10 +622,26 @@ public final class LocalLlmManager {
 
                     Process proc = pb.start();
                     BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), UTF_8));
+                    StringBuilder logBatch = new StringBuilder();
+                    long lastEmitMs = 0L;
                     try {
                         String line;
                         while ((line = br.readLine()) != null) {
-                            emitEvent(emitter, "install_log", line);
+                            if (logBatch.length() > 0) {
+                                logBatch.append('\n');
+                            }
+                            logBatch.append(line);
+                            long now = System.currentTimeMillis();
+                            if (logBatch.length() >= INSTALL_LOG_BATCH_MAX_CHARS
+                                    || (now - lastEmitMs) >= INSTALL_LOG_THROTTLE_MS) {
+                                emitEvent(emitter, "install_log", logBatch.toString());
+                                logBatch.setLength(0);
+                                lastEmitMs = now;
+                            }
+                        }
+                        if (logBatch.length() > 0) {
+                            emitEvent(emitter, "install_log", logBatch.toString());
+                            logBatch.setLength(0);
                         }
                     } finally {
                         try {
@@ -393,11 +691,16 @@ public final class LocalLlmManager {
         if (targetModelId.isEmpty()) {
             return false;
         }
-        if (isProcessAlive() && targetModelId.equals(loadedModelId) && probeHealth(activePort)) {
-            lastActivityMs = System.currentTimeMillis();
-            return true;
+        if (isProcessAlive() && targetModelId.equals(loadedModelId)) {
+            if (IN_FLIGHT_REQUESTS.get() > 0
+                    || probeHealth(activePort, PROBE_HEALTH_EXISTING_READ_TIMEOUT_MS)) {
+                lastActivityMs = System.currentTimeMillis();
+                return true;
+            }
         }
-        JSONObject res = startServer(ctx, targetModelId, timeoutMs > 0 ? timeoutMs : DEFAULT_START_TIMEOUT_MS);
+        JSONObject res = startServerInternal(
+                ctx, targetModelId, null, 0,
+                timeoutMs > 0 ? timeoutMs : DEFAULT_START_TIMEOUT_MS, true);
         return res.optBoolean("ok", false);
     }
 
@@ -464,6 +767,10 @@ public final class LocalLlmManager {
                     ? clampContextSize(ctxOverride)
                     : clampContextSize(cfg.optInt("contextSize", 8192));
             final int port = cfg.optInt("port", LocalModelStore.DEFAULT_PORT);
+            final int threads = cfg.optInt("threads", LocalModelStore.defaultThreads());
+            final String kvQuant = cfg.optString("kvCacheQuant", LocalModelStore.DEFAULT_KV_CACHE_QUANT);
+            final int reasoningBudget = clampReasoningBudget(
+                    cfg.optInt("reasoningBudget", LocalModelStore.DEFAULT_REASONING_BUDGET));
 
             JSONObject record = LocalModelStore.findDownloadedModel(ctx, targetId);
             if (record == null) {
@@ -480,12 +787,16 @@ public final class LocalLlmManager {
 
             boolean ctxMatches = (effectiveContextSize == targetCtx)
                     || (requestedContextSize > 0 && requestedContextSize == targetCtx);
+            boolean paramsMatch = (loadedThreads == threads)
+                    && kvQuant.equalsIgnoreCase(loadedKvQuant)
+                    && (loadedReasoningBudget == reasoningBudget);
             if (isProcessAlive()
                     && "running".equals(serverState)
                     && targetId.equals(loadedModelId)
-                    && targetBackend.equalsIgnoreCase(loadedBackend)
+                    && isBackendCompatibleWithRunning(targetBackend, loadedBackend, requestedBackendLoaded)
                     && port == activePort
-                    && ctxMatches) {
+                    && ctxMatches
+                    && paramsMatch) {
                 lastActivityMs = System.currentTimeMillis();
                 result.put("ok", true);
                 result.put("alreadyRunning", true);
@@ -591,6 +902,15 @@ public final class LocalLlmManager {
                                          String runtimeMode,
                                          int ctxOverride,
                                          int timeoutMs) {
+        return startServerInternal(ctx, modelId, runtimeMode, ctxOverride, timeoutMs, false);
+    }
+
+    private static JSONObject startServerInternal(Context ctx,
+                                                  String modelId,
+                                                  String runtimeMode,
+                                                  int ctxOverride,
+                                                  int timeoutMs,
+                                                  boolean reuseMatchingLoadedModel) {
         JSONObject result = new JSONObject();
         synchronized (SERVER_LOCK) {
             try {
@@ -630,6 +950,8 @@ public final class LocalLlmManager {
                         : clampContextSize(cfg.optInt("contextSize", 8192));
                 int threads = cfg.optInt("threads", LocalModelStore.defaultThreads());
                 String kvQuant = cfg.optString("kvCacheQuant", LocalModelStore.DEFAULT_KV_CACHE_QUANT);
+                int reasoningBudget = clampReasoningBudget(
+                        cfg.optInt("reasoningBudget", LocalModelStore.DEFAULT_REASONING_BUDGET));
                 String reqMode = normalizeRuntimeMode(runtimeMode);
                 String requestedBackend;
                 if (reqMode.isEmpty()) {
@@ -641,14 +963,18 @@ public final class LocalLlmManager {
                 }
                 idleTimeoutSecCached = cfg.optInt("idleTimeoutSec", LocalModelStore.DEFAULT_IDLE_TIMEOUT_SEC);
 
+                boolean alive = isProcessAlive();
+                int inFlight = Math.max(0, IN_FLIGHT_REQUESTS.get());
                 boolean ctxMatches = (effectiveContextSize == ctxSize)
                         || (requestedContextSize > 0 && requestedContextSize == ctxSize);
-                if (isProcessAlive()
-                        && targetId.equals(loadedModelId)
-                        && requestedBackend.equalsIgnoreCase(loadedBackend)
-                        && port == activePort
-                        && ctxMatches
-                        && probeHealth(port)) {
+                boolean launchParamsMatch = (loadedThreads == threads)
+                        && kvQuant.equalsIgnoreCase(loadedKvQuant)
+                        && (loadedReasoningBudget == reasoningBudget);
+                boolean healthOk = alive && (inFlight > 0 || probeHealth(port, PROBE_HEALTH_EXISTING_READ_TIMEOUT_MS));
+
+                if (shouldReuseRunningServer(
+                        alive, targetId, loadedModelId, requestedBackend, loadedBackend, requestedBackendLoaded,
+                        port, activePort, ctxMatches, launchParamsMatch, inFlight, healthOk, reuseMatchingLoadedModel)) {
                     lastActivityMs = System.currentTimeMillis();
                     result.put("ok", true);
                     result.put("alreadyRunning", true);
@@ -659,14 +985,58 @@ public final class LocalLlmManager {
                     return result;
                 }
 
-                stopServerLocked();
+                // NEVER kill an alive server while inference requests are in-flight!
+                if (alive && inFlight > 0) {
+                    result.put("ok", false);
+                    result.put("busy", true);
+                    result.put("error", "Local LLM server is busy serving an active inference request.");
+                    return result;
+                }
+
+                // Stop any idle previous server before measuring live available RAM so its RSS is reclaimed.
+                if (alive) {
+                    stopServerLocked();
+                    try {
+                        Thread.sleep(150L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                } else {
+                    stopServerLocked();
+                }
+
+                // Pre-flight RAM & KV-cache guard to prevent Android lmkd SIGKILL (exit_code 137)
+                LocalModelStore.DeviceResources devRes = LocalModelStore.readDeviceResources(ctx);
+                long swapFreeMb = LocalModelStore.readSwapFreeMb();
+                int originalRequestedCtx = ctxSize;
+                RamPreflightResult preflight = evaluateMemoryPreflight(
+                        modelFile.length(), ctxSize, kvQuant,
+                        devRes.totalRamMb, devRes.availRamMb, swapFreeMb);
+                if (!preflight.ok) {
+                    lastError = preflight.error;
+                    lastPreflightWarning = "";
+                    serverState = "error";
+                    safeLogW("Pre-flight RAM guard blocked launch: " + preflight.error);
+                    result.put("ok", false);
+                    result.put("memoryGuardBlocked", true);
+                    result.put("estimatedRamMb", preflight.estimatedRamMb);
+                    result.put("safeBudgetMb", preflight.safeBudgetMb);
+                    result.put("error", lastError);
+                    return result;
+                }
+                ctxSize = preflight.resolvedCtxSize;
+                lastPreflightWarning = preflight.warning;
+                if (preflight.clamped) {
+                    safeLogW(preflight.warning);
+                }
 
                 serverState = "starting";
                 lastError = "";
                 activePort = port;
 
                 boolean started = launchAndWaitHealthyLocked(
-                        ctx, modelFile, targetId, port, ctxSize, threads, kvQuant, requestedBackend, timeoutMs);
+                        ctx, modelFile, targetId, port, ctxSize, threads, kvQuant,
+                        requestedBackend, reasoningBudget, timeoutMs);
                 String usedBackend = requestedBackend;
 
                 if (!started && isGpuBackend(requestedBackend)) {
@@ -674,7 +1044,8 @@ public final class LocalLlmManager {
                     stopServerLocked();
                     usedBackend = "cpu";
                     started = launchAndWaitHealthyLocked(
-                            ctx, modelFile, targetId, port, ctxSize, threads, kvQuant, "cpu", timeoutMs);
+                            ctx, modelFile, targetId, port, ctxSize, threads, kvQuant,
+                            "cpu", reasoningBudget, timeoutMs);
                 }
 
                 if (!started) {
@@ -690,11 +1061,15 @@ public final class LocalLlmManager {
 
                 loadedModelId = targetId;
                 loadedBackend = usedBackend;
+                requestedBackendLoaded = requestedBackend;
+                loadedThreads = threads;
+                loadedKvQuant = kvQuant;
+                loadedReasoningBudget = reasoningBudget;
                 serverState = "running";
                 startedAtMs = System.currentTimeMillis();
                 lastActivityMs = startedAtMs;
                 int probedCtx = readEffectiveContextFromProps(port);
-                requestedContextSize = ctxSize;
+                requestedContextSize = originalRequestedCtx;
                 effectiveContextSize = probedCtx > 0 ? probedCtx : ctxSize;
 
                 // Persist active model choice
@@ -710,6 +1085,10 @@ public final class LocalLlmManager {
                 result.put("backend", usedBackend);
                 result.put("port", port);
                 result.put("effectiveContextSize", effectiveContextSize);
+                result.put("contextClamped", preflight.clamped);
+                if (!lastPreflightWarning.isEmpty()) {
+                    result.put("warning", lastPreflightWarning);
+                }
                 result.put("fallbackToCpu", isGpuBackend(requestedBackend) && "cpu".equals(usedBackend));
                 result.put("status", getStatusJsonObject());
                 return result;
@@ -734,6 +1113,7 @@ public final class LocalLlmManager {
                                                       int threads,
                                                       String kvQuant,
                                                       String backend,
+                                                      int reasoningBudget,
                                                       int timeoutMs) throws IOException {
         File prefixDir = getPrefixDir(ctx);
         File binary = getLlamaServerBinary(ctx);
@@ -745,7 +1125,8 @@ public final class LocalLlmManager {
                 ctxSize,
                 threads,
                 kvQuant,
-                backend);
+                backend,
+                reasoningBudget);
 
         File logFile = getLogFile(ctx);
         rotateLogIfNeeded(logFile);
@@ -796,6 +1177,68 @@ public final class LocalLlmManager {
         }
     }
 
+    /**
+     * Stops {@code llama-server} only if no inference requests are currently in flight.
+     */
+    public static boolean stopServerIfIdle() {
+        synchronized (SERVER_LOCK) {
+            if (!isProcessAlive() || IN_FLIGHT_REQUESTS.get() > 0) {
+                return false;
+            }
+            stopServerLocked();
+            serverState = "stopped";
+            return true;
+        }
+    }
+
+    /**
+     * Sheds {@code llama-server} memory asynchronously under Android memory pressure
+     * ({@code ComponentCallbacks2.TRIM_MEMORY_*}) to prevent {@code lmkd} from killing {@code com.agy}.
+     */
+    public static void trimMemoryAsync(final int level) {
+        if (!isProcessAlive()) {
+            return;
+        }
+        // TRIM_MEMORY_COMPLETE = 80, TRIM_MEMORY_MODERATE = 60, TRIM_MEMORY_RUNNING_CRITICAL = 15
+        final boolean forceStop = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE;
+        final boolean stopIfIdle = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE;
+        if (!forceStop && !stopIfIdle) {
+            return;
+        }
+        if (!forceStop && IN_FLIGHT_REQUESTS.get() > 0) {
+            return;
+        }
+        if (!TRIM_STOPPING.compareAndSet(false, true)) {
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (forceStop) {
+                        safeLogW("onTrimMemory(" + level + "): force-stopping llama-server to avoid LMK SIGKILL");
+                        stopServer();
+                    } else if (stopServerIfIdle()) {
+                        safeLogI("onTrimMemory(" + level + "): unloaded idle llama-server under memory pressure");
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    TRIM_STOPPING.set(false);
+                }
+            }
+        }, "AgyLlamaTrim");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Force-stops {@code llama-server} asynchronously on {@code onLowMemory()}.
+     */
+    public static void onLowMemoryAsync() {
+        trimMemoryAsync(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+    }
+
     private static void stopServerLocked() {
         Process proc = serverProcess;
         serverProcess = null;
@@ -814,8 +1257,11 @@ public final class LocalLlmManager {
         }
         loadedModelId = "";
         loadedBackend = "";
+        requestedBackendLoaded = "";
         effectiveContextSize = 0;
         requestedContextSize = 0;
+        loadedThreads = 0;
+        loadedKvQuant = "";
         if (!"error".equals(serverState)) {
             serverState = "stopped";
         }
@@ -853,12 +1299,16 @@ public final class LocalLlmManager {
     }
 
     private static boolean probeHealth(int port) {
+        return probeHealth(port, PROBE_HEALTH_STARTUP_READ_TIMEOUT_MS);
+    }
+
+    private static boolean probeHealth(int port, int readTimeoutMs) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/health").openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(1_000);
-            conn.setReadTimeout(1_500);
+            conn.setReadTimeout(Math.max(1_000, readTimeoutMs));
             int code = conn.getResponseCode();
             return code >= 200 && code < 300;
         } catch (Exception e) {
@@ -968,16 +1418,26 @@ public final class LocalLlmManager {
         if (ctx == null) {
             return false;
         }
+        boolean saved;
         try {
-            String raw = AiModelManager.getConfigJson(ctx);
-            JSONObject existingCfg = (raw != null && !raw.trim().isEmpty()) ? new JSONObject(raw) : new JSONObject();
             JSONObject localCfg = LocalModelStore.loadConfig(ctx);
             JSONArray downloaded = LocalModelStore.getDownloadedModels(ctx);
             int ctxSize = effectiveContextSize > 0
                     ? effectiveContextSize
                     : localCfg.optInt("contextSize", 8192);
-            JSONObject updated = buildProfileConfig(existingCfg, localCfg, downloaded, ctxSize);
-            return AiModelManager.saveConfigJson(ctx, updated.toString());
+            synchronized (AiModelManager.class) {
+                String raw = AiModelManager.getConfigJson(ctx);
+                JSONObject existingCfg = (raw != null && !raw.trim().isEmpty()) ? new JSONObject(raw) : new JSONObject();
+                JSONObject updated = buildProfileConfig(existingCfg, localCfg, downloaded, ctxSize);
+                saved = AiModelManager.saveConfigJson(ctx, updated.toString());
+            }
+            if (saved) {
+                try {
+                    com.agy.ai.CloudCodeHybridProxy.invalidateCoreCaches(ctx);
+                } catch (Throwable ignored) {
+                }
+            }
+            return saved;
         } catch (Exception e) {
             safeLogE("Failed to sync local-huggingface AI profile (" + e.getClass().getSimpleName() + ")");
             return false;
@@ -1036,6 +1496,7 @@ public final class LocalLlmManager {
                     modelObj.put("maxOutputTokens", maxOutputTokens);
                     modelObj.put("supportsThinking", m.optBoolean("supportsThinking", false));
                     modelObj.put("supportsImages", m.optBoolean("supportsImages", false));
+                    modelObj.put("supportedEfforts", new JSONArray());
                     modelsArr.put(modelObj);
                 }
             }

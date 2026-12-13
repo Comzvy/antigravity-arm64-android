@@ -253,7 +253,14 @@ public final class AiModelManager {
         return s;
     }
 
-    private static boolean applyCapabilitiesToModelsArray(JSONArray profModels, Map<String, JSONObject> byId)
+    static boolean applyCapabilitiesToModelsArray(JSONArray profModels, Map<String, JSONObject> byId)
+            throws Exception {
+        return applyCapabilitiesToModelsArray(profModels, byId, false);
+    }
+
+    static boolean applyCapabilitiesToModelsArray(JSONArray profModels,
+                                                  Map<String, JSONObject> byId,
+                                                  boolean isManagedLocal)
             throws Exception {
         if (profModels == null || byId == null) {
             return false;
@@ -280,11 +287,16 @@ public final class AiModelManager {
                 if (fm.has("supportsThinking")) {
                     pm.put("supportsThinking", fm.optBoolean("supportsThinking", false));
                 }
-                if (fm.optLong("maxTokens", 0L) > 0L) {
-                    pm.put("maxTokens", fm.optLong("maxTokens"));
-                }
-                if (fm.optLong("maxOutputTokens", 0L) > 0L) {
-                    pm.put("maxOutputTokens", fm.optLong("maxOutputTokens"));
+                // For managedLocalLlm / local-huggingface profiles, NEVER overwrite configured
+                // maxTokens with meta.n_ctx_train from /v1/models; only trust live /props n_ctx.
+                boolean canUpdateCtx = !isManagedLocal || fm.optBoolean("liveServerCtx", false);
+                if (canUpdateCtx) {
+                    if (fm.optLong("maxTokens", 0L) > 0L) {
+                        pm.put("maxTokens", fm.optLong("maxTokens"));
+                    }
+                    if (fm.optLong("maxOutputTokens", 0L) > 0L) {
+                        pm.put("maxOutputTokens", fm.optLong("maxOutputTokens"));
+                    }
                 }
             } else if (!pm.has("supportedEfforts")) {
                 pm.put("supportedEfforts", new JSONArray());
@@ -357,7 +369,8 @@ public final class AiModelManager {
                 byId = built;
             }
 
-            boolean inPlaceUpdated = applyCapabilitiesToModelsArray(mArr, byId);
+            boolean specManagedLocal = CloudCodeHybridProxy.isManagedLocalProfile(spec);
+            boolean inPlaceUpdated = applyCapabilitiesToModelsArray(mArr, byId, specManagedLocal);
 
             final Context appContext = context.getApplicationContext();
             boolean configChanged = false;
@@ -373,7 +386,8 @@ public final class AiModelManager {
                         if (spec.id.equals(pid) || (!normUrl.isEmpty() && normUrl.equals(pNorm))) {
                             CAPABILITY_SYNCED_PROFILES.add(pid);
                             JSONArray pmArr = p.optJSONArray("models");
-                            if (applyCapabilitiesToModelsArray(pmArr, byId)) {
+                            boolean pManagedLocal = CloudCodeHybridProxy.isManagedLocalProfileJson(p);
+                            if (applyCapabilitiesToModelsArray(pmArr, byId, pManagedLocal)) {
                                 configChanged = true;
                             }
                         }
@@ -463,6 +477,36 @@ public final class AiModelManager {
                 return AiProfileStore.BYOK_PLACEHOLDER_START;
             }
         }
+    }
+
+    /**
+     * Reverse lookup of {@link #allocateStableByokSlot}: maps a catalog placeholder enum such as
+     * {@code MODEL_PLACEHOLDER_M1520} back to its {@code agy-byok::} model key, or {@code null}.
+     */
+    public static String resolveByokModelKeyForSlot(Context context, int slot) {
+        if (context == null || slot <= 0) {
+            return null;
+        }
+        Context app = context.getApplicationContext();
+        synchronized (SLOT_MAP_LOCK) {
+            try {
+                SharedPreferences prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(KEY_SLOT_MAP_JSON, "{}");
+                if (TextUtils.isEmpty(raw)) {
+                    return null;
+                }
+                JSONObject map = new JSONObject(raw);
+                Iterator<String> keys = map.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    if (map.optInt(k, -1) == slot) {
+                        return k;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     /**
@@ -876,12 +920,14 @@ public final class AiModelManager {
         }
     }
 
-    private static void appendProfileModels(JSONArray modelList,
-                                            AiProfileStore.ProfileSpec spec,
-                                            boolean prefixWithProfileId) throws Exception {
+    static void appendProfileModels(JSONArray modelList,
+                                    AiProfileStore.ProfileSpec spec,
+                                    boolean prefixWithProfileId) throws Exception {
         if (spec == null || spec.rawJson == null) return;
         JSONArray mArr = spec.rawJson.optJSONArray("models");
         if (mArr == null) return;
+        boolean isLocalProfile = CloudCodeHybridProxy.isLocalProfile(spec);
+        boolean compactLocal = CloudCodeHybridProxy.shouldCompactLocalPrompt(spec);
         for (int i = 0; i < mArr.length(); i++) {
             JSONObject m = mArr.optJSONObject(i);
             if (m == null || !m.optBoolean("enabled", true)) continue;
@@ -890,12 +936,18 @@ public final class AiModelManager {
             String disp = m.optString("displayName", rawId).trim();
             String finalId = prefixWithProfileId ? (spec.id + "::" + rawId) : rawId;
             String finalDisp = prefixWithProfileId ? (disp + " [" + spec.name + "]") : disp;
+            long realMaxTokens = m.optLong("maxTokens", isLocalProfile ? 8192L : 128000L);
+            long catalogMaxTokens = CloudCodeHybridProxy.resolveCatalogMaxTokens(
+                    realMaxTokens, isLocalProfile, compactLocal);
+            long defaultMaxOut = isLocalProfile
+                    ? Math.min(4096L, Math.max(512L, realMaxTokens / 2L))
+                    : 16384L;
             modelList.put(buildGatewayModelEntry(
                     finalId,
                     finalDisp,
                     m.optBoolean("supportsThinking", false),
-                    m.optLong("maxTokens", 128000L),
-                    m.optLong("maxOutputTokens", 16384L)
+                    catalogMaxTokens,
+                    m.optLong("maxOutputTokens", defaultMaxOut)
             ));
         }
     }
@@ -1417,6 +1469,9 @@ public final class AiModelManager {
             mObj.put("enabled", i < 15); // enable first 15 by default so catalog isn't flooded
             mObj.put("maxTokens", effectiveMaxTokens);
             mObj.put("maxOutputTokens", effectiveMaxOut);
+            if (liveServerCtx > 0L) {
+                mObj.put("liveServerCtx", true);
+            }
             JSONArray effortsArr = new JSONArray();
             for (String ef : efforts) {
                 effortsArr.put(ef);
@@ -1758,10 +1813,19 @@ public final class AiModelManager {
 
             AiProfileHealth health = AiProfileHealth.getInstance();
             long nowMs = System.currentTimeMillis();
+            boolean explicitLocalHf = CloudCodeHybridProxy.LOCAL_HF_PROFILE_ID.equals(preferredProfileId);
             List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-            List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
-                    allSpecs, activeProfileId, preferredProfileId, preferredProviderId,
-                    autoFailover, health, nowMs);
+            List<AiProfileStore.ProfileSpec> chain;
+            if (explicitLocalHf) {
+                AiProfileStore.ProfileSpec localSpec = findSpecById(allSpecs, CloudCodeHybridProxy.LOCAL_HF_PROFILE_ID);
+                chain = (localSpec != null && localSpec.enabled)
+                        ? java.util.Collections.singletonList(localSpec)
+                        : java.util.Collections.emptyList();
+            } else {
+                chain = AiProfileStore.buildCandidateChain(
+                        allSpecs, activeProfileId, preferredProfileId, preferredProviderId,
+                        autoFailover, health, nowMs);
+            }
 
             if (chain.isEmpty()) {
                 int errStatus = usable.isEmpty() ? 400 : 429;
@@ -1796,7 +1860,7 @@ public final class AiModelManager {
 
                 if (res.outcome == AttemptOutcome.SUCCEEDED) {
                     health.recordSuccess(cand.id, System.currentTimeMillis());
-                    if (i > 0 || !cand.id.equals(activeProfileId)) {
+                    if (!explicitLocalHf && (i > 0 || !cand.id.equals(activeProfileId))) {
                         AiProfileStore.ProfileSpec fromSpec = i > 0 ? primary : configuredActive;
                         String reason = !lastReason.isEmpty()
                                 ? lastReason
@@ -1847,6 +1911,13 @@ public final class AiModelManager {
         }
     }
 
+    private static void logWarnSafe(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
     static AttemptResult attemptOpenAiChat(AiProfileStore.ProfileSpec cand,
                                            JSONObject reqJson,
                                            long cooldownMs,
@@ -1860,7 +1931,9 @@ public final class AiModelManager {
                                            long cooldownMs,
                                            CloudCodeHybridProxy.CommitTrackingOutputStream clientOut) {
         HttpURLConnection conn = null;
-        boolean isManagedLocal = cand.rawJson != null && cand.rawJson.optBoolean("managedLocalLlm", false);
+        boolean isManagedLocal = CloudCodeHybridProxy.isManagedLocalProfile(cand);
+        boolean isLocalProfile = CloudCodeHybridProxy.isLocalProfile(cand);
+        boolean compactLocal = CloudCodeHybridProxy.shouldCompactLocalPrompt(cand);
         CloudCodeHybridProxy.LocalModelLoader activeLoader = isManagedLocal
                 ? CloudCodeHybridProxy.getLocalModelLoader() : null;
         boolean requestGuardActive = false;
@@ -1880,72 +1953,115 @@ public final class AiModelManager {
             if (!CloudCodeHybridProxy.resolveModelSupportsImages(cand, actualModelId)) {
                 GeminiWireTranslator.stripUnsupportedMediaForTextOnlyModel(reqJson);
             }
-            CloudCodeHybridProxy.clampLocalMaxTokens(reqJson, cand, actualModelId);
-            if (cand.rawJson != null && cand.rawJson.optBoolean("compactLocalPrompt", false)) {
+            int liveLocalCtx = isLocalProfile
+                    ? CloudCodeHybridProxy.resolveLiveLocalContextTokens(app, cand, actualModelId, activeLoader)
+                    : 0;
+            CloudCodeHybridProxy.clampLocalMaxTokens(reqJson, cand, actualModelId, liveLocalCtx);
+            if (compactLocal) {
                 GeminiWireTranslator.compactOpenAiRequestForLocal(
-                        reqJson, cand.rawJson.optInt("maxLocalTools", 24));
+                        reqJson,
+                        CloudCodeHybridProxy.resolveMaxLocalTools(cand),
+                        liveLocalCtx > 0 ? liveLocalCtx : 8192);
             }
             String targetEndpoint = resolveOpenAiChatUrl(cand.baseUrl, cand.providerId, cand.wireProtocol);
-            byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
             boolean isStream = reqJson.optBoolean("stream", false);
 
-            conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
-            CloudCodeHybridProxy.applyKeepAliveSslFactory(conn);
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setConnectTimeout(CloudCodeHybridProxy.CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(isStream
-                    ? CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS
-                    : CloudCodeHybridProxy.GENERATE_READ_TIMEOUT_MS);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
-            conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
+            int maxAttempts = isLocalProfile ? 2 : 1;
+            int currentCtxBudget = liveLocalCtx > 0 ? liveLocalCtx : 8192;
+            int finalStatus = 200;
+            String finalContentType = "application/json; charset=utf-8";
+            for (int localAttempt = 0; localAttempt < maxAttempts; localAttempt++) {
+                byte[] outBytes = reqJson.toString().getBytes(StandardCharsets.UTF_8);
 
-            if (!cand.apiKey.isEmpty()) {
-                if ("anthropic".equals(cand.providerId) || "custom_anthropic".equals(cand.providerId)) {
-                    conn.setRequestProperty("x-api-key", cand.apiKey);
-                    conn.setRequestProperty("anthropic-version", "2023-06-01");
-                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
-                } else if ("openrouter".equals(cand.providerId)) {
-                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
-                    conn.setRequestProperty("HTTP-Referer", "https://antigravity.google");
-                    conn.setRequestProperty("X-Title", "Antigravity Android");
-                } else {
-                    conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                conn = (HttpURLConnection) new URL(targetEndpoint).openConnection();
+                CloudCodeHybridProxy.applyKeepAliveSslFactory(conn);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setFixedLengthStreamingMode(outBytes.length);
+                conn.setConnectTimeout(CloudCodeHybridProxy.CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(isStream
+                        ? CloudCodeHybridProxy.STREAM_READ_TIMEOUT_MS
+                        : CloudCodeHybridProxy.GENERATE_READ_TIMEOUT_MS);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                conn.setRequestProperty("User-Agent", "Antigravity-Android/2.0");
+                conn.setRequestProperty("Accept", isStream ? "text/event-stream" : "application/json");
+
+                if (!cand.apiKey.isEmpty()) {
+                    if ("anthropic".equals(cand.providerId) || "custom_anthropic".equals(cand.providerId)) {
+                        conn.setRequestProperty("x-api-key", cand.apiKey);
+                        conn.setRequestProperty("anthropic-version", "2023-06-01");
+                        conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                    } else if ("openrouter".equals(cand.providerId)) {
+                        conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                        conn.setRequestProperty("HTTP-Referer", "https://antigravity.google");
+                        conn.setRequestProperty("X-Title", "Antigravity Android");
+                    } else {
+                        conn.setRequestProperty("Authorization", "Bearer " + cand.apiKey);
+                    }
                 }
-            }
 
-            if (cand.rawJson != null) {
-                applyCustomHeaders(conn, cand.rawJson.optJSONObject("customHeaders"));
-            }
-
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(outBytes);
-                os.flush();
-            }
-
-            int status = conn.getResponseCode();
-            String contentType = conn.getContentType();
-            if (contentType == null || contentType.isEmpty()) {
-                contentType = "application/json; charset=utf-8";
-            }
-
-            if (status < 200 || status >= 300) {
-                String errBody = readStreamToString(conn.getErrorStream());
-                String retryAfter = conn.getHeaderField("Retry-After");
-                AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
-                        status, errBody, retryAfter, cooldownMs);
-                if (decision.shouldFailover) {
-                    return AttemptResult.retryable(decision, status, errBody);
+                if (cand.rawJson != null) {
+                    applyCustomHeaders(conn, cand.rawJson.optJSONObject("customHeaders"));
                 }
-                return AttemptResult.terminal(status, contentType, errBody);
+
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(outBytes);
+                    os.flush();
+                }
+
+                int status = conn.getResponseCode();
+                String contentType = conn.getContentType();
+                if (contentType == null || contentType.isEmpty()) {
+                    contentType = "application/json; charset=utf-8";
+                }
+                if (status < 200 || status >= 300) {
+                    String errBody = readStreamToString(conn.getErrorStream(), 65536);
+                    if (status == 400 && isLocalProfile && localAttempt == 0) {
+                        CloudCodeHybridProxy.ContextOverflowInfo overflow =
+                                CloudCodeHybridProxy.parseContextOverflowError(status, errBody);
+                        if (overflow != null) {
+                            conn.disconnect();
+                            conn = null;
+                            int retryCtx = CloudCodeHybridProxy.computeTighterRetryContextBudget(
+                                    overflow, currentCtxBudget);
+                            currentCtxBudget = retryCtx;
+                            logWarnSafe("Local OpenAI chat context overflow (n_ctx=" + overflow.nCtx
+                                    + ", n_prompt=" + overflow.nPromptTokens
+                                    + "); retrying once with tightened budget=" + retryCtx);
+                            CloudCodeHybridProxy.clampLocalMaxTokens(reqJson, cand, actualModelId, retryCtx);
+                            GeminiWireTranslator.compactOpenAiRequestForLocal(
+                                    reqJson,
+                                    CloudCodeHybridProxy.resolveMaxLocalTools(cand),
+                                    retryCtx);
+                            continue;
+                        }
+                    }
+                    String retryAfter = conn.getHeaderField("Retry-After");
+                    AiProfileHealth.FailureDecision decision = AiProfileHealth.classifyHttpFailure(
+                            status, errBody, retryAfter, cooldownMs);
+                    if (decision.shouldFailover && !isManagedLocal) {
+                        return AttemptResult.retryable(decision, status, errBody);
+                    }
+                    return AttemptResult.terminal(status, contentType, errBody);
+                }
+                finalStatus = status;
+                finalContentType = contentType;
+                break;
             }
 
             try (InputStream in = conn.getInputStream()) {
                 CloudCodeHybridProxy.writeChunkedStreamResponse(
-                        status, contentType, conn.getContentEncoding(), in, clientOut);
+                        finalStatus, finalContentType, conn.getContentEncoding(), in, clientOut);
             }
             return AttemptResult.success();
+        } catch (OutOfMemoryError | StackOverflowError err) {
+            logWarnSafe("attemptOpenAiChat critical error: " + err.getClass().getSimpleName() + ": " + err.getMessage());
+            if (clientOut.isCommitted()) {
+                return AttemptResult.committedError();
+            }
+            return AttemptResult.terminal(503, "application/json; charset=utf-8",
+                    "{\"error\":{\"message\":\"Gateway resource limit exceeded ("
+                            + err.getClass().getSimpleName() + ")\",\"code\":503}}");
         } catch (Exception e) {
             if (clientOut.isCommitted()) {
                 return AttemptResult.committedError();

@@ -1417,6 +1417,23 @@ public final class HybridProxyTest {
         assertEq("vision model supportsImages=true", Boolean.TRUE, bigCtx.getBoolean("supportsImages"));
         assertEq("vision model allows image/png", Boolean.TRUE,
                 bigCtx.getJSONObject("supportedMimeTypes").getBoolean("image/png"));
+
+        assertEq("compact local catalog maxTokens floored to 131072",
+                131072L, CloudCodeHybridProxy.resolveCatalogMaxTokens(8192L, true, true));
+        assertEq("compact local 32k catalog maxTokens floored to 131072",
+                131072L, CloudCodeHybridProxy.resolveCatalogMaxTokens(32768L, true, true));
+        assertEq("non-compact local catalog preserves real 8192",
+                8192L, CloudCodeHybridProxy.resolveCatalogMaxTokens(8192L, true, false));
+        assertEq("cloud catalog preserves 128000",
+                128000L, CloudCodeHybridProxy.resolveCatalogMaxTokens(128000L, false, true));
+
+        assertEq("placeholder M1520 parses to 1520", 1520, CloudCodeHybridProxy.parsePlaceholderSlot("MODEL_PLACEHOLDER_M1520"));
+        assertEq("placeholder with models/ prefix", 1500, CloudCodeHybridProxy.parsePlaceholderSlot("models/MODEL_PLACEHOLDER_M1500"));
+        assertEq("placeholder orchestrator slot", 1650, CloudCodeHybridProxy.parsePlaceholderSlot("model_placeholder_m1650"));
+        assertEq("real google model is not placeholder", -1, CloudCodeHybridProxy.parsePlaceholderSlot("gemini-2.5-pro"));
+        assertEq("low slot rejected", -1, CloudCodeHybridProxy.parsePlaceholderSlot("MODEL_PLACEHOLDER_M12"));
+        assertEq("garbage rejected", -1, CloudCodeHybridProxy.parsePlaceholderSlot("MODEL_PLACEHOLDER_Mabc"));
+        assertEq("null rejected", -1, CloudCodeHybridProxy.parsePlaceholderSlot(null));
     }
 
     private static void testLoopbackContextDetectionAndModelParsing() throws Exception {
@@ -1760,6 +1777,280 @@ public final class HybridProxyTest {
         assertEq("catalog maxOutputTokens clamped <= maxTokens", 4096L, clampedCat.getLong("maxOutputTokens"));
     }
 
+    private static void testPostEnsureLoadedContextRefreshAndAdaptive400Retry() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger liveCtx = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.List<String> capturedBodies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        final java.util.concurrent.atomic.AtomicInteger requestCounter = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicBoolean return400First = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))) {
+            final int port = ss.getLocalPort();
+            Thread server = new Thread(() -> {
+                for (int handled = 0; handled < 5; handled++) {
+                    try (java.net.Socket s = ss.accept()) {
+                        s.setSoTimeout(3000);
+                        java.io.BufferedInputStream in = new java.io.BufferedInputStream(s.getInputStream());
+                        int contentLen = 0;
+                        StringBuilder hdrs = new StringBuilder();
+                        int prev = -1, b;
+                        while ((b = in.read()) != -1) {
+                            hdrs.append((char) b);
+                            if (hdrs.length() >= 4 && hdrs.substring(hdrs.length() - 4).equals("\r\n\r\n")) {
+                                break;
+                            }
+                            prev = b;
+                        }
+                        for (String line : hdrs.toString().split("\r\n")) {
+                            if (line.toLowerCase(java.util.Locale.US).startsWith("content-length:")) {
+                                contentLen = Integer.parseInt(line.substring(15).trim());
+                            }
+                        }
+                        byte[] bodyBytes = new byte[contentLen];
+                        int read = 0;
+                        while (read < contentLen) {
+                            int n = in.read(bodyBytes, read, contentLen - read);
+                            if (n < 0) break;
+                            read += n;
+                        }
+                        capturedBodies.add(new String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8));
+                        int reqNum = requestCounter.incrementAndGet();
+                        java.io.OutputStream out = s.getOutputStream();
+                        if (return400First.getAndSet(false)) {
+                            String err = "{\"error\":{\"code\":400,\"type\":\"exceed_context_size_error\","
+                                    + "\"message\":\"request (5400 tokens) exceeds the available context size (4096 tokens)\","
+                                    + "\"n_prompt_tokens\":5400,\"n_ctx\":4096}}";
+                            byte[] eb = err.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            out.write(("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + eb.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.write(eb);
+                        } else {
+                            String ok = "{\"id\":\"chat-" + reqNum + "\",\"choices\":[{\"index\":0,"
+                                    + "\"message\":{\"role\":\"assistant\",\"content\":\"ok-" + reqNum + "\"},"
+                                    + "\"finish_reason\":\"stop\"}]}";
+                            byte[] ob = ok.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + ob.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            out.write(ob);
+                        }
+                        out.flush();
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            });
+            server.setDaemon(true);
+            server.start();
+
+            CloudCodeHybridProxy.setLocalModelLoader(new CloudCodeHybridProxy.LocalModelLoader() {
+                @Override
+                public boolean ensureLoaded(android.content.Context context, String modelId, int timeoutMs) {
+                    // Simulate ensureLoaded discovering actual llama-server /props n_ctx = 4096 (smaller than stale 16384)
+                    liveCtx.set(4096);
+                    return true;
+                }
+
+                @Override
+                public int getEffectiveContextTokens(String modelId) {
+                    return liveCtx.get();
+                }
+            });
+
+            try {
+                // Intentionally omit managedLocalLlm & compactLocalPrompt to verify defense-in-depth for local-huggingface!
+                org.json.JSONObject staleRawProfile = new org.json.JSONObject()
+                        .put("id", "local-huggingface")
+                        .put("name", "Local HF")
+                        .put("providerId", "custom")
+                        .put("baseUrl", "http://127.0.0.1:" + port + "/v1")
+                        .put("wireProtocol", "openai")
+                        .put("enabled", true)
+                        .put("models", new org.json.JSONArray().put(new org.json.JSONObject()
+                                .put("modelId", "qwen3-1.7b")
+                                .put("enabled", true)
+                                .put("maxTokens", 16384L)));
+                AiProfileStore.ProfileSpec staleSpec = new AiProfileStore.ProfileSpec(
+                        "local-huggingface", "Local HF", "custom", "",
+                        "http://127.0.0.1:" + port + "/v1", "openai", true, 0, false,
+                        java.util.Collections.singletonList("qwen3-1.7b"),
+                        java.util.Collections.singletonList("qwen3-1.7b"),
+                        java.util.Collections.<String>emptyList(),
+                        staleRawProfile);
+
+                StringBuilder hugePrompt = new StringBuilder();
+                for (int i = 0; i < 400; i++) {
+                    hugePrompt.append("Large workspace context line ").append(i).append(" lorem ipsum dolor sit amet.\n");
+                }
+                org.json.JSONObject geminiReq = new org.json.JSONObject()
+                        .put("systemInstruction", new org.json.JSONObject().put("parts", new org.json.JSONArray()
+                                .put(new org.json.JSONObject().put("text", "<identity>Local</identity><skills>" + hugePrompt + "</skills>"))))
+                        .put("generationConfig", new org.json.JSONObject().put("maxOutputTokens", 8192))
+                        .put("contents", new org.json.JSONArray()
+                                .put(new org.json.JSONObject().put("role", "user").put("parts", new org.json.JSONArray()
+                                        .put(new org.json.JSONObject().put("text", "Old turn " + hugePrompt))))
+                                .put(new org.json.JSONObject().put("role", "model").put("parts", new org.json.JSONArray()
+                                        .put(new org.json.JSONObject().put("text", "Old reply " + hugePrompt))))
+                                .put(new org.json.JSONObject().put("role", "user").put("parts", new org.json.JSONArray()
+                                        .put(new org.json.JSONObject().put("text", "Latest local ping")))));
+
+                // Case 1: Post-ensureLoaded live 4096 context used instead of stale 16384!
+                java.io.ByteArrayOutputStream out1 = new java.io.ByteArrayOutputStream();
+                CloudCodeHybridProxy.ByokAttemptResult r1 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, staleSpec, "qwen3-1.7b", "", geminiReq, false, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(out1), null, null, null);
+                assertEq("post-ensureLoaded live ctx attempt succeeded",
+                        CloudCodeHybridProxy.AttemptOutcome.SUCCEEDED, r1.outcome);
+                org.json.JSONObject sent1 = new org.json.JSONObject(capturedBodies.get(0));
+                assertEq("max_tokens clamped below live 4096 (not stale 16384)", Boolean.TRUE,
+                        sent1.getInt("max_tokens") < 4096);
+                assertEq("skills stripped by defense-in-depth local-huggingface compaction", Boolean.FALSE,
+                        capturedBodies.get(0).contains("<skills>"));
+
+                // Case 2: Adaptive single retry on HTTP 400 exceed_context_size_error
+                return400First.set(true);
+                int beforeCount = capturedBodies.size();
+                java.io.ByteArrayOutputStream out2 = new java.io.ByteArrayOutputStream();
+                CloudCodeHybridProxy.ByokAttemptResult r2 = CloudCodeHybridProxy.executeByokAttempt(
+                        null, staleSpec, "qwen3-1.7b", "", geminiReq, false, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(out2), null, null, null);
+                assertEq("adaptive retry after HTTP 400 context overflow succeeded",
+                        CloudCodeHybridProxy.AttemptOutcome.SUCCEEDED, r2.outcome);
+                assertEq("exactly 2 HTTP requests sent (1 failed 400 + 1 tighter retry)",
+                        beforeCount + 2, capturedBodies.size());
+                org.json.JSONObject retrySent = new org.json.JSONObject(capturedBodies.get(capturedBodies.size() - 1));
+                assertEq("retry request compacted tighter than 4096 ctx", Boolean.TRUE,
+                        retrySent.getInt("max_tokens") < 3200);
+
+                // Case 3: Pure BYOK AiModelManager.attemptOpenAiChat runs 3-arg Stage C + adaptive HTTP 400 retry
+                return400First.set(true);
+                int beforePure = capturedBodies.size();
+                org.json.JSONObject pureReq = new org.json.JSONObject()
+                        .put("model", "qwen3-1.7b")
+                        .put("max_tokens", 8192)
+                        .put("messages", new org.json.JSONArray()
+                                .put(new org.json.JSONObject().put("role", "system")
+                                        .put("content", "<identity>Pure</identity><skills>" + hugePrompt + "</skills>"))
+                                .put(new org.json.JSONObject().put("role", "user").put("content", "Old " + hugePrompt))
+                                .put(new org.json.JSONObject().put("role", "assistant").put("content", "Reply " + hugePrompt))
+                                .put(new org.json.JSONObject().put("role", "user").put("content", "Final pure ping")));
+                AiModelManager.AttemptResult rPure = AiModelManager.attemptOpenAiChat(
+                        null, staleSpec, pureReq, 60_000L,
+                        new CloudCodeHybridProxy.CommitTrackingOutputStream(new java.io.ByteArrayOutputStream()));
+                assertEq("Pure BYOK local-huggingface adaptive retry succeeded",
+                        AiModelManager.AttemptOutcome.SUCCEEDED, rPure.outcome);
+                assertEq("Pure BYOK sent 2 requests (400 + tightened retry)",
+                        beforePure + 2, capturedBodies.size());
+                assertEq("Pure BYOK ran Stage C compaction (stripped skills + trimmed old turn)",
+                        Boolean.FALSE, capturedBodies.get(beforePure).contains("<skills>"));
+            } finally {
+                CloudCodeHybridProxy.setLocalModelLoader(null);
+            }
+        }
+    }
+
+    private static void testCountTokensBase64StripAndLocalCompactedScaling() throws Exception {
+        StringBuilder b64 = new StringBuilder(220_000);
+        for (int i = 0; i < 220_000; i++) {
+            b64.append('A');
+        }
+        StringBuilder hugeSkills = new StringBuilder();
+        for (int i = 0; i < 600; i++) {
+            hugeSkills.append("Skill ").append(i).append(": detailed description text here.\n");
+        }
+        org.json.JSONObject req = new org.json.JSONObject()
+                .put("model", "agy-byok::local-huggingface::qwen3-1.7b")
+                .put("request", new org.json.JSONObject()
+                        .put("systemInstruction", new org.json.JSONObject().put("parts", new org.json.JSONArray()
+                                .put(new org.json.JSONObject().put("text", "<identity>Hi</identity><skills>" + hugeSkills + "</skills>"))))
+                        .put("tools", new org.json.JSONArray().put(new org.json.JSONObject()
+                                .put("functionDeclarations", new org.json.JSONArray()
+                                        .put(new org.json.JSONObject().put("name", "big_tool").put("description", hugeSkills.toString())))))
+                        .put("contents", new org.json.JSONArray().put(new org.json.JSONObject()
+                                .put("role", "user")
+                                .put("parts", new org.json.JSONArray()
+                                        .put(new org.json.JSONObject().put("text", "Describe this screenshot"))
+                                        .put(new org.json.JSONObject().put("inlineData", new org.json.JSONObject()
+                                                .put("mimeType", "image/png")
+                                                .put("data", b64.toString())))))));
+
+        int localCount = CloudCodeHybridProxy.estimateByokCountTokens(
+                null, "agy-byok::local-huggingface::qwen3-1.7b", req);
+        assertEq("local countTokens strips base64 and scales compacted schemas (< 8192): " + localCount,
+                Boolean.TRUE, localCount > 250 && localCount < 6000);
+
+        int cloudCount = CloudCodeHybridProxy.estimateByokCountTokens(
+                null, "agy-byok::cloud-1::gpt-4.1", req);
+        assertEq("cloud countTokens ignores 220KB base64 (far below 55000): " + cloudCount,
+                Boolean.TRUE, cloudCount > 250 && cloudCount < 25000);
+    }
+
+    private static void testPureByokCatalogFloorAndCapabilitiesSyncGuard() throws Exception {
+        // 1. appendProfileModels applies 131072 catalog floor for local-huggingface even if flags stripped
+        org.json.JSONObject rawProf = new org.json.JSONObject()
+                .put("id", "local-huggingface")
+                .put("name", "Local HF")
+                .put("providerId", "custom")
+                .put("baseUrl", "http://127.0.0.1:45172/v1")
+                .put("wireProtocol", "openai")
+                .put("enabled", true)
+                .put("models", new org.json.JSONArray().put(new org.json.JSONObject()
+                        .put("modelId", "qwen3-1.7b")
+                        .put("displayName", "Qwen3 1.7B")
+                        .put("enabled", true)
+                        .put("maxTokens", 8192L)));
+        AiProfileStore.ProfileSpec spec = new AiProfileStore.ProfileSpec(
+                "local-huggingface", "Local HF", "custom", "",
+                "http://127.0.0.1:45172/v1", "openai", true, 0, false,
+                java.util.Collections.singletonList("qwen3-1.7b"),
+                java.util.Collections.singletonList("qwen3-1.7b"),
+                java.util.Collections.<String>emptyList(),
+                rawProf);
+        org.json.JSONArray modelList = new org.json.JSONArray();
+        AiModelManager.appendProfileModels(modelList, spec, true);
+        assertEq("appendProfileModels emitted 1 model", 1, modelList.length());
+        assertEq("appendProfileModels floors local-huggingface maxTokens to 131072",
+                131072L, modelList.getJSONObject(0).getLong("maxTokens"));
+
+        // 2. applyCapabilitiesToModelsArray NEVER overwrites managed local maxTokens with n_ctx_train
+        org.json.JSONArray profModels = new org.json.JSONArray().put(new org.json.JSONObject()
+                .put("modelId", "qwen3-1.7b")
+                .put("maxTokens", 8192L));
+        org.json.JSONArray discoveredTrain = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(
+                new org.json.JSONArray().put(new org.json.JSONObject()
+                        .put("id", "qwen3-1.7b")
+                        .put("meta", new org.json.JSONObject().put("n_ctx_train", 32768L))),
+                discoveredTrain, false, true, 0L);
+        java.util.Map<String, org.json.JSONObject> byIdTrain = new java.util.HashMap<>();
+        byIdTrain.put("qwen3-1.7b", discoveredTrain.getJSONObject(0));
+        AiModelManager.applyCapabilitiesToModelsArray(profModels, byIdTrain, true);
+        assertEq("managed local maxTokens NOT overwritten by meta.n_ctx_train",
+                8192L, profModels.getJSONObject(0).getLong("maxTokens"));
+
+        // 3. Live /props n_ctx IS trusted for managed local models
+        org.json.JSONArray discoveredLive = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(
+                new org.json.JSONArray().put(new org.json.JSONObject()
+                        .put("id", "qwen3-1.7b")
+                        .put("meta", new org.json.JSONObject().put("n_ctx_train", 32768L))),
+                discoveredLive, false, true, 6144L);
+        java.util.Map<String, org.json.JSONObject> byIdLive = new java.util.HashMap<>();
+        byIdLive.put("qwen3-1.7b", discoveredLive.getJSONObject(0));
+        AiModelManager.applyCapabilitiesToModelsArray(profModels, byIdLive, true);
+        assertEq("managed local maxTokens updated from live /props n_ctx",
+                6144L, profModels.getJSONObject(0).getLong("maxTokens"));
+    }
+
+    private static void testBoundedGatewayExecutor() {
+        java.util.concurrent.ThreadPoolExecutor pool = com.agy.gateway.SystemGatewayServer.createBoundedExecutor();
+        try {
+            assertEq("gateway executor maxPoolSize bounded <= 32", Boolean.TRUE, pool.getMaximumPoolSize() <= 32);
+            assertEq("gateway executor corePoolSize >= 1", Boolean.TRUE, pool.getCorePoolSize() >= 1);
+            assertEq("gateway executor queue bounded", Boolean.TRUE, pool.getQueue().remainingCapacity() <= 64);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testByokModelKeys();
         testSchemaTypeNormalization();
@@ -1783,6 +2074,10 @@ public final class HybridProxyTest {
         testLocalModelLoaderHook();
         testLocalModelLoaderRequestGuardAndErrorJsonEscaping();
         testHardenedLoopbackUrlVisionAndContextClamping();
+        testPostEnsureLoadedContextRefreshAndAdaptive400Retry();
+        testCountTokensBase64StripAndLocalCompactedScaling();
+        testPureByokCatalogFloorAndCapabilitiesSyncGuard();
+        testBoundedGatewayExecutor();
         System.out.println("HybridProxyTest: " + passed + " assertions passed.");
     }
 }

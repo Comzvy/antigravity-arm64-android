@@ -54,6 +54,8 @@ import {
   migrateAndNormalizeConfig,
   parseByokModelEffort,
   parseByokModelKey,
+  parsePlaceholderSlot,
+  resolvePlaceholderModelKey,
   resolveAnthropicMessagesUrl,
   resolveGenAiUrl,
   resolveModelForProfile,
@@ -1547,6 +1549,22 @@ export function createHybridProxyServer(options = {}) {
           plainBodyBuf = Buffer.from(bodyStr, 'utf8');
         }
       }
+    }
+
+    const placeholderSlot = parsePlaceholderSlot(model);
+    if (placeholderSlot === BYOK_ORCHESTRATOR_SLOT) {
+      model = runtimeState.syntheticOrchestratorFallbackModel || model;
+    } else if (placeholderSlot >= 0) {
+      const placeholderKey = resolvePlaceholderModelKey(model, reloadStateIfNeeded().slotMap);
+      if (!placeholderKey) {
+        writeHttpJsonError(
+          res,
+          400,
+          `Unknown BYOK model slot ${model}. Re-select the model in the Model Picker.`,
+        );
+        return;
+      }
+      model = placeholderKey;
     }
 
     if (model.startsWith(BYOK_MODEL_PREFIX)) {
