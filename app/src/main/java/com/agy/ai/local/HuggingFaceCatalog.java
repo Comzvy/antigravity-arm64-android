@@ -105,10 +105,12 @@ public final class HuggingFaceCatalog {
                 obj.put("minRamMb", minRamMb);
                 obj.put("thinking", thinking);
                 obj.put("vision", vision);
-                obj.put("recommended", recommended);
+                JSONObject compat = computeCompatibility(fileBytes, totalRamMb, availRamMb, freeStorageMb);
+                boolean safeRecommended = recommended && "compatible".equals(compat.optString("level", ""));
+                obj.put("recommended", safeRecommended);
                 obj.put("quantization", quantization);
                 obj.put("curated", true);
-                obj.put("compatibility", computeCompatibility(fileBytes, totalRamMb, availRamMb, freeStorageMb));
+                obj.put("compatibility", compat);
             } catch (Exception ignored) {
             }
             return obj;
@@ -364,34 +366,58 @@ public final class HuggingFaceCatalog {
     }
 
     /**
-     * Estimates memory footprint (weights * 1.25 + ~512 MB KV/runtime overhead) and storage fit.
+     * Estimates memory footprint including GGUF weights, KV cache (for default device context),
+     * and llama.cpp runtime/compute buffers, plus realistic live MemAvailable and storage checks.
      */
     public static JSONObject computeCompatibility(long fileBytes, long totalRamMb, long availRamMb, long freeStorageMb) {
+        int defaultCtx = LocalModelStore.defaultContextSizeForRam(totalRamMb);
+        return computeCompatibility(fileBytes, totalRamMb, availRamMb, freeStorageMb,
+                defaultCtx, LocalModelStore.DEFAULT_KV_CACHE_QUANT);
+    }
+
+    public static JSONObject computeCompatibility(long fileBytes, long totalRamMb, long availRamMb,
+                                                  long freeStorageMb, int contextSize, String kvCacheQuant) {
         JSONObject out = new JSONObject();
         try {
             long fileMb = Math.max(1L, (fileBytes + MB - 1) / MB);
-            long estimatedRamMb = Math.round(fileMb * 1.25d) + 512L;
+            int safeCtx = contextSize > 0 ? contextSize : LocalModelStore.defaultContextSizeForRam(totalRamMb);
+            long kvCacheMb = LocalLlmManager.estimateKvCacheMb(fileBytes, safeCtx, kvCacheQuant);
+            long estimatedRamMb = LocalLlmManager.estimateRequiredRamMb(fileBytes, safeCtx, kvCacheQuant);
             long requiredStorageMb = fileMb + 512L;
             boolean storageOk = freeStorageMb <= 0L || freeStorageMb >= requiredStorageMb;
+
+            // Realistic MemAvailable ceiling: exceeding live MemAvailable by more than ~1 GB (or 45%)
+            // risks Android lmkd SIGKILL of com.agy on mobile devices.
+            long availHardCeilingMb = availRamMb > 0L
+                    ? Math.max(availRamMb + 1024L, Math.round(availRamMb * 1.45d))
+                    : Long.MAX_VALUE;
 
             String level;
             String warning = "";
             if (!storageOk) {
                 level = "too_large";
                 warning = "Not enough free storage (need ~" + requiredStorageMb + " MB, have " + freeStorageMb + " MB).";
-            } else if (totalRamMb > 0L && estimatedRamMb > (long) (totalRamMb * 0.78d)) {
+            } else if (totalRamMb > 0L && estimatedRamMb > (long) (totalRamMb * 0.72d)) {
                 level = "too_large";
-                warning = "Estimated RAM (~" + estimatedRamMb + " MB) exceeds safe capacity for " + totalRamMb + " MB RAM.";
-            } else if ((totalRamMb > 0L && estimatedRamMb > (long) (totalRamMb * 0.58d))
+                warning = "Estimated RAM (~" + estimatedRamMb + " MB incl. " + kvCacheMb + " MB KV @" + safeCtx
+                        + ") exceeds safe capacity for " + totalRamMb + " MB RAM.";
+            } else if (availRamMb > 0L && estimatedRamMb > availHardCeilingMb) {
+                level = "too_large";
+                warning = "Estimated RAM (~" + estimatedRamMb + " MB incl. " + kvCacheMb + " MB KV @" + safeCtx
+                        + ") exceeds available RAM (" + availRamMb + " MB) and may trigger Force Close (LMK).";
+            } else if ((totalRamMb > 0L && estimatedRamMb > (long) (totalRamMb * 0.55d))
                     || (availRamMb > 0L && estimatedRamMb > availRamMb)) {
                 level = "tight";
-                warning = "Memory will be tight (~" + estimatedRamMb + " MB estimated). Close background apps before running.";
+                warning = "Memory will be tight (~" + estimatedRamMb + " MB incl. " + kvCacheMb + " MB KV @" + safeCtx
+                        + "). Close background apps or lower context size.";
             } else {
                 level = "compatible";
             }
 
             out.put("level", level);
             out.put("estimatedRamMb", estimatedRamMb);
+            out.put("kvCacheMb", kvCacheMb);
+            out.put("contextSize", safeCtx);
             out.put("storageOk", storageOk);
             out.put("warning", warning);
         } catch (Exception ignored) {

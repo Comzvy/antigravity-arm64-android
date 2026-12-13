@@ -862,6 +862,13 @@ public class MainActivity extends Activity
         if (remoteSessionHost != null) {
             remoteSessionHost.onTrimMemory(level);
         }
+        com.agy.ai.local.LocalLlmManager.trimMemoryAsync(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        com.agy.ai.local.LocalLlmManager.onLowMemoryAsync();
     }
 
     @Override

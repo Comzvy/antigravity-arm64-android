@@ -335,12 +335,45 @@ public final class AiFailoverTest {
         assertEq("Gemini level high", "HIGH", GeminiWireTranslator.mapEffortToGeminiLevel("xhigh"));
     }
 
+    private static void testExplicitLocalHfNeverFailsOverToCloud() {
+        AiProfileHealth health = new AiProfileHealth();
+        long now = 2_000_000L;
+        AiProfileStore.ProfileSpec localHf = makeProfile(
+                "local-huggingface", "Local HF", "custom", "", "openai",
+                true, 0, Collections.singletonList("qwen3-1.7b"), Collections.<String>emptyList());
+        AiProfileStore.ProfileSpec cloudOpenAi = makeProfile(
+                "cloud-openai", "OpenAI Cloud", "openai", "sk-live", "openai",
+                true, 1, Collections.singletonList("gpt-4.1"), Collections.<String>emptyList());
+        List<AiProfileStore.ProfileSpec> all = Arrays.asList(localHf, cloudOpenAi);
+
+        // Even when autoFailover=true AND local-huggingface has a recorded transient failure,
+        // explicit agy-byok::local-huggingface::* selection MUST stay on local-huggingface only!
+        health.recordFailure("local-huggingface",
+                AiProfileHealth.classifyHttpFailure(503, "busy", null, 300_000L), now);
+
+        List<AiProfileStore.ProfileSpec> localChain = CloudCodeHybridProxy.selectByokCandidateChain(
+                all, "cloud-openai", "local-huggingface", true, health, now + 1000L);
+        assertEq("explicit local-huggingface chain size is 1", 1, localChain.size());
+        assertEq("explicit local-huggingface never includes cloud profile",
+                "local-huggingface", localChain.get(0).id);
+
+        // Disabled local-huggingface still refuses to fail over to cloud
+        AiProfileStore.ProfileSpec disabledLocal = makeProfile(
+                "local-huggingface", "Local HF", "custom", "", "openai",
+                false, 0, Collections.singletonList("qwen3-1.7b"), Collections.<String>emptyList());
+        List<AiProfileStore.ProfileSpec> disabledChain = CloudCodeHybridProxy.selectByokCandidateChain(
+                Arrays.asList(disabledLocal, cloudOpenAi), "cloud-openai", "local-huggingface", true, health, now + 1000L);
+        assertEq("disabled local-huggingface returns empty chain instead of cloud hijack",
+                0, disabledChain.size());
+    }
+
     public static void main(String[] args) {
         testErrorClassification();
         testCandidateChainAndCooldown();
         testExhaustionParsingAndAutoPool();
         testModelResolutionAndGatewayRouting();
         testEffortEncodingClampingAndTranslation();
+        testExplicitLocalHfNeverFailsOverToCloud();
         System.out.println("AiFailoverTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

@@ -168,6 +168,15 @@ public final class CoreServerService extends Service {
                     public void endRequest() {
                         com.agy.ai.local.LocalLlmManager.endRequest();
                     }
+
+                    @Override
+                    public int getEffectiveContextTokens(String modelId) {
+                        String loaded = com.agy.ai.local.LocalLlmManager.getLoadedModelId();
+                        if (modelId == null || modelId.trim().isEmpty() || modelId.trim().equals(loaded)) {
+                            return com.agy.ai.local.LocalLlmManager.getEffectiveContextSize();
+                        }
+                        return 0;
+                    }
                 });
     }
 
@@ -454,6 +463,18 @@ public final class CoreServerService extends Service {
         CoreServerService svc = activeService;
         WakeLockHolder wl = (svc != null && !svc.destroyed) ? svc.wakeLock : null;
         return wl != null && wl.hasActiveStreamingWork();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        com.agy.ai.local.LocalLlmManager.trimMemoryAsync(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        com.agy.ai.local.LocalLlmManager.onLowMemoryAsync();
     }
 
     @Override

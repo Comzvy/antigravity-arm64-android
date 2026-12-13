@@ -432,12 +432,17 @@ function createProfileFromProvider(providerId, existingProfiles, defaultsObj) {
   };
 }
 
+function isManagedLocalProfile(p) {
+  return Boolean(p && (p.managedLocalLlm === true || p.id === 'local-huggingface'));
+}
+
 function cloneProfile(srcProfile, existingProfiles) {
   var list = Array.isArray(existingProfiles) ? existingProfiles : [];
   var copy = JSON.parse(JSON.stringify(srcProfile));
   copy.id = generateProfileId();
   copy.name = (srcProfile.name || 'Profile') + ' (Copy)';
   copy.priority = list.length;
+  if (copy.managedLocalLlm) delete copy.managedLocalLlm;
   return copy;
 }
 
@@ -466,6 +471,7 @@ function syncLegacyProvidersFromProfiles(cfg) {
   }
   profiles.forEach(function (p) {
     if (!p || !p.providerId) return;
+    if (isManagedLocalProfile(p)) return;
     var dst = cfg.providers[p.providerId];
     if (!dst) return;
     var isActive = (p === activeProf);
@@ -528,8 +534,9 @@ function mergeConfigs(defaults, loaded) {
     out.profiles = loaded.profiles.map(function (sp, idx) {
       var pid = (sp && sp.providerId && out.providers[sp.providerId]) ? sp.providerId : 'custom';
       var tmpl = out.providers[pid] || out.providers.custom;
-      return {
-        id: (sp && sp.id) ? String(sp.id) : ('prof_' + idx + '_' + pid),
+      var profId = (sp && sp.id) ? String(sp.id) : ('prof_' + idx + '_' + pid);
+      var prof = {
+        id: profId,
         name: (sp && sp.name && String(sp.name).trim()) ? String(sp.name).trim() : (tmpl.name || pid),
         providerId: pid,
         apiKey: (sp && typeof sp.apiKey === 'string') ? sp.apiKey : '',
@@ -540,6 +547,24 @@ function mergeConfigs(defaults, loaded) {
         enabled: (sp && typeof sp.enabled === 'boolean') ? sp.enabled : true,
         priority: idx
       };
+      var isLocalHf = (profId === 'local-huggingface') || Boolean(sp && sp.managedLocalLlm === true);
+      if (sp && typeof sp.managedLocalLlm === 'boolean') {
+        prof.managedLocalLlm = sp.managedLocalLlm;
+      } else if (isLocalHf) {
+        prof.managedLocalLlm = true;
+      }
+      if (sp && typeof sp.compactLocalPrompt === 'boolean') {
+        prof.compactLocalPrompt = sp.compactLocalPrompt;
+      } else if (isLocalHf) {
+        prof.compactLocalPrompt = true;
+      }
+      if (sp && sp.maxLocalTools !== undefined && sp.maxLocalTools !== null) {
+        var mlt = Number(sp.maxLocalTools);
+        if (isFinite(mlt) && mlt >= 0) {
+          prof.maxLocalTools = Math.round(mlt);
+        }
+      }
+      return prof;
     });
   } else {
     // Auto-migrate v1 providers into v2 profiles

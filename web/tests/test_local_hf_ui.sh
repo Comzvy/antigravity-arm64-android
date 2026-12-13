@@ -673,15 +673,15 @@ function makeBaseState(overrides) {
   assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="llama-3b"]').disabled, true);
   assert.strictEqual(h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').disabled, false, 'Other model Load button enabled after server_started');
   assert.strictEqual(h.activeTimers.size, 0, 'Watchdog timer cleared on server_started');
-  assert.ok(refreshUserCount >= 1 && refreshCatalogCount >= 1, 'Model Picker & catalog refreshed on server_started');
+  assert.ok(refreshCatalogCount >= 1 && refreshUserCount === 0, 'Model Picker & catalog refreshed via single deduplicated path on server_started');
 
   // 6d. alreadyRunning response
-  const prevRefreshes = refreshUserCount;
+  const prevRefreshes = refreshCatalogCount;
   startResponse = { ok: true, alreadyRunning: true, status: state.server };
   h.body.querySelector('[data-agy-hf-start-model="qwen3-4b"]').click();
   assert.ok(h.body.textContent.includes('already running'), 'alreadyRunning message shown');
   assert.strictEqual(h.activeTimers.size, 0, 'No timer armed on alreadyRunning');
-  assert.ok(refreshUserCount > prevRefreshes, 'Refresh triggered on alreadyRunning');
+  assert.ok(refreshCatalogCount > prevRefreshes, 'Refresh triggered on alreadyRunning');
 
   // 6e. Backwards-compatible synchronous {ok:true, status:{...}} without starting:true
   state.server = { state: 'running', running: true, loadedModelId: 'qwen3-4b', effectiveContextSize: 8192, lastError: '' };
@@ -758,6 +758,268 @@ function makeBaseState(overrides) {
   h.body.querySelector('[data-agy-hf-save-settings="1"]').click();
   assert.ok(h.body.textContent.includes('Disk full'), 'saveLocalLlmSettings {ok:false} error must be shown');
   assert.ok(!h.body.textContent.includes('Local engine settings saved.'), 'Must not claim saved on ok:false');
+}
+
+// Test 8: config.js mergeConfigs preserves managedLocalLlm, compactLocalPrompt, maxLocalTools & never clobbers providers.custom
+{
+  let savedConfigJson = null;
+  let testedIds = [];
+  let liveBridgeConfig = {
+    enabled: true,
+    activeProfileId: 'prof_cloud_1',
+    providers: {
+      custom: {
+        name: 'Custom Endpoint',
+        apiKey: 'sk-custom-user-key',
+        baseUrl: 'https://my-ollama.example.com/v1',
+        wireProtocol: 'openai',
+        customHeaders: { 'X-Custom': '1' },
+        models: [{ modelId: 'my-custom-model', displayName: 'My Custom', enabled: true }],
+      },
+    },
+    profiles: [
+      {
+        id: 'prof_cloud_1',
+        name: 'OpenAI Key',
+        providerId: 'openai',
+        apiKey: 'sk-openai-123456',
+        baseUrl: 'https://api.openai.com/v1',
+        wireProtocol: 'openai',
+        models: [{ modelId: 'gpt-4o', displayName: 'GPT-4o', enabled: true }],
+        enabled: true,
+        priority: 0,
+      },
+      {
+        id: 'local-huggingface',
+        name: 'Local Hugging Face',
+        providerId: 'custom',
+        apiKey: '',
+        baseUrl: 'http://127.0.0.1:45172/v1',
+        wireProtocol: 'openai',
+        models: [{ modelId: 'qwen3-1.7b', displayName: 'Qwen3 1.7B', enabled: true, maxTokens: 8192 }],
+        enabled: true,
+        priority: 1,
+        // Intentionally omit managedLocalLlm/compactLocalPrompt to verify defaults, include maxLocalTools
+        maxLocalTools: 16,
+      },
+    ],
+  };
+
+  const h = createHarness({
+    getAiConfig: () => JSON.stringify(liveBridgeConfig),
+    saveAiConfig: (tok, jsonStr) => {
+      savedConfigJson = JSON.parse(jsonStr);
+      return true;
+    },
+    testAiProfileAsync: (tok, reqId, profId) => {
+      testedIds.push(profId);
+      setTimeout(() => {
+        if (typeof h.win.__onAgAiProfileTestResult === 'function') {
+          h.win.__onAgAiProfileTestResult(reqId, JSON.stringify({ ok: true, latencyMs: 12 }));
+        }
+      }, 0);
+      return true;
+    },
+    getLocalLlmState: () => JSON.stringify(makeBaseState({ runtimeInstalled: true })),
+  });
+
+  h.win.__agAiModels.openModal(null, 'profiles');
+
+  // Verify local-huggingface card is marked managed, has Local HF button, and no Edit/Delete/Copy
+  const localCard = h.body.querySelector('[data-agy-managed-local-card="local-huggingface"]');
+  assert.ok(localCard, 'Managed Local HF profile card must render with data-agy-managed-local-card');
+  assert.ok(localCard.textContent.includes('Managed by Local HF tab'), 'Managed local subtitle must appear');
+  assert.ok(localCard.querySelector('[data-agy-manage-local-hf="1"]'), 'Managed local card must have Local HF button');
+  const cardBtns = localCard.querySelectorAll('button').map((b) => b.textContent);
+  assert.ok(!cardBtns.includes('Edit') && !cardBtns.includes('Delete') && !cardBtns.includes('Copy'),
+    'Managed local profile must not expose Edit/Delete/Copy buttons');
+
+  // Test All must exclude local-huggingface and only test cloud profiles
+  const testAllBtn = h.body.querySelectorAll('button').find((b) => b.textContent === 'Test All');
+  assert.ok(testAllBtn, 'Test All button must exist');
+  testAllBtn.click();
+  assert.deepStrictEqual(testedIds, ['prof_cloud_1'], 'Test All must skip local-huggingface managed profile');
+
+  // Simulate LocalLlmManager.syncAiProfile writing a new model + updated maxLocalTools while user visits Local HF tab
+  localCard.querySelector('[data-agy-manage-local-hf="1"]').click();
+  liveBridgeConfig.profiles[1].models.push({ modelId: 'qwen3-4b', displayName: 'Qwen3 4B', enabled: true, maxTokens: 16384 });
+  liveBridgeConfig.profiles[1].managedLocalLlm = true;
+  liveBridgeConfig.profiles[1].compactLocalPrompt = true;
+  liveBridgeConfig.profiles[1].maxLocalTools = 24;
+
+  // Switch back to Profiles tab -> must reload fresh cfg from AndroidBridge
+  const profilesTabBtn = h.body.querySelectorAll('.agy-ai-tab').find((b) => b.textContent.startsWith('Profiles'));
+  assert.ok(profilesTabBtn, 'Profiles tab button must exist');
+  profilesTabBtn.click();
+
+  // Save from Profiles tab -> must preserve managedLocalLlm, compactLocalPrompt, maxLocalTools, new models, and NOT clobber providers.custom
+  const saveProfilesBtn = h.body.querySelectorAll('button').find((b) => b.textContent.includes('Save'));
+  assert.ok(saveProfilesBtn, 'Save button must exist');
+  saveProfilesBtn.click();
+  assert.ok(savedConfigJson, 'saveAiConfig must have been called');
+  const savedLocal = savedConfigJson.profiles.find((p) => p.id === 'local-huggingface');
+  assert.ok(savedLocal, 'local-huggingface profile must remain present after Save');
+  assert.strictEqual(savedLocal.managedLocalLlm, true, 'managedLocalLlm must be preserved');
+  assert.strictEqual(savedLocal.compactLocalPrompt, true, 'compactLocalPrompt must be preserved');
+  assert.strictEqual(savedLocal.maxLocalTools, 24, 'maxLocalTools must be preserved');
+  assert.strictEqual(savedLocal.models.length, 2, 'Freshly synced Local HF models must not be overwritten by stale snapshot');
+  assert.strictEqual(savedConfigJson.providers.custom.baseUrl, 'https://my-ollama.example.com/v1',
+    'local-huggingface must not clobber providers.custom.baseUrl');
+  assert.strictEqual(savedConfigJson.providers.custom.apiKey, 'sk-custom-user-key',
+    'local-huggingface must not clobber providers.custom.apiKey');
+}
+
+// Test 9: Local HF settings (reasoningBudget, maxLocalTools, RAM warning, restartRequired + Reload/startLocalLlmServerWithOptions),
+//         async stop/delete, in-place install_log throttling, server.recentLog, and download bytesPerSec speed
+{
+  let savedSettingsPayload = null;
+  let startWithOptsArgs = null;
+  let stopCalls = 0;
+  let deleteCalls = 0;
+  const state = {
+    ok: true,
+    runtime: { installed: true, installing: false, backends: { cpu: true } },
+    server: {
+      state: 'running',
+      running: true,
+      loadedModelId: 'qwen3-4b',
+      effectiveContextSize: 8192,
+      lastError: '',
+      recentLog: 'llama_model_load: loaded Qwen3-4B successfully',
+    },
+    settings: {
+      contextSize: 8192,
+      kvCacheQuant: 'q8_0',
+      backend: 'cpu',
+      idleTimeoutSec: 300,
+      compactLocalPrompt: true,
+      reasoningBudget: 0,
+      maxLocalTools: 24,
+      hasHfToken: false,
+    },
+    device: { totalRamMb: 7573, availRamMb: 2150, freeStorageMb: 20480 },
+    catalog: [],
+    models: [
+      { id: 'qwen3-4b', displayName: 'Qwen3 4B', quant: 'Q4_K_M', sizeMb: 2382 },
+    ],
+    activeDownloads: [],
+  };
+
+  const h = createHarness({
+    getAiConfig: () => JSON.stringify({ enabled: true, profiles: [] }),
+    getLocalLlmState: () => JSON.stringify(state),
+    saveLocalLlmSettings: (tok, payloadStr) => {
+      savedSettingsPayload = JSON.parse(payloadStr);
+      state.settings.contextSize = savedSettingsPayload.contextSize;
+      state.settings.reasoningBudget = savedSettingsPayload.reasoningBudget;
+      state.settings.maxLocalTools = savedSettingsPayload.maxLocalTools;
+      return JSON.stringify({ ok: true, restartRequired: true });
+    },
+    startLocalLlmServer: () => JSON.stringify({ ok: true, starting: true, modelId: 'qwen3-4b' }),
+    startLocalLlmServerWithOptions: (tok, id, rtMode, ctxOv) => {
+      startWithOptsArgs = [id, rtMode, ctxOv];
+      return JSON.stringify({ ok: true, starting: true, modelId: id });
+    },
+    stopLocalLlmServer: () => {
+      stopCalls++;
+      return JSON.stringify({ ok: true, stopping: true });
+    },
+    deleteLocalLlmModel: (tok, id) => {
+      deleteCalls++;
+      return JSON.stringify({ ok: true, deleting: true, modelId: id });
+    },
+  });
+
+  h.win.__agAiModels.openModal(null, 'local');
+
+  // 9a. Nested server.recentLog renders Show Server Log button
+  const showLogBtn = h.body.querySelectorAll('button').find((b) => b.textContent === 'Show Server Log');
+  assert.ok(showLogBtn, 'Show Server Log button must render for data.server.recentLog');
+  showLogBtn.click();
+  assert.ok(h.body.textContent.includes('loaded Qwen3-4B successfully'), 'Nested server.recentLog must display');
+
+  // 9b. download_progress renders bytesPerSec speed
+  h.win.__onAgLocalLlmEvent({
+    type: 'download_progress',
+    modelId: 'speed-test-model',
+    displayName: 'Speed Model',
+    downloadedBytes: 256 * 1024 * 1024,
+    totalBytes: 1024 * 1024 * 1024,
+    bytesPerSec: 12.5 * 1024 * 1024,
+  });
+  assert.ok(h.body.textContent.includes('12.5 MB/s'), 'Download progress must render bytesPerSec speed');
+
+  // 9c. Settings: live RAM, reasoningBudget, maxLocalTools, high-RAM warning on 32768 ctx, autoRestart + restartRequired + Reload
+  h.body.querySelector('.agy-hf-settings-toggle').click();
+  assert.ok(h.body.querySelector('[data-agy-hf-live-ram="1"]'), 'Live RAM readout must appear in settings');
+
+  const ctxSel = h.body.querySelector('[data-agy-hf-ctx="1"]');
+  ctxSel.value = '32768';
+  ctxSel.dispatchEvent({ type: 'change', target: ctxSel });
+  assert.ok(h.body.querySelector('[data-agy-hf-ram-warning="1"]'), 'High-RAM warning must appear for 32768 ctx on 2.1GB available RAM');
+
+  const rbSel = h.body.querySelector('[data-agy-hf-reasoning-budget="1"]');
+  assert.ok(rbSel, 'Reasoning budget select must exist');
+  rbSel.value = '512';
+  rbSel.dispatchEvent({ type: 'change', target: rbSel });
+
+  const toolsSel = h.body.querySelector('[data-agy-hf-max-tools="1"]');
+  assert.ok(toolsSel, 'Max local tools select must exist');
+  toolsSel.value = '16';
+  toolsSel.dispatchEvent({ type: 'change', target: toolsSel });
+
+  h.body.querySelector('[data-agy-hf-save-settings="1"]').click();
+  assert.strictEqual(savedSettingsPayload.reasoningBudget, 512, 'reasoningBudget must be saved');
+  assert.strictEqual(savedSettingsPayload.maxLocalTools, 16, 'maxLocalTools must be saved');
+  assert.strictEqual(savedSettingsPayload.autoRestart, true, 'autoRestart must be true while server is running');
+  assert.ok(h.body.textContent.includes('Reload'), 'restartRequired must prompt user to Reload');
+
+  const reloadBtn = h.body.querySelector('[data-agy-hf-reload-model="qwen3-4b"]');
+  assert.ok(reloadBtn && !reloadBtn.disabled, 'Reload button must be enabled on loaded model card');
+  reloadBtn.click();
+  assert.deepStrictEqual(startWithOptsArgs, ['qwen3-4b', 'cpu', 32768],
+    'Reload button must invoke startLocalLlmServerWithOptions with current backend and contextSize');
+
+  // Complete restart -> running again
+  state.server.state = 'running';
+  state.server.running = true;
+  h.win.__onAgLocalLlmEvent({ type: 'server_started', ok: true, modelId: 'qwen3-4b', status: state.server });
+
+  // 9d. Async stopLocalLlmServer -> Stopping... -> server_stopped
+  h.body.querySelector('[data-agy-hf-stop-server="1"]').click();
+  assert.strictEqual(stopCalls, 1);
+  const stopAfter = h.body.querySelector('[data-agy-hf-stop-server="1"]');
+  assert.ok(stopAfter && stopAfter.disabled && stopAfter.textContent === 'Stopping...',
+    'Async stop must disable Stop button as Stopping... until server_stopped');
+  state.server.state = 'stopped';
+  state.server.running = false;
+  state.server.loadedModelId = '';
+  h.win.__onAgLocalLlmEvent({ type: 'server_stopped', ok: true });
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-stop-server="1"]'), null,
+    'server_stopped must clear stopping state and remove Stop button');
+
+  // 9e. Async deleteLocalLlmModel -> Deleting... -> model_deleted
+  h.body.querySelector('[data-agy-hf-delete-model="qwen3-4b"]').click();
+  assert.strictEqual(deleteCalls, 1);
+  const delAfter = h.body.querySelector('[data-agy-hf-delete-model="qwen3-4b"]');
+  assert.ok(delAfter && delAfter.disabled && delAfter.textContent === 'Deleting...',
+    'Async delete must keep button disabled as Deleting... until model_deleted');
+  state.models = [];
+  h.win.__onAgLocalLlmEvent({ type: 'model_deleted', ok: true, modelId: 'qwen3-4b' });
+  assert.strictEqual(h.body.querySelector('[data-agy-hf-local-model="qwen3-4b"]'), null,
+    'model_deleted must refresh state and remove deleted model card');
+
+  // 9f. In-place install_log update (no full modal DOM teardown on every log line)
+  state.runtime.installed = false;
+  h.win.__agAiModels.openModal(null, 'local');
+  h.win.__onAgLocalLlmEvent({ type: 'install_start', message: 'Starting pkg install...' });
+  const logNodeBefore = h.body.querySelector('[data-agy-hf-install-log="1"]');
+  assert.ok(logNodeBefore, 'install_start must render install log node');
+  h.win.__onAgLocalLlmEvent({ type: 'install_log', line: 'Downloading llama-cpp 45%' });
+  h.win.__onAgLocalLlmEvent({ type: 'install_log', line: 'Downloading llama-cpp 90%' });
+  const logNodeAfter = h.body.querySelector('[data-agy-hf-install-log="1"]');
+  assert.strictEqual(logNodeBefore, logNodeAfter, 'install_log must update <pre> in-place without tearing down modal DOM');
+  assert.ok(logNodeAfter.textContent.includes('Downloading llama-cpp 90%'), 'In-place install log must contain latest line');
 }
 EOF
 echo "test_local_hf_ui: ALL TESTS PASSED"

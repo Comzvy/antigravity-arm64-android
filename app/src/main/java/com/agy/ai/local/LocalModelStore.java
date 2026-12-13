@@ -46,6 +46,7 @@ public final class LocalModelStore {
     public static final int DEFAULT_PORT = 45172;
     public static final int DEFAULT_IDLE_TIMEOUT_SEC = 300;
     public static final int DEFAULT_MAX_LOCAL_TOOLS = 24;
+    public static final int DEFAULT_REASONING_BUDGET = 0;
     public static final String DEFAULT_KV_CACHE_QUANT = "q8_0";
     public static final String DEFAULT_BACKEND = "cpu";
 
@@ -328,6 +329,31 @@ public final class LocalModelStore {
         return new long[]{totalKb / 1024L, resolvedAvailKb / 1024L};
     }
 
+    /**
+     * Reads {@code SwapFree} (in MB) from {@code /proc/meminfo}, or {@code 0} if unavailable.
+     */
+    public static long readSwapFreeMb() {
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new FileReader("/proc/meminfo"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("SwapFree:")) {
+                    return parseMemInfoKb(line) / 1024L;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (br != null) {
+                try {
+                    br.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return 0L;
+    }
+
     private static long parseMemInfoKb(String line) {
         String[] parts = line.trim().split("\\s+");
         if (parts.length >= 2) {
@@ -393,6 +419,7 @@ public final class LocalModelStore {
             if (!cfg.has("idleTimeoutSec")) cfg.put("idleTimeoutSec", DEFAULT_IDLE_TIMEOUT_SEC);
             if (!cfg.has("compactLocalPrompt")) cfg.put("compactLocalPrompt", true);
             if (!cfg.has("maxLocalTools")) cfg.put("maxLocalTools", DEFAULT_MAX_LOCAL_TOOLS);
+            if (!cfg.has("reasoningBudget")) cfg.put("reasoningBudget", DEFAULT_REASONING_BUDGET);
             if (!cfg.has("activeModelId")) cfg.put("activeModelId", "");
             if (!cfg.has("hfToken")) cfg.put("hfToken", "");
             if (!cfg.has("models") || cfg.optJSONArray("models") == null) {
@@ -422,6 +449,11 @@ public final class LocalModelStore {
             if (maxTools < 4) maxTools = 4;
             if (maxTools > 128) maxTools = 128;
             cfg.put("maxLocalTools", maxTools);
+
+            int reasoningBudget = cfg.optInt("reasoningBudget", DEFAULT_REASONING_BUDGET);
+            if (reasoningBudget < -1) reasoningBudget = -1;
+            if (reasoningBudget > 32768) reasoningBudget = 32768;
+            cfg.put("reasoningBudget", reasoningBudget);
 
             String backend = cfg.optString("backend", DEFAULT_BACKEND).trim().toLowerCase(Locale.US);
             if (!"cpu".equals(backend) && !"vulkan".equals(backend) && !"opencl".equals(backend)) {
@@ -463,6 +495,7 @@ public final class LocalModelStore {
                 if (patch.has("idleTimeoutSec")) cfg.put("idleTimeoutSec", patch.optInt("idleTimeoutSec", DEFAULT_IDLE_TIMEOUT_SEC));
                 if (patch.has("compactLocalPrompt")) cfg.put("compactLocalPrompt", patch.optBoolean("compactLocalPrompt", true));
                 if (patch.has("maxLocalTools")) cfg.put("maxLocalTools", patch.optInt("maxLocalTools", DEFAULT_MAX_LOCAL_TOOLS));
+                if (patch.has("reasoningBudget")) cfg.put("reasoningBudget", patch.optInt("reasoningBudget", DEFAULT_REASONING_BUDGET));
                 if (patch.has("activeModelId")) {
                     String nextActive = patch.optString("activeModelId", "").trim();
                     if (nextActive.isEmpty() || isSafeModelId(nextActive)) {
@@ -502,6 +535,7 @@ public final class LocalModelStore {
             out.put("idleTimeoutSec", cfg.optInt("idleTimeoutSec", DEFAULT_IDLE_TIMEOUT_SEC));
             out.put("compactLocalPrompt", cfg.optBoolean("compactLocalPrompt", true));
             out.put("maxLocalTools", cfg.optInt("maxLocalTools", DEFAULT_MAX_LOCAL_TOOLS));
+            out.put("reasoningBudget", cfg.optInt("reasoningBudget", DEFAULT_REASONING_BUDGET));
             out.put("activeModelId", cfg.optString("activeModelId", ""));
             String tok = cfg.optString("hfToken", "").trim();
             out.put("hasHfToken", !tok.isEmpty());

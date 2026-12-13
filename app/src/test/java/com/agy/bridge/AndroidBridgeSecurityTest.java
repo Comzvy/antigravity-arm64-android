@@ -3,6 +3,8 @@ package com.agy.bridge;
 import android.webkit.JavascriptInterface;
 
 import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Pure-JVM unit tests verifying that all mutating UI methods on {@link AndroidBridge}
@@ -86,6 +88,23 @@ public final class AndroidBridgeSecurityTest {
         assertMethodContract("getSystemTheme", String.class);
         assertMethodContract("isDesktopMode", boolean.class);
         assertMethodContract("isVoiceRecognitionAvailable", boolean.class);
+
+        // Local LLM bridge contracts (async JSON + no overloaded @JavascriptInterface names)
+        assertMethodContract("startLocalLlmServer", String.class, String.class, String.class);
+        assertMethodContract("startLocalLlmServerWithOptions", String.class,
+                String.class, String.class, String.class, int.class);
+        assertMethodContract("stopLocalLlmServer", String.class, String.class);
+        assertMethodContract("deleteLocalLlmModel", String.class, String.class, String.class);
+        assertMethodAbsent("startLocalLlmServer", String.class, String.class, String.class, int.class);
+
+        // Verify ZERO overloaded @JavascriptInterface method names across the entire AndroidBridge class
+        Set<String> seenJsMethodNames = new HashSet<>();
+        for (Method m : AndroidBridge.class.getMethods()) {
+            if (m.isAnnotationPresent(JavascriptInterface.class)) {
+                assertTrue("no overloaded @JavascriptInterface method: " + m.getName(),
+                        seenJsMethodNames.add(m.getName()));
+            }
+        }
     }
 
     private static void testConstantTimeTokenComparison() {

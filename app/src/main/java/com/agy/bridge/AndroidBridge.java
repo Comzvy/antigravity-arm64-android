@@ -514,31 +514,76 @@ public final class AndroidBridge {
         return com.agy.ai.local.LocalModelStore.cancelDownload(modelId);
     }
 
-    /** Deletes a downloaded local GGUF model (stopping the server first if active) and re-syncs AI profile. */
+    /** Deletes a downloaded local GGUF model asynchronously (stopping the server first if active) and re-syncs AI profile. */
     @JavascriptInterface
-    public boolean deleteLocalLlmModel(String token, String modelId) {
-        if (!matchesNativeBridgeToken(token) || appContext == null) {
-            return false;
+    public String deleteLocalLlmModel(String token, final String modelId) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
-        org.json.JSONObject state = com.agy.ai.local.LocalLlmManager.getStateJson(appContext);
-        org.json.JSONObject server = state.optJSONObject("server");
-        if (server != null && modelId != null && modelId.trim().equals(server.optString("loadedModelId", ""))) {
-            com.agy.ai.local.LocalLlmManager.stopServer();
+        if (appContext == null) {
+            return "{\"ok\":false,\"error\":\"Application context unavailable\"}";
         }
-        boolean deleted = com.agy.ai.local.LocalModelStore.deleteModel(appContext, modelId);
-        com.agy.ai.local.LocalLlmManager.syncAiProfile(appContext);
-        return deleted;
+        final String cleanId = modelId != null ? modelId.trim() : "";
+        if (!com.agy.ai.local.LocalModelStore.isSafeModelId(cleanId)) {
+            return "{\"ok\":false,\"error\":\"Invalid local model ID\"}";
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (cleanId.equals(com.agy.ai.local.LocalLlmManager.getLoadedModelId())) {
+                        com.agy.ai.local.LocalLlmManager.stopServer();
+                        emitLocalLlmEvent("{\"type\":\"server_stopped\",\"ok\":true}");
+                    }
+                    boolean deleted = com.agy.ai.local.LocalModelStore.deleteModel(appContext, cleanId);
+                    com.agy.ai.local.LocalLlmManager.syncAiProfile(appContext);
+                    org.json.JSONObject ev = new org.json.JSONObject();
+                    ev.put("type", "model_deleted");
+                    ev.put("ok", deleted);
+                    ev.put("modelId", cleanId);
+                    if (!deleted) {
+                        ev.put("error", "Model file not found or could not be deleted");
+                    }
+                    emitLocalLlmEvent(ev.toString());
+                } catch (Throwable e) {
+                    try {
+                        org.json.JSONObject ev = new org.json.JSONObject();
+                        ev.put("type", "server_error");
+                        ev.put("ok", false);
+                        ev.put("modelId", cleanId);
+                        ev.put("error", e.getMessage() != null ? e.getMessage() : "Failed to delete model");
+                        emitLocalLlmEvent(ev.toString());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, "AgyLlamaDelete");
+        t.setDaemon(true);
+        t.start();
+        try {
+            org.json.JSONObject res = new org.json.JSONObject();
+            res.put("ok", true);
+            res.put("deleting", true);
+            res.put("modelId", cleanId);
+            return res.toString();
+        } catch (Exception e) {
+            return "{\"ok\":true,\"deleting\":true}";
+        }
     }
 
     /** Starts llama-server asynchronously with the requested model ID (or activeModelId if blank). */
     @JavascriptInterface
     public String startLocalLlmServer(String token, String modelId) {
-        return startLocalLlmServer(token, modelId, null, 0);
+        return startLocalLlmServerInternal(token, modelId, null, 0);
     }
 
-    /** Starts llama-server asynchronously with optional runtimeMode and context size override. */
+    /** Starts llama-server asynchronously with explicit runtimeMode and context size override. */
     @JavascriptInterface
-    public String startLocalLlmServer(String token, String modelId, String runtimeMode, int ctxOverride) {
+    public String startLocalLlmServerWithOptions(String token, String modelId, String runtimeMode, int ctxOverride) {
+        return startLocalLlmServerInternal(token, modelId, runtimeMode, ctxOverride);
+    }
+
+    private String startLocalLlmServerInternal(String token, String modelId, String runtimeMode, int ctxOverride) {
         if (!matchesNativeBridgeToken(token)) {
             return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
@@ -558,14 +603,33 @@ public final class AndroidBridge {
                 }).toString();
     }
 
-    /** Stops the running llama-server process. */
+    /** Stops the running llama-server process asynchronously without blocking the WebView JS thread. */
     @JavascriptInterface
-    public boolean stopLocalLlmServer(String token) {
+    public String stopLocalLlmServer(String token) {
         if (!matchesNativeBridgeToken(token)) {
-            return false;
+            return "{\"ok\":false,\"error\":\"Unauthorized bridge call\"}";
         }
-        com.agy.ai.local.LocalLlmManager.stopServer();
-        return true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    com.agy.ai.local.LocalLlmManager.stopServer();
+                    emitLocalLlmEvent("{\"type\":\"server_stopped\",\"ok\":true}");
+                } catch (Throwable e) {
+                    try {
+                        org.json.JSONObject ev = new org.json.JSONObject();
+                        ev.put("type", "server_error");
+                        ev.put("ok", false);
+                        ev.put("error", e.getMessage() != null ? e.getMessage() : "Failed to stop llama-server");
+                        emitLocalLlmEvent(ev.toString());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, "AgyLlamaStop");
+        t.setDaemon(true);
+        t.start();
+        return "{\"ok\":true,\"stopping\":true}";
     }
 
     /** Saves local LLM settings (preserving existing hfToken on blank input unless clearHfToken=true). */
@@ -579,9 +643,42 @@ public final class AndroidBridge {
         }
         try {
             org.json.JSONObject patch = new org.json.JSONObject(settingsJson != null ? settingsJson : "{}");
-            com.agy.ai.local.LocalModelStore.updateSettings(appContext, patch);
+            org.json.JSONObject prevCfg = com.agy.ai.local.LocalModelStore.loadConfig(appContext);
+            boolean wasRunning = com.agy.ai.local.LocalLlmManager.isServerRunning();
+            String prevLoadedModelId = com.agy.ai.local.LocalLlmManager.getLoadedModelId();
+
+            org.json.JSONObject updatedCfg = com.agy.ai.local.LocalModelStore.updateSettings(appContext, patch);
+            com.agy.ai.local.LocalLlmManager.updateIdleTimeoutSec(
+                    updatedCfg.optInt("idleTimeoutSec", com.agy.ai.local.LocalModelStore.DEFAULT_IDLE_TIMEOUT_SEC));
             com.agy.ai.local.LocalLlmManager.syncAiProfile(appContext);
-            return com.agy.ai.local.LocalLlmManager.getStateJson(appContext).toString();
+
+            boolean launchParamChanged = prevCfg.optInt("contextSize", 8192) != updatedCfg.optInt("contextSize", 8192)
+                    || prevCfg.optInt("threads", 4) != updatedCfg.optInt("threads", 4)
+                    || prevCfg.optInt("port", com.agy.ai.local.LocalModelStore.DEFAULT_PORT)
+                        != updatedCfg.optInt("port", com.agy.ai.local.LocalModelStore.DEFAULT_PORT)
+                    || prevCfg.optInt("reasoningBudget", com.agy.ai.local.LocalModelStore.DEFAULT_REASONING_BUDGET)
+                        != updatedCfg.optInt("reasoningBudget", com.agy.ai.local.LocalModelStore.DEFAULT_REASONING_BUDGET)
+                    || !prevCfg.optString("kvCacheQuant", "").equalsIgnoreCase(updatedCfg.optString("kvCacheQuant", ""))
+                    || !prevCfg.optString("backend", "").equalsIgnoreCase(updatedCfg.optString("backend", ""));
+            boolean restartRequired = wasRunning && launchParamChanged;
+
+            org.json.JSONObject state = com.agy.ai.local.LocalLlmManager.getStateJson(appContext);
+            state.put("restartRequired", restartRequired);
+            if (restartRequired && patch.optBoolean("autoRestart", false) && !prevLoadedModelId.isEmpty()) {
+                org.json.JSONObject startRes = com.agy.ai.local.LocalLlmManager.startServerAsync(
+                        appContext,
+                        prevLoadedModelId,
+                        null,
+                        0,
+                        new com.agy.ai.local.LocalLlmManager.EventEmitter() {
+                            @Override
+                            public void onEvent(org.json.JSONObject event) {
+                                emitLocalLlmEvent(event != null ? event.toString() : "{}");
+                            }
+                        });
+                state.put("restarting", startRes.optBoolean("starting", false));
+            }
+            return state.toString();
         } catch (org.json.JSONException e) {
             // Never return e.getMessage(): JSONTokener.syntaxError embeds raw settingsJson including hfToken.
             return "{\"ok\":false,\"error\":\"Invalid settings JSON\"}";

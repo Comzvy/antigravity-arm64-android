@@ -29,7 +29,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -64,11 +66,29 @@ public final class SystemGatewayServer {
     private volatile int port;
     private final GatewayDispatcher dispatcher;
     private final LogRingBuffer logBuffer;
-    private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "AgyGatewayWorker");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final int EXECUTOR_CORE_POOL_SIZE = 4;
+    private static final int EXECUTOR_MAX_POOL_SIZE = 32;
+    private static final int EXECUTOR_QUEUE_CAPACITY = 64;
+    private static final long EXECUTOR_KEEP_ALIVE_SEC = 60L;
+
+    private final ExecutorService executor = createBoundedExecutor();
+
+    public static ThreadPoolExecutor createBoundedExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                EXECUTOR_CORE_POOL_SIZE,
+                EXECUTOR_MAX_POOL_SIZE,
+                EXECUTOR_KEEP_ALIVE_SEC,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(EXECUTOR_QUEUE_CAPACITY),
+                r -> {
+                    Thread t = new Thread(r, "AgyGatewayWorker");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private volatile boolean running = false;
     private volatile boolean ready = false;
@@ -227,7 +247,21 @@ public final class SystemGatewayServer {
                 try {
                     Socket client = boundSocket.accept();
                     client.setSoTimeout(3000);
-                    executor.submit(() -> handleClient(client));
+                    try {
+                        executor.submit(() -> handleClient(client));
+                    } catch (RejectedExecutionException ree) {
+                        logWarn("Gateway worker pool saturated; rejecting connection");
+                        try {
+                            writeJsonHttpResponse(client.getOutputStream(), 503, "Service Unavailable",
+                                    "{\"ok\":false,\"error\":\"Gateway busy\"}");
+                        } catch (Exception ignored) {
+                        } finally {
+                            try {
+                                client.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
                 } catch (Exception e) {
                     if (!running) break;
                 }
@@ -276,6 +310,7 @@ public final class SystemGatewayServer {
         try (Socket sock = client;
              BufferedInputStream in = wrapClientInput(sock.getInputStream());
              OutputStream out = sock.getOutputStream()) {
+            try {
 
             // Read HTTP headers line by line from the single buffered stream
             String reqLine = readHeaderLine(in);
@@ -463,8 +498,19 @@ public final class SystemGatewayServer {
             } else {
                 writeJsonHttpResponse(out, 200, "OK", responseJson.toString());
             }
+            } catch (OutOfMemoryError | StackOverflowError err) {
+                logWarn("Gateway critical error (" + err.getClass().getSimpleName() + "): " + err.getMessage());
+                try {
+                    writeJsonHttpResponse(out, 503, "Service Unavailable",
+                            "{\"ok\":false,\"error\":\"Gateway resource limit exceeded: "
+                                    + err.getClass().getSimpleName() + "\"}");
+                } catch (Throwable ignored) {
+                }
+            }
         } catch (Exception e) {
             logDebug("client error: " + e.getMessage());
+        } catch (OutOfMemoryError | StackOverflowError err) {
+            logWarn("Gateway client stream error (" + err.getClass().getSimpleName() + "): " + err.getMessage());
         }
     }
 

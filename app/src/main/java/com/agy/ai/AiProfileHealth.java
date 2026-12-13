@@ -32,6 +32,16 @@ public final class AiProfileHealth {
     public static final String STATUS_MODEL_ERROR = "model_error";
     public static final String STATUS_NETWORK_ERROR = "network_error";
     public static final String STATUS_CLIENT_ERROR = "client_error";
+    public static final String LOCAL_HUGGINGFACE_PROFILE_ID = "local-huggingface";
+    public static final long MAX_LOCAL_TRANSIENT_COOLDOWN_MS = 5_000L;
+
+    public static boolean isLocalManagedProfileId(String profileId) {
+        if (profileId == null) {
+            return false;
+        }
+        String id = profileId.trim().toLowerCase(Locale.US);
+        return LOCAL_HUGGINGFACE_PROFILE_ID.equals(id) || id.startsWith("local-huggingface-");
+    }
 
     private static final int MAX_SWITCH_EVENTS = 10;
     private static final long MAX_PARSED_RESET_MS = 7L * 86_400_000L;
@@ -219,6 +229,12 @@ public final class AiProfileHealth {
         }
         if (statusCode == 400 || statusCode == 404) {
             if (containsAny(bodyLower,
+                    "exceed_context_size", "exceeds the available context", "context_length_exceeded",
+                    "maximum context length", "context window", "json schema error")) {
+                return new FailureDecision(false, STATUS_CLIENT_ERROR, 0L,
+                        formatReason(statusCode, "Context/request error", preview), statusCode, false);
+            }
+            if (containsAny(bodyLower,
                     "credit balance", "insufficient", "quota", "billing", "balance",
                     "payment", "spend limit", "budget", "account suspended",
                     "out of credits", "no credits", "used up")) {
@@ -245,6 +261,31 @@ public final class AiProfileHealth {
                 formatReason(statusCode, "HTTP error", preview), statusCode, false);
     }
 
+    /**
+     * Profile-aware HTTP failure classification that guarantees managed local profiles
+     * ({@code local-huggingface}) are never permanently exhausted or hijacked onto cloud failover
+     * due to per-request HTTP 400 context/schema/unsupported errors.
+     */
+    public static FailureDecision classifyHttpFailureForProfile(String profileId,
+                                                                int statusCode, String responseBody,
+                                                                String retryAfterHeader, long configuredCooldownMs,
+                                                                long nowMs) {
+        FailureDecision base = classifyHttpFailure(
+                statusCode, responseBody, retryAfterHeader, configuredCooldownMs, nowMs);
+        if (!isLocalManagedProfileId(profileId)) {
+            return base;
+        }
+        if (statusCode == 400 || statusCode == 404
+                || STATUS_EXHAUSTED.equals(base.category)
+                || STATUS_AUTH_ERROR.equals(base.category)
+                || STATUS_MODEL_ERROR.equals(base.category)
+                || STATUS_CLIENT_ERROR.equals(base.category)) {
+            return new FailureDecision(false, STATUS_CLIENT_ERROR, 0L, base.shortReason, statusCode, false);
+        }
+        long cappedCd = Math.min(Math.max(0L, base.cooldownMs), MAX_LOCAL_TRANSIENT_COOLDOWN_MS);
+        return new FailureDecision(false, base.category, cappedCd, base.shortReason, statusCode, false);
+    }
+
     public static FailureDecision classifyNetworkFailure(Throwable t, long configuredCooldownMs) {
         long baseCd = clampCooldown(configuredCooldownMs);
         long cd = Math.min(baseCd, 30_000L);
@@ -268,14 +309,29 @@ public final class AiProfileHealth {
                 states.put(profileId, st);
             }
             int prevConsec = st.consecutiveFailures;
-            st.status = decision.category;
+            boolean isLocal = isLocalManagedProfileId(profileId);
+            boolean localClientLike = isLocal && (decision.statusCode == 400
+                    || decision.statusCode == 404
+                    || STATUS_EXHAUSTED.equals(decision.category)
+                    || STATUS_AUTH_ERROR.equals(decision.category)
+                    || STATUS_MODEL_ERROR.equals(decision.category)
+                    || STATUS_CLIENT_ERROR.equals(decision.category));
+
+            st.status = localClientLike ? STATUS_CLIENT_ERROR : decision.category;
             st.lastError = decision.shortReason != null ? decision.shortReason : "";
             st.lastErrorCode = decision.statusCode;
             st.failedAtMs = nowMs;
-            st.permanent = decision.permanent;
+            st.permanent = !isLocal && decision.permanent;
             st.consecutiveFailures = prevConsec + 1;
 
-            if (decision.permanent) {
+            if (isLocal) {
+                if (localClientLike || decision.cooldownMs <= 0L) {
+                    st.cooldownUntilMs = 0L;
+                } else {
+                    long cappedCd = Math.min(decision.cooldownMs, MAX_LOCAL_TRANSIENT_COOLDOWN_MS);
+                    st.cooldownUntilMs = nowMs + cappedCd;
+                }
+            } else if (decision.permanent) {
                 st.cooldownUntilMs = Long.MAX_VALUE;
             } else if (decision.cooldownMs > 0L) {
                 long effectiveCd = decision.cooldownMs;
@@ -490,7 +546,7 @@ public final class AiProfileHealth {
             Iterator<String> keys = profilesObj.keys();
             while (keys.hasNext()) {
                 String pid = keys.next();
-                if (pid == null || pid.trim().isEmpty() || states.containsKey(pid)) {
+                if (pid == null || pid.trim().isEmpty() || states.containsKey(pid) || isLocalManagedProfileId(pid)) {
                     continue;
                 }
                 JSONObject pObj = profilesObj.optJSONObject(pid);

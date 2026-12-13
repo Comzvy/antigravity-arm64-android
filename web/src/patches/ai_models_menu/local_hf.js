@@ -18,8 +18,14 @@ var localHfState = {
   runtimeStatusErr: false,
   serverLogOpen: false,
   serverStarting: false,
+  serverStopping: false,
+  restartRequired: false,
   startingModelId: '',
   serverStartTimer: null,
+  installRenderTimer: null,
+  lastInstallRenderMs: 0,
+  dlFallbackRenderTimer: null,
+  lastDlFallbackRenderMs: 0,
   deletingModels: {},
   searchQuery: '',
   searchLoading: false,
@@ -155,13 +161,58 @@ function getDeviceInfo(data) {
 
 function getSettingsFromState(data) {
   var s = (data && data.settings && typeof data.settings === 'object') ? data.settings : (data || {});
+  var rawRb = (s.reasoningBudget !== undefined ? s.reasoningBudget : (data && data.reasoningBudget !== undefined ? data.reasoningBudget : 0));
+  var rbNum = Number(rawRb);
+  if (!isFinite(rbNum)) rbNum = 0;
+  var rawMlt = (s.maxLocalTools !== undefined ? s.maxLocalTools : (data && data.maxLocalTools !== undefined ? data.maxLocalTools : 24));
+  var mltNum = Number(rawMlt);
+  if (!isFinite(mltNum) || mltNum <= 0) mltNum = 24;
   return {
     contextSize: Number(s.contextSize || s.nCtx || (data && data.contextSize) || 8192),
     kvCacheQuant: String(s.kvCacheQuant || (data && data.kvCacheQuant) || 'q8_0'),
     backend: String(s.backend || (data && data.backend) || 'cpu'),
     idleTimeoutSec: (s.idleTimeoutSec !== undefined ? Number(s.idleTimeoutSec) : (data && data.idleTimeoutSec !== undefined ? Number(data.idleTimeoutSec) : 300)),
     compactLocalPrompt: (s.compactLocalPrompt !== undefined ? Boolean(s.compactLocalPrompt) : (data && data.compactLocalPrompt !== undefined ? Boolean(data.compactLocalPrompt) : true)),
+    reasoningBudget: Math.round(rbNum),
+    maxLocalTools: Math.round(mltNum),
     hasHfToken: Boolean(s.hasHfToken || (data && data.hasHfToken))
+  };
+}
+
+function estimateLocalRamUsageMb(data, contextSize, kvCacheQuant) {
+  var ctx = Number(contextSize || 8192);
+  if (!isFinite(ctx) || ctx <= 0) ctx = 8192;
+  var kv = String(kvCacheQuant || 'q8_0').toLowerCase();
+  var kvBytesPerElem = kv === 'f16' ? 2.0 : (kv === 'q4_0' ? 0.5625 : 1.0625);
+  var downloaded = getDownloadedModels(data);
+  var srv = getServerInfo(data);
+  var refModelMb = 0;
+  var refModelName = '';
+  for (var i = 0; i < downloaded.length; i++) {
+    var m = downloaded[i];
+    if (!m) continue;
+    var mb = m.sizeMb !== undefined ? Number(m.sizeMb) : (Number(m.sizeBytes || 0) / (1024 * 1024));
+    if (!isFinite(mb) || mb <= 0) continue;
+    var mid = String(m.id || m.modelId || '');
+    if (srv.activeModelId && mid === srv.activeModelId) {
+      refModelMb = mb;
+      refModelName = String(m.displayName || m.name || m.filename || mid);
+      break;
+    }
+    if (mb > refModelMb) {
+      refModelMb = mb;
+      refModelName = String(m.displayName || m.name || m.filename || mid);
+    }
+  }
+  var baseModelMb = refModelMb > 0 ? refModelMb : 2048;
+  var elemsPerTok = baseModelMb <= 1400 ? 57344 : (baseModelMb <= 3000 ? 73728 : 81920);
+  var kvMb = Math.round((ctx * elemsPerTok * kvBytesPerElem) / (1024 * 1024));
+  var totalEstMb = Math.round(baseModelMb * 1.15 + kvMb + 350);
+  return {
+    modelMb: Math.round(baseModelMb),
+    modelName: refModelName,
+    kvMb: kvMb,
+    totalEstMb: totalEstMb
   };
 }
 
@@ -297,6 +348,81 @@ function clearServerStartTimer() {
   }
 }
 
+function clearThrottleTimers() {
+  if (localHfState.installRenderTimer !== null) {
+    try { clearTimeout(localHfState.installRenderTimer); } catch (_) {}
+    localHfState.installRenderTimer = null;
+  }
+  if (localHfState.dlFallbackRenderTimer !== null) {
+    try { clearTimeout(localHfState.dlFallbackRenderTimer); } catch (_) {}
+    localHfState.dlFallbackRenderTimer = null;
+  }
+}
+
+function updateInstallLogInDom() {
+  var bodyEl = localHfState.activeBodyEl;
+  if (!bodyEl || !isLocalModalOpen() || typeof bodyEl.querySelector !== 'function') return false;
+  var logPre = bodyEl.querySelector('[data-agy-hf-install-log="1"]');
+  var statusEl = bodyEl.querySelector('[data-agy-hf-install-status="1"]');
+  if (!logPre) return false;
+  logPre.textContent = localHfState.runtimeLog;
+  if (typeof logPre.scrollHeight === 'number') {
+    logPre.scrollTop = logPre.scrollHeight;
+  }
+  if (statusEl) {
+    statusEl.textContent = localHfState.runtimeStatusMsg;
+  }
+  return true;
+}
+
+function scheduleInstallLogRender() {
+  var now = Date.now();
+  if (now - localHfState.lastInstallRenderMs >= 150) {
+    localHfState.lastInstallRenderMs = now;
+    if (localHfState.installRenderTimer !== null) {
+      try { clearTimeout(localHfState.installRenderTimer); } catch (_) {}
+      localHfState.installRenderTimer = null;
+    }
+    rerenderLocalHf();
+    return;
+  }
+  if (localHfState.installRenderTimer !== null) return;
+  try {
+    localHfState.installRenderTimer = setTimeout(function () {
+      localHfState.installRenderTimer = null;
+      localHfState.lastInstallRenderMs = Date.now();
+      if (!updateInstallLogInDom()) {
+        rerenderLocalHf();
+      }
+    }, 150);
+  } catch (_) {
+    localHfState.installRenderTimer = null;
+  }
+}
+
+function scheduleDlFallbackRender() {
+  var now = Date.now();
+  if (now - localHfState.lastDlFallbackRenderMs >= 250) {
+    localHfState.lastDlFallbackRenderMs = now;
+    if (localHfState.dlFallbackRenderTimer !== null) {
+      try { clearTimeout(localHfState.dlFallbackRenderTimer); } catch (_) {}
+      localHfState.dlFallbackRenderTimer = null;
+    }
+    rerenderLocalHf();
+    return;
+  }
+  if (localHfState.dlFallbackRenderTimer !== null) return;
+  try {
+    localHfState.dlFallbackRenderTimer = setTimeout(function () {
+      localHfState.dlFallbackRenderTimer = null;
+      localHfState.lastDlFallbackRenderMs = Date.now();
+      rerenderLocalHf();
+    }, 250);
+  } catch (_) {
+    localHfState.dlFallbackRenderTimer = null;
+  }
+}
+
 function scheduleServerStartWatchdog(modelId) {
   clearServerStartTimer();
   var watchedModelId = String(modelId || '');
@@ -320,16 +446,18 @@ function scheduleServerStartWatchdog(modelId) {
 }
 
 function notifyLocalModelCatalogChanged() {
-  if (typeof window.__agUserStatusRefresh === 'function') {
-    try {
-      var r1 = window.__agUserStatusRefresh();
-      if (r1 && typeof r1.catch === 'function') r1.catch(function () {});
-    } catch (_) {}
-  }
+  // Single deduplicated refresh path: refreshCatalog() already resets caches and invokes getUserStatus().
   if (window.__agGoogleAccounts && typeof window.__agGoogleAccounts.refreshCatalog === 'function') {
     try {
       var r2 = window.__agGoogleAccounts.refreshCatalog();
       if (r2 && typeof r2.catch === 'function') r2.catch(function () {});
+    } catch (_) {}
+    return;
+  }
+  if (typeof window.__agUserStatusRefresh === 'function') {
+    try {
+      var r1 = window.__agUserStatusRefresh();
+      if (r1 && typeof r1.catch === 'function') r1.catch(function () {});
     } catch (_) {}
   }
 }
@@ -454,6 +582,8 @@ function fetchLocalLlmState(skipRender) {
         backend: settings.backend,
         idleTimeoutSec: settings.idleTimeoutSec,
         compactLocalPrompt: settings.compactLocalPrompt,
+        reasoningBudget: settings.reasoningBudget,
+        maxLocalTools: settings.maxLocalTools,
         hfToken: ''
       };
       localHfState.settingsTokenClear = false;
@@ -530,14 +660,24 @@ function computeDownloadPercent(dl) {
   return 0;
 }
 
+function formatSpeed(bytesPerSec) {
+  var bps = Number(bytesPerSec || 0);
+  if (!isFinite(bps) || bps <= 0) return '';
+  if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + ' MB/s';
+  if (bps >= 1024) return Math.round(bps / 1024) + ' KB/s';
+  return Math.round(bps) + ' B/s';
+}
+
 function formatDownloadMeta(dl, pct) {
   var got = Number(dl.downloadedBytes || dl.bytesDownloaded || 0);
   var tot = Number(dl.totalBytes || 0);
   var gotStr = formatMb(got, true);
+  var speedStr = formatSpeed(dl.bytesPerSec);
+  var suffix = speedStr ? (' · ' + speedStr) : '';
   if (tot > 0) {
-    return gotStr + ' / ' + formatMb(tot, true) + ' (' + pct + '%)';
+    return gotStr + ' / ' + formatMb(tot, true) + ' (' + pct + '%)' + suffix;
   }
-  return gotStr + ' downloaded (' + pct + '%)';
+  return gotStr + ' downloaded (' + pct + '%)' + suffix;
 }
 
 function handleLocalLlmEvent(rawEvent) {
@@ -558,6 +698,7 @@ function handleLocalLlmEvent(rawEvent) {
         filename: ev.filename || prev.filename || '',
         downloadedBytes: ev.downloadedBytes !== undefined ? ev.downloadedBytes : (ev.bytesDownloaded !== undefined ? ev.bytesDownloaded : prev.downloadedBytes),
         totalBytes: ev.totalBytes !== undefined ? ev.totalBytes : prev.totalBytes,
+        bytesPerSec: ev.bytesPerSec !== undefined ? Number(ev.bytesPerSec) : prev.bytesPerSec,
         percent: ev.percent,
         progress: ev.progress,
         status: ev.status || 'downloading'
@@ -567,12 +708,21 @@ function handleLocalLlmEvent(rawEvent) {
       if (hadExisting && updateActiveDownloadProgressInDom(modelId, merged)) {
         return;
       }
-      rerenderLocalHf();
+      if (!hadExisting) {
+        localHfState.lastDlFallbackRenderMs = Date.now();
+        rerenderLocalHf();
+      } else {
+        scheduleDlFallbackRender();
+      }
     }
     return;
   }
 
   if (kind === 'download_complete' || kind === 'downloadComplete') {
+    if (localHfState.dlFallbackRenderTimer !== null) {
+      try { clearTimeout(localHfState.dlFallbackRenderTimer); } catch (_) {}
+      localHfState.dlFallbackRenderTimer = null;
+    }
     if (ev.modelId) {
       reconcileActiveDownloadKey(ev.modelId, ev);
       delete localHfState.activeDownloads[String(ev.modelId)];
@@ -586,6 +736,10 @@ function handleLocalLlmEvent(rawEvent) {
   }
 
   if (kind === 'download_cancelled' || kind === 'downloadCancelled') {
+    if (localHfState.dlFallbackRenderTimer !== null) {
+      try { clearTimeout(localHfState.dlFallbackRenderTimer); } catch (_) {}
+      localHfState.dlFallbackRenderTimer = null;
+    }
     if (ev.modelId) {
       reconcileActiveDownloadKey(ev.modelId, ev);
       delete localHfState.activeDownloads[String(ev.modelId)];
@@ -596,6 +750,10 @@ function handleLocalLlmEvent(rawEvent) {
   }
 
   if (kind === 'download_error' || kind === 'downloadError') {
+    if (localHfState.dlFallbackRenderTimer !== null) {
+      try { clearTimeout(localHfState.dlFallbackRenderTimer); } catch (_) {}
+      localHfState.dlFallbackRenderTimer = null;
+    }
     if (ev.modelId) {
       reconcileActiveDownloadKey(ev.modelId, ev);
       delete localHfState.activeDownloads[String(ev.modelId)];
@@ -607,6 +765,7 @@ function handleLocalLlmEvent(rawEvent) {
 
   if (kind === 'install_start' || kind === 'install_log'
       || kind === 'runtime_install_progress' || kind === 'runtimeProgress') {
+    var wasInstalling = localHfState.runtimeInstalling;
     localHfState.runtimeInstalling = true;
     var chunk = String(ev.line || ev.message || ev.output || '');
     if (chunk) {
@@ -617,11 +776,22 @@ function handleLocalLlmEvent(rawEvent) {
     }
     localHfState.runtimeStatusMsg = chunk || 'Installing llama.cpp...';
     localHfState.runtimeStatusErr = false;
-    if (modalOpen) rerenderLocalHf();
+    if (modalOpen) {
+      if (kind === 'install_start' || !wasInstalling) {
+        localHfState.lastInstallRenderMs = Date.now();
+        rerenderLocalHf();
+      } else if (!updateInstallLogInDom()) {
+        scheduleInstallLogRender();
+      }
+    }
     return;
   }
 
   if (kind === 'install_done' || kind === 'runtime_install_complete' || kind === 'runtimeInstalled') {
+    if (localHfState.installRenderTimer !== null) {
+      try { clearTimeout(localHfState.installRenderTimer); } catch (_) {}
+      localHfState.installRenderTimer = null;
+    }
     localHfState.runtimeInstalling = false;
     localHfState.runtimeStatusMsg = 'llama.cpp installed successfully.';
     localHfState.runtimeStatusErr = false;
@@ -631,6 +801,10 @@ function handleLocalLlmEvent(rawEvent) {
   }
 
   if (kind === 'install_error' || kind === 'runtime_install_error' || kind === 'runtimeError') {
+    if (localHfState.installRenderTimer !== null) {
+      try { clearTimeout(localHfState.installRenderTimer); } catch (_) {}
+      localHfState.installRenderTimer = null;
+    }
     localHfState.runtimeInstalling = false;
     var rErr = String(ev.error || ev.message || 'Runtime installation failed.');
     localHfState.runtimeStatusMsg = rErr;
@@ -668,6 +842,8 @@ function handleLocalLlmEvent(rawEvent) {
       || ''
     );
     localHfState.serverStarting = false;
+    localHfState.serverStopping = false;
+    localHfState.restartRequired = false;
     localHfState.startingModelId = '';
     clearServerStartTimer();
     if (ev.status && typeof ev.status === 'object') {
@@ -697,6 +873,7 @@ function handleLocalLlmEvent(rawEvent) {
       return;
     }
     localHfState.serverStarting = false;
+    localHfState.serverStopping = false;
     localHfState.startingModelId = '';
     clearServerStartTimer();
     applyServerStatusSnapshot({
@@ -711,6 +888,8 @@ function handleLocalLlmEvent(rawEvent) {
 
   if (kind === 'server_stopped') {
     localHfState.serverStarting = false;
+    localHfState.serverStopping = false;
+    localHfState.restartRequired = false;
     localHfState.startingModelId = '';
     clearServerStartTimer();
     applyServerStatusSnapshot({
@@ -720,6 +899,29 @@ function handleLocalLlmEvent(rawEvent) {
     }, '');
     setLocalStatus('ok', 'Local model server stopped.');
     notifyLocalModelCatalogChanged();
+    if (modalOpen) fetchLocalLlmState(false);
+    return;
+  }
+
+  if (kind === 'model_deleted' || kind === 'modelDeleted') {
+    var delId = String(ev.modelId || ev.id || '');
+    if (delId) {
+      delete localHfState.deletingModels[delId];
+      if (localHfState.startingModelId === delId) {
+        localHfState.serverStarting = false;
+        localHfState.startingModelId = '';
+        clearServerStartTimer();
+      }
+    } else {
+      localHfState.deletingModels = {};
+    }
+    if (ev.ok === false || ev.error) {
+      setLocalStatus('err', String(ev.error || ev.message || 'Failed to delete model.'));
+    } else {
+      var delLabel = resolveModelDisplayName(localHfState.data, delId) || delId || 'model';
+      setLocalStatus('ok', 'Deleted ' + delLabel + '.');
+      notifyLocalModelCatalogChanged();
+    }
     if (modalOpen) fetchLocalLlmState(false);
     return;
   }
@@ -959,12 +1161,14 @@ function renderEngineSection(body, data) {
     if (localHfState.runtimeStatusMsg) {
       var rMsg = document.createElement('div');
       rMsg.className = 'agy-ai-status ' + (localHfState.runtimeStatusErr ? 'err' : 'ok');
+      rMsg.setAttribute('data-agy-hf-install-status', '1');
       rMsg.textContent = localHfState.runtimeStatusMsg;
       card.appendChild(rMsg);
     }
     if (localHfState.runtimeLog) {
       var installLogPre = document.createElement('pre');
       installLogPre.className = 'agy-hf-log';
+      installLogPre.setAttribute('data-agy-hf-install-log', '1');
       installLogPre.textContent = localHfState.runtimeLog;
       card.appendChild(installLogPre);
     }
@@ -998,20 +1202,32 @@ function renderEngineSection(body, data) {
       stopBtn.type = 'button';
       stopBtn.className = 'agy-ai-btn agy-ai-btn-sm';
       stopBtn.setAttribute('data-agy-hf-stop-server', '1');
-      stopBtn.textContent = 'Stop Server';
+      stopBtn.disabled = localHfState.serverStopping;
+      stopBtn.textContent = localHfState.serverStopping ? 'Stopping...' : 'Stop Server';
       stopBtn.addEventListener('click', function () {
+        if (localHfState.serverStopping) return;
         var stopRes = callLocalBridge('stopLocalLlmServer');
+        var stopParsed = parseJsonSafe(stopRes.value);
         if (!stopRes.available) {
           setLocalStatus('err', 'Native Android bridge unavailable.');
           rerenderLocalHf();
         } else if (stopRes.error) {
           setLocalStatus('err', 'Stop server failed: ' + stopRes.error);
           rerenderLocalHf();
-        } else if (stopRes.value === false) {
-          setLocalStatus('err', 'Failed to stop local server.');
+        } else if (stopRes.value === false || (stopParsed && stopParsed.ok === false)) {
+          setLocalStatus('err', String((stopParsed && stopParsed.error) || 'Failed to stop local server.'));
+          rerenderLocalHf();
+        } else if (stopParsed && stopParsed.stopping === true) {
+          localHfState.serverStopping = true;
+          localHfState.serverStarting = false;
+          localHfState.startingModelId = '';
+          clearServerStartTimer();
+          setLocalStatus('ok', 'Stopping local server...');
           rerenderLocalHf();
         } else {
+          localHfState.serverStopping = false;
           localHfState.serverStarting = false;
+          localHfState.restartRequired = false;
           localHfState.startingModelId = '';
           clearServerStartTimer();
           applyServerStatusSnapshot({ state: 'stopped', running: false, loadedModelId: '' }, '');
@@ -1024,7 +1240,9 @@ function renderEngineSection(body, data) {
     }
     card.appendChild(srvInfo);
 
-    var recentLog = data && data.recentLog ? String(data.recentLog) : '';
+    var recentLog = (data && data.recentLog)
+      ? String(data.recentLog)
+      : (data && data.server && data.server.recentLog ? String(data.server.recentLog) : '');
     if (recentLog.trim()) {
       var logToggle = document.createElement('button');
       logToggle.type = 'button';
@@ -1151,15 +1369,14 @@ function renderDownloadedSection(body, data) {
       var actions = document.createElement('div');
       actions.className = 'agy-hf-item-actions';
 
-      var startBtn = document.createElement('button');
-      startBtn.type = 'button';
-      startBtn.className = 'agy-ai-btn agy-ai-btn-sm' + ((isLoaded || isStarting) ? '' : ' agy-ai-btn-primary');
-      startBtn.setAttribute('data-agy-hf-start-model', id);
-      startBtn.disabled = isLoaded || isStarting;
-      startBtn.textContent = isStartingThis ? 'Starting...' : (isLoaded ? 'Loaded' : 'Load');
-      startBtn.addEventListener('click', function () {
+      function triggerStartModel(opts) {
         if (localHfState.serverStarting) return;
-        var r = callLocalBridge('startLocalLlmServer', id);
+        var android = getAndroidBridge();
+        var useOpts = opts && (opts.runtimeMode || opts.ctxOverride > 0)
+          && android && typeof android.startLocalLlmServerWithOptions === 'function';
+        var r = useOpts
+          ? callLocalBridge('startLocalLlmServerWithOptions', id, String(opts.runtimeMode || ''), Number(opts.ctxOverride || 0))
+          : callLocalBridge('startLocalLlmServer', id);
         if (!r.available) {
           setLocalStatus('err', 'Native Android bridge unavailable.');
           rerenderLocalHf();
@@ -1183,19 +1400,22 @@ function renderDownloadedSection(body, data) {
           if (parsed.starting === true) {
             var targetId = String(parsed.modelId || id);
             localHfState.serverStarting = true;
+            localHfState.serverStopping = false;
+            localHfState.restartRequired = false;
             localHfState.startingModelId = targetId;
             applyServerStatusSnapshot({
               state: 'starting',
               running: false,
               loadedModelId: targetId
             }, targetId);
-            setLocalStatus('ok', 'Starting ' + (m.displayName || targetId) + '...');
+            setLocalStatus('ok', (opts && opts.isReload ? 'Reloading ' : 'Starting ') + (m.displayName || targetId) + '...');
             scheduleServerStartWatchdog(targetId);
             rerenderLocalHf();
             return;
           }
           if (parsed.alreadyRunning === true) {
             localHfState.serverStarting = false;
+            localHfState.restartRequired = false;
             localHfState.startingModelId = '';
             clearServerStartTimer();
             if (parsed.status && typeof parsed.status === 'object') {
@@ -1208,6 +1428,7 @@ function renderDownloadedSection(body, data) {
           }
           // Backwards-compatible synchronous { ok: true, status: {...} } response
           localHfState.serverStarting = false;
+          localHfState.restartRequired = false;
           localHfState.startingModelId = '';
           clearServerStartTimer();
           if (parsed.status && typeof parsed.status === 'object') {
@@ -1223,8 +1444,37 @@ function renderDownloadedSection(body, data) {
         // Backwards-compatible non-JSON/void bridge mock
         setLocalStatus('ok', 'Loading ' + (m.displayName || id) + '...');
         fetchLocalLlmState(false);
+      }
+
+      var startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'agy-ai-btn agy-ai-btn-sm' + ((isLoaded || isStarting) ? '' : ' agy-ai-btn-primary');
+      startBtn.setAttribute('data-agy-hf-start-model', id);
+      startBtn.disabled = isLoaded || isStarting;
+      startBtn.textContent = isStartingThis ? 'Starting...' : (isLoaded ? 'Loaded' : 'Load');
+      startBtn.addEventListener('click', function () {
+        triggerStartModel(null);
       });
       actions.appendChild(startBtn);
+
+      if (isLoaded && !isStarting) {
+        var reloadBtn = document.createElement('button');
+        reloadBtn.type = 'button';
+        reloadBtn.className = 'agy-ai-btn agy-ai-btn-sm' + (localHfState.restartRequired ? ' agy-ai-btn-primary' : '');
+        reloadBtn.setAttribute('data-agy-hf-reload-model', id);
+        reloadBtn.disabled = localHfState.serverStopping;
+        reloadBtn.textContent = 'Reload';
+        reloadBtn.title = 'Restart llama-server with current Local Engine Settings';
+        reloadBtn.addEventListener('click', function () {
+          var curSet = getSettingsFromState(localHfState.data);
+          triggerStartModel({
+            isReload: true,
+            runtimeMode: curSet.backend,
+            ctxOverride: curSet.contextSize
+          });
+        });
+        actions.appendChild(reloadBtn);
+      }
 
       var delBtn = document.createElement('button');
       delBtn.type = 'button';
@@ -1236,17 +1486,24 @@ function renderDownloadedSection(body, data) {
         if (localHfState.deletingModels[id]) return;
         localHfState.deletingModels[id] = true;
         var r = callLocalBridge('deleteLocalLlmModel', id);
-        delete localHfState.deletingModels[id];
+        var delParsed = parseJsonSafe(r.value);
         if (!r.available) {
+          delete localHfState.deletingModels[id];
           setLocalStatus('err', 'Native Android bridge unavailable.');
           rerenderLocalHf();
         } else if (r.error) {
+          delete localHfState.deletingModels[id];
           setLocalStatus('err', 'Failed to delete model: ' + r.error);
           rerenderLocalHf();
-        } else if (r.value === false) {
-          setLocalStatus('err', 'Failed to delete ' + (m.displayName || id) + '.');
+        } else if (r.value === false || (delParsed && delParsed.ok === false)) {
+          delete localHfState.deletingModels[id];
+          setLocalStatus('err', String((delParsed && delParsed.error) || ('Failed to delete ' + (m.displayName || id) + '.')));
+          rerenderLocalHf();
+        } else if (delParsed && delParsed.deleting === true) {
+          setLocalStatus('ok', 'Deleting ' + (m.displayName || id) + '...');
           rerenderLocalHf();
         } else {
+          delete localHfState.deletingModels[id];
           if (localHfState.startingModelId === id) {
             localHfState.serverStarting = false;
             localHfState.startingModelId = '';
@@ -1646,10 +1903,21 @@ function renderSettingsSection(body, data) {
       backend: base.backend,
       idleTimeoutSec: base.idleTimeoutSec,
       compactLocalPrompt: base.compactLocalPrompt,
+      reasoningBudget: base.reasoningBudget,
+      maxLocalTools: base.maxLocalTools,
       hfToken: ''
     };
   }
   var draft = localHfState.settingsDraft;
+  var dev = getDeviceInfo(data);
+
+  if (dev.totalRamMb > 0) {
+    var liveRamNote = document.createElement('div');
+    liveRamNote.className = 'agy-ai-hint';
+    liveRamNote.setAttribute('data-agy-hf-live-ram', '1');
+    liveRamNote.textContent = 'Available RAM: ' + formatGb(dev.availRamMb) + ' / ' + formatGb(dev.totalRamMb);
+    card.appendChild(liveRamNote);
+  }
 
   function addSelectField(labelText, attrName, options, currentVal, onChange) {
     var wrap = document.createElement('div');
@@ -1682,13 +1950,63 @@ function renderSettingsSection(body, data) {
       && !ctxOptions.some(function (o) { return o.value === draftCtxNum; })) {
     ctxOptions.unshift({ value: draftCtxNum, label: draftCtxNum + ' tokens' });
   }
-  addSelectField('Context Window', 'data-agy-hf-ctx', ctxOptions, draftCtxNum, function (v) { draft.contextSize = Number(v); });
+  addSelectField('Context Window', 'data-agy-hf-ctx', ctxOptions, draftCtxNum, function (v) {
+    draft.contextSize = Number(v);
+    rerenderLocalHf();
+  });
 
   addSelectField('KV Cache Quant', 'data-agy-hf-kv', [
     { value: 'q8_0', label: 'q8_0 (Balanced)' },
     { value: 'q4_0', label: 'q4_0 (Low RAM)' },
     { value: 'f16', label: 'f16 (Full Precision)' }
-  ], draft.kvCacheQuant, function (v) { draft.kvCacheQuant = v; });
+  ], draft.kvCacheQuant, function (v) {
+    draft.kvCacheQuant = v;
+    rerenderLocalHf();
+  });
+
+  var ramEst = estimateLocalRamUsageMb(data, draftCtxNum, draft.kvCacheQuant);
+  var exceedsAvail = dev.availRamMb > 0 && ramEst.totalEstMb > dev.availRamMb * 0.9;
+  var exceedsTotal = dev.totalRamMb > 0 && ramEst.totalEstMb > dev.totalRamMb * 0.65;
+  if (exceedsAvail || exceedsTotal || (draftCtxNum >= 16384 && ramEst.modelMb >= 1800)) {
+    var ramWarn = document.createElement('div');
+    ramWarn.className = 'agy-hf-ram-warn' + ((dev.availRamMb > 0 && ramEst.totalEstMb > dev.availRamMb * 1.15) ? ' danger' : '');
+    ramWarn.setAttribute('data-agy-hf-ram-warning', '1');
+    var modelLabel = ramEst.modelName ? (' for ' + ramEst.modelName) : '';
+    var availPart = dev.availRamMb > 0 ? (' vs ' + formatGb(dev.availRamMb) + ' available RAM') : '';
+    ramWarn.textContent = 'High RAM estimate (~' + formatGb(ramEst.totalEstMb) + modelLabel
+      + ', KV ~' + formatMb(ramEst.kvMb, false) + availPart
+      + '). Large context windows may trigger Android LMK crash or auto-clamp — prefer 4096–8192 or q4_0 KV cache.';
+    card.appendChild(ramWarn);
+  }
+
+  var rbOptions = [
+    { value: 0, label: 'Off / Fast CPU (0 tokens)' },
+    { value: 512, label: 'Short (512 tokens)' },
+    { value: 1024, label: 'Balanced (1024 tokens)' },
+    { value: -1, label: 'Unlimited (-1)' }
+  ];
+  var draftRbNum = Number(draft.reasoningBudget !== undefined ? draft.reasoningBudget : 0);
+  if (isFinite(draftRbNum) && !rbOptions.some(function (o) { return o.value === draftRbNum; })) {
+    rbOptions.push({ value: draftRbNum, label: draftRbNum + ' tokens' });
+  }
+  addSelectField('Thinking / Reasoning Budget', 'data-agy-hf-reasoning-budget', rbOptions, draftRbNum, function (v) {
+    draft.reasoningBudget = Number(v);
+  });
+
+  var toolsOptions = [
+    { value: 8, label: '8 tools (Fastest CPU)' },
+    { value: 16, label: '16 tools (Low Context)' },
+    { value: 24, label: '24 tools (Balanced)' },
+    { value: 32, label: '32 tools (Full Agent)' }
+  ];
+  var draftToolsNum = Number(draft.maxLocalTools || 24);
+  if (isFinite(draftToolsNum) && draftToolsNum > 0
+      && !toolsOptions.some(function (o) { return o.value === draftToolsNum; })) {
+    toolsOptions.push({ value: draftToolsNum, label: draftToolsNum + ' tools' });
+  }
+  addSelectField('Max Local Tools', 'data-agy-hf-max-tools', toolsOptions, draftToolsNum, function (v) {
+    draft.maxLocalTools = Number(v);
+  });
 
   addSelectField('Backend', 'data-agy-hf-backend', [
     { value: 'cpu', label: 'CPU' },
@@ -1774,12 +2092,16 @@ function renderSettingsSection(body, data) {
   saveBtn.disabled = localHfState.settingsSaving;
   saveBtn.textContent = localHfState.settingsSaving ? 'Saving...' : 'Save Local Settings';
   saveBtn.addEventListener('click', function () {
+    var srvNow = getServerInfo(localHfState.data);
     var payload = {
       contextSize: Number(draft.contextSize || 8192),
       kvCacheQuant: String(draft.kvCacheQuant || 'q8_0'),
       backend: String(draft.backend || 'cpu'),
       idleTimeoutSec: Number(draft.idleTimeoutSec || 0),
-      compactLocalPrompt: Boolean(draft.compactLocalPrompt)
+      compactLocalPrompt: Boolean(draft.compactLocalPrompt),
+      reasoningBudget: Number(draft.reasoningBudget !== undefined ? draft.reasoningBudget : 0),
+      maxLocalTools: Number(draft.maxLocalTools || 24),
+      autoRestart: Boolean(srvNow.running && srvNow.activeModelId)
     };
     if (localHfState.settingsTokenClear) {
       payload.clearHfToken = true;
@@ -1800,6 +2122,26 @@ function renderSettingsSection(body, data) {
       draft.hfToken = '';
       localHfState.settingsTokenClear = false;
       localHfState.settingsDraft = null;
+      if (parsedRes && (parsedRes.restarting === true || parsedRes.starting === true)) {
+        var rModelId = String(parsedRes.modelId || srvNow.activeModelId || '');
+        localHfState.serverStarting = true;
+        localHfState.restartRequired = false;
+        localHfState.startingModelId = rModelId;
+        applyServerStatusSnapshot({ state: 'starting', running: false, loadedModelId: rModelId }, rModelId);
+        setLocalStatus('ok', 'Local engine settings saved. Restarting server to apply changes...');
+        scheduleServerStartWatchdog(rModelId);
+        notifyLocalModelCatalogChanged();
+        rerenderLocalHf();
+        return;
+      }
+      if (parsedRes && parsedRes.restartRequired === true) {
+        localHfState.restartRequired = true;
+        setLocalStatus('ok', 'Local engine settings saved. Tap Reload on the active model to apply changes.');
+        notifyLocalModelCatalogChanged();
+        fetchLocalLlmState(false);
+        return;
+      }
+      localHfState.restartRequired = false;
       setLocalStatus('ok', 'Local engine settings saved.');
       notifyLocalModelCatalogChanged();
       fetchLocalLlmState(false);
@@ -1853,6 +2195,7 @@ function renderLocalHfTab(body, ctx) {
 
 function cleanupLocalHfTab() {
   clearServerStartTimer();
+  clearThrottleTimers();
   if (localHfState.settingsDraft && typeof localHfState.settingsDraft === 'object') {
     localHfState.settingsDraft.hfToken = '';
   }
@@ -1862,6 +2205,8 @@ function cleanupLocalHfTab() {
   localHfState.settingsDraft = null;
   localHfState.settingsTokenClear = false;
   localHfState.serverStarting = false;
+  localHfState.serverStopping = false;
+  localHfState.restartRequired = false;
   localHfState.startingModelId = '';
   localHfState.deletingModels = {};
 }

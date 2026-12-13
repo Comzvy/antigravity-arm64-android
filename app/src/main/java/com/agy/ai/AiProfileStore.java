@@ -813,9 +813,31 @@ public final class AiProfileStore {
                         }
                     }
                 }
+                JSONObject effectiveRaw = p;
+                if ("local-huggingface".equals(id)) {
+                    boolean missingManaged = !p.has("managedLocalLlm") || !p.optBoolean("managedLocalLlm", false);
+                    boolean missingCompact = !p.has("compactLocalPrompt");
+                    boolean missingMaxTools = !p.has("maxLocalTools") || p.optInt("maxLocalTools", 0) <= 0;
+                    if (missingManaged || missingCompact || missingMaxTools) {
+                        try {
+                            JSONObject patched = new JSONObject(p.toString());
+                            if (missingManaged) {
+                                patched.put("managedLocalLlm", true);
+                            }
+                            if (missingCompact) {
+                                patched.put("compactLocalPrompt", true);
+                            }
+                            if (missingMaxTools) {
+                                patched.put("maxLocalTools", DEFAULT_MAX_LOCAL_TOOLS);
+                            }
+                            effectiveRaw = patched;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
                 out.add(new ProfileSpec(
                         id, name, providerId, apiKey, baseUrl, wireProto,
-                        enabled, priority, hasCh, enabledModels, allModels, thinkingModels, p));
+                        enabled, priority, hasCh, enabledModels, allModels, thinkingModels, effectiveRaw));
             }
         }
         return out;
@@ -871,14 +893,20 @@ public final class AiProfileStore {
         out.put("models", models != null ? models : new JSONArray());
         out.put("enabled", src.optBoolean("enabled", true));
         out.put("priority", src.optInt("priority", index));
-        if (src.has("managedLocalLlm")) {
-            out.put("managedLocalLlm", src.optBoolean("managedLocalLlm", false));
+        boolean isManagedLocalId = "local-huggingface".equals(id);
+        if (src.has("managedLocalLlm") || isManagedLocalId) {
+            out.put("managedLocalLlm", isManagedLocalId || src.optBoolean("managedLocalLlm", false));
         }
-        if (src.has("compactLocalPrompt")) {
-            out.put("compactLocalPrompt", src.optBoolean("compactLocalPrompt", true));
+        if (src.has("compactLocalPrompt") || isManagedLocalId) {
+            out.put("compactLocalPrompt", src.has("compactLocalPrompt")
+                    ? src.optBoolean("compactLocalPrompt", true)
+                    : true);
         }
-        if (src.has("maxLocalTools")) {
+        if (src.has("maxLocalTools") || isManagedLocalId) {
             int maxLocalTools = src.optInt("maxLocalTools", DEFAULT_MAX_LOCAL_TOOLS);
+            if (maxLocalTools <= 0) {
+                maxLocalTools = DEFAULT_MAX_LOCAL_TOOLS;
+            }
             if (maxLocalTools < MIN_LOCAL_TOOLS) {
                 maxLocalTools = MIN_LOCAL_TOOLS;
             }
