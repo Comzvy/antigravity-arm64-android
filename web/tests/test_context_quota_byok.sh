@@ -1038,7 +1038,471 @@ async function run() {
   }), false, 'Hybrid OFF must still enforce exhausted quota');
 }
 
-run().then(() => {
+// ---------------------------------------------------------------------------
+// H. BYOK-only model display names & hold-and-drag profile reordering
+// ---------------------------------------------------------------------------
+async function runByokDisplayAndDragTests() {
+  const aiBundleSrc = fs.readFileSync(path.join(webDir, 'generated/patches/ai_models_menu.js'), 'utf8');
+  const patchedMain = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
+
+  // H1. Patched main.js display formatter & BYOK-only section header invariants
+  assert.ok(patchedMain.includes('_agFmtModel=(s,o)=>'), 'main.js must define central _agFmtModel display helper');
+  assert.ok(patchedMain.includes('ra=S?_agFmtModel(S.label,S):ra;'), 'tZd composer pill must format selected model label');
+  assert.ok(patchedMain.includes('sa.map(ma=>_agFmtModel(ma.label,ma)).join(", ")'), 'tZd Best-of-N pill must format model labels');
+  assert.ok(patchedMain.includes('function fV(a){return eV(a?.modelId||a?.label)}'), 'fV must recognize gateway orchestrator by modelId or label');
+  assert.ok(
+    patchedMain.includes('(_gGroups.length>0&&(_byokOpts.length>0||_localHfOpts.length>0))?"Google Account":v'),
+    'XZd must not render an empty Google Account header in BYOK-only mode'
+  );
+
+  // H2. Secret-free BYOK-only display-name resolution (Combine All 1 vs 2+ enabled, Active Pool, Local HF, synthetic IDs, Hybrid passthrough)
+  {
+    let hybridFlag = false;
+    let storedCfg = {
+      enabled: true,
+      multiProviderMode: true,
+      activeProfileId: 'prof_mxogu57m_619oe',
+      profiles: [
+        {
+          id: 'prof_disabled_1',
+          name: 'Appverse.id',
+          providerId: 'custom',
+          apiKey: 'sk-secret-appverse',
+          baseUrl: 'https://appverse.id/v1',
+          wireProtocol: 'openai',
+          customHeaders: { 'X-Secret': 'hdr-secret-1' },
+          enabled: false,
+          priority: 0,
+          models: [{ modelId: 'llama-3.3-70b-versatile', displayName: 'Llama 3.3 70B', enabled: true }]
+        },
+        {
+          id: 'prof_mxogu57m_619oe',
+          name: 'Centrouter.com',
+          providerId: 'custom',
+          apiKey: 'gsk_secret_centrouter',
+          baseUrl: 'https://centrouter.com/v1',
+          wireProtocol: 'openai',
+          customHeaders: {},
+          enabled: true,
+          priority: 1,
+          models: [
+            { modelId: 'llama-3.3-70b-versatile', displayName: 'Llama 3.3 70B', enabled: true },
+            { modelId: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro Custom', enabled: true },
+            { modelId: 'raw-only-model', displayName: 'raw-only-model', enabled: true }
+          ]
+        },
+        {
+          id: 'local-huggingface',
+          name: 'Local Hugging Face (llama.cpp)',
+          providerId: 'custom',
+          apiKey: '',
+          baseUrl: 'http://127.0.0.1:45190/v1',
+          wireProtocol: 'openai',
+          managedLocalLlm: true,
+          enabled: false,
+          priority: 2,
+          models: [{ modelId: 'qwen2.5-coder-3b.gguf', displayName: 'Qwen2.5 Coder 3B (Q4_K_M)', enabled: true }]
+        }
+      ]
+    };
+
+    const makeWin = () => {
+      const storage = new Map();
+      const win = {
+        __AG_NATIVE_BRIDGE_TOKEN__: 'tok-byok-display',
+        __APP_CONFIG__: {},
+        MutationObserver: class { observe() {} disconnect() {} },
+        localStorage: {
+          getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+          setItem: (k, v) => storage.set(k, String(v)),
+          removeItem: (k) => storage.delete(k)
+        },
+        document: {
+          body: { contains: () => false, appendChild: () => {} },
+          head: { appendChild: () => {} },
+          documentElement: { appendChild: () => {} },
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          createElement: () => ({ setAttribute() {}, style: {}, appendChild() {}, addEventListener() {} }),
+          addEventListener: () => {}
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        Date,
+        JSON,
+        Math,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Promise,
+        console,
+        Android: {
+          getAiConfig: () => JSON.stringify(storedCfg),
+          saveAiConfig: (_t, json) => { storedCfg = JSON.parse(json); return true; },
+          isHybridAiMode: () => hybridFlag,
+          getAiProfileHealth: () => '{"ok":true,"profiles":{},"recentSwitches":[]}'
+        }
+      };
+      win.window = win;
+      vm.runInNewContext(aiBundleSrc, win, { filename: 'ai_models_menu_display.js' });
+      return win;
+    };
+
+    const win = makeWin();
+    // Security invariants: frozen facade, no secret accessors exposed
+    assert.equal(Object.isFrozen(win.__agAiModels), true);
+    assert.equal(win.__agAiModels.getConfig, undefined);
+    assert.equal(win.__agAiModels.saveConfig, undefined);
+    assert.equal(typeof win.__agAiModels.formatModelLabel, 'function');
+    assert.equal(win.__agIsByokOnlyMode(), true);
+
+    // 1 enabled profile + Combine All: resolves clean displayName without prof_ prefix or redundant [Profile] tag
+    assert.equal(
+      win.__agFormatModelLabel('prof_mxogu57m_619oe::llama-3.3-70b-versatile'),
+      'Llama 3.3 70B',
+      'Single enabled profile in Combine All must resolve clean displayName without prof_ prefix'
+    );
+    assert.equal(
+      win.__agFormatModelLabel('local-huggingface::qwen2.5-coder-3b.gguf'),
+      'Qwen2.5 Coder 3B (Q4_K_M)',
+      'local-huggingface:: prefix must resolve to Local HF displayName'
+    );
+    assert.equal(win.__agIsLocalHfModel('local-huggingface::qwen2.5-coder-3b.gguf'), true);
+    assert.equal(win.__agFormatModelLabel('byok-setup-required'), 'Configure API Key (BYOK)');
+    assert.equal(win.__agFormatModelLabel('gemini-pro-orchestrator-hybrid'), 'Hybrid Orchestrator');
+
+    // Unknown prof_ prefix fallback still strips prof_<id>::
+    assert.equal(
+      win.__agFormatModelLabel('prof_unknown_99::deepseek-r1'),
+      'deepseek-r1',
+      'Unknown prof_ prefix must still strip internal profile prefix'
+    );
+
+    // Enable 2nd profile in Combine All -> appends [Profile Name] tag (matching Hybrid catalog)
+    storedCfg.profiles[0].enabled = true;
+    win.__onAgAiProfileSwitched({ toId: 'prof_mxogu57m_619oe' });
+    assert.equal(
+      win.__agFormatModelLabel('prof_mxogu57m_619oe::llama-3.3-70b-versatile'),
+      'Llama 3.3 70B [Centrouter.com]',
+      'Combine All with 2+ enabled profiles must append [Profile Name] tag'
+    );
+
+    // Active Pool (multiProviderMode: false) in BYOK-only mode resolves unprefixed rawId to custom displayName
+    storedCfg.multiProviderMode = false;
+    win.__onAgAiProfileSwitched({ toId: 'prof_mxogu57m_619oe' });
+    assert.equal(
+      win.__agFormatModelLabel('llama-3.3-70b-versatile'),
+      'Llama 3.3 70B',
+      'Active Pool BYOK-only must resolve unprefixed modelId to custom displayName'
+    );
+    assert.equal(
+      win.__agFormatModelLabel('models/gemini-2.5-pro'),
+      'Gemini 2.5 Pro Custom',
+      'Active Pool BYOK-only must normalize models/ prefix and resolve displayName'
+    );
+    assert.equal(
+      win.__agFormatModelLabel('raw-only-model'),
+      'raw-only-model',
+      'Unedited displayName === modelId keeps raw label'
+    );
+
+    // Hybrid mode (Google signed in) leaves non-prefixed Google model names untouched
+    hybridFlag = true;
+    win.__onAgAiProfileSwitched({ toId: 'prof_mxogu57m_619oe' });
+    assert.equal(win.__agIsByokOnlyMode(), false);
+    assert.equal(win.__agFormatModelLabel('Gemini 2.5 Pro'), 'Gemini 2.5 Pro');
+  }
+
+  // H3. Hold-and-drag ("tahan lalu geser") profile reordering in Profiles tab
+  {
+    function makeDragNode(tag) {
+      const attrs = new Map();
+      const listeners = new Map();
+      const classes = new Set();
+      let _text = '';
+      let _rect = { top: 0, height: 74, bottom: 74, left: 0, width: 320, right: 320 };
+      const node = {
+        nodeType: 1,
+        tagName: String(tag || 'div').toUpperCase(),
+        children: [],
+        parentNode: null,
+        get parentElement() { return this.parentNode; },
+        style: {},
+        scrollTop: 0,
+        scrollHeight: 400,
+        clientHeight: 400,
+        offsetHeight: 74,
+        disabled: false,
+        checked: false,
+        value: '',
+        tabIndex: -1,
+        get className() { return Array.from(classes).join(' '); },
+        set className(v) {
+          classes.clear();
+          String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+        },
+        classList: {
+          add: (...cs) => cs.forEach((c) => classes.add(c)),
+          remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        removeAttribute: (k) => attrs.delete(k),
+        get textContent() { return _text || this.children.map((c) => c.textContent).join(''); },
+        set textContent(v) { _text = String(v == null ? '' : v); this.children = []; },
+        set innerHTML(v) { _text = ''; this.children = []; attrs.set('__innerHTML', String(v || '')); },
+        get innerHTML() { return attrs.get('__innerHTML') || ''; },
+        appendChild(ch) { ch.parentNode = this; this.children.push(ch); return ch; },
+        removeChild(ch) {
+          const i = this.children.indexOf(ch);
+          if (i >= 0) this.children.splice(i, 1);
+          ch.parentNode = null;
+          return ch;
+        },
+        remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+        contains(other) {
+          let cur = other;
+          while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+          return false;
+        },
+        matches(sel) {
+          return sel.split(',').some((raw) => {
+            const s = raw.trim();
+            if (!s) return false;
+            if (s.startsWith('.')) return classes.has(s.slice(1));
+            const attrM = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(s);
+            if (attrM) return attrs.has(attrM[1]) && (attrM[2] === undefined || attrs.get(attrM[1]) === attrM[2]);
+            return this.tagName.toLowerCase() === s.toLowerCase();
+          });
+        },
+        closest(sel) {
+          let cur = this;
+          while (cur) {
+            if (cur.matches && cur.matches(sel)) return cur;
+            cur = cur.parentNode;
+          }
+          return null;
+        },
+        addEventListener(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        removeEventListener(ev, fn) {
+          const arr = listeners.get(ev);
+          if (!arr) return;
+          const idx = arr.indexOf(fn);
+          if (idx >= 0) arr.splice(idx, 1);
+        },
+        dispatch(ev, payload = {}) {
+          const eventObj = {
+            type: ev,
+            target: payload.target || this,
+            currentTarget: this,
+            cancelable: true,
+            defaultPrevented: false,
+            stopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.stopped = true; },
+            ...payload
+          };
+          for (const fn of (listeners.get(ev) || []).slice()) fn.call(this, eventObj);
+          return eventObj;
+        },
+        setRect(r) { _rect = { ..._rect, ...r }; },
+        getBoundingClientRect() { return _rect; },
+        querySelectorAll(sel) {
+          const out = [];
+          const walk = (n) => {
+            for (const ch of n.children) {
+              if (ch.matches && ch.matches(sel)) out.push(ch);
+              walk(ch);
+            }
+          };
+          walk(this);
+          return out;
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        focus() {}
+      };
+      return node;
+    }
+
+    let nowMs = 10000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const FakeDate = function (...a) { return a.length ? new Date(...a) : new Date(nowMs); };
+    FakeDate.now = () => nowMs;
+    const setTimeoutFake = (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, runAt: nowMs + Math.max(0, Number(delay) || 0) });
+      return id;
+    };
+    const clearTimeoutFake = (id) => { timers.delete(id); };
+    const advanceClock = (ms) => {
+      const target = nowMs + ms;
+      while (true) {
+        let next = null;
+        for (const t of timers.values()) {
+          if (t.runAt <= target && (!next || t.runAt < next.runAt)) next = t;
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        nowMs = next.runAt;
+        next.fn();
+      }
+      nowMs = target;
+    };
+
+    const haptics = [];
+    let savedConfig = null;
+    const initialCfg = {
+      enabled: true,
+      multiProviderMode: true,
+      activeProfileId: 'p4',
+      profiles: [
+        { id: 'p1', name: 'Appverse.id', providerId: 'custom', apiKey: 'sk-1', baseUrl: 'https://a.test/v1', wireProtocol: 'openai', enabled: false, priority: 0, models: [{ modelId: 'm1', enabled: true }] },
+        { id: 'p2', name: 'Appverse.id Saldo', providerId: 'custom', apiKey: 'sk-2', baseUrl: 'https://b.test/v1', wireProtocol: 'openai', enabled: false, priority: 1, models: [{ modelId: 'm2', enabled: true }] },
+        { id: 'p3', name: 'Opengateway.ai', providerId: 'custom', apiKey: 'sk-3', baseUrl: 'https://c.test/v1', wireProtocol: 'openai', enabled: false, priority: 2, models: [{ modelId: 'm3', enabled: true }] },
+        { id: 'p4', name: 'Centrouter.com', providerId: 'custom', apiKey: 'gsk_4', baseUrl: 'https://d.test/v1', wireProtocol: 'openai', enabled: true, priority: 3, models: [{ modelId: 'm4', enabled: true }] }
+      ]
+    };
+
+    const mBody = makeDragNode('body');
+    const mHead = makeDragNode('head');
+    const docListeners = new Map();
+    const mDoc = {
+      body: mBody,
+      head: mHead,
+      documentElement: mHead,
+      getElementById: (id) => mHead.children.find((c) => c.id === id) || null,
+      createElement: (tag) => makeDragNode(tag),
+      querySelector: (sel) => mBody.querySelector(sel),
+      querySelectorAll: (sel) => mBody.querySelectorAll(sel),
+      addEventListener: (ev, fn) => {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+      removeEventListener: (ev, fn) => {
+        const arr = docListeners.get(ev);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      }
+    };
+    let swipeCanDismiss = null;
+    const dWin = {
+      __AG_NATIVE_BRIDGE_TOKEN__: 'tok-drag-test',
+      __APP_CONFIG__: {},
+      MutationObserver: class { observe() {} disconnect() {} },
+      __agAttachSwipeDismiss: (_bd, _sh, _close, opts) => {
+        swipeCanDismiss = opts && opts.canDismiss;
+        return { destroy() {}, dismissAnimated() {} };
+      },
+      document: mDoc,
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout: setTimeoutFake,
+      clearTimeout: clearTimeoutFake,
+      setInterval: () => 999,
+      clearInterval() {},
+      Date: FakeDate,
+      JSON,
+      Math,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Promise,
+      console,
+      Android: {
+        getAiConfig: () => JSON.stringify(initialCfg),
+        saveAiConfig: (_t, json) => { savedConfig = JSON.parse(json); return true; },
+        isHybridAiMode: () => true,
+        getAiProfileHealth: () => '{"ok":true,"profiles":{},"recentSwitches":[]}',
+        performHapticFeedback: (_t, type) => { haptics.push(type); }
+      }
+    };
+    dWin.window = dWin;
+    vm.runInNewContext(aiBundleSrc, dWin, { filename: 'ai_models_menu_drag.js' });
+    dWin.__agAiModels.openModal(null, 'profiles');
+
+    const profList = mBody.querySelector('.agy-ai-profiles-list');
+    assert.ok(profList, 'Profiles list must render');
+    const cards = profList.querySelectorAll('.agy-ai-profile-card');
+    assert.equal(cards.length, 4, 'All 4 profile cards must render');
+
+    // Old ↑ / ↓ buttons must be removed; grip indicators must be present
+    const allBtns = profList.querySelectorAll('button');
+    assert.equal(allBtns.some((b) => b.textContent === '↑' || b.textContent === '↓'), false, '↑/↓ buttons must be replaced by hold-and-drag');
+    const grips = profList.querySelectorAll('[data-agy-prof-grip="1"]');
+    assert.equal(grips.length, 4, 'Each profile card must render a drag grip when >1 profiles exist');
+
+    // Assign vertical geometry to cards (80px pitch)
+    cards.forEach((c, idx) => c.setRect({ top: 100 + idx * 80, height: 74, bottom: 174 + idx * 80 }));
+
+    // Quick movement (>8px) before hold timeout must cancel drag (normal scroll preserved)
+    profList.dispatch('touchstart', { touches: [{ clientX: 50, clientY: 360 }], target: cards[3] });
+    profList.dispatch('touchmove', { touches: [{ clientX: 50, clientY: 340 }], target: cards[3] });
+    advanceClock(300);
+    assert.equal(cards[3].classList.contains('dragging'), false, 'Quick scroll movement must cancel hold-to-drag');
+    assert.equal(haptics.length, 0, 'Cancelled hold must not fire haptic');
+
+    // Press-and-hold on #4 (Centrouter.com) for 250ms, drag up past #1 (Appverse.id), release
+    profList.dispatch('touchstart', { touches: [{ clientX: 50, clientY: 377 }], target: cards[3] });
+    advanceClock(250);
+    assert.equal(cards[3].classList.contains('dragging'), true, 'Holding >=240ms must enter active dragging state');
+    assert.equal(profList.classList.contains('is-reordering'), true, 'List must gain is-reordering class');
+    assert.equal(swipeCanDismiss(), false, 'Sheet swipe-dismiss must be blocked while dragging profile');
+    assert.equal(haptics[0], 'long_press', 'Entering drag must trigger long_press haptic');
+
+    const moveEv = profList.dispatch('touchmove', { touches: [{ clientX: 50, clientY: 110 }], target: cards[3] });
+    assert.equal(moveEv.defaultPrevented, true, 'Active drag touchmove must preventDefault');
+    assert.equal(moveEv.stopped, true, 'Active drag touchmove must stopPropagation so swipe-dismiss does not move sheet');
+    assert.ok(haptics.includes('tap'), 'Crossing slot midpoint must trigger tap haptic');
+
+    profList.dispatch('touchend', { changedTouches: [{ clientX: 50, clientY: 110 }], target: cards[3] });
+    assert.equal(swipeCanDismiss(), true, 'Sheet swipe-dismiss must re-enable after drop');
+
+    // Re-rendered cards must have Centrouter.com at #1
+    const afterList = mBody.querySelector('.agy-ai-profiles-list');
+    const afterCards = afterList.querySelectorAll('.agy-ai-profile-card');
+    assert.deepEqual(
+      afterCards.map((c) => c.getAttribute('data-agy-profile-id')),
+      ['p4', 'p1', 'p2', 'p3'],
+      'Dropping #4 above #1 must reorder profiles to [p4, p1, p2, p3]'
+    );
+
+    // Immediate synthetic click after drop must NOT switch away from Profiles tab
+    afterCards[0].dispatch('click');
+    assert.ok(mBody.querySelector('.agy-ai-profiles-list'), 'Post-drag synthetic click must be suppressed');
+
+    // Save & Apply must persist updated priorities 0..3
+    const saveBtn = mBody.querySelectorAll('button').find((b) => b.textContent === 'Save & Apply');
+    assert.ok(saveBtn, 'Save & Apply button must exist');
+    saveBtn.dispatch('click');
+    assert.ok(savedConfig, 'Save & Apply must call saveAiConfig');
+    assert.deepEqual(
+      savedConfig.profiles.map((p) => [p.id, p.priority]),
+      [['p4', 0], ['p1', 1], ['p2', 2], ['p3', 3]],
+      'Saved config must persist new hold-and-drag profile priority order'
+    );
+    dWin.__agAiModels.closeModal();
+  }
+}
+
+run().then(() => runByokDisplayAndDragTests()).then(() => {
   console.log('context_quota_byok selftest: OK');
 }).catch(err => {
   console.error(err);

@@ -435,6 +435,9 @@ function openAiModelsModal(initialProvider, initialTab) {
   var isTestingAll = false;
   var isApplyingOrch = false;
   var profilesDirty = false;
+  var isDraggingProfile = false;
+  var suppressProfileCardClickUntil = 0;
+  var activeProfileDragCleanup = null;
   var orchDraft = { initialized: false, plannerVal: 0, executorVal: 0 };
   var transferMode = ''; // '' | 'export' | 'import'
   var exportPassphrase = '';
@@ -471,7 +474,7 @@ function openAiModelsModal(initialProvider, initialTab) {
 
   var swipeCtrl = (typeof window.__agAttachSwipeDismiss === 'function')
     ? window.__agAttachSwipeDismiss(backdrop, modal, closeAiModelsModal, {
-        canDismiss: function () { return !isSaving; },
+        canDismiss: function () { return !isSaving && !isDraggingProfile; },
         scrollSelector: '.agy-ai-body',
         headerSelector: '.agy-ai-header',
         handleEl: handle
@@ -531,6 +534,10 @@ function openAiModelsModal(initialProvider, initialTab) {
     exportPassphrase = '';
     importPassphrase = '';
     importRawText = '';
+    if (typeof activeProfileDragCleanup === 'function') {
+      activeProfileDragCleanup();
+      activeProfileDragCleanup = null;
+    }
     clearInterval(cdTimer);
     window.removeEventListener('agy:orchestrator-bridge-ready', onOrchBridgeReady);
     window.removeEventListener('agy:hybrid-orch-changed', onOrchBridgeReady);
@@ -604,6 +611,7 @@ function openAiModelsModal(initialProvider, initialTab) {
   }
 
   function reloadFreshConfigFromBridge(forceFull) {
+    invalidateModelDisplayCache();
     var fresh = loadAiConfig();
     if (!Array.isArray(fresh.profiles)) fresh.profiles = [];
     if (forceFull || !profilesDirty) {
@@ -1687,6 +1695,40 @@ function openAiModelsModal(initialProvider, initialTab) {
     var profList = document.createElement('div');
     profList.className = 'agy-ai-profiles-list';
 
+    function triggerProfileHaptic(type) {
+      try {
+        var a = window.Android || window.AndroidBridge;
+        if (a && typeof a.performHapticFeedback === 'function') {
+          a.performHapticFeedback(getBridgeToken(), type || 'tap');
+        }
+      } catch (_) {}
+    }
+
+    function moveProfileByKeyboard(fromIdx, toIdx, profId) {
+      if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 ||
+          fromIdx >= cfg.profiles.length || toIdx >= cfg.profiles.length) {
+        return;
+      }
+      var moved = cfg.profiles.splice(fromIdx, 1)[0];
+      cfg.profiles.splice(toIdx, 0, moved);
+      cfg.profiles.forEach(function (prof, i2) {
+        if (prof) prof.priority = i2;
+      });
+      profilesDirty = true;
+      triggerProfileHaptic('tap');
+      render();
+      try {
+        var nextGrip = shell.querySelector(
+          '.agy-ai-profile-card[data-agy-profile-id="' + String(profId).replace(/"/g, '\\"') + '"] [data-agy-prof-grip="1"]'
+        );
+        if (nextGrip && typeof nextGrip.focus === 'function') {
+          nextGrip.focus();
+        }
+      } catch (_) {}
+    }
+
+    var canReorderProfiles = cfg.profiles.length > 1;
+
     cfg.profiles.forEach(function (p, idx) {
       if (!p) return;
       var isManagedLocal = isManagedLocalProfile(p);
@@ -1700,10 +1742,13 @@ function openAiModelsModal(initialProvider, initialTab) {
         + (isActive && !pill.hardBlocked ? ' active-prof' : '')
         + (pill.hardBlocked ? ' agy-ai-prof-card-exhausted' : '')
         + (p.enabled === false ? ' disabled-prof' : '');
+      card.setAttribute('data-agy-profile-id', String(p.id || ''));
+      card.setAttribute('data-agy-profile-idx', String(idx));
       if (isManagedLocal) {
         card.setAttribute('data-agy-managed-local-card', p.id);
       }
       card.addEventListener('click', function () {
+        if (isDraggingProfile || Date.now() < suppressProfileCardClickUntil) return;
         if (isManagedLocal) {
           activeTab = 'local';
           statusMsg = '';
@@ -1724,6 +1769,36 @@ function openAiModelsModal(initialProvider, initialTab) {
 
       var left = document.createElement('div');
       left.className = 'agy-ai-prof-left';
+
+      if (canReorderProfiles) {
+        var grip = document.createElement('span');
+        grip.className = 'agy-ai-prof-grip';
+        grip.setAttribute('data-agy-prof-grip', '1');
+        grip.setAttribute('role', 'button');
+        grip.tabIndex = 0;
+        grip.title = 'Hold and drag to move profile up/down';
+        grip.setAttribute('aria-label', 'Hold and drag to reorder ' + (p.name || p.providerId || 'profile'));
+        grip.innerHTML = '<svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true">'
+          + '<circle cx="2.5" cy="3" r="1.25"/><circle cx="7.5" cy="3" r="1.25"/>'
+          + '<circle cx="2.5" cy="8" r="1.25"/><circle cx="7.5" cy="8" r="1.25"/>'
+          + '<circle cx="2.5" cy="13" r="1.25"/><circle cx="7.5" cy="13" r="1.25"/>'
+          + '</svg>';
+        grip.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+        });
+        grip.addEventListener('keydown', function (ev) {
+          if (ev.key === 'ArrowUp' && idx > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            moveProfileByKeyboard(idx, idx - 1, p.id);
+          } else if (ev.key === 'ArrowDown' && idx < cfg.profiles.length - 1) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            moveProfileByKeyboard(idx, idx + 1, p.id);
+          }
+        });
+        left.appendChild(grip);
+      }
 
       var enCb = document.createElement('input');
       enCb.type = 'checkbox';
@@ -1835,40 +1910,6 @@ function openAiModelsModal(initialProvider, initialTab) {
         right.appendChild(editBtn);
       }
 
-      if (idx > 0) {
-        var upBtn = document.createElement('button');
-        upBtn.type = 'button';
-        upBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-        upBtn.textContent = '↑';
-        upBtn.title = 'Move priority up';
-        upBtn.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          var tmp = cfg.profiles[idx - 1];
-          cfg.profiles[idx - 1] = cfg.profiles[idx];
-          cfg.profiles[idx] = tmp;
-          profilesDirty = true;
-          render();
-        });
-        right.appendChild(upBtn);
-      }
-
-      if (idx < cfg.profiles.length - 1) {
-        var dnBtn = document.createElement('button');
-        dnBtn.type = 'button';
-        dnBtn.className = 'agy-ai-btn agy-ai-btn-sm';
-        dnBtn.textContent = '↓';
-        dnBtn.title = 'Move priority down';
-        dnBtn.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          var tmp = cfg.profiles[idx + 1];
-          cfg.profiles[idx + 1] = cfg.profiles[idx];
-          cfg.profiles[idx] = tmp;
-          profilesDirty = true;
-          render();
-        });
-        right.appendChild(dnBtn);
-      }
-
       if (!isManagedLocal) {
         var copyBtn = document.createElement('button');
         copyBtn.type = 'button';
@@ -1920,6 +1961,358 @@ function openAiModelsModal(initialProvider, initialTab) {
 
       profList.appendChild(card);
     });
+
+    function attachProfileListDragReorder(listEl) {
+      if (!canReorderProfiles || !listEl) return;
+      var holdTimer = null;
+      var pending = null;
+      var drag = null;
+      var autoScrollRaf = 0;
+      var destroyed = false;
+
+      function isExcludedTarget(target) {
+        var el = target && target.nodeType === 1 ? target : (target && target.parentElement ? target.parentElement : null);
+        if (!el || typeof el.closest !== 'function') return false;
+        if (el.closest('[data-agy-prof-grip="1"]')) return false;
+        return Boolean(el.closest('button, input, select, textarea, a, label'));
+      }
+
+      function clearHoldTimer() {
+        if (holdTimer !== null) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+      }
+
+      function stopAutoScroll() {
+        if (autoScrollRaf) {
+          if (typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(autoScrollRaf);
+          } else {
+            clearTimeout(autoScrollRaf);
+          }
+          autoScrollRaf = 0;
+        }
+      }
+
+      function updateLiveOrderVisuals() {
+        if (!drag) return;
+        var cards = drag.cards;
+        var sIdx = drag.startIdx;
+        var tIdx = drag.targetIdx;
+        var step = drag.stepPx;
+        for (var i = 0; i < cards.length; i++) {
+          var item = cards[i];
+          var prioEl = item.prioEl;
+          if (i === sIdx) {
+            if (prioEl) prioEl.textContent = '#' + (tIdx + 1);
+            continue;
+          }
+          var shift = 0;
+          var visualIdx = i;
+          if (tIdx < sIdx && i >= tIdx && i < sIdx) {
+            shift = step;
+            visualIdx = i + 1;
+          } else if (tIdx > sIdx && i > sIdx && i <= tIdx) {
+            shift = -step;
+            visualIdx = i - 1;
+          }
+          item.el.style.transform = shift ? ('translate3d(0, ' + shift.toFixed(1) + 'px, 0)') : '';
+          if (prioEl) prioEl.textContent = '#' + (visualIdx + 1);
+        }
+      }
+
+      function applyDragPosition(clientY) {
+        if (!drag) return;
+        drag.lastClientY = clientY;
+        var scrollTopNow = drag.bodyEl ? (drag.bodyEl.scrollTop || 0) : 0;
+        var rawDy = (clientY - drag.startY) + (scrollTopNow - drag.startScrollTop);
+        var clampedDy = Math.max(drag.minDy, Math.min(drag.maxDy, rawDy));
+        drag.cardEl.style.transform = 'translate3d(0, ' + clampedDy.toFixed(1) + 'px, 0) scale(1.015)';
+
+        var draggedCenterY = drag.cards[drag.startIdx].midY + clampedDy;
+        var nextTarget = drag.startIdx;
+        for (var i = 0; i < drag.cards.length; i++) {
+          if (i < drag.startIdx && draggedCenterY < drag.cards[i].midY) {
+            nextTarget = Math.min(nextTarget, i);
+          } else if (i > drag.startIdx && draggedCenterY > drag.cards[i].midY) {
+            nextTarget = Math.max(nextTarget, i);
+          }
+        }
+        if (nextTarget !== drag.targetIdx) {
+          drag.targetIdx = nextTarget;
+          triggerProfileHaptic('tap');
+          updateLiveOrderVisuals();
+        }
+      }
+
+      function tickAutoScroll() {
+        autoScrollRaf = 0;
+        if (!drag || !drag.bodyEl || destroyed) return;
+        var b = drag.bodyEl;
+        if ((b.scrollHeight || 0) <= (b.clientHeight || 0) + 2) return;
+        var rect = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect() : null;
+        if (!rect || rect.height <= 0) return;
+        var edge = 44;
+        var dyScroll = 0;
+        if (drag.lastClientY < rect.top + edge && b.scrollTop > 0) {
+          dyScroll = -Math.max(2, Math.round(7 * (1 - Math.max(0, drag.lastClientY - rect.top) / edge)));
+        } else if (drag.lastClientY > rect.bottom - edge && b.scrollTop + b.clientHeight < b.scrollHeight) {
+          dyScroll = Math.max(2, Math.round(7 * (1 - Math.max(0, rect.bottom - drag.lastClientY) / edge)));
+        }
+        if (dyScroll !== 0) {
+          b.scrollTop = Math.max(0, Math.min(b.scrollHeight - b.clientHeight, b.scrollTop + dyScroll));
+          applyDragPosition(drag.lastClientY);
+          autoScrollRaf = (typeof requestAnimationFrame === 'function')
+            ? requestAnimationFrame(tickAutoScroll)
+            : setTimeout(tickAutoScroll, 16);
+        }
+      }
+
+      function scheduleAutoScroll() {
+        if (!drag || autoScrollRaf || !drag.bodyEl) return;
+        var b = drag.bodyEl;
+        if ((b.scrollHeight || 0) <= (b.clientHeight || 0) + 2) return;
+        var rect = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect() : null;
+        if (!rect || rect.height <= 0) return;
+        var edge = 44;
+        if ((drag.lastClientY < rect.top + edge && b.scrollTop > 0) ||
+            (drag.lastClientY > rect.bottom - edge && b.scrollTop + b.clientHeight < b.scrollHeight)) {
+          autoScrollRaf = (typeof requestAnimationFrame === 'function')
+            ? requestAnimationFrame(tickAutoScroll)
+            : setTimeout(tickAutoScroll, 16);
+        }
+      }
+
+      function beginActiveDrag() {
+        if (!pending || destroyed) return;
+        var pState = pending;
+        pending = null;
+        holdTimer = null;
+
+        var cardNodes = Array.prototype.slice.call(listEl.querySelectorAll('.agy-ai-profile-card'));
+        if (cardNodes.length < 2) return;
+        var startIdx = cardNodes.indexOf(pState.cardEl);
+        if (startIdx < 0) return;
+
+        var cards = cardNodes.map(function (el, idx2) {
+          var r = typeof el.getBoundingClientRect === 'function'
+            ? el.getBoundingClientRect()
+            : { top: idx2 * 80, height: 74, bottom: idx2 * 80 + 74 };
+          var h = r.height || el.offsetHeight || 74;
+          var top = typeof r.top === 'number' ? r.top : (idx2 * (h + 6));
+          return {
+            el: el,
+            prioEl: el.querySelector('.agy-ai-prio'),
+            top: top,
+            height: h,
+            midY: top + h / 2
+          };
+        });
+
+        var stepPx = cards[startIdx].height + 6;
+        if (cards.length > 1) {
+          var gapSample = startIdx < cards.length - 1
+            ? (cards[startIdx + 1].top - cards[startIdx].top)
+            : (cards[startIdx].top - cards[startIdx - 1].top);
+          if (gapSample > 10) stepPx = gapSample;
+        }
+        var minDy = (cards[0].top - cards[startIdx].top) - 10;
+        var maxDy = (cards[cards.length - 1].top + cards[cards.length - 1].height - (cards[startIdx].top + cards[startIdx].height)) + 10;
+
+        isDraggingProfile = true;
+        listEl.classList.add('is-reordering');
+        listEl.setAttribute('data-agy-no-swipe-dismiss', '1');
+        pState.cardEl.classList.add('dragging');
+
+        drag = {
+          mode: pState.mode,
+          cardEl: pState.cardEl,
+          bodyEl: pState.bodyEl,
+          startY: pState.startY,
+          lastClientY: pState.lastClientY,
+          startScrollTop: pState.bodyEl ? (pState.bodyEl.scrollTop || 0) : 0,
+          startIdx: startIdx,
+          targetIdx: startIdx,
+          cards: cards,
+          stepPx: stepPx,
+          minDy: minDy,
+          maxDy: maxDy
+        };
+
+        triggerProfileHaptic('long_press');
+        applyDragPosition(pState.lastClientY);
+      }
+
+      function finishDrag(cancelled) {
+        clearHoldTimer();
+        pending = null;
+        stopAutoScroll();
+        if (!drag) return;
+
+        var d = drag;
+        drag = null;
+        isDraggingProfile = false;
+        suppressProfileCardClickUntil = Date.now() + 350;
+
+        listEl.classList.remove('is-reordering');
+        listEl.removeAttribute('data-agy-no-swipe-dismiss');
+        d.cardEl.classList.remove('dragging');
+        for (var i = 0; i < d.cards.length; i++) {
+          d.cards[i].el.style.transform = '';
+          if (d.cards[i].prioEl) {
+            d.cards[i].prioEl.textContent = '#' + (i + 1);
+          }
+        }
+
+        if (!cancelled && d.targetIdx !== d.startIdx &&
+            d.startIdx >= 0 && d.startIdx < cfg.profiles.length &&
+            d.targetIdx >= 0 && d.targetIdx < cfg.profiles.length) {
+          var moved = cfg.profiles.splice(d.startIdx, 1)[0];
+          cfg.profiles.splice(d.targetIdx, 0, moved);
+          cfg.profiles.forEach(function (prof, i2) {
+            if (prof) prof.priority = i2;
+          });
+          profilesDirty = true;
+          render();
+        }
+      }
+
+      function startPending(mode, clientX, clientY, target) {
+        if (destroyed || isSaving || drag) return;
+        if (isExcludedTarget(target)) return;
+        var el = target && target.nodeType === 1 ? target : (target && target.parentElement ? target.parentElement : null);
+        if (!el || typeof el.closest !== 'function') return;
+        var cardEl = el.closest('.agy-ai-profile-card');
+        if (!cardEl || !listEl.contains(cardEl)) return;
+
+        clearHoldTimer();
+        var fromGrip = Boolean(el.closest('[data-agy-prof-grip="1"]'));
+        var bodyEl = shell.querySelector('.agy-ai-body');
+        pending = {
+          mode: mode,
+          cardEl: cardEl,
+          bodyEl: bodyEl,
+          startX: clientX,
+          startY: clientY,
+          lastClientY: clientY,
+          startScrollTop: bodyEl ? (bodyEl.scrollTop || 0) : 0
+        };
+        var delayMs = mode === 'touch'
+          ? (fromGrip ? 170 : 240)
+          : (fromGrip ? 120 : 180);
+        holdTimer = setTimeout(beginActiveDrag, delayMs);
+      }
+
+      function onPointerMove(mode, clientX, clientY, ev) {
+        if (drag && drag.mode === mode) {
+          if (ev && ev.cancelable) ev.preventDefault();
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          applyDragPosition(clientY);
+          scheduleAutoScroll();
+          return;
+        }
+        if (pending && pending.mode === mode) {
+          pending.lastClientY = clientY;
+          var dx = clientX - pending.startX;
+          var dy = clientY - pending.startY;
+          var scrollMoved = pending.bodyEl
+            ? Math.abs((pending.bodyEl.scrollTop || 0) - pending.startScrollTop) > 2
+            : false;
+          if ((dx * dx + dy * dy) > 64 || scrollMoved) {
+            clearHoldTimer();
+            pending = null;
+          }
+        }
+      }
+
+      function onTouchStart(ev) {
+        if (!ev.touches || ev.touches.length !== 1) {
+          clearHoldTimer();
+          pending = null;
+          return;
+        }
+        startPending('touch', ev.touches[0].clientX, ev.touches[0].clientY, ev.target);
+      }
+
+      function onTouchMove(ev) {
+        if (!ev.touches || ev.touches.length !== 1) return;
+        onPointerMove('touch', ev.touches[0].clientX, ev.touches[0].clientY, ev);
+      }
+
+      function onTouchEnd(ev) {
+        if (drag && drag.mode === 'touch') {
+          if (ev && ev.cancelable) ev.preventDefault();
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          finishDrag(false);
+        } else {
+          clearHoldTimer();
+          pending = null;
+        }
+      }
+
+      function onTouchCancel() {
+        if (drag && drag.mode === 'touch') {
+          finishDrag(true);
+        } else {
+          clearHoldTimer();
+          pending = null;
+        }
+      }
+
+      function onMouseDown(ev) {
+        if (ev.button !== 0) return;
+        startPending('mouse', ev.clientX, ev.clientY, ev.target);
+      }
+
+      function onMouseMove(ev) {
+        onPointerMove('mouse', ev.clientX, ev.clientY, ev);
+      }
+
+      function onMouseUp() {
+        if (drag && drag.mode === 'mouse') {
+          finishDrag(false);
+        } else if (pending && pending.mode === 'mouse') {
+          clearHoldTimer();
+          pending = null;
+        }
+      }
+
+      function onContextMenu(ev) {
+        if (pending || drag) {
+          ev.preventDefault();
+        }
+      }
+
+      listEl.addEventListener('touchstart', onTouchStart, { passive: true });
+      listEl.addEventListener('touchmove', onTouchMove, { passive: false });
+      listEl.addEventListener('touchend', onTouchEnd, { passive: false });
+      listEl.addEventListener('touchcancel', onTouchCancel, { passive: true });
+      listEl.addEventListener('mousedown', onMouseDown);
+      listEl.addEventListener('contextmenu', onContextMenu);
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+
+      activeProfileDragCleanup = function () {
+        if (destroyed) return;
+        destroyed = true;
+        finishDrag(true);
+        if (typeof listEl.removeEventListener === 'function') {
+          listEl.removeEventListener('touchstart', onTouchStart);
+          listEl.removeEventListener('touchmove', onTouchMove);
+          listEl.removeEventListener('touchend', onTouchEnd);
+          listEl.removeEventListener('touchcancel', onTouchCancel);
+          listEl.removeEventListener('mousedown', onMouseDown);
+          listEl.removeEventListener('contextmenu', onContextMenu);
+        }
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('mousemove', onMouseMove);
+          document.removeEventListener('mouseup', onMouseUp);
+        }
+      };
+    }
+
+    attachProfileListDragReorder(profList);
 
     profSec.appendChild(profList);
 
@@ -3302,6 +3695,10 @@ function openAiModelsModal(initialProvider, initialTab) {
   }
 
   function render() {
+    if (typeof activeProfileDragCleanup === 'function') {
+      activeProfileDragCleanup();
+      activeProfileDragCleanup = null;
+    }
     var prevBodyEl = shell.querySelector('.agy-ai-body');
     var prevListEl = shell.querySelector('.agy-ai-models-list');
     var prevBodyScroll = prevBodyEl ? prevBodyEl.scrollTop : 0;

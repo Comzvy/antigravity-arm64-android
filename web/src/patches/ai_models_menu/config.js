@@ -644,6 +644,7 @@ function loadAiConfig() {
 }
 
 function saveAiConfigToBridge(cfg) {
+  invalidateModelDisplayCache();
   if (hasNativeAiConfigWriter()) {
     purgeLegacyLocalStorage();
     try {
@@ -799,6 +800,7 @@ var activeModalSwitchListener = null;
 
 window.__onAgAiProfileSwitched = function (ev) {
   try {
+    invalidateModelDisplayCache();
     if (hasNativeAiConfigReader() || hasNativeAiConfigWriter()) {
       purgeLegacyLocalStorage();
     } else if (ev && ev.toId) {
@@ -1614,4 +1616,242 @@ function readBundleTextFromClipboard() {
     return navigator.clipboard.readText().then(function (t) { return String(t || ''); }, function () { return ''; });
   }
   return Promise.resolve('');
+}
+
+// ---------------------------------------------------------------------------
+// Secret-free BYOK Model Display-Label Resolver (cached short-TTL index)
+// ---------------------------------------------------------------------------
+var MODEL_DISPLAY_CACHE_TTL_MS = 3000;
+var modelDisplayCache = { expiresAt: 0, data: null };
+
+function invalidateModelDisplayCache() {
+  modelDisplayCache.expiresAt = 0;
+  modelDisplayCache.data = null;
+}
+
+function isConfigProfileUsableForDisplay(p) {
+  if (!p) return false;
+  if (isManagedLocalProfile(p)) {
+    return Boolean(p.baseUrl && String(p.baseUrl).trim());
+  }
+  if (p.apiKey && String(p.apiKey).trim()) return true;
+  if (p.customHeaders && typeof p.customHeaders === 'object' && Object.keys(p.customHeaders).length > 0) {
+    return true;
+  }
+  return isKeylessProviderId(p.providerId) && Boolean(p.baseUrl && String(p.baseUrl).trim());
+}
+
+function formatEffortTierDisplay(ef) {
+  var s = String(ef || '').trim().toLowerCase();
+  if (s === 'none' || s === 'off') return 'Off';
+  if (s === 'minimal') return 'Minimal';
+  if (s === 'low') return 'Low';
+  if (s === 'medium') return 'Medium';
+  if (s === 'high') return 'High';
+  if (s === 'xhigh' || s === 'extra high' || s === 'extra') return 'Extra High';
+  if (s === 'max') return 'Max';
+  return ef ? String(ef) : '';
+}
+
+function getModelDisplayIndex() {
+  var now = Date.now();
+  if (modelDisplayCache.data && now < modelDisplayCache.expiresAt) {
+    return modelDisplayCache.data;
+  }
+  var isRemote = Boolean(typeof window !== 'undefined' && window.__APP_CONFIG__ && window.__APP_CONFIG__.isRemoteControl);
+  var hybrid = isHybridModeViaBridge();
+  var hasBridgeIndicator = hasNativeAiConfigReader() ||
+    Boolean(typeof window !== 'undefined' && window.Android && typeof window.Android.isHybridAiMode === 'function') ||
+    devSessionConfig !== null;
+  var cfg = loadAiConfig();
+  var profiles = Array.isArray(cfg && cfg.profiles) ? cfg.profiles : [];
+  var profilesById = {};
+  var enabledUsableProfiles = [];
+  var enabledProfiles = [];
+
+  for (var i = 0; i < profiles.length; i++) {
+    var p = profiles[i];
+    if (!p || !p.id) continue;
+    var modelsById = {};
+    var modelsByLowerId = {};
+    var enabledModelCount = 0;
+    var modelsArr = Array.isArray(p.models) ? p.models : [];
+    for (var j = 0; j < modelsArr.length; j++) {
+      var m = modelsArr[j];
+      if (!m || !m.modelId) continue;
+      var rawId = String(m.modelId).trim();
+      if (!rawId) continue;
+      if (m.enabled !== false) enabledModelCount++;
+      var disp = (m.displayName && String(m.displayName).trim()) ? String(m.displayName).trim() : rawId;
+      var entry = { modelId: rawId, displayName: disp };
+      var normId = rawId.indexOf('models/') === 0 ? rawId.slice('models/'.length) : rawId;
+      if (!modelsById[rawId]) modelsById[rawId] = entry;
+      if (normId && !modelsById[normId]) modelsById[normId] = entry;
+      if (!modelsByLowerId[rawId.toLowerCase()]) modelsByLowerId[rawId.toLowerCase()] = entry;
+      if (normId && !modelsByLowerId[normId.toLowerCase()]) modelsByLowerId[normId.toLowerCase()] = entry;
+    }
+    var info = {
+      id: String(p.id),
+      name: String(p.name || p.providerId || ''),
+      enabled: p.enabled !== false,
+      usable: isConfigProfileUsableForDisplay(p) || enabledModelCount > 0,
+      isLocalHf: isManagedLocalProfile(p),
+      modelsById: modelsById,
+      modelsByLowerId: modelsByLowerId
+    };
+    profilesById[info.id] = info;
+    if (info.enabled) {
+      enabledProfiles.push(info);
+      if (info.usable && enabledModelCount > 0) {
+        enabledUsableProfiles.push(info);
+      }
+    }
+  }
+
+  var activeProfileId = String((cfg && cfg.activeProfileId) || '');
+  var resolvedActiveProfile = null;
+  if (activeProfileId && profilesById[activeProfileId] && profilesById[activeProfileId].enabled) {
+    resolvedActiveProfile = profilesById[activeProfileId];
+  }
+  if (!resolvedActiveProfile && enabledUsableProfiles.length > 0) {
+    resolvedActiveProfile = enabledUsableProfiles[0];
+  }
+  if (!resolvedActiveProfile && enabledProfiles.length > 0) {
+    resolvedActiveProfile = enabledProfiles[0];
+  }
+
+  var data = {
+    hybrid: Boolean(hybrid),
+    byokOnly: Boolean(!isRemote && !hybrid && hasBridgeIndicator),
+    multiMode: Boolean(cfg && cfg.multiProviderMode),
+    activeProfileId: activeProfileId,
+    profilesById: profilesById,
+    enabledUsableProfiles: enabledUsableProfiles,
+    resolvedActiveProfile: resolvedActiveProfile
+  };
+  modelDisplayCache.data = data;
+  modelDisplayCache.expiresAt = now + MODEL_DISPLAY_CACHE_TTL_MS;
+  return data;
+}
+
+function lookupProfileModelEntry(prof, rawId) {
+  if (!prof || !rawId) return null;
+  var clean = String(rawId).trim();
+  if (!clean) return null;
+  var norm = clean.indexOf('models/') === 0 ? clean.slice('models/'.length) : clean;
+  return prof.modelsById[clean] ||
+    prof.modelsById[norm] ||
+    prof.modelsByLowerId[clean.toLowerCase()] ||
+    prof.modelsByLowerId[norm.toLowerCase()] ||
+    null;
+}
+
+function formatAiModelDisplayLabel(rawText, rawModelId) {
+  var s = rawText == null ? '' : String(rawText);
+  if (!s) return '';
+  var mid = rawModelId == null ? '' : String(rawModelId);
+
+  if (s === 'byok-setup-required' || (mid === 'byok-setup-required' && s === mid)) {
+    return 'Configure API Key (BYOK)';
+  }
+  if (s === 'gemini-pro-orchestrator-hybrid') {
+    return 'Hybrid Orchestrator';
+  }
+
+  var idx = getModelDisplayIndex();
+  var candidate = s;
+  if (candidate.indexOf('::') === -1 && mid && mid.indexOf('::') !== -1 && candidate === mid) {
+    candidate = mid;
+  }
+
+  var prefMatch = /^(?:models\/)?(?:agy-byok::)?([A-Za-z0-9_.-]+)::(.+)$/.exec(candidate);
+  if (prefMatch) {
+    var profId = prefMatch[1];
+    var rest = prefMatch[2];
+    var prof = idx.profilesById[profId] || null;
+    var isKnownPrefix = Boolean(prof) ||
+      /^(?:prof_[A-Za-z0-9_-]+|local-huggingface)$/.test(profId) ||
+      candidate.indexOf('agy-byok::') === 0;
+    if (isKnownPrefix) {
+      var effortTier = '';
+      var baseId = rest;
+      var efMatch = /^(.*?)::effort=(none|minimal|low|medium|high|xhigh|max)$/i.exec(rest);
+      if (efMatch) {
+        baseId = efMatch[1];
+        effortTier = efMatch[2];
+      }
+      var m = lookupProfileModelEntry(prof, baseId);
+      var disp = (m && m.displayName) ? m.displayName : baseId.replace(/^models\//, '');
+      if (effortTier) {
+        var efLabel = formatEffortTierDisplay(effortTier);
+        if (efLabel && !new RegExp('\\(' + efLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\)\\s*$', 'i').test(disp)) {
+          disp = disp + ' (' + efLabel + ')';
+        }
+      }
+      if (prof && prof.name && idx.multiMode && idx.enabledUsableProfiles.length > 1 && disp.indexOf(prof.name) === -1) {
+        disp = disp + ' [' + prof.name + ']';
+      }
+      return disp || s;
+    }
+  }
+
+  if (idx.hybrid) {
+    return s;
+  }
+
+  var unprefEf = '';
+  var unprefBase = s;
+  var unprefEfMatch = /^(.*?)::effort=(none|minimal|low|medium|high|xhigh|max)$/i.exec(s);
+  if (unprefEfMatch) {
+    unprefBase = unprefEfMatch[1];
+    unprefEf = unprefEfMatch[2];
+  }
+  var lookupBase = unprefBase.replace(/^models\//, '');
+  var matched = lookupProfileModelEntry(idx.resolvedActiveProfile, lookupBase);
+  if (!matched) {
+    for (var k = 0; k < idx.enabledUsableProfiles.length; k++) {
+      matched = lookupProfileModelEntry(idx.enabledUsableProfiles[k], lookupBase);
+      if (matched) break;
+    }
+  }
+  if (matched && matched.displayName) {
+    var matchedNormModelId = matched.modelId.replace(/^models\//, '');
+    if (matched.displayName !== matched.modelId && matched.displayName !== matchedNormModelId) {
+      var outDisp = matched.displayName;
+      if (unprefEf) {
+        var efDisp2 = formatEffortTierDisplay(unprefEf);
+        if (efDisp2 && !new RegExp('\\(' + efDisp2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\)\\s*$', 'i').test(outDisp)) {
+          outDisp = outDisp + ' (' + efDisp2 + ')';
+        }
+      }
+      return outDisp;
+    }
+    if (s.indexOf('models/') === 0) {
+      return lookupBase;
+    }
+    return s;
+  }
+  return s.indexOf('models/') === 0 ? lookupBase : s;
+}
+
+function isByokOnlyMode() {
+  return Boolean(getModelDisplayIndex().byokOnly);
+}
+
+function isLocalHfGatewayModel(rawText, rawModelId) {
+  var s = rawText == null ? '' : String(rawText);
+  var mid = rawModelId == null ? '' : String(rawModelId);
+  var testStr = mid || s;
+  if (/^(?:models\/)?(?:agy-byok::)?local-huggingface::/.test(s) ||
+      /^(?:models\/)?(?:agy-byok::)?local-huggingface::/.test(mid)) {
+    return true;
+  }
+  if (!testStr || testStr === 'byok-setup-required' || testStr === 'gemini-pro-orchestrator-hybrid') {
+    return false;
+  }
+  var idx = getModelDisplayIndex();
+  if (idx.byokOnly && !idx.multiMode && idx.resolvedActiveProfile && idx.resolvedActiveProfile.isLocalHf) {
+    return Boolean(lookupProfileModelEntry(idx.resolvedActiveProfile, testStr));
+  }
+  return false;
 }

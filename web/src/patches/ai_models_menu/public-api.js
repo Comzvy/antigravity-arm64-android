@@ -9,7 +9,11 @@
 window.__agAiModels = Object.freeze({
   __installed: true,
   openModal: openAiModelsModal,
-  closeModal: closeAiModelsModal
+  closeModal: closeAiModelsModal,
+  formatModelLabel: formatAiModelDisplayLabel
 });
 
 window.__agOpenAiModelsModal = openAiModelsModal;
+window.__agFormatModelLabel = formatAiModelDisplayLabel;
+window.__agIsByokOnlyMode = isByokOnlyMode;
+window.__agIsLocalHfModel = isLocalHfGatewayModel;
