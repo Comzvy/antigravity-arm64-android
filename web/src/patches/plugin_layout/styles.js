@@ -20,38 +20,48 @@ function getPluginLayoutCss() {
     '   (e.g. Paste code + Submit) sit beside the info column and crushes the info',
     '   column to a few characters wide. Give the info column a realistic flex',
     '   basis so wide desktop stays side-by-side while narrow containers wrap. */',
-    'section[aria-label="Accounts"] div.flex.flex-wrap > div.min-w-0.flex-1 {',
+    'section[aria-label="Accounts"] div.flex.flex-wrap > div.min-w-0.flex-1,',
+    '.agy-pl-accounts-section div.flex.flex-wrap > div.min-w-0.flex-1 {',
     '  flex: 1 1 260px !important;',
     '  min-width: min(100%, 260px) !important;',
     '  max-width: 100% !important;',
     '}',
-    'section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.min-w-0.flex-1 {',
+    'section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.min-w-0.flex-1,',
+    '.agy-pl-accounts-section .agy-pl-signed-in-list > li > div.min-w-0.flex-1 {',
     '  flex: 1 1 180px !important;',
     '  min-width: min(100%, 180px) !important;',
     '  max-width: 100% !important;',
     '}',
-    'section[aria-label="Accounts"] div.min-w-0.flex-1 > div.flex.items-center.gap-2 {',
+    'section[aria-label="Accounts"] div.min-w-0.flex-1 > div.flex.items-center.gap-2,',
+    '.agy-pl-accounts-section div.min-w-0.flex-1 > div.flex.items-center.gap-2 {',
     '  flex-wrap: wrap !important;',
     '}',
     'section[aria-label="Accounts"] div.flex.flex-wrap > div.flex.items-center.gap-2,',
     'section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.flex.items-center.gap-2,',
-    'section[aria-label="Accounts"] > div > div > div.flex.items-center.gap-2 {',
+    'section[aria-label="Accounts"] > div > div > div.flex.items-center.gap-2,',
+    '.agy-pl-accounts-section div.flex.flex-wrap > div.flex.items-center.gap-2,',
+    '.agy-pl-accounts-section .agy-pl-signed-in-list > li > div.flex.items-center.gap-2,',
+    '.agy-pl-accounts-section > div > div > div.flex.items-center.gap-2 {',
     '  flex-wrap: wrap !important;',
     '  max-width: 100% !important;',
     '  min-width: 0 !important;',
     '}',
     'section[aria-label="Accounts"] input[type="text"],',
-    'section[aria-label="Accounts"] input[type="password"] {',
+    'section[aria-label="Accounts"] input[type="password"],',
+    '.agy-pl-accounts-section input[type="text"],',
+    '.agy-pl-accounts-section input[type="password"] {',
     '  min-width: 0 !important;',
     '  max-width: 100% !important;',
     '  box-sizing: border-box !important;',
     '}',
-    'section[aria-label="Accounts"] ul:not([aria-label]) li.break-all {',
+    'section[aria-label="Accounts"] ul:not([aria-label]) li.break-all,',
+    '.agy-pl-accounts-section ul:not([aria-label]) li.break-all {',
     '  overflow-wrap: anywhere !important;',
     '  word-break: normal !important;',
     '  line-height: 1.45 !important;',
     '}',
-    'section[aria-label="Accounts"] p {',
+    'section[aria-label="Accounts"] p,',
+    '.agy-pl-accounts-section p {',
     '  overflow-wrap: break-word;',
     '}',
     '',
@@ -96,12 +106,15 @@ function getPluginLayoutCss() {
     '  }',
     '',
     '  /* Stack Accounts provider info full-width above auth controls */',
-    '  section[aria-label="Accounts"] div.flex.flex-wrap {',
+    '  section[aria-label="Accounts"] div.flex.flex-wrap,',
+    '  .agy-pl-accounts-section div.flex.flex-wrap {',
     '    align-items: flex-start !important;',
     '    row-gap: 10px !important;',
     '  }',
     '  section[aria-label="Accounts"] div.flex.flex-wrap > div.min-w-0.flex-1,',
-    '  section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.min-w-0.flex-1 {',
+    '  section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.min-w-0.flex-1,',
+    '  .agy-pl-accounts-section div.flex.flex-wrap > div.min-w-0.flex-1,',
+    '  .agy-pl-accounts-section .agy-pl-signed-in-list > li > div.min-w-0.flex-1 {',
     '    flex: 1 1 100% !important;',
     '    width: 100% !important;',
     '    min-width: 0 !important;',
@@ -109,14 +122,17 @@ function getPluginLayoutCss() {
     '',
     '  /* Do not ellipsis-truncate Used for, Domains, or account emails on mobile */',
     '  section[aria-label="Accounts"] p.truncate,',
-    '  section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] span.truncate {',
+    '  section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] span.truncate,',
+    '  .agy-pl-accounts-section p.truncate,',
+    '  .agy-pl-accounts-section .agy-pl-signed-in-list span.truncate {',
     '    white-space: normal !important;',
     '    overflow: visible !important;',
     '    text-overflow: clip !important;',
     '    overflow-wrap: anywhere !important;',
     '    word-break: normal !important;',
     '  }',
-    '  section[aria-label="Accounts"] ul:not([aria-label]) {',
+    '  section[aria-label="Accounts"] ul:not([aria-label]),',
+    '  .agy-pl-accounts-section ul:not([aria-label]) {',
     '    margin-left: 10px !important;',
     '    margin-top: 2px !important;',
     '  }',
@@ -124,12 +140,17 @@ function getPluginLayoutCss() {
     '  /* Full-width responsive auth code / secret / label input rows */',
     '  section[aria-label="Accounts"] div.flex.flex-wrap > div.flex.items-center.gap-2,',
     '  section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.flex.items-center.gap-2,',
-    '  section[aria-label="Accounts"] > div > div > div.flex.items-center.gap-2 {',
+    '  section[aria-label="Accounts"] > div > div > div.flex.items-center.gap-2,',
+    '  .agy-pl-accounts-section div.flex.flex-wrap > div.flex.items-center.gap-2,',
+    '  .agy-pl-accounts-section .agy-pl-signed-in-list > li > div.flex.items-center.gap-2,',
+    '  .agy-pl-accounts-section > div > div > div.flex.items-center.gap-2 {',
     '    flex: 1 1 100% !important;',
     '    width: 100% !important;',
     '  }',
     '  section[aria-label="Accounts"] input[type="text"],',
-    '  section[aria-label="Accounts"] input[type="password"] {',
+    '  section[aria-label="Accounts"] input[type="password"],',
+    '  .agy-pl-accounts-section input[type="text"],',
+    '  .agy-pl-accounts-section input[type="password"] {',
     '    flex: 1 1 140px !important;',
     '    width: auto !important;',
     '    min-width: 0 !important;',
@@ -137,7 +158,10 @@ function getPluginLayoutCss() {
     '  }',
     '  section[aria-label="Accounts"] div.flex.flex-wrap > div.flex.items-center.gap-2 > button,',
     '  section[aria-label="Accounts"] ul[aria-label="Signed-in accounts"] > li > div.flex.items-center.gap-2 > button,',
-    '  section[aria-label="Accounts"] > div > div > div.flex.items-center.gap-2 > button {',
+    '  section[aria-label="Accounts"] > div > div > div.flex.items-center.gap-2 > button,',
+    '  .agy-pl-accounts-section div.flex.flex-wrap > div.flex.items-center.gap-2 > button,',
+    '  .agy-pl-accounts-section .agy-pl-signed-in-list > li > div.flex.items-center.gap-2 > button,',
+    '  .agy-pl-accounts-section > div > div > div.flex.items-center.gap-2 > button {',
     '    flex-shrink: 0 !important;',
     '  }',
     '',
@@ -238,13 +262,54 @@ function installPluginLayoutStyles(doc) {
   return true;
 }
 
-var PL_PAGE_INNER_SEL = '#plugin-detail-tabpanel, section[aria-label="Accounts"], section[aria-label="Connections"], [data-testid="plugin-connection-cloud"]';
-var PL_DETAIL_INNER_SEL = '#plugin-detail-tabpanel, section[aria-label="Connections"]';
+var PL_PAGE_INNER_SEL = '#plugin-detail-tabpanel, section[aria-label="Accounts"], section[aria-label="Connections"], .agy-pl-accounts-section, .agy-pl-connections-section, [data-testid="plugin-connection-cloud"]';
+var PL_DETAIL_INNER_SEL = '#plugin-detail-tabpanel, section[aria-label="Connections"], .agy-pl-connections-section';
+
+function getPlI18nSet(englishFallbacks, ids) {
+  var set = {};
+  for (var i = 0; i < englishFallbacks.length; i++) set[englishFallbacks[i]] = true;
+  try {
+    if (typeof window !== 'undefined' && window.chrome && window.chrome.i18n &&
+        typeof window.chrome.i18n.getMessage === 'function') {
+      for (var j = 0; j < ids.length; j++) {
+        var msg = String(window.chrome.i18n.getMessage(ids[j]) || '').trim();
+        if (msg) set[msg] = true;
+      }
+    }
+  } catch (_) {}
+  return set;
+}
 
 function syncPluginLayoutClasses(doc) {
   if (!doc || typeof doc.querySelectorAll !== 'function') return 0;
   var tagged = 0;
   try {
+    var acctLabels = getPlI18nSet(['Accounts'], ['1310208381104712286', '498604761972724125', '6510576530472642152']);
+    var connLabels = getPlI18nSet(['Connections'], ['5601943959955104026', '6968623623862395638']);
+    var signedInLabels = getPlI18nSet(['Signed-in accounts'], ['6571637480718417556']);
+    var sections = doc.querySelectorAll('section[aria-label]');
+    for (var si = 0; si < sections.length; si++) {
+      var sec = sections[si];
+      if (!sec || !sec.classList || typeof sec.getAttribute !== 'function') continue;
+      var lbl = (sec.getAttribute('aria-label') || '').trim();
+      if (acctLabels[lbl]) {
+        sec.classList.add('agy-pl-accounts-section');
+        var lists = typeof sec.querySelectorAll === 'function' ? sec.querySelectorAll('ul[aria-label]') : [];
+        for (var li = 0; li < lists.length; li++) {
+          var ul = lists[li];
+          if (ul && ul.classList && typeof ul.getAttribute === 'function' && signedInLabels[(ul.getAttribute('aria-label') || '').trim()]) {
+            ul.classList.add('agy-pl-signed-in-list');
+          }
+        }
+      } else {
+        sec.classList.remove('agy-pl-accounts-section');
+      }
+      if (connLabels[lbl]) {
+        sec.classList.add('agy-pl-connections-section');
+      } else {
+        sec.classList.remove('agy-pl-connections-section');
+      }
+    }
     var pages = doc.querySelectorAll('div.max-w-4xl.px-8, .agy-pl-page-wrap');
     for (var i = 0; i < pages.length; i++) {
       var p = pages[i];

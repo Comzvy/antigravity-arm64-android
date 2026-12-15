@@ -58,7 +58,8 @@ public final class LocalAssetServer {
     private static final String[] FINGERPRINT_DIRS = new String[]{
             "generated",
             "generated/boot",
-            "generated/patches"
+            "generated/patches",
+            "i18n"
     };
 
     public WebResourceResponse intercept(Context context, Uri uri, String method, int enginePort) {

@@ -54,8 +54,46 @@ if grep -Fq '_isP=_showHyb&&(v.kind===' "$TMP/web/generated/main.js"; then
     echo "Hybrid orchestrator row regressed: reads v.kind after v was reassigned" >&2
     exit 1
 fi
-grep -Fq '_isFam=v.kind===' "$TMP/web/generated/main.js" || {
+grep -Fq '_isFam=u.kind===' "$TMP/web/generated/main.js" || {
     echo "Hybrid orchestrator row fix missing (_isFam snapshot not found)" >&2; exit 1; }
+grep -Fq '__agOverviewBrowserPatch' "$TMP/web/generated/main.js" || {
+    echo "Overview Browser launcher patch missing (__agOverviewBrowserPatch not found)" >&2; exit 1; }
+grep -Fq 'window.Android.openAgentBrowser(window.__AG_NATIVE_BRIDGE_TOKEN__||"")' "$TMP/web/generated/main.js" || {
+    echo "Overview Browser launcher native bridge token call missing" >&2; exit 1; }
+grep -Fq 't&&H.createElement(OZd,{deferMenuFocus:!0})' "$TMP/web/generated/main.js" || {
+    echo "Model selector manual plan/quota refresh button (OZd) missing" >&2; exit 1; }
+grep -Fq '`${g}-reveal`},d.label' "$TMP/web/generated/main.js" || {
+    echo "Unpreviewable file view revealAction button missing" >&2; exit 1; }
+[ -s "$TMP/web/i18n/en.json" ] || { echo "Missing web/i18n/en.json" >&2; exit 1; }
+[ -s "$TMP/web/i18n/id.json" ] || { echo "Missing web/i18n/id.json" >&2; exit 1; }
+grep -Fq '__agI18nCatalogPathPatch' "$TMP/web/generated/main.js" || {
+    echo "i18n catalog path patch missing (__agI18nCatalogPathPatch not found)" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    node - "$TMP/web/generated/main.js" <<'EOF'
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const code = fs.readFileSync(process.argv[2], 'utf8');
+const start = code.indexOf('function aRe(a,b,c){');
+assert.ok(start !== -1, 'function aRe not found');
+const end = code.indexOf('async function bRe(', start);
+assert.ok(end !== -1, 'end of function aRe not found');
+const fnSrc = code.slice(start, end);
+const ctx = {
+  URL,
+  encodeURIComponent,
+  XQe: /^[A-Za-z0-9-]+$/,
+  VQe: new Set(['https://www.gstatic.com']),
+  WQe: new Set(['', 'text/javascript']),
+  $Qe: './generated/main.js?v=abc123',
+};
+vm.createContext(ctx);
+vm.runInContext(fnSrc, ctx);
+assert.strictEqual(ctx.aRe('en', './generated/main.js?v=abc123', 'https://127.0.0.1:45157/'), '/i18n/en.json?v=abc123');
+assert.strictEqual(ctx.aRe('id', './generated/main.js?v=abc123', 'https://127.0.0.1:45157/'), '/i18n/id.json?v=abc123');
+assert.strictEqual(ctx.aRe('en', '/sub/generated/main.js?v=1', 'https://127.0.0.1:45157/sub/'), '/sub/i18n/en.json?v=1');
+EOF
+fi
 grep -Fq '_showB&&_bR.length>0' "$TMP/web/generated/main.js" || {
     echo "BYOK-only orchestrator rows gating missing (_showB not found)" >&2; exit 1; }
 
@@ -234,10 +272,10 @@ const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 const code = fs.readFileSync(process.argv[2], 'utf8');
-const start = code.indexOf('function axd(){');
-assert.ok(start !== -1, 'function axd not found');
-const end = code.indexOf('};function d3(', start);
-assert.ok(end !== -1, 'end of function axd not found');
+const start = code.indexOf('function iFd(){');
+assert.ok(start !== -1, 'function iFd not found');
+const end = code.indexOf('};function F3(', start);
+assert.ok(end !== -1, 'end of function iFd not found');
 const widSrc = code.slice(start, end + 1);
 
 function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpstreamGvd = false }) {
@@ -262,10 +300,10 @@ function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpst
     },
   };
   const inputRef = { current: { lexicalRef: { current: editor }, getMediaAttachments: () => media || [] } };
-  const c3 = new Map([['c1', new Set([inputRef])]]);
-  const e8c = new WeakMap();
+  const E3 = new Map([['c1', new Set([inputRef])]]);
+  const Red = new WeakMap();
   if (withUpstreamGvd) {
-    e8c.set(editor, (fn) => {
+    Red.set(editor, (fn) => {
       gvdCalls++;
       const prev = drafts['c1'];
       editorNodes = prev ? [...prev.editorStateJson.root.children] : [];
@@ -276,9 +314,10 @@ function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpst
   const panelScope = { kind: 'cascadeId', cascadeId: 'c1' };
 
   const ctx = {
-    F: { useCallback: (fn) => fn },
-    qp: () => () => {},
-    pm: () => ({
+    chrome: { i18n: { getMessage: (k) => k } },
+    H: { useCallback: (fn) => fn },
+    vo: () => () => {},
+    tl: () => ({
       getState: () => ({ inputDrafts: { drafts } }),
       dispatch: (act) => {
         dispatched.push(act);
@@ -286,27 +325,27 @@ function runCase({ presentation, initialDraft, staleEditorNodes, media, withUpst
         if (act.type === 'setSidePanelMaximized') maximized = act.payload;
       },
     }),
-    f_: () => (ps) => { closedScope = ps; },
-    HO: () => panelScope,
-    e3c: () => presentation,
-    c3,
-    Zwd: () => editor,
-    e8c,
-    f8c: (ed, fn) => { const h = e8c.get(ed); if (h) h(fn); else fn(); },
-    Au: (_ed, json) => json,
-    Gu: () => ({ setDirection() {}, clear() { editorNodes = []; } }),
-    y4a: (_ed, items) => { editorNodes.push(...items); },
-    Uy: (json) => json,
-    g8c: (m) => [...m],
-    S4a: (payload) => ({ type: 'setInputDraft', payload }),
-    CIa: (payload) => ({ type: 'setSidePanelMaximized', payload }),
+    E_: () => (ps) => { closedScope = ps; },
+    MO: () => panelScope,
+    B$c: () => presentation,
+    E3,
+    gFd: () => editor,
+    Red,
+    Sed: (ed, fn) => { const h = Red.get(ed); if (h) h(fn); else fn(); },
+    Jt: (_ed, json) => json,
+    oy: () => { editorNodes = []; },
+    b7a: (_ed, items) => { editorNodes.push(...items); },
+    gy: (json) => json,
+    Ted: (m) => [...m],
+    v7a: (payload) => ({ type: 'setInputDraft', payload }),
+    JKa: (payload) => ({ type: 'setSidePanelMaximized', payload }),
     document: { activeElement: null },
   };
   vm.createContext(ctx);
   vm.runInContext(widSrc, ctx);
-  const insert = ctx.axd();
+  const insert = ctx.iFd();
   const ok = insert('c1', [{ type: 'sideQuestionQuote', text: 'Answer' }]);
-  assert.strictEqual(ok, true, `axd() should return true for ${presentation}`);
+  assert.strictEqual(ok, true, `iFd() should return true for ${presentation}`);
 
   // Simulate ivd.onReveal() overwriting the Lexical editor from Redux inputDrafts when un-occluded.
   const isOccluded = presentation === 'stacked' || presentation === 'popover' || presentation === 'maximized';
@@ -359,8 +398,8 @@ fi
 # Desktop Mode interior-screen horizontal swipe for Left Sidebar & Right Side Panel (including popover mode & Swarm sidecar relay).
 grep -Fq '__agDesktopSwipePatch' "$TMP/web/generated/main.js" || {
     echo "Desktop swipe patch missing (__agDesktopSwipePatch not found)" >&2; exit 1; }
-grep -Fq 'pb=hhe({left:!y||E||(ha||hb&&ca)&&!k?void 0:{isOpen:k,setOpen:lb},right:!(y&&oa&&Lb)||U&&k?void 0:{isOpen:ca,setOpen:Ya}})' "$TMP/web/generated/main.js" || {
-    echo "Desktop swipe hhe wiring missing (popover right swipe not enabled)" >&2; exit 1; }
+grep -Fq 'uc=Wqe({left:!y||E||(ja||Sa&&aa)&&!k?void 0:{isOpen:k,setOpen:ic},right:!(y&&oa&&Va)||W&&k?void 0:{isOpen:aa,setOpen:Cc}})' "$TMP/web/generated/main.js" || {
+    echo "Desktop swipe Wqe wiring missing (popover right swipe not enabled)" >&2; exit 1; }
 grep -Fq '"__ag_sidecar_swipe"' "$TMP/web/generated/main.js" || {
     echo "Sidecar swipe message relay missing in Qce" >&2; exit 1; }
 grep -Fq '"data-testid":"side-panel-popover-backdrop"' "$TMP/web/generated/main.js" || {
@@ -380,10 +419,10 @@ const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 const code = fs.readFileSync(process.argv[2], 'utf8');
-const start = code.indexOf('var fhe=1/3;function ghe(');
-assert.ok(start !== -1, 'ghe/hhe start not found');
-const end = code.indexOf('function ihe(', start);
-assert.ok(end !== -1, 'hhe end not found');
+const start = code.indexOf('var Uqe=1/3;function Vqe(');
+assert.ok(start !== -1, 'Vqe/Wqe start not found');
+const end = code.indexOf('function Xqe(', start);
+assert.ok(end !== -1, 'Wqe end not found');
 const swipeSrc = code.slice(start, end);
 
 class MockElement {
@@ -431,8 +470,8 @@ function runSwipe({ leftCfg, rightCfg, startX, moves, endX, targetOpts = {}, mod
     performance: { now: () => now },
     setTimeout: () => 1,
     clearTimeout: () => {},
-    sl: (v) => ({ current: v }),
-    F: {
+    sk: (v) => ({ current: v }),
+    H: {
       useRef: (init) => ({ current: init }),
       useCallback: (fn) => fn,
       useEffect: () => {},
@@ -446,7 +485,7 @@ function runSwipe({ leftCfg, rightCfg, startX, moves, endX, targetOpts = {}, mod
     left: leftCfg ? { isOpen: leftCfg.isOpen, setOpen: (v) => calls.push(['left', v]) } : undefined,
     right: rightCfg ? { isOpen: rightCfg.isOpen, setOpen: (v) => calls.push(['right', v]) } : undefined,
   };
-  const onTouchStartCapture = ctx.hhe(cfg);
+  const onTouchStartCapture = ctx.Wqe(cfg);
   assert.strictEqual(typeof onTouchStartCapture, 'function');
 
   const touch = (x, y) => ({ identifier: 1, target, clientX: x, clientY: y });
@@ -614,8 +653,8 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
     performance: { now: () => 1000 },
     setTimeout: () => 1,
     clearTimeout: () => {},
-    sl: (v) => ({ current: v }),
-    F: {
+    sk: (v) => ({ current: v }),
+    H: {
       useRef: (init) => ({ current: init }),
       useCallback: (fn) => fn,
       useEffect: (fn) => { const c = fn(); if (typeof c === 'function') effectCleanups.push(c); },
@@ -623,9 +662,9 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
   };
   vm.createContext(ctx);
   vm.runInContext(swipeSrc, ctx);
-  ctx.hhe({ right: { isOpen: true, setOpen: (v) => calls.push(['right', v]) } });
+  ctx.Wqe({ right: { isOpen: true, setOpen: (v) => calls.push(['right', v]) } });
   const onMsg = winListeners.get('message');
-  assert.strictEqual(typeof onMsg, 'function', 'hhe must register window message listener');
+  assert.strictEqual(typeof onMsg, 'function', 'Wqe must register window message listener');
   onMsg({ origin: 'https://evil.example', data: { type: '__ag_sidecar_swipe', direction: 'right' } });
   assert.deepStrictEqual(calls, [], 'non-loopback origin must be rejected');
   onMsg({ origin: 'http://localhost:33573', data: { type: '__ag_sidecar_swipe', direction: 'right' } });
@@ -634,12 +673,12 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
   assert.strictEqual(winListeners.size, 0, 'message listener must be cleaned up on unmount');
 }
 
-// 11. Settings hamburger menu drawer (qJc) horizontal swipe open/close + edge guard.
+// 11. Settings hamburger menu drawer (PRc) horizontal swipe open/close + edge guard.
 {
-  const dtcStart = code.indexOf('function qJc(){');
-  assert.ok(dtcStart !== -1, 'function qJc not found');
-  const dtcEnd = code.indexOf('};function rJc(', dtcStart);
-  assert.ok(dtcEnd !== -1, 'end of function qJc not found');
+  const dtcStart = code.indexOf('function PRc(){');
+  assert.ok(dtcStart !== -1, 'function PRc not found');
+  const dtcEnd = code.indexOf('};function QRc(', dtcStart);
+  assert.ok(dtcEnd !== -1, 'end of function PRc not found');
   const dtcSrc = code.slice(dtcStart, dtcEnd + 2);
 
   function runDtcSwipe({ initiallyOpen, startX, onMenuBtn = false, moves, endX }) {
@@ -660,7 +699,7 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
     header.ownerDocument = doc;
     const target = new MockElement({ parent: root });
     target.ownerDocument = doc;
-    target.closest = (sel) => (onMenuBtn && sel.includes('Open settings menu') ? target : null);
+    target.closest = (sel) => (onMenuBtn && (sel.includes('open-settings-menu-btn') || sel.includes('Open settings menu')) ? target : null);
 
     let state = initiallyOpen ? '["General",null,null,null]' : null;
     const stateChanges = [];
@@ -670,15 +709,16 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
       Element: MockElement,
       HTMLElement: MockElement,
       window: win,
+      chrome: { i18n: { getMessage: () => 'Open settings menu' } },
       performance: { now: () => now },
       setTimeout: () => 1,
       clearTimeout: () => {},
-      HD: 'HD', ID: 'ID', JD: 'JD', LD: 'LD',
-      rm: (sel) => (sel === 'HD' ? 'General' : null),
-      eGc: () => ['Settings', 'General'],
-      Px: () => null,
-      pJc: () => null,
-      F: {
+      kD: 'kD', lD: 'lD', mD: 'mD', oD: 'oD',
+      vl: (sel) => (sel === 'kD' ? 'General' : null),
+      sOc: () => ['Settings', 'General'],
+      ax: () => null,
+      ORc: () => null,
+      H: {
         Fragment: 'Fragment',
         createElement: (_tag, props) => {
           if (props && props.ref) props.ref.current = header;
@@ -691,10 +731,10 @@ assert.deepStrictEqual(res.calls, [['right', true]], 'docked right half swipe le
     };
     vm.createContext(ctx);
     vm.runInContext(dtcSrc, ctx);
-    ctx.qJc();
+    ctx.PRc();
     const cleanups = effects.map((fn) => fn()).filter((c) => typeof c === 'function');
     const onStart = rootListeners.get('touchstart');
-    assert.strictEqual(typeof onStart, 'function', 'qJc must register touchstart on Settings root');
+    assert.strictEqual(typeof onStart, 'function', 'PRc must register touchstart on Settings root');
 
     const touch = (x, y) => ({ identifier: 1, target, clientX: x, clientY: y });
     onStart({ touches: [touch(startX, 200)], target });
@@ -2200,9 +2240,9 @@ const termBundleCode = fs.readFileSync(process.argv[3], 'utf8');
 
   let cleanupFn = null;
   const ctx = {
-    F: { useEffect: (fn) => { cleanupFn = fn(); } },
-    dMc: function () { this.dispose = () => {}; },
-    cMc: () => proposedDims,
+    H: { useEffect: (fn) => { cleanupFn = fn(); } },
+    aUc: function () { this.dispose = () => {}; },
+    $Tc: () => proposedDims,
     ResizeObserver: function (cb) {
       observerCb = cb;
       this.observe = () => {};
@@ -2792,12 +2832,14 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("onboarding_sandbox", "[dk.ENABLE_TERMINAL_SANDBOX]:!0,[dk.CASCADE_AUTO_EXECUTION_POLICY]:", "[dk.ENABLE_TERMINAL_SANDBOX]:!0,[dk.BROKEN_AUTO_EXEC_POLICY]:"),
-    ("vpd_c1", "F.createElement(EFd,{fileContents:r,customNotFoundView:d,", "F.createElement(EFd,{fileContents:r_BROKEN,customNotFoundView:d,"),
-    ("hybrid_locked", "function pRd(a){var b=[];", "function pRd_BROKEN(a){var b=[];"),
+    ("onboarding_sandbox", "[jj.ENABLE_TERMINAL_SANDBOX]:!0,[jj.CASCADE_AUTO_EXECUTION_POLICY]:", "[jj.ENABLE_TERMINAL_SANDBOX]:!0,[jj.BROKEN_AUTO_EXEC_POLICY]:"),
+    ("vpd_c1", "H.createElement(TNd,{fileContents:r,customNotFoundView:d,", "H.createElement(TNd,{fileContents:r_BROKEN,customNotFoundView:d,"),
+    ("hybrid_locked", "function UZd(a){var b=[];", "function UZd_BROKEN(a){var b=[];"),
     ("portrait_aux", 'auxPaneComponent:{feature:{location:"sidebar",', 'auxPaneComponent_BROKEN:{feature:{location:"sidebar",'),
-    ("appearance", '{label:"Theme"', '{label:"Theme_BROKEN"'),
-    ("terminal_resize", 'useAutoResize(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new dMc;', 'useAutoResize_BROKEN(a,b,c){(0,F.useEffect)(()=>{if(a&&b){var d=new dMc;'),
+    ("appearance", 'N=g!==3;var Q=g!==2,R=chrome.i18n.getMessage("8886642965462916654"),', 'N=g!==3;var Q=g!==2,R=chrome.i18n.getMessage("BROKEN_APPEARANCE"),'),
+    ("terminal_resize", 'useAutoResize(a,b,c){(0,H.useEffect)(()=>{if(a&&b){var d=new aUc;', 'useAutoResize_BROKEN(a,b,c){(0,H.useEffect)(()=>{if(a&&b){var d=new aUc;'),
+    ("overview_browser", 'K&&k&&H.createElement(z5,{testId:"overview-panel-row-browser",', 'K&&k&&H.createElement(z5,{testId:"overview-panel-row-browser-BROKEN",'),
+    ("i18n_catalog_path", 'let q=n.pathname.slice(0,-8);if(!q.startsWith("//")){', 'let q=n.pathname.slice(0,-9);if(!q.startsWith("//")){'),
 ]
 for name, old, new in cases:
     assert old in raw, f"selftest setup failed: {old!r} not in main.js"
@@ -2807,7 +2849,7 @@ for name, old, new in cases:
         wf.write(mutated)
 EOF
 
-    for name in onboarding_sandbox vpd_c1 hybrid_locked portrait_aux appearance terminal_resize; do
+    for name in onboarding_sandbox vpd_c1 hybrid_locked portrait_aux appearance terminal_resize overview_browser i18n_catalog_path; do
         f_py="$TMP/fail_${name}_py.js"
         pre_py="$(sha256sum "$f_py" | cut -d' ' -f1)"
         if PYTHONDONTWRITEBYTECODE=1 python3 -B "$TMP/web/patch_main.py" "$f_py" >/dev/null 2>&1; then
@@ -2832,9 +2874,10 @@ spec = importlib.util.spec_from_file_location("patch_main_mod", patcher_path)
 pm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pm)
 
-# 1. DU title mapper must remain untouched (no React JSX injected before return"Give Feedback")
-assert 'case "Provide Feedback":return"Give Feedback"' in gen, "DU Provide Feedback title mapping missing"
-assert 'return F.createElement(' not in gen[gen.find('return"Give Feedback"') - 160 : gen.find('return"Give Feedback"')], \
+# 1. DU title mapper must remain untouched (no React JSX injected before return chrome.i18n.getMessage("4656036546691046912"))
+du_pf = 'case "Provide Feedback":return chrome.i18n.getMessage("4656036546691046912")'
+assert du_pf in gen, "DU Provide Feedback title mapping missing"
+assert 'return H.createElement(' not in gen[gen.find(du_pf) - 160 : gen.find(du_pf)], \
     "H1 regression: DU title mapper was erroneously patched with React JSX"
 
 # 2. Injected cases must appear exactly once, inside $Fc, immediately before case "Provide Feedback":return <react>.createElement(
@@ -2850,8 +2893,8 @@ bad_gen = gen.replace(
     "",
     1,
 ).replace(
-    'case "Provide Feedback":return"Give Feedback"',
-    pm.MOBILE_PROJECT_SETTINGS_CASES + 'return F.createElement(X,null);case "Provide Feedback":return"Give Feedback"',
+    du_pf,
+    pm.MOBILE_PROJECT_SETTINGS_CASES + 'return H.createElement(X,null);' + du_pf,
     1,
 )
 assert pm._mobile_project_settings_switch_anchor(bad_gen) == (-1, -1), \

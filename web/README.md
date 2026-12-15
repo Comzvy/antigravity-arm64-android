@@ -1,6 +1,6 @@
 # Antigravity Web Workbench (`web/`)
 
-React/TypeScript SPA web workbench (upstream **v2.40.0**: `main.js`, `compiled_tailwind.css`, `diff_worker.js`, `workers/shiki_worker.js`, `audio_processor.js`) packaged into Android `assets/web/`, served from local asset cache under `https://127.0.0.1:<port>/`, and bridged to native Android APIs via `window.Android`.
+React/TypeScript SPA web workbench (upstream **v2.41.1**: `main.js`, `compiled_tailwind.css`, `jetbox.css`, `i18n/*.json`, `diff_worker.js`, `workers/shiki_worker.js`, `audio_processor.js`) packaged into Android `assets/web/`, served from local asset cache under `https://127.0.0.1:<port>/`, and bridged to native Android APIs via `window.Android`.
 
 ## Layout
 
@@ -16,7 +16,7 @@ React/TypeScript SPA web workbench (upstream **v2.40.0**: `main.js`, `compiled_t
 
 ## Bundle Patcher
 
-`patch_main.py` injects fail-closed mobile/Android hooks into a staged copy of v2.40.0 `main.js`:
+`patch_main.py` injects fail-closed mobile/Android hooks into a staged copy of v2.41.1 `main.js`:
 
 - **Desktop & Navigation UX:**
   - **Desktop Mode:** token-gated `Android.setDesktopMode` toggle in Appearance.
@@ -32,7 +32,7 @@ React/TypeScript SPA web workbench (upstream **v2.40.0**: `main.js`, `compiled_t
   - **Hybrid Orchestrator (`__agHybridOrchestratorPatch`):** unlocks `orchestratorModel`/`orchestratorExecutorModel` visibility and all enabled Google Account + BYOK models in `SU`/`QU` for non-Orchestrator plans, fixes `H.Model.UNSPECIFIED` override cleanup, adds an ON/OFF toggle persisted in `agy_hybrid_orchestrator_v1`, composer pill `Hybrid` Planner → Executor readout, `< Orchestrator` Planner/Executor role badges, and `window.__agOrchestratorBridge`. The bridge writes through the **settings context** (`vm`, the `useSettings` provider holding `getPrefValue`/`setPrefValue`/`setPrefValues`) — not the react-redux context — so preferences save with no active chat, and re-apply the saved pair on a later mount. BYOK auto-pick ranks the currently selected chat model first, then plain (no-effort) BYOK entries, then effort variants; Google-side ranking is unchanged. When Hybrid Orchestrator is ON, the composer quota indicator and send guard evaluate the effective Planner/Executor pair (preferring Google quota when a Google planner/executor is used, and bypassing exhausted native Orchestrator quota for BYOK Planner+Executor pairs), while the Orchestrator picker prefers the synthetic `gemini-pro-orchestrator-hybrid` option when injected by the proxy.
   - **Model Row Renderer Safety:** snapshots `_isFam = v.kind === "family"` before minified code reassigns `v` to icon details (preventing `Cannot read properties of undefined (reading 'kind')` blank-screen crashes on the Orchestrator row), and gates BYOK rows with `_showB = !(_hideByok && _gR.length > 0)` so the submenu stays usable in BYOK-only mode without a Google account.
 - **Runtime, Voice & Native Bridges:**
-  - Customizations Store Bridge (`__agCustomizationsStorePatch` exposing `window.__agCustomizationsStore`), Agent Notifications (`__agAgentNotificationsPatch` wiring `WebNotificationService` foreground/background host focus gating, `cascadeId` payload forwarding, native conversation cleanup, router click navigation, and Settings notification toggle enablement), External File Open / APK Install (`__agOpenExternalFilePatch`), Terminal `NOT_FOUND` Guard (`__agTerminalNotFoundPatch`), Terminal Mobile Resize & Copy Hooks (`__agTerminalMobilePatch` guarding `useAutoResize` & PTY `resize` against hidden/zero-width `cols=2` collapses and routing copy through `window.__agTerminalMobile`), Android Voice Input (`__agVoiceBridge`), AudioWorklet/getUserMedia fixes (`__agVoiceMicWorkletPatch`), MCP/Plugins fallback (`__agMcpPluginsFallback`), Remote Startup (`__agRemoteStartupPatch`), and Stream Resync (`__agStreamResyncPatch`).
+  - Customizations Store Bridge (`__agCustomizationsStorePatch` exposing `window.__agCustomizationsStore`), Overview Built-in Browser Launcher (`__agOverviewBrowserPatch` calling token-gated `Android.openAgentBrowser`), 16-Language i18n Catalog Path Normalization (`__agI18nCatalogPathPatch` stripping `/generated` from `aRe()` + default `"enable-i18n"` flag), Agent Notifications (`__agAgentNotificationsPatch` wiring `WebNotificationService` foreground/background host focus gating, `cascadeId` payload forwarding, native conversation cleanup, router click navigation, and Settings notification toggle enablement), External File Open / APK Install (`__agOpenExternalFilePatch` preserving upstream `revealAction`), Terminal `NOT_FOUND` Guard (`__agTerminalNotFoundPatch`), Terminal Mobile Resize & Copy Hooks (`__agTerminalMobilePatch` guarding `useAutoResize` & PTY `resize` against hidden/zero-width `cols=2` collapses and routing copy through `window.__agTerminalMobile`), Android Voice Input (`__agVoiceBridge`), AudioWorklet/getUserMedia fixes (`__agVoiceMicWorkletPatch`), MCP/Plugins fallback (`__agMcpPluginsFallback`), Remote Startup (`__agRemoteStartupPatch`), and Stream Resync (`__agStreamResyncPatch`).
 
 ## Modular Patches
 

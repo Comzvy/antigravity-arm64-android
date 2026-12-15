@@ -46,10 +46,10 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("us_target", "let {userStatus:p}=l(await k(a.getUserStatus()));if(!f()){if(p){",
-                  "let {userStatus:p}=l(await k(a.getUserStatus_BROKEN()));if(!f()){if(p){"),
-    ("spd_target", "var sRd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,",
-                   "var sRd_BROKEN=({upgrade:a}={})=>{var {groups:b,refreshModels:c,"),
+    ("us_target", "let {userStatus:q}=m(await l(k?a.getUserStatus({forceRefresh:!0}):a.getUserStatus()));if(!f()){if(q){",
+                  "let {userStatus:q}=m(await l(k?a.getUserStatus_BROKEN({forceRefresh:!0}):a.getUserStatus()));if(!f()){if(q){"),
+    ("spd_target", "var XZd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,",
+                   "var XZd_BROKEN=({upgrade:a}={})=>{var {groups:b,refreshModels:c,"),
 ]
 for name, old, new in cases:
     assert old in raw, f"Missing anchor {name}"
@@ -324,13 +324,13 @@ async function run() {
   }
 
   // -------------------------------------------------------------------------
-  // B. Verify generated/main.js sPd Remote Desktop + Local + Cloud Remote behavior
+  // B. Verify generated/main.js XZd Remote Desktop + Local + Cloud Remote behavior
   // -------------------------------------------------------------------------
   {
-    const startIdx = mainJs.indexOf('var sRd=({upgrade:a}={})=>{');
-    assert.ok(startIdx !== -1, 'Patched sRd must exist in generated/main.js');
-    const endIdx = mainJs.indexOf('};var tRd=', startIdx);
-    assert.ok(endIdx !== -1, 'End of sRd must exist in generated/main.js');
+    const startIdx = mainJs.indexOf('var XZd=({upgrade:a}={})=>{');
+    assert.ok(startIdx !== -1, 'Patched XZd must exist in generated/main.js');
+    const endIdx = mainJs.indexOf('};var YZd=', startIdx);
+    assert.ok(endIdx !== -1, 'End of XZd must exist in generated/main.js');
     const spdCode = mainJs.slice(startIdx, endIdx + 1);
 
     function collectNodes(tree, predicate, out = []) {
@@ -364,12 +364,21 @@ async function run() {
           __agOpenAiModelsModal: hasLocalAi ? () => { localModalOpened++; } : undefined,
           __agRemoteDesktop: hasOpenByok ? { openByokSettings: () => { remoteByokOpened++; } } : undefined,
         },
-        F: {
+        chrome: {
+          i18n: {
+            getMessage: (k) => ({
+              '8895648895441360863': 'Best of N Models',
+              '8494656798977736743': 'Model',
+              '5939862093425408963': 'No models available',
+            }[k] || k),
+          },
+        },
+        H: {
           Fragment: 'Fragment',
           useMemo: (fn) => fn(),
           createElement: (type, props, ...children) => ({ type, props: props || {}, children })
         },
-        ZU: () => ({
+        qV: () => ({
           groups,
           refreshModels: () => {},
           customModels: [],
@@ -381,17 +390,18 @@ async function run() {
           emptyMessage: undefined,
           isCloudRemote
         }),
-        pRd: (g) => ({ available: g, locked: [] }),
-        SQd: 'SQd',
-        oRd: 'oRd',
-        RQd: 'RQd',
-        rRd: 'rRd',
-        WQd: 'WQd',
-        dRd: 'dRd',
-        XK: 'XK',
-        TK: 'TK'
+        UZd: (g) => ({ available: g, locked: [] }),
+        vZd: 'vZd',
+        TZd: 'TZd',
+        uZd: 'uZd',
+        WZd: 'WZd',
+        yZd: 'yZd',
+        GZd: 'GZd',
+        OZd: 'OZd',
+        QK: 'QK',
+        MK: 'MK'
       };
-      const tree = vm.runInNewContext(`${spdCode}; sRd({});`, sandbox, { filename: 'sRd_eval.js' });
+      const tree = vm.runInNewContext(`${spdCode}; XZd({});`, sandbox, { filename: 'XZd_eval.js' });
       return { tree, getLocalOpened: () => localModalOpened, getRemoteOpened: () => remoteByokOpened };
     }
 
@@ -428,7 +438,7 @@ async function run() {
     // B2: Remote Desktop with populated BYOK models renders oPd BYOK group + Android Keys header button
     {
       const res = renderSpd({ groups: mixed, isRemoteControl: true, hasLocalAi: false, hasOpenByok: true });
-      const byokOpds = collectNodes(res.tree, (n) => n.type === 'oRd' && n.props.group && n.props.group.groupName === 'Custom API Key');
+      const byokOpds = collectNodes(res.tree, (n) => n.type === 'TZd' && n.props.group && n.props.group.groupName === 'Custom API Key');
       assert.equal(byokOpds.length, 1, 'Remote Desktop must render injected BYOK models via oRd');
       assert.equal(byokOpds[0].props.group.options.length, 2);
       const ctaRows = collectNodes(res.tree, (n) => n.props && n.props['data-testid'] === 'byok-remote-enable-row');

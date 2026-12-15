@@ -17,7 +17,7 @@ from typing import Tuple, Dict, Any, List, Union
 #    [ldr x0, [x0]; bl validateConfigFiles] / [bl validateHostLoopbackPorts]; cbnz x0, ...; ldr x0, [sp, #88]
 # -> str x1, [sp, #128]; mov x1, #1; strb w1, [sp, #39];
 #    ldr x2, [x0]; strb w1, [x2]; b <bl exebox.(*Box).init>
-# v2.40.0 (0x6b50244..0x6b50260 -> b +0x8c to 0x6b502e4: bl exebox.(*Box).init)
+# v2.40.0-v2.41.1 (v2.40.0: 0x6b50244..0x6b50260 -> b +0x8c to 0x6b502e4; v2.41.1: 0x70af414..0x70af430 -> b +0x8c to 0x70af4b4: bl exebox.(*Box).init)
 EXEBOX_CLEAN_V240 = bytes.fromhex("e14300f9e10340b2e19f0039000040f9e3030094a01300b5e02f40f9")
 EXEBOX_PATCHED_V240 = bytes.fromhex("e14300f9e10340b2e19f0039020040f94100003923000014e02f40f9")
 # v2.38.0-v2.39.0 (v2.38.0: 0x69134d4..0x69134ec -> b +0x70; v2.39.0: 0x6a9ac34..0x6a9ac4c -> b +0x70 to 0x6a9acb8)
@@ -32,7 +32,7 @@ EXEBOX_PATCHED_V233 = bytes.fromhex("e14300f9e10340b2e19f0039020040f941000039110
 
 # 2. RunCommandHandler.isSandboxEnabled epilogue:
 #    force return value x0 = xzr (false)
-# v2.34.0-v2.40.0 (v2.34.0: 0x81d8fd8..0x81d8ff0; v2.40.0: 0x91a6b98..0x91a6bb0, leaf epilogue mov x0, x2; ret -> mov x0, xzr; ret)
+# v2.34.0-v2.41.1 (v2.34.0: 0x81d8fd8..0x81d8ff0; v2.40.0: 0x91a6b98..0x91a6bb0; v2.41.1: 0x99e2588..0x99e25a0, leaf epilogue mov x0, x2; ret -> mov x0, xzr; ret)
 SANDBOX_ENABLED_CLEAN_V234 = bytes.fromhex("034840396300003641000037e2031faae00302aac0035fd6")
 SANDBOX_ENABLED_PATCHED_V234 = bytes.fromhex("034840396300003641000037e2031faae0031faac0035fd6")
 # v2.33.0 (0x8009e30..0x8009e50, framed epilogue mov x0, x1 -> mov x0, xzr)

@@ -276,11 +276,42 @@ function isCatalogueChatNode(el) {
   return false;
 }
 
+function getCatI18nMessage(id) {
+  try {
+    if (typeof window !== 'undefined' && window.chrome && window.chrome.i18n &&
+        typeof window.chrome.i18n.getMessage === 'function') {
+      return String(window.chrome.i18n.getMessage(id) || '').trim();
+    }
+  } catch (_) {}
+  return '';
+}
+
+function matchesCatI18nExactOrPrefix(text, exactIds, prefixIds) {
+  if (!text) return false;
+  for (var i = 0; i < exactIds.length; i++) {
+    var msg = getCatI18nMessage(exactIds[i]);
+    if (msg && text === msg) return true;
+  }
+  for (var j = 0; j < prefixIds.length; j++) {
+    var pmsg = getCatI18nMessage(prefixIds[j]);
+    if (!pmsg) continue;
+    var cut = pmsg.indexOf('$');
+    var pref = (cut > 6 ? pmsg.slice(0, cut) : pmsg).trim();
+    if (pref.length >= 6 && text.indexOf(pref) === 0) return true;
+  }
+  return false;
+}
+
 function isCatalogueDescriptionText(text) {
   return text === 'Browse and enable plugins from the Build With Google catalog.' ||
     text === 'When enabled, the agent will include default customizations, including default skills.' ||
     text.indexOf('Plugins are packaged collections of skills and MCPs') === 0 ||
-    text.indexOf('Configure default behaviors, skills, and MCP servers.') === 0;
+    text.indexOf('Configure default behaviors, skills, and MCP servers.') === 0 ||
+    matchesCatI18nExactOrPrefix(
+      text,
+      ['250988847003766180', '3373756209692544891', '3273122441657054606', '3556924875677985515'],
+      ['6710446750762943811', '8339392505642998091']
+    );
 }
 
 function findCatalogueDescriptionElements() {
@@ -289,7 +320,7 @@ function findCatalogueDescriptionElements() {
     return scheduler.findMatchingTextElements(
       CATALOGUE_HOST_SELECTOR,
       isCatalogueDescriptionText,
-      { minLength: 45 }
+      { minLength: 8 }
     );
   }
 
@@ -308,7 +339,7 @@ function findCatalogueDescriptionElements() {
         var tn;
         while ((tn = walker.nextNode())) {
           var raw = tn.nodeValue;
-          if (!raw || raw.length < 45) continue;
+          if (!raw || raw.length < 8) continue;
           if (!isCatalogueDescriptionText(raw.trim())) continue;
           var pe = tn.parentElement;
           if (pe && (pe.tagName === 'DIV' || pe.tagName === 'P' || pe.tagName === 'SPAN')) {
@@ -322,7 +353,7 @@ function findCatalogueDescriptionElements() {
     for (var j = 0; j < nodes.length; j++) {
       var el = nodes[j];
       var text = getCatalogueDirectText(el);
-      if (text.length >= 45 && isCatalogueDescriptionText(text) && matches.indexOf(el) === -1) {
+      if (text.length >= 8 && isCatalogueDescriptionText(text) && matches.indexOf(el) === -1) {
         matches.push(el);
       }
     }
@@ -336,10 +367,12 @@ function injectPluginsPageCard() {
   for (var t = 0; t < tabs.length; t++) {
     triggers.push(tabs[t]);
   }
+  var custLabel = getCatI18nMessage('2892827040344319988');
   var headings = document.querySelectorAll('h1');
   for (var h = 0; h < headings.length; h++) {
     if (isCatalogueChatNode(headings[h])) continue;
-    if (getCatalogueDirectText(headings[h]) === 'Customizations') {
+    var hTxt = getCatalogueDirectText(headings[h]);
+    if (hTxt === 'Customizations' || (custLabel && hTxt === custLabel)) {
       triggers.push(headings[h]);
     }
   }

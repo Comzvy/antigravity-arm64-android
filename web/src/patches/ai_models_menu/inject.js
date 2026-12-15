@@ -131,9 +131,29 @@ function isAiChatNode(el) {
   return false;
 }
 
+function getAiI18nMessage(id) {
+  try {
+    if (typeof window !== 'undefined' && window.chrome && window.chrome.i18n &&
+        typeof window.chrome.i18n.getMessage === 'function') {
+      return String(window.chrome.i18n.getMessage(id) || '').trim();
+    }
+  } catch (_) {}
+  return '';
+}
+
+function matchesAiI18nText(text, ids) {
+  if (!text) return false;
+  for (var i = 0; i < ids.length; i++) {
+    var msg = getAiI18nMessage(ids[i]);
+    if (msg && text === msg) return true;
+  }
+  return false;
+}
+
 function isAiSettingsDescriptionText(text) {
   return text === 'Manage your model quota and credits.' ||
-    text === 'Manage your plan, credentials, and general preferences.';
+    text === 'Manage your plan, credentials, and general preferences.' ||
+    matchesAiI18nText(text, ['589244118619405065', '2342578607648927638']);
 }
 
 function findAiSettingsDescriptions() {
@@ -142,7 +162,7 @@ function findAiSettingsDescriptions() {
     return scheduler.findMatchingTextElements(
       AI_SETTINGS_HOST_SELECTOR,
       isAiSettingsDescriptionText,
-      { minLength: 30 }
+      { minLength: 6 }
     );
   }
   var matches = [];
@@ -158,7 +178,7 @@ function findAiSettingsDescriptions() {
         var tn;
         while ((tn = walker.nextNode())) {
           var raw = tn.nodeValue;
-          if (!raw || raw.length < 30) continue;
+          if (!raw || raw.length < 6) continue;
           if (!isAiSettingsDescriptionText(raw.trim())) continue;
           var pe = tn.parentElement;
           if (pe && (pe.tagName === 'DIV' || pe.tagName === 'P' || pe.tagName === 'SPAN')) {
@@ -172,7 +192,7 @@ function findAiSettingsDescriptions() {
     for (var j = 0; j < nodes.length; j++) {
       var el = nodes[j];
       var text = getAiDirectText(el);
-      if (text.length >= 30 && isAiSettingsDescriptionText(text) && matches.indexOf(el) === -1) {
+      if (text.length >= 6 && isAiSettingsDescriptionText(text) && matches.indexOf(el) === -1) {
         matches.push(el);
       }
     }
@@ -213,8 +233,11 @@ function scanAndInjectAiMenu() {
       if (isAiChatNode(btn)) continue;
 
       var txt = getAiButtonText(btn);
-      var isWelcomeGoogle = txt === 'Continue with Google';
-      var isInlineSignIn = txt === 'Sign In' || txt === 'here' || txt === 'Sign in with Google';
+      var isWelcomeGoogle = txt === 'Continue with Google' ||
+        matchesAiI18nText(txt, ['4045493859610305799', '4610821313044294940', '5206008503195308193']) ||
+        Boolean(typeof btn.querySelector === 'function' && btn.querySelector('img[src*="google_signin"]'));
+      var isInlineSignIn = txt === 'Sign In' || txt === 'here' || txt === 'Sign in with Google' ||
+        matchesAiI18nText(txt, ['139795762522346525', '6425575505542409783']);
       if (isWelcomeGoogle || isInlineSignIn) {
         ensureStyles();
         var apiBtn = document.createElement('button');

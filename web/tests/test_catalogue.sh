@@ -1259,6 +1259,36 @@ function flushMicrotasks() {
     cat.closeModal();
   }
 
+  // =========================================================================
+  // 8. v2.41.1 Marketplace Exclusions & 16-Locale (id) i18n Injection Hooks
+  // =========================================================================
+  {
+    for (const id of ['whenever', 'smarter-drafter', 'ideals', 'res-ipsa', 'vasara', 'directcase', 'palo-alto-networks', 'firecrawl', 'obsidian', 'bird', 'solve-intelligence']) {
+      assert.ok(
+        catalogueCode.includes(`'${id}'`) || catalogueCode.includes(`"${id}"`),
+        `v2.41.1 MARKETPLACE_PLUGIN_EXCLUSIONS must include partner plugin '${id}'`
+      );
+    }
+    for (const msgKey of ['250988847003766180', '3373756209692544891', '2892827040344319988']) {
+      assert.ok(
+        catalogueCode.includes(msgKey),
+        `catalogue inject must support chrome.i18n message key ${msgKey}`
+      );
+    }
+    const path = require('path');
+    const webDir = path.resolve(path.dirname(process.argv[2]), '../..');
+    const aiCode = fs.readFileSync(path.join(webDir, 'generated/patches/ai_models_menu.js'), 'utf8');
+    const gaCode = fs.readFileSync(path.join(webDir, 'generated/patches/google_accounts.js'), 'utf8');
+    const plCode = fs.readFileSync(path.join(webDir, 'generated/patches/plugin_layout.js'), 'utf8');
+    const optCode = fs.readFileSync(path.join(webDir, 'generated/patches/web_optimizations.js'), 'utf8');
+    const idCatalog = JSON.parse(fs.readFileSync(path.join(webDir, 'i18n/id.json'), 'utf8'));
+    assert.ok(idCatalog['589244118619405065'] && idCatalog['2892827040344319988'] && idCatalog['4045493859610305799'], 'id.json must contain settings/customizations/login i18n messages');
+    assert.ok(aiCode.includes('589244118619405065') && aiCode.includes('4045493859610305799') && aiCode.includes('google_signin'), 'ai_models_menu must support i18n keys & google_signin fallback');
+    assert.ok(gaCode.includes('2342578607648927638') && gaCode.includes('4045493859610305799'), 'google_accounts must support i18n settings & login keys');
+    assert.ok(plCode.includes('agy-pl-accounts-section') && plCode.includes('agy-pl-connections-section'), 'plugin_layout must support i18n-aware class tagging');
+    assert.ok(optCode.includes('chat-composer-attach'), 'web_optimizations taps.js must match v2.41.1 chat-composer-attach');
+  }
+
   console.log('test_catalogue.sh: ALL CHECKS PASSED');
 })();
 EOF

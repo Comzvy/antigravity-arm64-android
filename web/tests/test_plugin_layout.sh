@@ -113,16 +113,16 @@ assert.ok(!/\brgba?\s*\(/i.test(css), 'must not hardcode rgb/rgba colors (breaks
 assert.ok(!/\bhsla?\s*\(/i.test(css), 'must not hardcode hsl/hsla colors (breaks light/dark theme)');
 assert.ok(!css.includes(':has('), 'plugin_layout CSS must avoid :has() for Chromium <105 compatibility');
 
-// 4. Verify upstream main.js DOM anchors still match our CSS selectors
+// 4. Verify upstream main.js DOM anchors still match our CSS selectors (localized via chrome.i18n in v2.41.1+)
 const upstreamAnchors = [
-  '"aria-label":"Accounts"',
-  '"aria-label":"Signed-in accounts"',
+  'chrome.i18n.getMessage("1310208381104712286")',
+  'chrome.i18n.getMessage("6571637480718417556")',
   'flex flex-wrap items-center gap-3',
   'min-w-0 flex-1',
   'mt-1 truncate text-sm text-muted-foreground',
-  '"Scopes:"',
+  'chrome.i18n.getMessage("8814007279710105380")',
   'className:"break-all"',
-  'placeholder:"Paste code"',
+  'chrome.i18n.getMessage("5877652639474834713")',
   'data-testid":"mcp-server-browser-sign-in"',
   'data-testid":"mcp-server-row"',
   'data-testid":"plugin-connection-cloud"',

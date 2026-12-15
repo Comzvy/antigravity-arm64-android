@@ -60,6 +60,8 @@ function installTaps(doc) {
     function getComposerMenuTrigger(target) {
       if (!target || typeof target.closest !== 'function') return null;
       return target.closest(
+        'button[data-testid="chat-composer-attach"],' +
+        'button[data-testid$="-composer-attach"],' +
         'button[aria-label="Add context"],' +
         'button[data-testid="model-selector-trigger"],' +
         'button[data-testid="permissions-selector-trigger"]'

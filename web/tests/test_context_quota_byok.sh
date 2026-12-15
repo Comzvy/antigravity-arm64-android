@@ -59,12 +59,12 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("ctx_jyd", "function eNd(a){a=aI(a);return sm(a,{selector:$Md,equalityFn:aNd})};",
-                "function eNd_BROKEN(a){a=aI(a);return sm(a,{selector:$Md,equalityFn:aNd})};"),
-    ("ctx_ehd", "contextUsageIndicator:s2a&&d?F.createElement(gNd,{conversationId:d}):void 0,",
-                "contextUsageIndicator:s2a&&d?F.createElement(gNd_BROKEN,{conversationId:d}):void 0,"),
-    ("cloud_mdd", "function ERd({placement:a,conversationId:b,fallbackConversationId:c,",
-                  "function ERd_BROKEN({placement:a,conversationId:b,fallbackConversationId:c,"),
+    ("ctx_jyd", "function EVd(a){a=LH(a);return wl(a,{selector:zVd,equalityFn:AVd})};",
+                "function EVd_BROKEN(a){a=LH(a);return wl(a,{selector:zVd,equalityFn:AVd})};"),
+    ("ctx_ehd", "contextUsageIndicator:rwa&&d?H.createElement(GVd,{conversationId:d}):void 0,",
+                "contextUsageIndicator:rwa&&d?H.createElement(GVd_BROKEN,{conversationId:d}):void 0,"),
+    ("cloud_mdd", "function i_d({placement:a,conversationId:b,fallbackConversationId:c,",
+                  "function i_d_BROKEN({placement:a,conversationId:b,fallbackConversationId:c,"),
 ]
 for name, old, new in cases:
     assert old in raw, f"Missing anchor {name}"
@@ -293,7 +293,7 @@ async function run() {
       'ERd must read projectManagementService via null-safe Ld()?.core.projectManagementService');
     assert.ok(!mainJs.includes('_agPms=qo(),'),
       'ERd must not call throwing qo() outside CoreProvider');
-    const byokPredSrc = '_agIsByokOpt=ia=>!!(ia&&((typeof ia.modelId==="string"&&(ia.modelId.indexOf("agy-byok::")===0||ia.modelId==="gemini-pro-orchestrator-hybrid"))||ia.tagTitle==="Hybrid"||(typeof ia.value==="number"&&ia.value>=2500&&ia.value<=2650)))';
+    const byokPredSrc = '_agIsByokOpt=fa=>!!(fa&&((typeof fa.modelId==="string"&&(fa.modelId.indexOf("agy-byok::")===0||fa.modelId==="gemini-pro-orchestrator-hybrid"))||fa.tagTitle==="Hybrid"||(typeof fa.value==="number"&&fa.value>=2500&&fa.value<=2650)))';
     assert.ok(mainJs.includes(byokPredSrc),
       '_agIsByokOpt in mDd must include synthetic Hybrid Orchestrator (modelId, tagTitle, enum 2650)');
     assert.ok(mainJs.includes('selectOrchestrator:()=>{if(_agOrchOpt&&!(a.isCloudRemote&&(_agOrchOpt.modelId==="gemini-pro-orchestrator-hybrid"||_agOrchOpt.tagTitle==="Hybrid"||_agOrchOpt.value===2650))&&typeof b==="function")'),
@@ -983,7 +983,7 @@ async function run() {
   const patchedMain = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
   assert.ok(patchedMain.includes('_agQS=S;if(_agHybOn&&D){'),
     'QQd must compute effective Hybrid quota option (_agQS) for planner/executor');
-  assert.ok(patchedMain.includes('Wke=(0,F.useMemo)(()=>{if(q&&(be||r))return!0;try{var _hc=null;'),
+  assert.ok(patchedMain.includes('I7a=(0,H.useMemo)(()=>{if(q&&(ed||r))return!0;try{var _hc=null;'),
     'pWd send guard must evaluate Hybrid planner/executor BYOK bypass');
   assert.ok(patchedMain.includes('_agOrchOpt=(function(){if(_agHybOn){'),
     'Hybrid orchestrator option must prefer synthetic Hybrid option when available');

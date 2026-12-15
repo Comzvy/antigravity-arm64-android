@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest `v2.40.x` release line:
+Security fixes are applied to the latest `v2.41.x` release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `v2.40.x` | Yes |
-| `< v2.40.0` | No |
+| `v2.41.x` | Yes |
+| `< v2.41.0` | No |
 
 ## Reporting a Vulnerability
 

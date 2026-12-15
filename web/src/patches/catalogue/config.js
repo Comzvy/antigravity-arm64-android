@@ -70,7 +70,21 @@ var MARKETPLACE_PLUGIN_EXCLUSIONS = {
     'google-developer-knowledge': true,
     'expo': true,
     'expo-skills': true,
-    'clerk': true
+    'clerk': true,
+    'whenever': true,
+    'smarter-drafter': true,
+    'ideals': true,
+    'res-ipsa': true,
+    'vasara': true,
+    'directcase': true,
+    'directcase-legal-search': true,
+    'palo-alto-networks': true,
+    'panw-appsec': true,
+    'firecrawl': true,
+    'obsidian': true,
+    'bird': true,
+    'solve-intelligence': true,
+    'solve-intelligence-eu': true
   },
   repos: {
     'obra/superpowers': true,

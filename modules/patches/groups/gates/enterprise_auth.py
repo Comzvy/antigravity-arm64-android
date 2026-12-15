@@ -1,12 +1,12 @@
 """
 enterprise_auth.py - Patches authclient.(*PersonalAuthValidator).Validate gate:
-- v2.40.0 (x3/w4): ldrb w4,[x3,#8]; tbz w4,#0,... -> mov w4,#1 ; strb w4,[x3,#8] (24 00 80 52 64 20 00 39)
+- v2.40.0-v2.41.1 (x3/w4): ldrb w4,[x3,#8]; tbz w4,#0,... -> mov w4,#1 ; strb w4,[x3,#8] (24 00 80 52 64 20 00 39)
 - <=v2.39.0 (x0/w3): ldrb w3,[x0,#8]; tbz w3,#0,... -> mov w3,#1 ; strb w3,[x0,#8] (23 00 80 52 03 20 00 39)
 """
 import re
 from typing import Tuple, Dict, Any, List
 
-# v2.40.0 (0x7bc8b6c): res in x3, gate flag in w4, stp x4, x5, [x3, #0x60]
+# v2.40.0 (0x7bc8b6c), v2.41.1 (0x8183708): res in x3, gate flag in w4, stp x4, x5, [x3, #0x60]
 _ARM64_TBZ_W4_BIT0 = rb"[\x04\x24\x44\x64\x84\xa4\xc4\xe4]..\x36"
 _ARM64_TOKEN_SETUP_X3 = rb"(?:....){1,2}\x64\x14\x06\xa9"
 SIG_MGR_RAW_V240 = re.compile(rb"(\x64\x20\x40\x39" + _ARM64_TBZ_W4_BIT0 + _ARM64_TOKEN_SETUP_X3 + rb")", re.S)

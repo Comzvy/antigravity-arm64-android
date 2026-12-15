@@ -113,6 +113,37 @@ public final class AndroidBridge {
         }
     }
 
+    /** Launches the built-in native Android AgentBrowserActivity viewer (token-gated, no arbitrary URL arg). */
+    @JavascriptInterface
+    public boolean openAgentBrowser(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return false;
+        }
+        try {
+            final MainActivity act = activityRef != null ? activityRef.get() : MainActivity.activeActivity;
+            final Context ctx = act != null ? act : appContext;
+            final android.content.Intent intent = new android.content.Intent(
+                    ctx, com.agy.browser.AgentBrowserActivity.class);
+            if (act != null) {
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            act.startActivity(intent);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+            } else {
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                appContext.startActivity(intent);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /** Opens a local file (e.g. .apk installer or any file with a supporting Android app). */
     @JavascriptInterface
     public boolean openLocalFile(String token, String fileUriOrPath) {

@@ -51,8 +51,8 @@ const genMainJs = fs.readFileSync(process.argv[4], 'utf8');
 // 1. Verify REAL web/main.js Closure-compiled xterm.js buffer internals
 // ============================================================================
 assert.ok(
-  origMainJs.includes('var eRc=class{constructor(a,b){this.JSC$15719__buffer=a;this.type=b}'),
-  'Expected Closure-compiled eRc buffer wrapper in web/main.js'
+  origMainJs.includes('var bZc=class{constructor(a,b){this.JSC$16377__buffer=a;this.type=b}'),
+  'Expected Closure-compiled bZc buffer wrapper in web/main.js'
 );
 assert.ok(
   !origMainJs.includes('getLine('),

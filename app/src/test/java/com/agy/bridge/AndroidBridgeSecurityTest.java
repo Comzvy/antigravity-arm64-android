@@ -49,8 +49,9 @@ public final class AndroidBridgeSecurityTest {
     }
 
     private static void testCanonicalTokenGatedSignatures() throws Exception {
-        // All 7 mutating UI methods must have the exact canonical token-first signatures
+        // All mutating UI methods must have the exact canonical token-first signatures
         assertMethodContract("openDirectoryPicker", void.class, String.class);
+        assertMethodContract("openAgentBrowser", boolean.class, String.class);
         assertMethodContract("setTheme", boolean.class, String.class, String.class);
         assertMethodContract("setThemeByUser", boolean.class, String.class, String.class);
         assertMethodContract("onVisualThemeChanged", void.class, String.class, String.class);
@@ -63,6 +64,8 @@ public final class AndroidBridgeSecurityTest {
 
         // Old ungated signatures must no longer exist
         assertMethodAbsent("openDirectoryPicker");
+        assertMethodAbsent("openAgentBrowser");
+        assertMethodAbsent("openAgentBrowser", String.class, String.class);
         assertMethodAbsent("setTheme", String.class);
         assertMethodAbsent("setThemeByUser", String.class);
         assertMethodAbsent("onVisualThemeChanged", String.class);
@@ -132,6 +135,7 @@ public final class AndroidBridgeSecurityTest {
         String[] badTokens = {null, "", "wrong-token", validToken.substring(0, 63) + "X"};
         for (String bad : badTokens) {
             bridge.openDirectoryPicker(bad);
+            assertFalse("openAgentBrowser rejected for bad token", bridge.openAgentBrowser(bad));
             assertFalse("setTheme rejected for bad token", bridge.setTheme(bad, "dark"));
             assertFalse("setThemeByUser rejected for bad token", bridge.setThemeByUser(bad, "dark"));
             bridge.onVisualThemeChanged(bad, "dark");
@@ -152,7 +156,8 @@ public final class AndroidBridgeSecurityTest {
             passed += 7;
         }
 
-        // Confirm notification bridge methods fail safely when appContext is null even with valid token
+        // Confirm notification & browser bridge methods fail safely when appContext is null even with valid token
+        assertFalse("openAgentBrowser safe with null appContext", bridge.openAgentBrowser(validToken));
         assertFalse("hasNotificationPermission safe with null appContext", bridge.hasNotificationPermission(validToken));
         assertFalse("requestNotificationPermission safe with null appContext", bridge.requestNotificationPermission(validToken));
         assertFalse("showAgentNotification safe with null appContext",
