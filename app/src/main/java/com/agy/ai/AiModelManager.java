@@ -40,6 +40,8 @@ public final class AiModelManager {
     private static final String KEY_SLOT_MAP_JSON = "byok_slot_map_v1";
     static final String BYOK_SETUP_MODEL_ID = "byok-setup-required";
     static final String BYOK_ORCHESTRATOR_MODEL_ID = "gemini-pro-orchestrator-hybrid";
+    static final String GATEWAY_TOKEN_HEADER = "X-Agy-Gateway-Token";
+    private static final int MAX_GATEWAY_TOKEN_FILE_BYTES = 4096;
     static final String BYOK_SETUP_ERROR = "No API key configured yet. Open Settings -> Account -> "
             + "AI Models & API Keys to add your API key (BYOK), or sign in with Google.";
     private static volatile boolean coreRunningInGatewayMode = false;
@@ -661,6 +663,157 @@ public final class AiModelManager {
     }
 
     /**
+     * Reads the per-boot gateway token published by SystemGatewayServer to
+     * {@code <filesDir>/logs/gateway.token}. Mirrors SystemGatewayServer.readPublishedToken
+     * fail-safe semantics: returns {@code null} when missing, empty, oversized or unreadable.
+     * The file is read on every call so gateway/core restarts pick up the new token.
+     */
+    static String readPublishedGatewayToken(File filesDir) {
+        if (filesDir == null) {
+            return null;
+        }
+        File tokenFile = new File(new File(filesDir, "logs"), "gateway.token");
+        if (!tokenFile.isFile()) {
+            return null;
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(tokenFile)) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+            byte[] buf = new byte[128];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+                if (baos.size() > MAX_GATEWAY_TOKEN_FILE_BYTES) {
+                    return null;
+                }
+            }
+            String token = new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
+            return token.isEmpty() ? null : token;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Builds the JSON object accepted by AGY_LLM_GATEWAY_HEADERS for the gateway token. */
+    static String buildGatewayAuthHeadersJson(String token) {
+        if (token == null) {
+            return null;
+        }
+        String trimmed = token.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x20 || c == 0x7f) {
+                return null;
+            }
+        }
+        try {
+            JSONObject headers = new JSONObject();
+            headers.put(GATEWAY_TOKEN_HEADER, trimmed);
+            return headers.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** Sets or removes AGY_LLM_GATEWAY_HEADERS depending on whether a safe token is available. */
+    static void applyGatewayAuthHeaders(Map<String, String> env, String gatewayToken) {
+        if (env == null) {
+            return;
+        }
+        String headers = buildGatewayAuthHeadersJson(gatewayToken);
+        if (headers != null && !headers.isEmpty()) {
+            env.put("AGY_LLM_GATEWAY_HEADERS", headers);
+        } else {
+            env.remove("AGY_LLM_GATEWAY_HEADERS");
+        }
+    }
+
+    /**
+     * Pure JVM-testable environment injection shared by every core launch branch.
+     * Returns the log message previously emitted inside the synchronized block.
+     */
+    static String applyEnvironmentState(JSONObject cfg,
+                                        boolean hybridMode,
+                                        int gwPort,
+                                        String gatewayToken,
+                                        boolean useLocalProxy,
+                                        Map<String, String> env) {
+        if (env == null) {
+            return "";
+        }
+        // These optional gateway overrides are never populated by the app; clear any stale values
+        // from a reused environment map before choosing the active wire branch.
+        env.remove("AGY_LLM_GATEWAY_MODELS");
+        env.remove("AGY_LLM_GATEWAY_EXTRA_MODELS");
+        env.remove("AGY_LLM_GATEWAY_TIER_PRO");
+        env.remove("AGY_LLM_GATEWAY_TIER_FLASH");
+        env.remove("AGY_LLM_GATEWAY_TIER_FLASH_LITE");
+        if (useLocalProxy) {
+            env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
+        } else {
+            env.remove("CLOUD_CODE_URL");
+        }
+        boolean enabled = cfg != null && cfg.optBoolean("enabled", false);
+        List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+        List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+        if (hybridMode) {
+            env.remove("AGY_LLM_GATEWAY_URL");
+            env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
+            env.remove("AGY_LLM_GATEWAY_API_KEY");
+            env.remove("AGY_LLM_GATEWAY_HEADERS");
+            env.remove("GEMINI_API_KEY");
+            if (useLocalProxy) {
+                return "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
+                        + "/cloudcode (BYOK coexistence=" + enabled + ", usableProfiles=" + usable.size() + ")";
+            }
+            return "Configured Direct Google HTTP/2 mode (bypassing local CloudCode proxy)";
+        } else if (!enabled || usable.isEmpty()) {
+            // No Google token and no usable key yet: still boot in Gateway mode so the
+            // app is reachable without Google login (user adds a BYOK key afterwards).
+            String setupUrl = "http://127.0.0.1:" + gwPort + "/v1";
+            env.put("AGY_LLM_GATEWAY_URL", setupUrl);
+            env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
+            env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-byok-setup");
+            applyGatewayAuthHeaders(env, gatewayToken);
+            env.remove("GEMINI_API_KEY");
+            return "Configured No-Login BYOK Setup Gateway at " + setupUrl
+                    + " (enabled=" + enabled + ", usableProfiles=" + usable.size() + ")";
+        } else {
+            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                    usable, allSpecs, cfg.optString("activeProfileId", ""));
+            boolean autoFailover = cfg.optBoolean("autoFailover", true);
+            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                    || "multi".equals(cfg.optString("activeProvider", ""));
+
+            if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
+                String localGenAiUrl = "http://127.0.0.1:" + gwPort;
+                env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
+                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
+                env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
+                applyGatewayAuthHeaders(env, gatewayToken);
+                if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
+                    env.put("GEMINI_API_KEY", activeSpec.apiKey);
+                } else {
+                    env.remove("GEMINI_API_KEY");
+                }
+                return "Configured Native GenAI Gateway at " + localGenAiUrl
+                        + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")";
+            } else {
+                String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
+                env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
+                env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
+                env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
+                applyGatewayAuthHeaders(env, gatewayToken);
+                env.remove("GEMINI_API_KEY");
+                return "Configured Local AI Failover Gateway at " + localOpenAiUrl
+                        + " (profiles=" + usable.size() + ", multi=" + multiMode + ")";
+            }
+        }
+    }
+
+    /**
      * Injects AGY_LLM_GATEWAY_* / GEMINI_API_KEY environment variables before
      * language_server starts.
      */
@@ -696,63 +849,16 @@ public final class AiModelManager {
                                 hybridMode, enabled, usable.size(),
                                 CloudCodeHybridProxy.hasSwitchedAccountOverride());
                 resolvedUseLocalProxy = Boolean.valueOf(useLocalProxy);
-                if (useLocalProxy) {
-                    env.put("CLOUD_CODE_URL", "http://127.0.0.1:" + gwPort + "/cloudcode");
-                } else {
-                    env.remove("CLOUD_CODE_URL");
+                File filesDir = null;
+                try {
+                    filesDir = appContext != null ? appContext.getFilesDir() : null;
+                } catch (Throwable ignored) {
                 }
-
-                if (hybridMode) {
-                    env.remove("AGY_LLM_GATEWAY_URL");
-                    env.remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
-                    env.remove("AGY_LLM_GATEWAY_API_KEY");
-                    env.remove("AGY_LLM_GATEWAY_HEADERS");
-                    env.remove("AGY_LLM_GATEWAY_MODELS");
-                    env.remove("GEMINI_API_KEY");
-                    if (useLocalProxy) {
-                        Log.i(TAG, "Configured Hybrid CloudCode Proxy at http://127.0.0.1:" + gwPort
-                                + "/cloudcode (BYOK coexistence=" + enabled + ", usableProfiles=" + usable.size() + ")");
-                    } else {
-                        Log.i(TAG, "Configured Direct Google HTTP/2 mode (bypassing local CloudCode proxy)");
-                    }
-                } else if (!enabled || usable.isEmpty()) {
-                    // No Google token and no usable key yet: still boot in Gateway mode so the
-                    // app is reachable without Google login (user adds a BYOK key afterwards).
-                    String setupUrl = "http://127.0.0.1:" + gwPort + "/v1";
-                    env.put("AGY_LLM_GATEWAY_URL", setupUrl);
-                    env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
-                    env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-byok-setup");
-                    env.remove("GEMINI_API_KEY");
-                    Log.i(TAG, "Configured No-Login BYOK Setup Gateway at " + setupUrl
-                            + " (enabled=" + enabled + ", usableProfiles=" + usable.size() + ")");
-                } else {
-                    AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
-                            usable, allSpecs, cfg.optString("activeProfileId", ""));
-                    boolean autoFailover = cfg.optBoolean("autoFailover", true);
-                    boolean multiMode = cfg.optBoolean("multiProviderMode", false)
-                            || "multi".equals(cfg.optString("activeProvider", ""));
-
-                    if (AiProfileStore.shouldUseNativeGenAiGateway(usable, activeSpec, autoFailover, multiMode)) {
-                        String localGenAiUrl = "http://127.0.0.1:" + gwPort;
-                        env.put("AGY_LLM_GATEWAY_URL", localGenAiUrl);
-                        env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai");
-                        env.put("AGY_LLM_GATEWAY_API_KEY", "agy-local-genai-router");
-                        if (activeSpec != null && !activeSpec.apiKey.isEmpty()) {
-                            env.put("GEMINI_API_KEY", activeSpec.apiKey);
-                        } else {
-                            env.remove("GEMINI_API_KEY");
-                        }
-                        Log.i(TAG, "Configured Native GenAI Gateway at " + localGenAiUrl
-                                + " (active profile: " + (activeSpec != null ? activeSpec.name : "none") + ")");
-                    } else {
-                        String localOpenAiUrl = "http://127.0.0.1:" + gwPort + "/v1";
-                        env.put("AGY_LLM_GATEWAY_URL", localOpenAiUrl);
-                        env.put("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai");
-                        env.put("AGY_LLM_GATEWAY_API_KEY", multiMode ? "agy-local-multi-router" : "agy-local-router");
-                        env.remove("GEMINI_API_KEY");
-                        Log.i(TAG, "Configured Local AI Failover Gateway at " + localOpenAiUrl
-                                + " (profiles=" + usable.size() + ", multi=" + multiMode + ")");
-                    }
+                String gatewayToken = readPublishedGatewayToken(filesDir);
+                String logMessage = applyEnvironmentState(
+                        cfg, hybridMode, gwPort, gatewayToken, useLocalProxy, env);
+                if (logMessage != null && !logMessage.isEmpty()) {
+                    Log.i(TAG, logMessage);
                 }
             }
             // Record outside synchronized (AiModelManager.class) to preserve global lock order
@@ -780,18 +886,104 @@ public final class AiModelManager {
     private static AiProfileStore.ProfileSpec resolveActiveSpec(List<AiProfileStore.ProfileSpec> usable,
                                                                 List<AiProfileStore.ProfileSpec> allSpecs,
                                                                 String activeProfileId) {
-        if (activeProfileId != null && !activeProfileId.isEmpty()) {
-            for (AiProfileStore.ProfileSpec s : usable) {
-                if (activeProfileId.equals(s.id)) return s;
+        if (usable != null && !usable.isEmpty()) {
+            if (activeProfileId != null && !activeProfileId.isEmpty()) {
+                for (AiProfileStore.ProfileSpec s : usable) {
+                    if (activeProfileId.equals(s.id)) return s;
+                }
             }
+            return usable.get(0);
+        }
+        if (activeProfileId != null && !activeProfileId.isEmpty() && allSpecs != null) {
             for (AiProfileStore.ProfileSpec s : allSpecs) {
                 if (activeProfileId.equals(s.id) && s.enabled) return s;
             }
         }
-        if (!usable.isEmpty()) {
-            return usable.get(0);
-        }
         return (allSpecs != null && !allSpecs.isEmpty()) ? allSpecs.get(0) : null;
+    }
+
+    /**
+     * Resolves the synthetic orchestrator model to a real configured model ID. Prefers the
+     * active usable profile when it has enabled models, otherwise scans usable profiles so an
+     * empty active profile does not mask other configured keys.
+     */
+    static String resolveOrchestratorModelId(JSONObject cfg,
+                                             List<AiProfileStore.ProfileSpec> allSpecs,
+                                             List<AiProfileStore.ProfileSpec> usable) {
+        String activeId = cfg != null ? cfg.optString("activeProfileId", "") : "";
+        AiProfileStore.ProfileSpec active = resolveActiveSpec(usable, allSpecs, activeId);
+        if (active != null && !active.enabledModelIds.isEmpty()) {
+            return active.enabledModelIds.get(0);
+        }
+        if (usable != null) {
+            for (AiProfileStore.ProfileSpec s : usable) {
+                if (s != null && !s.enabledModelIds.isEmpty()) {
+                    return s.enabledModelIds.get(0);
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Extracts the model segment (including any {@code profileId::} prefix) from a GenAI path. */
+    static String extractGatewayGenAiModelFromPath(String cleanPath) {
+        if (cleanPath == null) {
+            return "";
+        }
+        int idx = cleanPath.indexOf("/models/");
+        if (idx < 0) {
+            return "";
+        }
+        String rest = cleanPath.substring(idx + "/models/".length());
+        int qIdx = rest.indexOf('?');
+        if (qIdx >= 0) {
+            rest = rest.substring(0, qIdx);
+        }
+        int slashIdx = rest.indexOf('/');
+        if (slashIdx >= 0) {
+            rest = rest.substring(0, slashIdx);
+        }
+        int actionColon = findGenAiActionColon(rest);
+        if (actionColon >= 0) {
+            rest = rest.substring(0, actionColon);
+        }
+        return rest.trim();
+    }
+
+    /** Rewrites the model segment in a GenAI path, preserving {@code :action} and query string. */
+    static String rewriteGatewayGenAiModelInPath(String cleanPath, String newModelId) {
+        if (cleanPath == null || newModelId == null || newModelId.trim().isEmpty()) {
+            return cleanPath;
+        }
+        int idx = cleanPath.indexOf("/models/");
+        if (idx < 0) {
+            return cleanPath;
+        }
+        int modelStart = idx + "/models/".length();
+        int qIdx = cleanPath.indexOf('?', modelStart);
+        int slashIdx = cleanPath.indexOf('/', modelStart);
+        int segmentEnd = cleanPath.length();
+        if (qIdx >= 0 && qIdx < segmentEnd) segmentEnd = qIdx;
+        if (slashIdx >= 0 && slashIdx < segmentEnd) segmentEnd = slashIdx;
+        String segment = cleanPath.substring(modelStart, segmentEnd);
+        int actionColon = findGenAiActionColon(segment);
+        int modelEnd = actionColon >= 0 ? modelStart + actionColon : segmentEnd;
+        return cleanPath.substring(0, modelStart) + newModelId.trim() + cleanPath.substring(modelEnd);
+    }
+
+    private static int findGenAiActionColon(String segment) {
+        if (segment == null || segment.isEmpty()) {
+            return -1;
+        }
+        int lastColon = segment.lastIndexOf(':');
+        if (lastColon <= 0) {
+            return -1;
+        }
+        // A trailing ':' belonging to the '::' profile separator is not an action delimiter.
+        if (segment.charAt(lastColon - 1) == ':') {
+            return -1;
+        }
+        return lastColon;
     }
 
     private static String normalizeWireProtocol(String rawProtocol, String providerId) {
@@ -1683,10 +1875,10 @@ public final class AiModelManager {
 
             // BYOK-only Hybrid Orchestrator: route the synthetic orchestrator model to a real key.
             if (BYOK_ORCHESTRATOR_MODEL_ID.equals(baseModelId)) {
-                AiProfileStore.ProfileSpec orchSpec = resolveActiveSpec(
-                        filterUsableSpecs(allSpecs), allSpecs, cfg.optString("activeProfileId", ""));
-                if (orchSpec != null && !orchSpec.enabledModelIds.isEmpty()) {
-                    baseModelId = orchSpec.enabledModelIds.get(0);
+                String orchModelId = resolveOrchestratorModelId(
+                        cfg, allSpecs, filterUsableSpecs(allSpecs));
+                if (orchModelId != null && !orchModelId.isEmpty()) {
+                    baseModelId = orchModelId;
                 } else {
                     writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
                     return;
@@ -2006,11 +2198,37 @@ public final class AiModelManager {
             long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
                     AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
 
+            String requestedModel = baseReq.optString("model", "");
+            String baseModelId = requestedModel;
+            String preferredProfileId = null;
+            String preferredProviderId = null;
+            if (BYOK_ORCHESTRATOR_MODEL_ID.equals(baseModelId)) {
+                String orchModelId = resolveOrchestratorModelId(
+                        cfg, allSpecs, filterUsableSpecs(anthSpecs));
+                if (orchModelId != null && !orchModelId.isEmpty()) {
+                    baseModelId = orchModelId;
+                } else {
+                    writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
+                    return;
+                }
+            }
+            if (requestedModel.contains("::")) {
+                int idx = requestedModel.indexOf("::");
+                String prefix = requestedModel.substring(0, idx);
+                baseModelId = requestedModel.substring(idx + 2);
+                if (findSpecById(allSpecs, prefix) != null) {
+                    preferredProfileId = prefix;
+                } else {
+                    preferredProviderId = prefix;
+                }
+            }
+
             AiProfileHealth health = AiProfileHealth.getInstance();
             long nowMs = System.currentTimeMillis();
             List<AiProfileStore.ProfileSpec> anthUsable = filterUsableSpecs(anthSpecs);
             List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
-                    anthSpecs, activeProfileId, null, "anthropic",
+                    anthSpecs, activeProfileId, preferredProfileId,
+                    preferredProviderId != null ? preferredProviderId : "anthropic",
                     autoFailover, health, nowMs);
 
             if (chain.isEmpty()) {
@@ -2024,8 +2242,8 @@ public final class AiModelManager {
 
             AiProfileStore.ProfileSpec primary = chain.get(0);
             AiProfileStore.ProfileSpec configuredActive = findSpecById(anthSpecs, activeProfileId);
-            String requestedModel = baseReq.optString("model", "");
-            boolean isReasoning = AiProfileStore.isReasoningModelId(requestedModel);
+            String originProviderId = preferredProviderId != null ? preferredProviderId : primary.providerId;
+            boolean isReasoning = AiProfileStore.isReasoningModelId(baseModelId);
             StringBuilder failureSummary = new StringBuilder();
             String lastReason = "";
             int lastStatus = 502;
@@ -2034,7 +2252,7 @@ public final class AiModelManager {
                 AiProfileStore.ProfileSpec cand = chain.get(i);
                 JSONObject attemptReq = new JSONObject(baseReq.toString());
                 String targetModel = AiProfileStore.resolveModelForProfile(
-                        cand, requestedModel, primary.providerId, isReasoning);
+                        cand, baseModelId, originProviderId, isReasoning);
                 if (!targetModel.isEmpty()) {
                     attemptReq.put("model", targetModel);
                 }
@@ -2180,11 +2398,38 @@ public final class AiModelManager {
             long cooldownMs = Math.max(30L, cfg.optLong("failoverCooldownSeconds",
                     AiProfileStore.DEFAULT_COOLDOWN_SECONDS)) * 1000L;
 
+            String cleanPath = AiProfileStore.stripGenAiKeyQueryParam(requestPath);
+            String rawRequestedModel = extractGatewayGenAiModelFromPath(cleanPath);
+            String requestedModel = rawRequestedModel;
+            String preferredProfileId = null;
+            String preferredProviderId = null;
+            if (rawRequestedModel.contains("::")) {
+                int idx = rawRequestedModel.indexOf("::");
+                String prefix = rawRequestedModel.substring(0, idx);
+                requestedModel = rawRequestedModel.substring(idx + 2);
+                if (findSpecById(genAiSpecs, prefix) != null
+                        || findSpecById(allSpecs, prefix) != null) {
+                    preferredProfileId = prefix;
+                } else {
+                    preferredProviderId = prefix;
+                }
+            }
+            if (BYOK_ORCHESTRATOR_MODEL_ID.equals(requestedModel)) {
+                String orchModelId = resolveOrchestratorModelId(
+                        cfg, allSpecs, filterUsableSpecs(genAiSpecs));
+                if (orchModelId != null && !orchModelId.isEmpty()) {
+                    requestedModel = orchModelId;
+                } else {
+                    writeHttpJsonError(trackedOut, 400, BYOK_SETUP_ERROR);
+                    return;
+                }
+            }
+
             AiProfileHealth health = AiProfileHealth.getInstance();
             long nowMs = System.currentTimeMillis();
             List<AiProfileStore.ProfileSpec> genAiUsable = filterUsableSpecs(genAiSpecs);
             List<AiProfileStore.ProfileSpec> chain = AiProfileStore.buildCandidateChain(
-                    genAiSpecs, activeProfileId, null, "gemini",
+                    genAiSpecs, activeProfileId, preferredProfileId, preferredProviderId,
                     autoFailover, health, nowMs);
 
             if (chain.isEmpty()) {
@@ -2196,8 +2441,6 @@ public final class AiModelManager {
                 return;
             }
 
-            String cleanPath = AiProfileStore.stripGenAiKeyQueryParam(requestPath);
-            String requestedModel = AiProfileStore.extractGenAiModelFromPath(cleanPath);
             boolean isReasoning = AiProfileStore.isReasoningModelId(requestedModel);
             AiProfileStore.ProfileSpec primary = chain.get(0);
             AiProfileStore.ProfileSpec configuredActive = findSpecById(genAiSpecs, activeProfileId);
@@ -2213,9 +2456,7 @@ public final class AiModelManager {
                 if (!requestedModel.isEmpty()) {
                     targetModel = AiProfileStore.resolveModelForProfile(
                             cand, requestedModel, primary.providerId, isReasoning);
-                    if (!targetModel.isEmpty() && !targetModel.equals(requestedModel)) {
-                        candPath = AiProfileStore.rewriteGenAiModelInPath(cleanPath, targetModel);
-                    }
+                    candPath = rewriteGatewayGenAiModelInPath(cleanPath, targetModel);
                 }
 
                 AttemptResult res = attemptNativeGenAi(cand, candPath, requestBody, cooldownMs, trackedOut);
@@ -3250,95 +3491,174 @@ public final class AiModelManager {
         JSONArray data = new JSONArray();
         try {
             root.put("object", "list");
-            JSONObject cfg = getConfig(context);
-            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
-            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-            boolean multiMode = cfg.optBoolean("multiProviderMode", false)
-                    || "multi".equals(cfg.optString("activeProvider", ""));
-            if (!cfg.optBoolean("enabled", false)) {
-                usable = new ArrayList<>();
-            }
-            if (shouldAdvertiseByokOrchestrator(cfg.optBoolean("enabled", false), usable.size())) {
-                JSONObject orch = new JSONObject();
-                orch.put("id", BYOK_ORCHESTRATOR_MODEL_ID);
-                orch.put("object", "model");
-                orch.put("owned_by", "orchestrator");
-                data.put(orch);
-            }
-
-            if (multiMode) {
-                for (AiProfileStore.ProfileSpec spec : usable) {
-                    for (String rawId : spec.enabledModelIds) {
-                        JSONObject item = new JSONObject();
-                        item.put("id", spec.id + "::" + rawId);
-                        item.put("object", "model");
-                        item.put("owned_by", spec.providerId);
-                        data.put(item);
-                    }
-                }
-            } else if (!usable.isEmpty()) {
-                AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
-                        usable, allSpecs, cfg.optString("activeProfileId", ""));
-                if (activeSpec != null) {
-                    for (String rawId : activeSpec.enabledModelIds) {
-                        JSONObject item = new JSONObject();
-                        item.put("id", rawId);
-                        item.put("object", "model");
-                        item.put("owned_by", activeSpec.providerId);
-                        data.put(item);
-                    }
-                }
-            }
-            if (data.length() == 0) {
-                JSONObject setup = new JSONObject();
-                setup.put("id", BYOK_SETUP_MODEL_ID);
-                setup.put("object", "model");
-                setup.put("owned_by", "byok");
-                data.put(setup);
-            }
             root.put("data", data);
+            JSONObject cfg = getConfig(context);
+            fillLocalModelsListJson(cfg, data);
         } catch (Exception ignored) {
         }
         return root.toString();
     }
 
-    /** Builds a Gemini-compatible /v1beta/models list from the active profile. */
+    static String buildLocalModelsListJson(JSONObject cfg) {
+        JSONObject root = new JSONObject();
+        JSONArray data = new JSONArray();
+        try {
+            root.put("object", "list");
+            root.put("data", data);
+            fillLocalModelsListJson(cfg, data);
+        } catch (Exception ignored) {
+        }
+        return root.toString();
+    }
+
+    private static void fillLocalModelsListJson(JSONObject cfg, JSONArray data) throws Exception {
+        if (cfg == null) {
+            return;
+        }
+        boolean enabled = cfg.optBoolean("enabled", false);
+        List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+        List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+        boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                || "multi".equals(cfg.optString("activeProvider", ""));
+        if (!enabled) {
+            usable = new ArrayList<>();
+        }
+        if (shouldAdvertiseByokOrchestrator(enabled, usable.size())) {
+            JSONObject orch = new JSONObject();
+            orch.put("id", BYOK_ORCHESTRATOR_MODEL_ID);
+            orch.put("object", "model");
+            orch.put("owned_by", "orchestrator");
+            data.put(orch);
+        }
+
+        if (multiMode) {
+            for (AiProfileStore.ProfileSpec spec : usable) {
+                for (String rawId : spec.enabledModelIds) {
+                    JSONObject item = new JSONObject();
+                    item.put("id", spec.id + "::" + rawId);
+                    item.put("object", "model");
+                    item.put("owned_by", spec.providerId);
+                    data.put(item);
+                }
+            }
+        } else if (!usable.isEmpty()) {
+            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                    usable, allSpecs, cfg.optString("activeProfileId", ""));
+            if (activeSpec != null) {
+                for (String rawId : activeSpec.enabledModelIds) {
+                    JSONObject item = new JSONObject();
+                    item.put("id", rawId);
+                    item.put("object", "model");
+                    item.put("owned_by", activeSpec.providerId);
+                    data.put(item);
+                }
+            }
+        }
+        if (data.length() == 0) {
+            JSONObject setup = new JSONObject();
+            setup.put("id", BYOK_SETUP_MODEL_ID);
+            setup.put("object", "model");
+            setup.put("owned_by", "byok");
+            data.put(setup);
+        }
+    }
+
+    /** Builds a Gemini-compatible /v1beta/models list from the active usable profile. */
     public static String buildLocalGenAiModelsListJson(Context context) {
         JSONObject root = new JSONObject();
         JSONArray models = new JSONArray();
         try {
-            JSONObject cfg = getConfig(context);
-            List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
-            List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
-            AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
-                    usable, allSpecs, cfg.optString("activeProfileId", ""));
-            if (activeSpec != null && activeSpec.rawJson != null) {
-                JSONArray mArr = activeSpec.rawJson.optJSONArray("models");
-                if (mArr != null) {
-                    for (int i = 0; i < mArr.length(); i++) {
-                        JSONObject m = mArr.optJSONObject(i);
-                        if (m == null || !m.optBoolean("enabled", true)) continue;
-                        String rawId = m.optString("modelId", "").trim();
-                        if (rawId.isEmpty()) continue;
-                        JSONObject item = new JSONObject();
-                        item.put("name", rawId.startsWith("models/") ? rawId : "models/" + rawId);
-                        item.put("displayName", m.optString("displayName", rawId));
-                        long pInputLimit = m.optLong("maxTokens", 1048576L);
-                        item.put("inputTokenLimit", pInputLimit);
-                        item.put("outputTokenLimit", capPublishedMaxOutputTokens(
-                                m.optLong("maxOutputTokens", 65536L), pInputLimit));
-                        JSONArray methods = new JSONArray();
-                        methods.put("generateContent");
-                        methods.put("streamGenerateContent");
-                        item.put("supportedGenerationMethods", methods);
-                        models.put(item);
-                    }
-                }
-            }
             root.put("models", models);
+            JSONObject cfg = getConfig(context);
+            fillLocalGenAiModelsListJson(cfg, models);
         } catch (Exception ignored) {
         }
         return root.toString();
+    }
+
+    static String buildLocalGenAiModelsListJson(JSONObject cfg) {
+        JSONObject root = new JSONObject();
+        JSONArray models = new JSONArray();
+        try {
+            root.put("models", models);
+            fillLocalGenAiModelsListJson(cfg, models);
+        } catch (Exception ignored) {
+        }
+        return root.toString();
+    }
+
+    private static void fillLocalGenAiModelsListJson(JSONObject cfg, JSONArray models) throws Exception {
+        if (cfg == null || !cfg.optBoolean("enabled", false)) {
+            return;
+        }
+        List<AiProfileStore.ProfileSpec> allSpecs = AiProfileStore.extractSpecs(cfg);
+        List<AiProfileStore.ProfileSpec> usable = filterUsableSpecs(allSpecs);
+        List<AiProfileStore.ProfileSpec> genAiUsable = new ArrayList<>();
+        for (AiProfileStore.ProfileSpec s : usable) {
+            if ("genai".equals(s.wireProtocol)) {
+                genAiUsable.add(s);
+            }
+        }
+        if (genAiUsable.isEmpty()) {
+            return;
+        }
+        boolean multiMode = cfg.optBoolean("multiProviderMode", false)
+                || "multi".equals(cfg.optString("activeProvider", ""));
+        if (shouldAdvertiseByokOrchestrator(true, genAiUsable.size())) {
+            JSONObject orch = new JSONObject();
+            orch.put("name", "models/" + BYOK_ORCHESTRATOR_MODEL_ID);
+            orch.put("displayName", "Hybrid Orchestrator");
+            orch.put("inputTokenLimit", 1048576L);
+            orch.put("outputTokenLimit", 32768L);
+            JSONArray methods = new JSONArray();
+            methods.put("generateContent");
+            methods.put("streamGenerateContent");
+            orch.put("supportedGenerationMethods", methods);
+            models.put(orch);
+        }
+        String activeProfileId = cfg.optString("activeProfileId", "");
+        AiProfileStore.ProfileSpec activeSpec = resolveActiveSpec(
+                genAiUsable, allSpecs, activeProfileId);
+        if (activeSpec == null || !"genai".equals(activeSpec.wireProtocol)) {
+            activeSpec = genAiUsable.get(0);
+        }
+        if (multiMode) {
+            for (AiProfileStore.ProfileSpec spec : genAiUsable) {
+                appendGenAiProfileModels(models, spec, spec.id + "::");
+            }
+        } else if (activeSpec != null) {
+            appendGenAiProfileModels(models, activeSpec, "");
+        }
+    }
+
+    private static void appendGenAiProfileModels(JSONArray models,
+                                                 AiProfileStore.ProfileSpec spec,
+                                                 String prefix) throws Exception {
+        if (spec == null || spec.rawJson == null) return;
+        JSONArray mArr = spec.rawJson.optJSONArray("models");
+        if (mArr == null) return;
+        for (int i = 0; i < mArr.length(); i++) {
+            JSONObject m = mArr.optJSONObject(i);
+            if (m == null || !m.optBoolean("enabled", true)) continue;
+            String rawId = m.optString("modelId", "").trim();
+            if (rawId.isEmpty()) continue;
+            if (rawId.startsWith("models/")) {
+                rawId = rawId.substring("models/".length());
+            }
+            if (rawId.isEmpty()) continue;
+            JSONObject item = new JSONObject();
+            item.put("name", "models/" + prefix + rawId);
+            item.put("displayName", m.optString("displayName", rawId));
+            long pInputLimit = m.optLong("maxTokens", 1048576L);
+            item.put("inputTokenLimit", pInputLimit);
+            item.put("outputTokenLimit", capPublishedMaxOutputTokens(
+                    m.optLong("maxOutputTokens", 65536L), pInputLimit));
+            JSONArray methods = new JSONArray();
+            methods.put("generateContent");
+            methods.put("streamGenerateContent");
+            item.put("supportedGenerationMethods", methods);
+            models.put(item);
+        }
     }
 
     /**

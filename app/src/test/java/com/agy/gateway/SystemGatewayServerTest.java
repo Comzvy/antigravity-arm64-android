@@ -267,6 +267,40 @@ public final class SystemGatewayServerTest {
                             + "\r\nAuthorization: Bearer " + token + "\r\n\r\n");
             assertContains("200 with bearer token", "HTTP/1.1 200 OK", bearerV1);
 
+            // Valid gateway token header (as injected via AGY_LLM_GATEWAY_HEADERS) reaches
+            // model-discovery routes; missing/wrong credentials stay fail-closed (401).
+            String modelsOk = sendRawHttp(port,
+                    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nX-Agy-Gateway-Token: " + token + "\r\n\r\n");
+            assertContains("200 on /v1/models with gateway header", "HTTP/1.1 200 OK", modelsOk);
+            assertContains("/v1/models lists object", "\"object\":\"list\"", modelsOk);
+
+            String genAiModelsOk = sendRawHttp(port,
+                    "GET /v1beta/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nX-Agy-Gateway-Token: " + token + "\r\n\r\n");
+            assertContains("200 on /v1beta/models with gateway header", "HTTP/1.1 200 OK", genAiModelsOk);
+            assertContains("/v1beta/models lists models", "\"models\"", genAiModelsOk);
+
+            String bearerModels = sendRawHttp(port,
+                    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nAuthorization: Bearer " + token + "\r\n\r\n");
+            assertContains("200 on /v1/models with bearer", "HTTP/1.1 200 OK", bearerModels);
+
+            String googKeyModels = sendRawHttp(port,
+                    "GET /v1beta/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nx-goog-api-key: " + token + "\r\n\r\n");
+            assertContains("200 on /v1beta/models with x-goog-api-key", "HTTP/1.1 200 OK", googKeyModels);
+
+            String wrongGoogKeyHost = sendRawHttp(port,
+                    "GET /v1beta/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nx-goog-api-key: deadbeef\r\n\r\n");
+            assertContains("401 on wrong x-goog-api-key", "HTTP/1.1 401 Unauthorized", wrongGoogKeyHost);
+
+            String wrongBearerHost = sendRawHttp(port,
+                    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                            + "\r\nAuthorization: Bearer deadbeef\r\n\r\n");
+            assertContains("401 on wrong bearer", "HTTP/1.1 401 Unauthorized", wrongBearerHost);
+
             // An empty token file must fail closed instead of authorizing everyone.
             SystemGatewayServer unreadable = new SystemGatewayServer(
                     new File(tmpDir, "no-such-dir"), null, null, 0);
