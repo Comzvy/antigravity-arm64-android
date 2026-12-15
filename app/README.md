@@ -80,7 +80,7 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 ### `com.agy.oauth`
 **Classes:** `OAuthManager`, `CustomTabLauncher`, `OAuthTokenStore`, `AuthUrlMatcher`, `GoogleAccountPool`, `GoogleAccountManager`
 
-- External Chrome Custom Tabs OAuth flow (`prompt=select_account` when adding accounts) and `0600` multi-account OAuth vault (`agy-google-accounts.json`) with manual account switching; `OAuthTokenStore` & `GoogleAccountManager` support the v2.40.0+ unified token path (`jetski-standalone-oauth-token-unified`) with fallback to legacy `jetski-standalone-oauth-token` and clear both (plus `jetski-standalone-oauth-token-unified-session`) on account add/BYOK/remove.
+- External Chrome Custom Tabs OAuth flow (`prompt=select_account` when adding accounts) and `0600` multi-account OAuth vault (`agy-google-accounts.json`) with manual account switching; `OAuthTokenStore` & `GoogleAccountManager` support the v2.40.0+ unified token path (`jetski-standalone-oauth-token-unified`) with fallback to legacy `jetski-standalone-oauth-token`, require and atomically maintain the empty `jetski-standalone-oauth-token-unified-session` companion flag for unified tokens (which `slottedTokenStorage.active()` checks before loading), clear all variants on account add/BYOK/remove, and resume the saved active/previous Google account directly when switching back from local BYOK mode without prompting for a fresh login.
 
 ## UI, WebView & Bridges
 

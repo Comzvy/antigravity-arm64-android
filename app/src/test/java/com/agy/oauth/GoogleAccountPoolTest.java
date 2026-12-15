@@ -306,11 +306,31 @@ public final class GoogleAccountPoolTest {
             assertTrue("legacy fallback detected", OAuthTokenStore.hasTokenInFilesDir(filesDir));
             assertEq("resolves legacy while unified is null placeholder", legacy, OAuthTokenStore.resolveTokenFile(filesDir));
 
-            // Valid unified token takes precedence over legacy
+            // Valid unified token without its companion -unified-session flag is NOT active for the core
             String unifiedTok = "{\"token\":{\"access_token\": \"acc-u\",\"refresh_token\": \"ref-u\"},\"unified\":true,\"id_token_email\": \"u@gmail.com\"}";
             java.nio.file.Files.write(unified.toPath(), unifiedTok.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            assertTrue("unified token detected", OAuthTokenStore.hasTokenInFilesDir(filesDir));
-            assertEq("prefers unified over legacy", unified, OAuthTokenStore.resolveTokenFile(filesDir));
+            assertFalse("unified flag absent", OAuthTokenStore.hasUnifiedSessionFlagInFilesDir(filesDir));
+            assertEq("legacy stays active while unified flag absent", legacy, OAuthTokenStore.activeTokenFileInFilesDir(filesDir));
+            assertTrue("legacy fallback keeps hasToken true", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+            java.nio.file.Files.deleteIfExists(legacy.toPath());
+            assertFalse("unified without session flag hidden by core", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+            assertEq("no active token when only unflagged unified exists", null, OAuthTokenStore.activeTokenFileInFilesDir(filesDir));
+
+            // Creating the companion flag makes the unified token active and preferred
+            assertTrue("ensureUnifiedSessionFlagInFilesDir succeeds", OAuthTokenStore.ensureUnifiedSessionFlagInFilesDir(filesDir));
+            assertTrue("unified session flag exists", session.isFile());
+            assertTrue("unified token detected with flag", OAuthTokenStore.hasTokenInFilesDir(filesDir));
+            assertEq("prefers unified over legacy with flag", unified, OAuthTokenStore.resolveTokenFile(filesDir));
+            assertEq("activeTokenFile returns unified with flag", unified, OAuthTokenStore.activeTokenFileInFilesDir(filesDir));
+            java.nio.file.Files.write(legacy.toPath(), legacyTok.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            // writeUnifiedToken writes both token and session flag atomically
+            java.nio.file.Files.deleteIfExists(unified.toPath());
+            java.nio.file.Files.deleteIfExists(session.toPath());
+            assertTrue("writeUnifiedTokenInFilesDir succeeds", OAuthTokenStore.writeUnifiedTokenInFilesDir(filesDir, unifiedTok));
+            assertTrue("writeUnifiedToken keeps unified file", unified.isFile());
+            assertTrue("writeUnifiedToken creates session flag", session.isFile());
+            assertTrue("hasToken true after writeUnifiedToken", OAuthTokenStore.hasTokenInFilesDir(filesDir));
 
             // deleteTokenFilesInFilesDir removes unified, legacy, and unified-session
             java.nio.file.Files.write(session.toPath(), new byte[0]);
@@ -332,6 +352,42 @@ public final class GoogleAccountPoolTest {
         }
     }
 
+    private static void testLocalByokResumeAccountSelection() {
+        GoogleAccountPool.PoolState state = new GoogleAccountPool.PoolState();
+        long now = 1_796_097_600_000L;
+        GoogleAccountPool.AccountEntry a1 = GoogleAccountPool.upsertToken(
+                state, makeToken("a1@gmail.com", "t1", "r1"), "", now, true);
+        GoogleAccountPool.AccountEntry a2 = GoogleAccountPool.upsertToken(
+                state, makeToken("a2@gmail.com", "t2", "r2"), "", now + 1000L, false);
+        a1.lastUsedAtMs = now + 5000L;
+        a2.lastUsedAtMs = now + 2000L;
+        state.activeAccountId = a2.id;
+
+        // Entering local BYOK remembers the active account and clears active/pending state
+        GoogleAccountPool.markLocalByokEntered(state);
+        assertEq("BYOK clears activeAccountId", "", state.activeAccountId);
+        assertFalse("BYOK clears pendingAddAccount", state.pendingAddAccount);
+        assertEq("BYOK remembers previous account", a2.id, state.previousAccountId);
+
+        // Returning to Google resumes the remembered account without a new OAuth login
+        GoogleAccountPool.AccountEntry resumed = GoogleAccountPool.selectRestoreAccount(state, now + 6000L);
+        assertEq("resumes remembered previous account", a2.id, resumed.id);
+
+        // Without a remembered id, most recently used enabled account is selected
+        state.previousAccountId = "";
+        GoogleAccountPool.AccountEntry recent = GoogleAccountPool.selectRestoreAccount(state, now + 6000L);
+        assertEq("falls back to most recently used account", a1.id, recent.id);
+
+        // Disabled most-recent account is skipped
+        a1.enabled = false;
+        GoogleAccountPool.AccountEntry skippedDisabled = GoogleAccountPool.selectRestoreAccount(state, now + 6000L);
+        assertEq("skips disabled most-recent account", a2.id, skippedDisabled.id);
+
+        // Empty/non-canonical state returns null
+        assertEq("empty pool returns null", null,
+                GoogleAccountPool.selectRestoreAccount(new GoogleAccountPool.PoolState(), now));
+    }
+
     public static void main(String[] args) throws Exception {
         testTokenValidationAndEmailExtraction();
         testUpsertDeduplicationAndPriority();
@@ -340,6 +396,7 @@ public final class GoogleAccountPoolTest {
         testClaudeGuardAndPerModelSelection();
         testResolveActiveMetadataTarget();
         testUnifiedAndLegacyTokenStoreResolution();
+        testLocalByokResumeAccountSelection();
         System.out.println("GoogleAccountPoolTest: ALL " + passed + " ASSERTIONS PASSED");
     }
 }

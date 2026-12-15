@@ -488,6 +488,64 @@ public final class GoogleAccountPool {
     }
 
     /**
+     * Records that the user entered local No-Login BYOK mode: remembers the previously
+     * active account so returning to Google can resume it directly without a fresh login,
+     * then clears the active account and any pending add-account flag.
+     */
+    public static void markLocalByokEntered(PoolState state) {
+        if (state == null) {
+            return;
+        }
+        String active = state.activeAccountId != null ? state.activeAccountId.trim() : "";
+        if (!active.isEmpty()) {
+            state.previousAccountId = active;
+        }
+        state.activeAccountId = "";
+        state.pendingAddAccount = false;
+    }
+
+    /**
+     * Selects the saved Google account to resume when switching back from BYOK mode:
+     * prefers the active account, then the remembered previous account, then the most
+     * recently used enabled account, then any healthy valid account.
+     */
+    public static AccountEntry selectRestoreAccount(PoolState state, long nowMs) {
+        if (state == null) {
+            return null;
+        }
+        AccountEntry active = findById(state, state.activeAccountId);
+        if (active != null && isValidTokenJson(active.tokenJson)) {
+            return active;
+        }
+        AccountEntry previous = findById(state, state.previousAccountId);
+        if (previous != null && isValidTokenJson(previous.tokenJson)) {
+            return previous;
+        }
+        AccountEntry mostRecent = null;
+        for (AccountEntry entry : state.accounts) {
+            if (entry == null || !entry.enabled || !isValidTokenJson(entry.tokenJson)) {
+                continue;
+            }
+            if (mostRecent == null || entry.lastUsedAtMs > mostRecent.lastUsedAtMs) {
+                mostRecent = entry;
+            }
+        }
+        if (mostRecent != null) {
+            return mostRecent;
+        }
+        AccountEntry healthy = selectNextHealthyAccount(state, "", nowMs);
+        if (healthy != null) {
+            return healthy;
+        }
+        for (AccountEntry entry : state.accounts) {
+            if (entry != null && isValidTokenJson(entry.tokenJson)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Selects the highest-priority enabled account with a valid token that is not
      * {@code excludeAccountId} and not currently in cooldown. Returns {@code null} if none.
      */

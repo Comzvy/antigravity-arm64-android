@@ -742,6 +742,19 @@ public final class AndroidBridge {
         return com.agy.oauth.GoogleAccountManager.beginAddAccount(appContext);
     }
 
+    /**
+     * Resumes the saved active/previous Google account directly (no login prompt)
+     * when switching back from BYOK mode; falls back to the add-account flow only
+     * when no usable saved account token exists.
+     */
+    @JavascriptInterface
+    public String resumeOrAddGoogleAccount(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"switched\":false,\"error\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.oauth.GoogleAccountManager.resumeSavedAccountOrBeginAdd(appContext);
+    }
+
     /** Cancels an in-flight add-account flow and restores the previous account. */
     @JavascriptInterface
     public String cancelAddGoogleAccount(String token) {

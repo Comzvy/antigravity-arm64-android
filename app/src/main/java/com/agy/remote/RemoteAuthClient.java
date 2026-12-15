@@ -637,7 +637,7 @@ public final class RemoteAuthClient {
         if (appContext == null) {
             return null;
         }
-        File file = OAuthTokenStore.tokenFile(appContext);
+        File file = OAuthTokenStore.activeTokenFile(appContext);
         if (file == null || !file.isFile() || file.length() == 0) {
             return null;
         }

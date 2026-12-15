@@ -229,7 +229,9 @@ public final class GoogleAccountManager {
             GoogleAccountPool.PoolState state = loadStateLocked(app);
             syncActiveTokenLocked(app, state, now);
 
-            state.previousAccountId = state.activeAccountId;
+            if (!state.activeAccountId.trim().isEmpty()) {
+                state.previousAccountId = state.activeAccountId.trim();
+            }
             state.pendingAddAccount = true;
             saveStateLocked(app, state);
 
@@ -241,6 +243,31 @@ public final class GoogleAccountManager {
         CloudCodeHybridProxy.clearSwitchedAccountOverride();
         CoreServerService.restartCore(app);
         return getAccountsStatusJson(app);
+    }
+
+    /**
+     * Switches back to the remembered/active saved Google account without a fresh OAuth
+     * login, or starts the add-account flow when no valid saved account exists.
+     */
+    public static String resumeSavedAccountOrBeginAdd(Context context) {
+        if (context == null) {
+            return "{\"ok\":false,\"switched\":false,\"error\":\"null context\"}";
+        }
+        Context app = context.getApplicationContext();
+        String targetId = null;
+        synchronized (LOCK) {
+            long now = System.currentTimeMillis();
+            GoogleAccountPool.PoolState state = loadStateLocked(app);
+            syncActiveTokenLocked(app, state, now);
+            GoogleAccountPool.AccountEntry target = GoogleAccountPool.selectRestoreAccount(state, now);
+            if (target != null && GoogleAccountPool.isValidTokenJson(target.tokenJson)) {
+                targetId = target.id;
+            }
+        }
+        if (targetId != null) {
+            return switchToAccount(app, targetId, "Resumed saved Google account", false);
+        }
+        return beginAddAccount(app);
     }
 
     /**
@@ -311,10 +338,10 @@ public final class GoogleAccountManager {
         }
         Context app = context.getApplicationContext();
         synchronized (LOCK) {
+            long now = System.currentTimeMillis();
             GoogleAccountPool.PoolState state = loadStateLocked(app);
-            syncActiveTokenLocked(app, state, System.currentTimeMillis());
-            state.pendingAddAccount = false;
-            state.activeAccountId = "";
+            syncActiveTokenLocked(app, state, now);
+            GoogleAccountPool.markLocalByokEntered(state);
             saveStateLocked(app, state);
             if (!OAuthTokenStore.deleteTokenFiles(app)) {
                 Log.w(TAG, "Could not delete disk token file when entering BYOK mode");
@@ -674,20 +701,16 @@ public final class GoogleAccountManager {
     }
 
     private static String readDiskTokenLocked(Context app) {
-        for (File file : new File[]{
-                OAuthTokenStore.unifiedTokenFile(app),
-                OAuthTokenStore.legacyTokenFile(app)
-        }) {
-            if (file == null || !file.isFile() || file.length() == 0L) {
-                continue;
+        File file = OAuthTokenStore.activeTokenFile(app);
+        if (file == null || !file.isFile() || file.length() == 0L) {
+            return "";
+        }
+        try (FileInputStream in = new FileInputStream(file)) {
+            String raw = IoUtil.readAll(in, "UTF-8");
+            if (raw != null && GoogleAccountPool.isValidTokenJson(raw)) {
+                return raw;
             }
-            try (FileInputStream in = new FileInputStream(file)) {
-                String raw = IoUtil.readAll(in, "UTF-8");
-                if (raw != null && GoogleAccountPool.isValidTokenJson(raw)) {
-                    return raw;
-                }
-            } catch (Exception ignored) {
-            }
+        } catch (Exception ignored) {
         }
         return "";
     }
@@ -696,17 +719,19 @@ public final class GoogleAccountManager {
         if (!GoogleAccountPool.isValidTokenJson(tokenJson)) {
             return false;
         }
-        File unified = OAuthTokenStore.unifiedTokenFile(app);
-        if (unified == null) {
+        if (!OAuthTokenStore.writeUnifiedToken(app, tokenJson)) {
+            Log.w(TAG, "Failed to write disk OAuth token");
             return false;
         }
-        try {
-            File parent = unified.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            AtomicFileWriter.writeText(unified, tokenJson);
+        File unified = OAuthTokenStore.unifiedTokenFile(app);
+        if (unified != null && unified.isFile()) {
             applyPrivateMode(unified);
+        }
+        File session = OAuthTokenStore.unifiedSessionFile(app);
+        if (session != null && session.isFile()) {
+            applyPrivateMode(session);
+        }
+        try {
             // Keep legacy path consistent if it exists (or remove stale copy).
             File legacy = OAuthTokenStore.legacyTokenFile(app);
             if (legacy != null && legacy.exists() && !legacy.delete()) {
@@ -715,8 +740,8 @@ public final class GoogleAccountManager {
             }
             return true;
         } catch (Exception e) {
-            Log.w(TAG, "Failed to write disk OAuth token: " + e.getMessage());
-            return false;
+            Log.w(TAG, "Failed to sync legacy disk OAuth token: " + e.getMessage());
+            return true;
         }
     }
 

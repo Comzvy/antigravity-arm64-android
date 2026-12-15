@@ -43,7 +43,7 @@ agy-fix-paths
 ## 4. Managing Multiple Google Accounts
 
 1. Open **Settings ➔ Account ➔ Google Accounts** (or tap **Saved Accounts** on the sign-in screen).
-2. Tap **+ Add Account** to sign in with an additional Google account via Chrome Custom Tabs.
+2. Tap **+ Add Account** to sign in with an additional Google account via Chrome Custom Tabs; returning from **Use BYOK Only** via **Sign in with Google** automatically resumes the saved active/previous Google account without a fresh login.
 3. Inspect each account's isolated **Weekly** and **5-Hour** quota bars, and tap an account to switch immediately without restarting the core server.
 
 ## 5. Pairing Remote Desktop

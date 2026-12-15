@@ -17,6 +17,7 @@ var LIVE_QUOTA_INTERVAL_MS = 60000;
 var ACCOUNTS_CACHE_TTL_MS = 2500;
 var ACCOUNT_MUTATING_BRIDGE_METHODS = {
   beginAddGoogleAccount: true,
+  resumeOrAddGoogleAccount: true,
   cancelAddGoogleAccount: true,
   switchGoogleAccount: true,
   removeGoogleAccount: true,

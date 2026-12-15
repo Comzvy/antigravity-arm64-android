@@ -2,6 +2,8 @@ package com.agy.oauth;
 
 import android.content.Context;
 
+import com.agy.util.AtomicFileWriter;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +23,87 @@ public final class OAuthTokenStore {
 
     public static File unifiedSessionFile(Context context) {
         return context == null ? null : tokenChild(context.getFilesDir(), OAuthConstants.TOKEN_NAME_UNIFIED_SESSION);
+    }
+
+    /** True when the core's unified-session companion flag file exists on disk. */
+    public static boolean hasUnifiedSessionFlag(Context context) {
+        return context != null && hasUnifiedSessionFlagInFilesDir(context.getFilesDir());
+    }
+
+    static boolean hasUnifiedSessionFlagInFilesDir(File filesDir) {
+        if (filesDir == null) {
+            return false;
+        }
+        File flag = tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED_SESSION);
+        return flag != null && flag.isFile();
+    }
+
+    /**
+     * Creates the empty companion session flag file required by the v2.40.0+ core
+     * {@code slottedTokenStorage.active()} check before it will load the unified token.
+     */
+    public static boolean ensureUnifiedSessionFlag(Context context) {
+        return context != null && ensureUnifiedSessionFlagInFilesDir(context.getFilesDir());
+    }
+
+    static boolean ensureUnifiedSessionFlagInFilesDir(File filesDir) {
+        if (filesDir == null) {
+            return false;
+        }
+        File flag = tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED_SESSION);
+        if (flag == null) {
+            return false;
+        }
+        try {
+            if (flag.isFile()) {
+                return true;
+            }
+            File parent = flag.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                return false;
+            }
+            AtomicFileWriter.writeText(flag, "");
+            return flag.isFile();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Writes the v2.40.0+ unified token JSON and marks the unified session active via
+     * its {@code -unified-session} companion file. Without that flag file the core
+     * treats the unified token as inactive and forces a fresh Google login on restart.
+     */
+    public static boolean writeUnifiedToken(Context context, String tokenJson) {
+        return context != null && writeUnifiedTokenInFilesDir(context.getFilesDir(), tokenJson);
+    }
+
+    static boolean writeUnifiedTokenInFilesDir(File filesDir, String tokenJson) {
+        if (filesDir == null || tokenJson == null || tokenJson.trim().isEmpty()) {
+            return false;
+        }
+        File unified = tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED);
+        if (unified == null) {
+            return false;
+        }
+        try {
+            File parent = unified.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                return false;
+            }
+            AtomicFileWriter.writeText(unified, tokenJson);
+            byte[] expected = tokenJson.getBytes(StandardCharsets.UTF_8);
+            if (!unified.isFile() || unified.length() != expected.length) {
+                return false;
+            }
+            if (!ensureUnifiedSessionFlagInFilesDir(filesDir)) {
+                unified.delete();
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static File legacyTokenFile(Context context) {
@@ -44,21 +127,47 @@ public final class OAuthTokenStore {
         if (filesDir == null) {
             return null;
         }
+        File valid = validTokenFileInFilesDir(filesDir);
+        if (valid != null) {
+            return valid;
+        }
         File unified = tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED);
-        if (hasValidTokenFile(unified)) {
+        if (unified != null && unified.isFile()) {
+            return unified;
+        }
+        File legacy = tokenChild(filesDir, OAuthConstants.TOKEN_NAME);
+        if (legacy != null && legacy.isFile()) {
+            return legacy;
+        }
+        return unified;
+    }
+
+    /**
+     * Returns the token file the core will actually consider active: the unified
+     * token only when its {@code -unified-session} companion flag exists, otherwise
+     * the legacy token file when valid. Returns {@code null} when no active token exists.
+     */
+    static File validTokenFileInFilesDir(File filesDir) {
+        if (filesDir == null) {
+            return null;
+        }
+        File unified = tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED);
+        if (hasValidTokenFile(unified) && hasUnifiedSessionFlagInFilesDir(filesDir)) {
             return unified;
         }
         File legacy = tokenChild(filesDir, OAuthConstants.TOKEN_NAME);
         if (hasValidTokenFile(legacy)) {
             return legacy;
         }
-        if (unified != null && unified.isFile()) {
-            return unified;
-        }
-        if (legacy != null && legacy.isFile()) {
-            return legacy;
-        }
-        return unified;
+        return null;
+    }
+
+    public static File activeTokenFile(Context context) {
+        return context == null ? null : validTokenFileInFilesDir(context.getFilesDir());
+    }
+
+    static File activeTokenFileInFilesDir(File filesDir) {
+        return validTokenFileInFilesDir(filesDir);
     }
 
     /**
@@ -67,17 +176,18 @@ public final class OAuthTokenStore {
      * later overwrites it with the exchanged token, so a mere non-empty check
      * would report success too early and the UI would reload back to login.
      * Callers must poll this.
+     *
+     * <p>When the unified token file is valid, it only counts as active if the
+     * core's {@code -unified-session} companion flag file is present too; otherwise
+     * {@code slottedTokenStorage.active()} hides the unified token and the core
+     * boots logged out.
      */
     public static boolean hasToken(Context context) {
         return context != null && hasTokenInFilesDir(context.getFilesDir());
     }
 
     static boolean hasTokenInFilesDir(File filesDir) {
-        if (filesDir == null) {
-            return false;
-        }
-        return hasValidTokenFile(tokenChild(filesDir, OAuthConstants.TOKEN_NAME_UNIFIED))
-                || hasValidTokenFile(tokenChild(filesDir, OAuthConstants.TOKEN_NAME));
+        return validTokenFileInFilesDir(filesDir) != null;
     }
 
     /** Deletes both unified and legacy token files (and the unified session marker). */

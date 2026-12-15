@@ -70,7 +70,7 @@ flowchart LR
 
 ### 3. Multi-Account Google OAuth & Live Quota
 
-- **Non-Destructive Multi-Account Vault:** Signs in through Chrome Custom Tabs (`prompt=select_account`) via `antigravity://` deep links and stores tokens in `<filesDir>/.gemini/agy-google-accounts.json` with `0600` permissions (`GoogleAccountManager`, `GoogleAccountPool`).
+- **Non-Destructive Multi-Account Vault:** Signs in through Chrome Custom Tabs (`prompt=select_account`) via `antigravity://` deep links and stores tokens in `<filesDir>/.gemini/agy-google-accounts.json` with `0600` permissions (`GoogleAccountManager`, `GoogleAccountPool`). Entering local BYOK mode remembers the active account (`previousAccountId`), and switching back to Google via **Sign in with Google** resumes the saved active/previous account directly (writing the unified token plus the required empty `jetski-standalone-oauth-token-unified-session` companion flag) rather than forcing a fresh OAuth login.
 - **Manual Seamless Switching:** Unlike destructive logout/login flows, switching accounts updates the active OAuth token and `cloudaicompanionProject` dynamically inside `CloudCodeHybridProxy`—taking effect immediately without restarting `language_server` or revoking refresh tokens.
 - **Isolated Quota Tracking:** Displays per-model **Weekly** and **5-Hour** remaining quota windows inside the **Google Accounts** sheet.
 
