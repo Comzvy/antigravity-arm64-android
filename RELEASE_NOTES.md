@@ -2,6 +2,19 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.40.5
+
+App release `v2.40.5` (`versionCode 49`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.5` directly.
+
+- **BYOK Context Window Parsing & Manual Max Context Editor:** `AiModelManager` now parses `context_window` / `contextWindow` / `max_context_window` / `context_length` / `max_context_length` / `max_input_tokens` from `/v1/models` for BYOK providers (e.g. an OpenGateway 1M window becomes 960k effective), while keeping the 32768 output cap. Added a manual **Max ctx** input to the Edit Profile modal with positive-integer validation, live meta updates, invalid styling, and dirty tracking. Extended `HybridProxyTest` and web selftest coverage.
+- **256k Checkpoint Clamp Bypass (`GOOGLE_EVERGREEN`):** BYOK catalog entries now publish `API_PROVIDER_GOOGLE_EVERGREEN` (with `MODEL_PROVIDER_GOOGLE`) so `liblanguage_server` `utils.GetCheckpointConfig` uses `GetDefaultCheckpointConfigForModel` (`maxTokens - min(maxOutputTokens, 40000)`) instead of the 256k Gemini/Vertex clamp, while preserving Gemini target semantics and the 32768 `maxOutputTokens` cap. Mirrored in the shipped remote `byok-proxy.mjs` and the desktop proxy, with `HybridProxyTest` and desktop proxy coverage.
+- **Pure BYOK Gateway Authentication & Unified Model Discovery:** `AiModelManager` reads per-boot `logs/gateway.token` fresh each launch and injects `X-Agy-Gateway-Token` via `AGY_LLM_GATEWAY_HEADERS` for setup, single/multi OpenAI, and native GenAI branches so `language_server` model discovery/inference pass the fail-closed gateway auth. Hybrid mode and missing-token branches stay fail-closed, and stale gateway override env vars are cleared. Added GenAI `/v1beta/models` parity (orchestrator + multi `specId::rawId`), shared orchestrator resolution, and `specId::` prefix routing in the OpenAI/Anthropic/GenAI proxies. Added `GatewayAuthEnvTest` and extended `SystemGatewayServerTest`.
+- **OAuth Unified Session Flag & Resume Saved Account from BYOK:** `OAuthTokenStore` now requires and atomically maintains the empty `jetski-standalone-oauth-token-unified-session` companion flag for unified tokens (which `slottedTokenStorage.active()` checks before loading), treats a unified token as active only when that flag exists (falling back to the legacy token), and clears all variants on account add/BYOK/remove. Entering local No-Login BYOK mode remembers the active account, and switching back to Google via **Sign in with Google** resumes the saved active/previous account directly via `AndroidBridge.resumeOrAddGoogleAccount` / `GoogleAccountManager.resumeSavedAccountOrBeginAdd` without forcing a fresh login. Extended `GoogleAccountPoolTest` and synced docs.
+- **Runtime Binary Refresh:** Rebuilt `env/overlay/bin/agy-upgrade` at `2.40.5` through the DT_RUNPATH scrub wrapper with verified ELF hygiene (0x4000 PT_LOAD alignment, `BIND_NOW` full RELRO, no RPATH/RUNPATH, zero ARMv8.1+ LSE atomics).
+- **Tests:** Added `GatewayAuthEnvTest` and extended `SystemGatewayServerTest`, `HybridProxyTest`, `GoogleAccountPoolTest`, `web/tests/selftest.sh`, and `tools/desktop-byok-proxy/test.mjs`.
+
+---
+
 ## v2.40.4
 
 App release `v2.40.4` (`versionCode 48`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.4` directly.
