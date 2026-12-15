@@ -606,6 +606,12 @@ async function run() {
       assert.ok(huge, `${label}: 1M model injected`);
       assert.equal(huge.maxTokens, 1048576, `${label}: maxTokens stays 1048576`);
       assert.equal(huge.maxOutputTokens, 32768, `${label}: maxOutputTokens capped at 32768`);
+      assert.equal(
+        huge.apiProvider,
+        'API_PROVIDER_GOOGLE_EVERGREEN',
+        `${label}: apiProvider avoids liblanguage_server 256k Gemini clamp`,
+      );
+      assert.equal(huge.modelProvider, 'MODEL_PROVIDER_GOOGLE', `${label}: modelProvider stays Google`);
       assert.ok(
         huge.maxTokens - 40000 <= huge.maxTokens - huge.maxOutputTokens,
         `${label}: MaxTokenLimit fits contextWindow - maxOutputTokens`,
@@ -614,6 +620,7 @@ async function run() {
       const sane = root.models[`${keyPrefix}sane`];
       assert.equal(sane.maxOutputTokens, 4096, `${label}: 8192/4096 maxOutputTokens unchanged`);
       assert.equal(sane.maxTokens, 8192, `${label}: 8192/4096 maxTokens unchanged`);
+      assert.equal(sane.apiProvider, 'API_PROVIDER_GOOGLE_EVERGREEN', `${label}: sane apiProvider is EVERGREEN`);
 
       const zeroOut = root.models[`${keyPrefix}zero-out`];
       assert.equal(zeroOut.maxOutputTokens, 16384, `${label}: 16384/0 falls back to 16384`);
@@ -622,6 +629,12 @@ async function run() {
       assert.ok(orch, `${label}: synthetic Orchestrator injected`);
       assert.equal(orch.maxOutputTokens, 32768, `${label}: Orchestrator maxOutputTokens == 32768`);
       assert.equal(orch.maxTokens, 1048576, `${label}: Orchestrator maxTokens stays 1048576`);
+      assert.equal(
+        orch.apiProvider,
+        'API_PROVIDER_GOOGLE_EVERGREEN',
+        `${label}: Orchestrator apiProvider avoids 256k Gemini clamp`,
+      );
+      assert.equal(orch.modelProvider, 'MODEL_PROVIDER_GOOGLE', `${label}: Orchestrator modelProvider stays Google`);
     }
   });
 

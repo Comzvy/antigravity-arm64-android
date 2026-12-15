@@ -1847,6 +1847,10 @@ public final class HybridProxyTest {
                 1048576L, 1048576L, "API Key", false);
         assertEq("huge ctx maxTokens stays 1048576", 1048576L, huge.getLong("maxTokens"));
         assertEq("huge maxOutputTokens capped at 32768", 32768L, huge.getLong("maxOutputTokens"));
+        assertEq("catalog apiProvider avoids 256k Gemini clamp",
+                "API_PROVIDER_GOOGLE_EVERGREEN", huge.getString("apiProvider"));
+        assertEq("catalog modelProvider stays Google",
+                "MODEL_PROVIDER_GOOGLE", huge.getString("modelProvider"));
         assertEq("huge: MaxTokenLimit fits ctx - maxOutputTokens",
                 Boolean.TRUE,
                 1048576L - 40000L <= 1048576L - huge.getLong("maxOutputTokens"));
@@ -1856,6 +1860,8 @@ public final class HybridProxyTest {
                 "Sane", "MODEL_PLACEHOLDER_M211", false, true, 8192L, 4096L, "API Key", false);
         assertEq("8192/4096 maxOutputTokens unchanged", 4096L, normal.getLong("maxOutputTokens"));
         assertEq("8192/4096 maxTokens unchanged", 8192L, normal.getLong("maxTokens"));
+        assertEq("sane apiProvider is EVERGREEN",
+                "API_PROVIDER_GOOGLE_EVERGREEN", normal.getString("apiProvider"));
 
         // Case 3: maxOutputTokens <= 0 falls back to 16384 (cap is a no-op at 16384).
         org.json.JSONObject zeroOut = CloudCodeHybridProxy.buildCatalogModelEntry(
@@ -1870,6 +1876,10 @@ public final class HybridProxyTest {
                 true, true, 1048576L, 32768L, "Hybrid", false);
         assertEq("orchestrator maxOutputTokens == 32768", 32768L, orch.getLong("maxOutputTokens"));
         assertEq("orchestrator maxTokens stays 1048576", 1048576L, orch.getLong("maxTokens"));
+        assertEq("orchestrator apiProvider avoids 256k Gemini clamp",
+                "API_PROVIDER_GOOGLE_EVERGREEN", orch.getString("apiProvider"));
+        assertEq("orchestrator modelProvider stays Google",
+                "MODEL_PROVIDER_GOOGLE", orch.getString("modelProvider"));
 
         // Case 4b: guard the production call site itself, so the 65536 regression cannot come back
         // even though the builder would clamp it anyway.

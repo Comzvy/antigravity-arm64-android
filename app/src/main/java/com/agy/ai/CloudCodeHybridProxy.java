@@ -1448,7 +1448,10 @@ public final class CloudCodeHybridProxy {
         JSONObject info = new JSONObject();
         info.put("displayName", displayName);
         info.put("model", modelEnumName);
-        info.put("apiProvider", "API_PROVIDER_GOOGLE_GEMINI");
+        // liblanguage_server utils.GetCheckpointConfig clamps GOOGLE_VERTEX/GOOGLE_GEMINI/ANTHROPIC_VERTEX
+        // to 256000 tokens. EVERGREEN falls through to GetDefaultCheckpointConfigForModel (maxTokens - 40000)
+        // while still being treated as a Gemini target by IsGeminiTarget/resolveAPIProvider.
+        info.put("apiProvider", "API_PROVIDER_GOOGLE_EVERGREEN");
         info.put("modelProvider", "MODEL_PROVIDER_GOOGLE");
         info.put("supportsThinking", supportsThinking);
         info.put("supportsImages", supportsImages);

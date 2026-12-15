@@ -3791,7 +3791,10 @@ function buildCatalogModelEntry({
   const info = {
     displayName,
     model: modelEnumName,
-    apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+    // liblanguage_server utils.GetCheckpointConfig clamps GOOGLE_VERTEX/GOOGLE_GEMINI/ANTHROPIC_VERTEX
+    // to 256000 tokens. EVERGREEN uses GetDefaultCheckpointConfigForModel (maxTokens - 40000)
+    // while preserving Gemini target semantics in IsGeminiTarget/resolveAPIProvider.
+    apiProvider: 'API_PROVIDER_GOOGLE_EVERGREEN',
     modelProvider: 'MODEL_PROVIDER_GOOGLE',
     supportsThinking: Boolean(supportsThinking),
     supportsImages: true,
