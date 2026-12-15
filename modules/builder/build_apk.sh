@@ -16,6 +16,22 @@ elif [ -d "/data/user/0/com.agy/files" ] && [ -w "/data/user/0/com.agy/files" ];
     export HOME="/data/user/0/com.agy/files"
     export PATH="/data/user/0/com.agy/files/usr/bin:$PATH"
 fi
+
+# Auto-discover JDK bin when javac/java are installed under JAVA_HOME or $PREFIX/lib/jvm
+if ! command -v javac >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then
+    for jvm_bin in \
+        "${JAVA_HOME:-}/bin" \
+        "${PREFIX:-}/lib/jvm"/*/bin \
+        "${HOME:-}/usr/lib/jvm"/*/bin \
+        /data/user/0/com.agy.dev/files/usr/lib/jvm/*/bin \
+        /data/user/0/com.agy/files/usr/lib/jvm/*/bin; do
+        if [ -x "$jvm_bin/javac" ] && [ -x "$jvm_bin/java" ]; then
+            export PATH="$jvm_bin:$PATH"
+            export JAVA_HOME="${JAVA_HOME:-$(cd "$jvm_bin/.." && pwd)}"
+            break
+        fi
+    done
+fi
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
 
@@ -41,16 +57,28 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --prefix)
+            if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "[ERROR] $1 requires a prefix value" >&2
+                exit 2
+            fi
             export CUSTOM_PREFIX="$2"
             shift 2
             ;;
         --out|-o)
+            if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "[ERROR] $1 requires an output APK path" >&2
+                exit 2
+            fi
             export CUSTOM_OUT="$2"
             shift 2
             ;;
+        --help|-h)
+            echo "Usage: bash build.sh [--dev|-d] [--bypass|--no-bypass] [--prefix <name>] [--out|-o <apk_path>]"
+            exit 0
+            ;;
         *)
-            echo "[WARNING] Unknown argument: $1" >&2
-            shift
+            echo "[ERROR] Unknown argument: $1" >&2
+            exit 2
             ;;
     esac
 done

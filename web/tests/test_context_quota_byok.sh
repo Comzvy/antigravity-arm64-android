@@ -985,6 +985,12 @@ async function run() {
     'QQd must compute effective Hybrid quota option (_agQS) for planner/executor');
   assert.ok(patchedMain.includes('I7a=(0,H.useMemo)(()=>{if(q&&(ed||r))return!0;try{var _hc=null;'),
     'pWd send guard must evaluate Hybrid planner/executor BYOK bypass');
+  assert.ok(patchedMain.includes('_agMo=vl(XA)'),
+    'pWd send guard must subscribe to modelOptions via vl(XA)');
+  assert.ok(patchedMain.includes('_pc=Jb?.plannerConfig'),
+    'pWd send guard must read Jb.plannerConfig instead of dead ia.planModel');
+  assert.ok(!patchedMain.includes('ia.planModel'),
+    'pWd send guard must not reference dead v2.41.1 ia.planModel');
   assert.ok(patchedMain.includes('_agOrchOpt=(function(){if(_agHybOn){'),
     'Hybrid orchestrator option must prefer synthetic Hybrid option when available');
 
@@ -1025,16 +1031,53 @@ async function run() {
     'Hybrid OFF keeps selected model quota target'
   );
 
-  // Behavioral model of pWd Wke hybrid bypass decision.
-  const hybridBypass = ({ hybridOn, plannerIsOrch, selectedHybridOrModel, bothByok, quotaCode }) => {
-    if (hybridOn && plannerIsOrch && (selectedHybridOrModel || bothByok)) return true;
-    return !quotaCode;
+  // Behavioral model of pWd I7a hybrid send-guard decision (matches patched main.js).
+  const isOrchOpt = o => !!(o && (o.modelId === 'gemini-pro-orchestrator' || o.modelId === 'gemini-pro-orchestrator-hybrid'));
+  const evalQuotaBlock = (opt, useAiCredits, availCredits, minCredits) => {
+    if (!opt || !opt.quotaInfo || opt.quotaInfo.remainingFraction > 0) return { code: undefined };
+    if (useAiCredits && availCredits !== undefined && minCredits !== undefined && availCredits >= minCredits) {
+      return { code: undefined };
+    }
+    return { code: 'MODEL_QUOTA_LIMIT_EXCEEDED' };
   };
-  assert.equal(hybridBypass({
-    hybridOn: true, plannerIsOrch: true, selectedHybridOrModel: true, bothByok: true, quotaCode: 'QUOTA_EXCEEDED',
-  }), true, 'Hybrid ON + BYOK pair + exhausted native quota must bypass send guard');
-  assert.equal(hybridBypass({
-    hybridOn: false, plannerIsOrch: false, selectedHybridOrModel: false, bothByok: true, quotaCode: 'QUOTA_EXCEEDED',
+  const evalSendGuard = ({
+    hybridOn, va, modelOptions, pm, em, useAiCredits = false, availCredits, minCredits, byokOnly = false,
+  }) => {
+    const isB = v => typeof v === 'number' && v >= 2500 && v <= 2650;
+    const isBO = o => !!(o && (byokOnly || (typeof o.modelId === 'string' && o.modelId.indexOf('agy-byok::') === 0) || isB(o.value)));
+    if (hybridOn && isOrchOpt(va)) {
+      const pO = pm ? modelOptions.find(o => o && o.value === pm) : undefined;
+      const eO = em ? modelOptions.find(o => o && o.value === em) : undefined;
+      const pB = (pm !== 0 && isB(pm)) || isBO(pO);
+      const eB = (em !== 0 && isB(em)) || isBO(eO);
+      if (pB && eB) return true;
+      const gOpts = [pO, eO].filter(o => o && !isBO(o) && !isOrchOpt(o));
+      if (gOpts.length > 0) {
+        return gOpts.every(o => !evalQuotaBlock(o, useAiCredits, availCredits, minCredits).code);
+      }
+      if (va && (va.modelId === 'gemini-pro-orchestrator-hybrid' || va.tagTitle === 'Hybrid')) return true;
+    }
+    return !evalQuotaBlock(va, useAiCredits, availCredits, minCredits).code;
+  };
+  const syntheticHybrid = { value: 2650, modelId: 'gemini-pro-orchestrator-hybrid', tagTitle: 'Hybrid' };
+  const healthyGoogle = { value: 20, modelId: 'gemini-2.5-pro-high', quotaInfo: { remainingFraction: 0.8 } };
+  const exhaustedGoogle = { value: 21, modelId: 'gemini-2.5-pro-exhausted', quotaInfo: { remainingFraction: 0 } };
+  const allModels = [exhaustedOrch, syntheticHybrid, healthyGoogle, exhaustedGoogle, byokPlanner, byokExec];
+  assert.equal(evalSendGuard({
+    hybridOn: true, va: exhaustedOrch, modelOptions: allModels, pm: byokPlanner.value, em: byokExec.value,
+  }), true, 'Hybrid ON + BYOK pair + exhausted native Orchestrator must bypass send guard');
+  assert.equal(evalSendGuard({
+    hybridOn: true, va: exhaustedOrch, modelOptions: allModels, pm: healthyGoogle.value, em: byokExec.value,
+  }), true, 'Hybrid ON + mixed healthy Google planner + BYOK executor must unblock send even when native Orchestrator is exhausted');
+  assert.equal(evalSendGuard({
+    hybridOn: true, va: syntheticHybrid, modelOptions: allModels, pm: exhaustedGoogle.value, em: byokExec.value,
+  }), false, 'Hybrid ON + mixed exhausted Google planner + BYOK executor must honor Google quota even on synthetic Hybrid option');
+  assert.equal(evalSendGuard({
+    hybridOn: true, va: syntheticHybrid, modelOptions: allModels, pm: exhaustedGoogle.value, em: byokExec.value,
+    useAiCredits: true, availCredits: 100, minCredits: 10,
+  }), true, 'Hybrid ON + mixed exhausted Google planner with sufficient AI credits must allow send');
+  assert.equal(evalSendGuard({
+    hybridOn: false, va: exhaustedOrch, modelOptions: allModels, pm: byokPlanner.value, em: byokExec.value,
   }), false, 'Hybrid OFF must still enforce exhausted quota');
 }
 

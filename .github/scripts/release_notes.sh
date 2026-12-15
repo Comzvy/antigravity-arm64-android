@@ -56,11 +56,34 @@ if [ -n "$SIZE_BYTES" ] && [ "$SIZE_BYTES" -gt 0 ]; then
   SIZE_LABEL="$(awk -v b="$SIZE_BYTES" 'BEGIN {printf "%.1f MB", b / 1048576}')"
 fi
 
-PREV="$(GIT_CONFIG_NOSYSTEM=1 git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" tag -l 'v*' --sort=v:refname | awk -v cur="v$V" '
-  $0 == cur { if (prev != "") print prev; found = 1; exit }
-  $0 != "" { prev = $0 }
-  END { if (!found && prev != "" && prev != cur) print prev }
-')"
+PREV="$(GIT_CONFIG_NOSYSTEM=1 git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" tag -l 'v*' --sort=v:refname \
+  | awk -v cur="v$V" -v rn="$REPO_ROOT/RELEASE_NOTES.md" '
+    BEGIN {
+      while ((getline line < rn) > 0) {
+        sub(/[[:space:]]+$/, "", line)
+        if (line ~ /^## v/) {
+          documented[substr(line, 4)] = 1
+        }
+      }
+      close(rn)
+    }
+    $0 == cur {
+      if (prev_doc != "") print prev_doc
+      else if (prev_any != "") print prev_any
+      found = 1
+      exit
+    }
+    $0 != "" {
+      prev_any = $0
+      if (documented[$0]) prev_doc = $0
+    }
+    END {
+      if (!found) {
+        if (prev_doc != "" && prev_doc != cur) print prev_doc
+        else if (prev_any != "" && prev_any != cur) print prev_any
+      }
+    }
+  ')"
 
 IS_LEGACY_SIGNING=0
 if awk -v v="$V" 'BEGIN {

@@ -108,9 +108,23 @@ public final class AppFileProviderTest {
             Path okExternalPrefs = extStorage.resolve("Documents/app/shared_prefs/sample.xml");
             Files.createDirectories(okExternalPrefs.getParent());
             Files.write(okExternalPrefs, "<map/>".getBytes(StandardCharsets.UTF_8));
+            Path okExternalBackupNote = extStorage.resolve("Download/agy-backups.txt");
+            Files.write(okExternalBackupNote, "notes".getBytes(StandardCharsets.UTF_8));
 
             Path aiPrefs = sharedPrefs.resolve("agy_ai_models_prefs.xml");
             Files.write(aiPrefs, "<map><string name=\"key\">secret</string></map>".getBytes(StandardCharsets.UTF_8));
+            Path geminiConfigDir = geminiDir.resolve("config");
+            Files.createDirectories(geminiConfigDir);
+            Path mcpConfig = geminiConfigDir.resolve("mcp_config.json");
+            Files.write(mcpConfig, "{\"mcpServers\":{}}".getBytes(StandardCharsets.UTF_8));
+            Path localLlmConfig = geminiConfigDir.resolve("local_llm_config.json");
+            Files.write(localLlmConfig, "{\"hfToken\":\"hf_secret\"}".getBytes(StandardCharsets.UTF_8));
+            Path agyBackupsDir = filesDir.resolve("agy-backups");
+            Files.createDirectories(agyBackupsDir);
+            Path agyBackupArchive = agyBackupsDir.resolve("latest.tar.gz");
+            Files.write(agyBackupArchive, "archive".getBytes(StandardCharsets.UTF_8));
+            Path bashHistory = filesDir.resolve(".bash_history");
+            Files.write(bashHistory, "export TOKEN=1\n".getBytes(StandardCharsets.UTF_8));
             Path accountsVault = geminiDir.resolve("agy-google-accounts.json");
             Files.write(accountsVault, "{}".getBytes(StandardCharsets.UTF_8));
             Path accountsTmp = geminiDir.resolve("agy-google-accounts.json.tmp");
@@ -137,6 +151,10 @@ public final class AppFileProviderTest {
             Files.createSymbolicLink(symToGateway, gwToken);
             Path symToOutside = filesDir.resolve("escape.txt");
             Files.createSymbolicLink(symToOutside, outsideSecret);
+            Path symToLocalLlm = cacheDir.resolve("local-llm.json");
+            Files.createSymbolicLink(symToLocalLlm, localLlmConfig);
+            Path symToBackup = cacheDir.resolve("backup.tar.gz");
+            Files.createSymbolicLink(symToBackup, agyBackupArchive);
 
             File fFiles = filesDir.toFile();
             File fCache = cacheDir.toFile();
@@ -157,9 +175,19 @@ public final class AppFileProviderTest {
             assertEq("external project shared_prefs allowed",
                     okExternalPrefs.toFile().getCanonicalFile(), resolvedExtPrefs);
 
+            File resolvedExtBackupNote = AppFileProvider.resolveAllowedFile(
+                    okExternalBackupNote.toString(), fFiles, fCache, fAppData, fExt, null, null);
+            assertEq("external Download/agy-backups.txt allowed",
+                    okExternalBackupNote.toFile().getCanonicalFile(), resolvedExtBackupNote);
+
             // 2. Direct sensitive paths blocked
             assertBlocked("shared_prefs dir", sharedPrefs.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("shared_prefs xml", aiPrefs.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked(".gemini/config/mcp_config.json", mcpConfig.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked(".gemini/config/local_llm_config.json", localLlmConfig.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked("agy-backups dir", agyBackupsDir.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked("agy-backups/latest.tar.gz", agyBackupArchive.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked(".bash_history", bashHistory.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked(".gemini/agy-google-accounts.json", accountsVault.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked(".gemini/agy-google-accounts.json.tmp", accountsTmp.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("jetski-standalone-oauth-token", oauthToken.toString(), fFiles, fCache, fAppData, fExt);
@@ -181,6 +209,8 @@ public final class AppFileProviderTest {
             assertBlocked("symlink to shared_prefs", symToPrefs.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("symlink to gateway.token", symToGateway.toString(), fFiles, fCache, fAppData, fExt);
             assertBlocked("symlink outside roots", symToOutside.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked("symlink to local_llm_config.json", symToLocalLlm.toString(), fFiles, fCache, fAppData, fExt);
+            assertBlocked("symlink to agy-backups/latest.tar.gz", symToBackup.toString(), fFiles, fCache, fAppData, fExt);
 
             // 5. Fallback when appDataDir is null still derives parent/shared_prefs from filesDir
             assertBlocked("shared_prefs blocked even with null appDataDir",

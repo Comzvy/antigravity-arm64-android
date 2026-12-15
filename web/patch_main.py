@@ -1437,12 +1437,13 @@ def patch_hybrid_orchestrator(content):
     else:
         print(f"[web-patch] WARNING: tZd hybrid quota pattern did not match (target={qqd_quota_target[:80]!r})", file=sys.stderr)
 
-    # 3a3. Composer send-guard (pWd I7a) must not inherit the exhausted native Orchestrator's
-    #      Google quota when Hybrid Orchestrator is ON with BYOK planner+executor.
+    # 3a3. Composer send-guard (pWd I7a) must evaluate the effective Hybrid planner/executor
+    #      pair: bypass exhausted native Orchestrator quota for BYOK pairs, honor Google quota
+    #      (and AI credits) for mixed pairs, and unblock healthy Google + BYOK mixed pairs.
     pwd_pref_target = 'Da=Dl(jj.USE_AI_CREDITS),Ga=P.get("currentWorkspace")?.workspaceUri,'
     pwd_pref_repl = (
         'Da=Dl(jj.USE_AI_CREDITS),'
-        '_agPm=Cl(jj.ORCHESTRATOR_MODEL,!0)??0,_agEm=Cl(jj.ORCHESTRATOR_EXECUTOR_MODEL,!0)??0,'
+        '_agPm=Cl(jj.ORCHESTRATOR_MODEL,!0)??0,_agEm=Cl(jj.ORCHESTRATOR_EXECUTOR_MODEL,!0)??0,_agMo=vl(XA),'
         'Ga=P.get("currentWorkspace")?.workspaceUri,'
     )
     pwd_wke_target = (
@@ -1453,13 +1454,26 @@ def patch_hybrid_orchestrator(content):
     pwd_wke_repl = (
         'I7a=(0,H.useMemo)(()=>{if(q&&(ed||r))return!0;try{var _hc=null;'
         'try{var _r=localStorage.getItem("agy_hybrid_orchestrator_v1");_hc=_r?JSON.parse(_r):null}catch(_){}'
-        'var _isB=v=>typeof v==="number"&&v>=2500&&v<=2650,'
+        'var _byokOnly=typeof window!=="undefined"&&typeof window.__agIsByokOnlyMode==="function"&&window.__agIsByokOnlyMode()===!0,'
+        '_isB=v=>typeof v==="number"&&v>=2500&&v<=2650,'
+        '_isBO=o=>!!(o&&(_byokOnly||(typeof o.modelId==="string"&&(o.modelId.indexOf("agy-byok::")===0||/^(?:models\\/)?(?:prof_[A-Za-z0-9_-]+|local-huggingface)::/.test(o.modelId)))||_isB(o.value))),'
         '_hv=(_hc&&typeof _hc.enabled==="boolean")?_hc.enabled:((_agPm!==0&&_isB(_agPm))||(_agEm!==0&&_isB(_agEm))),'
-        '_pm=(ia&&typeof ia.planModel==="number")?ia.planModel:_agPm,'
-        '_em=(ia&&typeof ia.executionModel==="number")?ia.executionModel:((ia&&typeof ia.planModel==="number")?ia.planModel:_agEm);'
-        'if(_hv&&fV(va)&&((va&&(va.modelId==="gemini-pro-orchestrator-hybrid"||va.tagTitle==="Hybrid"))||(_isB(_pm)&&_isB(_em))))return!0'
+        '_pc=Jb?.plannerConfig,'
+        '_pm=_agPm!==0?_agPm:((typeof _pc?.planModel==="number"&&_pc.planModel!==va?.value)?_pc.planModel:0),'
+        '_em=_agEm!==0?_agEm:((typeof _pc?.planExecuteConfig?.executionModel==="number")?_pc.planExecuteConfig.executionModel:_pm);'
+        'if(_hv&&fV(va)){'
+        'var _mo=Array.isArray(_agMo)?_agMo:[],'
+        '_pO=_pm?_mo.find(o=>o&&o.value===_pm):void 0,'
+        '_eO=_em?_mo.find(o=>o&&o.value===_em):void 0,'
+        '_pB=(_pm!==0&&_isB(_pm))||_isBO(_pO),'
+        '_eB=(_em!==0&&_isB(_em))||_isBO(_eO);'
+        'if(_pB&&_eB)return!0;'
+        'var _gOpts=[_pO,_eO].filter(o=>o&&!_isBO(o)&&!fV(o));'
+        'if(_gOpts.length>0)return _gOpts.every(o=>!Z5b(o,za===void 0?Ca.useAICredits:Da,Ca.availableCredits,Ca.minimumCreditAmountForUsage)?.code);'
+        'if(va&&(va.modelId==="gemini-pro-orchestrator-hybrid"||va.tagTitle==="Hybrid"))return!0'
+        '}'
         '}catch(_){}return!(va?Z5b(va,za===void 0?Ca.useAICredits:Da,Ca.availableCredits,Ca.minimumCreditAmountForUsage):void 0)?.code},'
-        '[q,ed,r,va,za,Da,Ca.useAICredits,Ca.availableCredits,Ca.minimumCreditAmountForUsage,ia,_agPm,_agEm])'
+        '[q,ed,r,va,za,Da,Ca.useAICredits,Ca.availableCredits,Ca.minimumCreditAmountForUsage,Jb,_agPm,_agEm,_agMo])'
     )
     if pwd_pref_target in content and pwd_wke_target in content:
         content = content.replace(pwd_pref_target, pwd_pref_repl, 1).replace(pwd_wke_target, pwd_wke_repl, 1)

@@ -35,10 +35,11 @@ agy-fix-paths
 ## 3. Configuring BYOK Keys, Failover & Hybrid Orchestrator
 
 1. Open **Settings ➔ Models & Usage** (or **Account**) ➔ **AI Models & API Keys**, or tap **Without Account** on the welcome screen (or **Use API Key** on inline sign-in prompts).
-2. In **Edit Profile**, choose a provider preset (e.g., Gemini API, OpenRouter, Anthropic, Custom Anthropic, or Local Ollama), enter your API key/Base URL, and tap **Test Connection** to verify reachability and discover supported models.
-3. In **Profiles**, enable multiple profiles and drag/order them by priority. When a profile hits quota limits or errors, Antigravity automatically fails over to the next healthy profile.
-4. Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
-5. *(Optional — Desktop & Paired Remote Desktop)* Tap **Export** in **Profiles** to save a passphrase-encrypted `agy-byok-bundle-v1` file (`PBKDF2-SHA256` + `AES-256-GCM`), then import it into the zero-dependency Node.js Desktop Companion BYOK Proxy — see [`tools/desktop-byok-proxy/README.md`](../tools/desktop-byok-proxy/README.md).
+2. In **Edit Profile**, choose a provider preset (e.g., Gemini API, OpenRouter, Anthropic, Custom Anthropic, or Local Ollama), enter your API key/Base URL, tap **Test Connection** to discover supported models, and optionally adjust per-model **Max ctx** (`maxTokens`).
+3. In **Profiles**, enable multiple profiles and press-and-hold any card to drag-and-drop reorder priority. When a profile hits quota limits or errors, Antigravity automatically fails over to the next healthy profile.
+4. Open the **Local HF** tab to install `llama.cpp` and download/run offline ARM64 Hugging Face GGUF models directly on-device via managed `$PREFIX/bin/llama-server`.
+5. Open the **Orchestrator** tab to enable **Hybrid Orchestrator**, pick any combination of **Google Account** and **Custom API Key** models for **Planner** and **Executor**, and inspect the live `Hybrid` pill in the composer.
+6. *(Optional — Desktop & Paired Remote Desktop)* Tap **Export** in **Profiles** to save a passphrase-encrypted `agy-byok-bundle-v1` file (`PBKDF2-SHA256` + `AES-256-GCM`), then import it into the zero-dependency Node.js Desktop Companion BYOK Proxy — see [`tools/desktop-byok-proxy/README.md`](../tools/desktop-byok-proxy/README.md).
 
 ## 4. Managing Multiple Google Accounts
 
@@ -111,8 +112,10 @@ agy-daemon task add --name "Battery Alert" --battery-below 15 --command "agy-not
 agy-daemon task list
 agy-notify cancel -t "Battery Alert"
 
-# Back up / restore agent brain, skills, configs, and pkg manifests across clean installs
-agy-upgrade backup                   # or: agy-upgrade backup --exclude-secrets
+# Back up / restore agent brain, skills, configs, and pkg manifests
+# (credentials/tokens are excluded by default; pass --include-secrets to archive them)
+agy-upgrade backup                                                     # app-private $HOME/agy-backups (in-place upgrades)
+agy-upgrade backup /storage/emulated/0/Documents/antigravity-backup/latest.tar.gz  # survives app uninstall / clean install
 agy-upgrade restore
 ```
 
@@ -125,7 +128,7 @@ agy-upgrade restore
 
 ## Troubleshooting & Upgrades
 
-- **Upgrading without losing data:** Releases `v2.38.3+` install directly over earlier `v2.38.3+` installs while preserving data. If upgrading from `<= v2.38.2` (legacy debug keystore), run `agy-upgrade backup`, uninstall the old app once, install **`v2.38.4+`** directly, and run `agy-upgrade restore`.
+- **Upgrading without losing data:** Releases `v2.38.3+` install directly over earlier `v2.38.3+` installs while preserving data. If upgrading from `<= v2.38.2` (legacy debug keystore), run `agy-upgrade backup` (or on `v2.40.3+` before any clean-install uninstall, pass a shared-storage path such as `agy-upgrade backup /storage/emulated/0/Documents/antigravity-backup/latest.tar.gz` since uninstalling deletes `$HOME`), uninstall the old app once, install **`v2.38.4+`** directly, and run `agy-upgrade restore`.
 - **`Permission denied` running a script in `/storage/emulated/0/`:** Caused by Android's `noexec` mount flag on shared storage. Run `bash your_script.sh` or `python your_script.py` instead of `./your_script.sh`.
 - **`rish: Server is not running`:** Open the Shizuku app and ensure its service is running and authorized for Antigravity (`com.agy`).
 - **Remote Desktop shows offline recovery:** Verify the desktop Antigravity host is awake and connected to the internet, then tap retry on the recovery overlay.

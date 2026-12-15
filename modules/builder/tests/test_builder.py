@@ -8,9 +8,23 @@ import zipfile
 import zlib
 import struct
 import re
+import glob
 import shutil
 import sys
 import os
+
+if shutil.which("javac") is None or shutil.which("java") is None:
+    _jvm_candidates = []
+    if os.environ.get("JAVA_HOME"):
+        _jvm_candidates.append(os.path.join(os.environ["JAVA_HOME"], "bin"))
+    for _base in (os.environ.get("PREFIX"), os.path.join(os.environ.get("HOME", ""), "usr")):
+        if _base:
+            _jvm_candidates.extend(sorted(glob.glob(os.path.join(_base, "lib", "jvm", "*", "bin"))))
+    for _jvm_bin in _jvm_candidates:
+        if os.path.isfile(os.path.join(_jvm_bin, "javac")) and os.path.isfile(os.path.join(_jvm_bin, "java")):
+            os.environ["PATH"] = _jvm_bin + os.pathsep + os.environ.get("PATH", "")
+            os.environ.setdefault("JAVA_HOME", os.path.dirname(_jvm_bin))
+            break
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 BUILDER_DIR = os.path.dirname(TESTS_DIR)
@@ -618,6 +632,19 @@ class TestBuilder(unittest.TestCase):
         self.assertIn("SOURCE TEMPLATE", head)
         self.assertIn("01_gen_config.py", head)
         self.assertIn("config/app.env", head)
+
+    def test_build_apk_rejects_unknown_or_incomplete_flags(self):
+        import subprocess
+        build_apk = os.path.join(BUILDER_DIR, "build_apk.sh")
+
+        res_help = subprocess.run(["bash", build_apk, "--help"], capture_output=True, text=True)
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        self.assertIn("Usage:", res_help.stdout)
+
+        for bad_args in (["--bogus-flag"], ["--out"], ["--prefix"]):
+            res = subprocess.run(["bash", build_apk] + bad_args, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
+            self.assertIn("[ERROR]", res.stderr)
 
 
 if __name__ == "__main__":

@@ -191,10 +191,14 @@ public class AppFileProvider extends ContentProvider {
                     || isSameOrInside(new File(filesDir, "logs/agent_browser.state"), canonical)) {
                 return true;
             }
-            // MCP server definitions carry API keys in "env"/"headers", and the whole
-            // antigravity-app state directory holds conversation and credential data.
+            // MCP server definitions carry API keys in "env"/"headers", local_llm_config.json
+            // stores the Hugging Face token, agy-backups holds archived app state, .bash_history
+            // may contain secrets, and antigravity-app holds conversation/credential data.
             if (isSameOrInside(new File(filesDir, ".gemini/config/mcp_config.json"), canonical)
-                    || isSameOrInside(new File(filesDir, ".gemini/antigravity-app"), canonical)) {
+                    || isSameOrInside(new File(filesDir, ".gemini/config/local_llm_config.json"), canonical)
+                    || isSameOrInside(new File(filesDir, ".gemini/antigravity-app"), canonical)
+                    || isSameOrInside(new File(filesDir, "agy-backups"), canonical)
+                    || isSameOrInside(new File(filesDir, ".bash_history"), canonical)) {
                 return true;
             }
         }
@@ -208,6 +212,8 @@ public class AppFileProvider extends ContentProvider {
                 || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token-unified")
                 || matchesSensitiveFileName(baseName, "jetski-standalone-oauth-token-unified-session")
                 || matchesSensitiveFileName(baseName, "mcp_config.json")
+                || matchesSensitiveFileName(baseName, "local_llm_config.json")
+                || matchesSensitiveFileName(baseName, ".bash_history")
                 || matchesSensitiveFileName(baseName, "gateway.token")
                 || matchesSensitiveFileName(baseName, "agent_browser.state")
                 || matchesSensitiveFileName(baseName, "DevToolsActivePort");

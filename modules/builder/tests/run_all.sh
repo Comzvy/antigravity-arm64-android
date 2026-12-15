@@ -2,6 +2,19 @@
 # run_all.sh - Runs syntax validation and tests for modules/builder.
 set -euo pipefail
 
+if ! command -v javac >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then
+    for jvm_bin in \
+        "${JAVA_HOME:-}/bin" \
+        "${PREFIX:-}/lib/jvm"/*/bin \
+        "${HOME:-}/usr/lib/jvm"/*/bin; do
+        if [ -x "$jvm_bin/javac" ] && [ -x "$jvm_bin/java" ]; then
+            export PATH="$jvm_bin:$PATH"
+            export JAVA_HOME="${JAVA_HOME:-$(cd "$jvm_bin/.." && pwd)}"
+            break
+        fi
+    done
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILDER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 

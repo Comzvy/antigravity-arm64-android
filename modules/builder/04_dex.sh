@@ -2,6 +2,19 @@
 # 04_dex.sh - Converts compiled Java bytecode into classes.dex via D8/R8.
 set -euo pipefail
 
+if ! command -v java >/dev/null 2>&1; then
+    for jvm_bin in \
+        "${JAVA_HOME:-}/bin" \
+        "${PREFIX:-}/lib/jvm"/*/bin \
+        "${HOME:-}/usr/lib/jvm"/*/bin; do
+        if [ -x "$jvm_bin/java" ]; then
+            export PATH="$jvm_bin:$PATH"
+            export JAVA_HOME="${JAVA_HOME:-$(cd "$jvm_bin/.." && pwd)}"
+            break
+        fi
+    done
+fi
+
 DEX_DIR="${1:-$BUILD_DIR/dex}"
 OBJ_DIR="${2:-$BUILD_DIR/obj}"
 R8_JAR="${3:-$TOOLS_DIR/r8.jar}"

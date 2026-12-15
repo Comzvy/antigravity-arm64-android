@@ -15,7 +15,7 @@
 ## Download & Install
 
 **[Download Latest APK (`antigravity-vX.Y.Z-arm64.apk`)](https://github.com/Comzvy/antigravity-arm64-android/releases/latest)** (`com.agy`, port `45157`, `SHA256SUMS.txt` included).  
-**Requirements:** Android 7.0+ (ARM64 / ARMv8.0-A+) · ~130 MB APK · All Files Access *(Microphone, Camera & [Shizuku](https://shizuku.rikka.app/) optional)*.
+**Requirements:** Android 7.0+ (ARM64 / ARMv8.0-A+) · ~142 MB APK · All Files Access *(Microphone, Camera & [Shizuku](https://shizuku.rikka.app/) optional)*.
 
 > [!IMPORTANT]
 > **Upgrading from `<= v2.38.2`?** Official `v2.38.3+` APKs use a dedicated RSA-4096 signing key. Run `agy-upgrade backup`, uninstall the old app, clean-install directly to **`v2.38.4+`**, then run `agy-upgrade restore`. Releases `v2.38.3+` upgrade in place.
@@ -38,10 +38,10 @@ Signer: `CN=Antigravity Android Release, O=Comzvy, C=ID` · RSA-4096 SHA-256: `B
 
 ## Highlights
 
-- **No-Account BYOK, Hybrid Orchestrator & Desktop Proxy:** Boots straight into local Gateway mode (10 provider types, auto-failover) without Google login, pairs **Google Account ⇄ Custom API Key** as Planner & Executor on any plan, bridges Android BYOK keys directly to Remote Desktop (1-tap Loopback or Direct LAN/Tailscale), and exports encrypted `agy-byok-bundle-v1` profiles for the zero-dependency **Desktop Companion BYOK Proxy** ([`tools/desktop-byok-proxy/`](tools/desktop-byok-proxy/README.md)).
+- **No-Account BYOK, Local HF GGUF, Hybrid Orchestrator & Desktop Proxy:** Boots straight into local Gateway mode (10 provider types, hold-and-drag priority failover), runs offline ARM64 Hugging Face GGUF models on-device via managed `$PREFIX/bin/llama-server` (**Local HF** tab), pairs **Google Account ⇄ Custom API Key** as Planner & Executor on any plan, bridges Android BYOK keys directly to Remote Desktop (1-tap Loopback or Direct LAN/Tailscale), and exports encrypted `agy-byok-bundle-v1` profiles for the zero-dependency **Desktop Companion BYOK Proxy** ([`tools/desktop-byok-proxy/`](tools/desktop-byok-proxy/README.md)).
 - **Multi-Account Google OAuth:** Non-destructive `0600` vault with Weekly & 5-Hour quota bars and instant switching without restarting the core server.
 - **Native Bionic Linux, Mobile Terminal & `pkg`:** Official ARM64 `language_server` via bundled glibc + ARMv8.0-A emulation (`liblse_compat.so`) alongside a Termux-compatible Bionic Bash PTY shell, mobile terminal toolbar/touch scroll, native in-place selection & ActionMode Copy/Paste, `termux-clipboard`, and `pkg` manager.
-- **Remote Desktop, Agent Alerts, Media Zoom & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, desktop-style native Android agent notifications (tap to open the conversation), pinch/wheel zoom & pan for images and Mermaid diagrams, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
+- **Remote Desktop, 16-Language i18n, Agent Alerts, Media Zoom & Voice Mode:** Dual-WebView **Android ⇄ Desktop** switcher via QR/link with OAuth auto-refresh, all 16 bundled `chrome.i18n` localization catalogs, desktop-style native Android agent notifications (tap to open the conversation), pinch/wheel zoom & pan for images and Mermaid diagrams, on-device/cloud dictation + Android TTS, and portrait Desktop Mode.
 - **Event-Driven Rust Tools, Catalogue & Shizuku:** Zero-dependency Rust binaries (event-driven `agy-daemon` with `0` idle wakeups, `agy-notify`, `agy-fix-paths`, `agy-upgrade`), 4-tab Catalogue (18 non-Marketplace plugins, 48 skills, 29 MCP servers with auto-categories & live sync), and optional Shizuku `uid=2000` shell (`rish`).
 - **Offline-First Loopback Security & Battery Tuning:** Strict `127.0.0.1` services, `0600` gateway token & SSRF-guarded loopback DNS proxy, env-only CSRF, lease-based WakeLock + adaptive `GOMEMLIMIT` + versioned local asset serving, RSA-4096 v2/v3 signing, and GitHub SLSA attestations.
 

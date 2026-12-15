@@ -2,6 +2,19 @@
 # 03_compile_java.sh - Compiles Java sources and generated classes.
 set -euo pipefail
 
+if ! command -v javac >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then
+    for jvm_bin in \
+        "${JAVA_HOME:-}/bin" \
+        "${PREFIX:-}/lib/jvm"/*/bin \
+        "${HOME:-}/usr/lib/jvm"/*/bin; do
+        if [ -x "$jvm_bin/javac" ] && [ -x "$jvm_bin/java" ]; then
+            export PATH="$jvm_bin:$PATH"
+            export JAVA_HOME="${JAVA_HOME:-$(cd "$jvm_bin/.." && pwd)}"
+            break
+        fi
+    done
+fi
+
 OBJ_DIR="${1:-$BUILD_DIR/obj}"
 GEN_DIR="${2:-$BUILD_DIR/gen}"
 SRC_DIR="${3:-$APP_DIR/src/main/java}"

@@ -11,6 +11,19 @@
 # Without any of those the script keeps the legacy permissive (dev) behaviour.
 set -euo pipefail
 
+if ! command -v java >/dev/null 2>&1; then
+    for jvm_bin in \
+        "${JAVA_HOME:-}/bin" \
+        "${PREFIX:-}/lib/jvm"/*/bin \
+        "${HOME:-}/usr/lib/jvm"/*/bin; do
+        if [ -x "$jvm_bin/java" ]; then
+            export PATH="$jvm_bin:$PATH"
+            export JAVA_HOME="${JAVA_HOME:-$(cd "$jvm_bin/.." && pwd)}"
+            break
+        fi
+    done
+fi
+
 MODE=""
 MODE_SOURCE=""
 POSITIONAL=()

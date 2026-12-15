@@ -25,6 +25,8 @@ const SECRET_EXCLUDE_PATTERNS: &[&str] = &[
     "*api-key*",
     "*apikey*",
     "agy-google-accounts.json",
+    "mcp_config.json",
+    "local_llm_config.json",
     "*.pem",
     "*.key",
     ".bash_history",
@@ -54,6 +56,24 @@ fn parse_backup_args(args: &[String]) -> Result<(Option<String>, bool), String> 
         }
     }
     Ok((dest, exclude_secrets))
+}
+
+fn parse_restore_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut src: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown restore option: {}", s));
+            }
+            _ => {
+                if src.is_some() {
+                    return Err(format!("Unexpected extra restore argument: {}", arg));
+                }
+                src = Some(arg.clone());
+            }
+        }
+    }
+    Ok(src)
 }
 
 fn parse_apply_args(args: &[String]) -> Result<(String, bool), String> {
@@ -1183,6 +1203,14 @@ fn cmd_backup(dest_arg: Option<&str>, exclude_secrets: bool) -> i32 {
     if latest.is_file() {
         println!("[SUCCESS] Updated latest pointer: {}", latest.display());
     }
+    if dest_arg.is_none() {
+        println!(
+            "[NOTE] Saved in app-private storage ({}). Uninstalling the app deletes $HOME; \
+             before a clean-install uninstall, pass a shared-storage path (e.g. agy-upgrade backup {}/latest.tar.gz).",
+            backup_root.display(),
+            LEGACY_BACKUP_ROOT
+        );
+    }
     0
 }
 
@@ -1421,36 +1449,49 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let action = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     let rest = if args.len() > 2 { &args[2..] } else { &[][..] };
-    let code = match action {
-        "backup" => match parse_backup_args(rest) {
-            Ok((dest, exclude_secrets)) => cmd_backup(dest.as_deref(), exclude_secrets),
-            Err(e) => {
-                eprintln!("[ERROR] {}", e);
-                2
+    let code = if matches!(action, "backup" | "restore" | "apply" | "install" | "list" | "status")
+        && rest.iter().any(|a| a == "--help" || a == "-h")
+    {
+        usage();
+        0
+    } else {
+        match action {
+            "backup" => match parse_backup_args(rest) {
+                Ok((dest, exclude_secrets)) => cmd_backup(dest.as_deref(), exclude_secrets),
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    2
+                }
+            },
+            "restore" => match parse_restore_args(rest) {
+                Ok(src) => cmd_restore(src.as_deref()),
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    2
+                }
+            },
+            "apply" | "install" => match parse_apply_args(rest) {
+                Ok((apk, exclude_secrets)) => cmd_apply(&apk, exclude_secrets),
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    2
+                }
+            },
+            "list" => cmd_list(),
+            "status" => cmd_status(),
+            "--version" | "-V" | "version" => {
+                println!("agy-upgrade {}", env!("CARGO_PKG_VERSION"));
+                0
             }
-        },
-        "restore" => cmd_restore(args.get(2).map(|s| s.as_str())),
-        "apply" | "install" => match parse_apply_args(rest) {
-            Ok((apk, exclude_secrets)) => cmd_apply(&apk, exclude_secrets),
-            Err(e) => {
-                eprintln!("[ERROR] {}", e);
-                2
+            "help" | "--help" | "-h" => {
+                usage();
+                0
             }
-        },
-        "list" => cmd_list(),
-        "status" => cmd_status(),
-        "--version" | "-V" | "version" => {
-            println!("agy-upgrade {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
-        "help" | "--help" | "-h" => {
-            usage();
-            0
-        }
-        other => {
-            eprintln!("Unknown command: {}", other);
-            usage();
-            1
+            other => {
+                eprintln!("Unknown command: {}", other);
+                usage();
+                1
+            }
         }
     };
     process::exit(code);
@@ -1820,6 +1861,14 @@ mod tests {
         assert!(parse_apply_args(&s(&[])).is_err());
         assert!(parse_apply_args(&s(&["--bad-flag", "a.apk"])).is_err());
 
+        assert_eq!(parse_restore_args(&s(&[])), Ok(None));
+        assert_eq!(
+            parse_restore_args(&s(&["/tmp/a.tar.gz"])),
+            Ok(Some("/tmp/a.tar.gz".into()))
+        );
+        assert!(parse_restore_args(&s(&["--bogus"])).is_err());
+        assert!(parse_restore_args(&s(&["a", "b"])).is_err());
+
         assert!(is_shared_storage_path(Path::new("/storage/emulated/0/Documents/x.tar.gz")));
         assert!(is_shared_storage_path(Path::new("/sdcard/Download/x.tar.gz")));
         assert!(!is_shared_storage_path(Path::new("/data/user/0/com.agy/files/x.tar.gz")));
@@ -1884,6 +1933,8 @@ mod tests {
         fs::write(home.join(".gemini/agy-google-accounts.json"), b"{\"tok\":\"x\"}").unwrap();
         fs::write(home.join(".gemini/jetski-standalone-oauth-token"), b"oauth-secret").unwrap();
         fs::write(home.join(".gemini/config/.elevenlabs_api_key"), b"key-123").unwrap();
+        fs::write(home.join(".gemini/config/mcp_config.json"), b"{\"mcpServers\":{}}").unwrap();
+        fs::write(home.join(".gemini/config/local_llm_config.json"), b"{\"hfToken\":\"hf_secret\"}").unwrap();
         fs::write(home.join(".gemini/config/settings.json"), b"{\"theme\":\"dark\"}").unwrap();
         fs::write(home.join(".bashrc"), b"export FOO=1\n").unwrap();
         fs::write(home.join(".bash_history"), b"export SECRET=1\n").unwrap();
@@ -1917,6 +1968,8 @@ mod tests {
         assert!(!listed.contains("agy-google-accounts.json"), "leaked accounts: {}", listed);
         assert!(!listed.contains("jetski-standalone-oauth-token"), "leaked oauth: {}", listed);
         assert!(!listed.contains(".elevenlabs_api_key"), "leaked api key: {}", listed);
+        assert!(!listed.contains("mcp_config.json"), "leaked mcp_config.json: {}", listed);
+        assert!(!listed.contains("local_llm_config.json"), "leaked local_llm_config.json: {}", listed);
         assert!(!listed.contains(".bash_history"), "leaked history: {}", listed);
 
         // Default (exclude_secrets = false) is opt-in via --include-secrets and keeps everything.
@@ -1931,6 +1984,8 @@ mod tests {
         let full_listed = list_tar_gz(&full_tar);
         assert!(full_listed.contains("agy-google-accounts.json"));
         assert!(full_listed.contains("jetski-standalone-oauth-token"));
+        assert!(full_listed.contains("mcp_config.json"));
+        assert!(full_listed.contains("local_llm_config.json"));
         assert!(full_listed.contains(".bash_history"));
 
         let _ = fs::remove_dir_all(&root);
