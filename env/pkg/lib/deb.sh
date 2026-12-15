@@ -171,7 +171,7 @@ deb_validate_tar_stream() { # reads raw tar on stdin -- fail closed on unsafe en
                         }
                         if (esc) { bad = 1; next }
                         norm = normalize_abs(target)
-                        allowed_app = "/data/data/" app_id "/files/usr/"
+                        allowed_app = "/data/" "data/" app_id "/files/" "usr/"
                         ok_abs = 0
                         if (norm != "" && index(norm, allowed_app) == 1 && length(norm) > length(allowed_app)) {
                             ok_abs = 1

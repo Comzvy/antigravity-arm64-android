@@ -130,6 +130,161 @@ public final class LocalLlmManager {
         return bin.isFile() && bin.canExecute();
     }
 
+    /**
+     * Builds the canonical {@code pkg} installation/repair command for {@code llama-cpp}
+     * and its shared-library runtime dependencies ({@code openssl}, {@code libcurl}, {@code curl},
+     * {@code libc++}) plus optional GPU backend packages.
+     */
+    static String buildRuntimeInstallCommand(String backend) {
+        String norm = backend != null ? backend.trim().toLowerCase(Locale.US) : "cpu";
+        String extraPkg;
+        if ("vulkan".equals(norm)) {
+            extraPkg = " llama-cpp-backend-vulkan vulkan-loader-android";
+        } else if ("opencl".equals(norm)) {
+            extraPkg = " llama-cpp-backend-opencl ocl-icd";
+        } else {
+            extraPkg = "";
+        }
+        return "pkg update && pkg install openssl libcurl curl libc++ llama-cpp" + extraPkg;
+    }
+
+    /**
+     * Extracts the most recent Android dynamic linker failure line from process output or logs,
+     * or returns an empty string when no linker failure is present.
+     */
+    static String extractLinkerError(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        String[] lines = text.split("\\r?\\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i] != null ? lines[i].trim() : "";
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (line.contains("CANNOT LINK EXECUTABLE")
+                    || line.contains("dlopen failed:")
+                    || (line.contains("library \"") && line.contains("\" not found"))) {
+                return line.length() > 280 ? line.substring(0, 280) : line;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Reads newly appended bytes from {@code logFile} starting at {@code offset}, capped to {@code maxBytes}.
+     */
+    static String readLogFromOffset(File logFile, long offset, int maxBytes) {
+        if (logFile == null || !logFile.isFile() || maxBytes <= 0) {
+            return "";
+        }
+        RandomAccessFile raf = null;
+        try {
+            raf = new RandomAccessFile(logFile, "r");
+            long len = raf.length();
+            long start = Math.max(0L, offset);
+            if (start >= len) {
+                return "";
+            }
+            long avail = len - start;
+            if (avail > maxBytes) {
+                start = len - maxBytes;
+                avail = maxBytes;
+            }
+            int toRead = (int) avail;
+            raf.seek(start);
+            byte[] buf = new byte[toRead];
+            raf.readFully(buf);
+            return new String(buf, UTF_8);
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (raf != null) {
+                try {
+                    raf.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Verifies {@code llama-server --version} links and executes cleanly under {@code $PREFIX/lib}.
+     * Returns an empty string on success or a concise failure message on linker/execution failure.
+     */
+    private static String probeRuntimeExecutable(Context ctx, int timeoutMs) {
+        File prefixDir = getPrefixDir(ctx);
+        File bin = getLlamaServerBinary(ctx);
+        if (!bin.isFile() || !bin.canExecute()) {
+            return "llama-server binary not found or not executable.";
+        }
+        Process proc = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(), "--version");
+            Map<String, String> env = pb.environment();
+            env.put("HOME", ctx.getFilesDir().getAbsolutePath());
+            env.put("PREFIX", prefixDir.getAbsolutePath());
+            env.put("LD_LIBRARY_PATH", new File(prefixDir, "lib").getAbsolutePath());
+            pb.directory(ctx.getFilesDir());
+            pb.redirectErrorStream(true);
+            proc = pb.start();
+
+            final Process pRef = proc;
+            final ByteArrayOutputStream cap = new ByteArrayOutputStream();
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (InputStream in = pRef.getInputStream()) {
+                        byte[] buf = new byte[1024];
+                        int n;
+                        int total = 0;
+                        while ((n = in.read(buf)) != -1) {
+                            int keep = Math.min(n, 16384 - total);
+                            if (keep > 0) {
+                                cap.write(buf, 0, keep);
+                                total += keep;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "AgyLlamaProbe");
+            reader.setDaemon(true);
+            reader.start();
+
+            boolean finished = proc.waitFor(Math.max(2_000, timeoutMs), TimeUnit.MILLISECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                return "Timed out probing llama-server --version.";
+            }
+            try {
+                reader.join(1_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            String out = new String(cap.toByteArray(), UTF_8).trim();
+            String linkerErr = extractLinkerError(out);
+            if (!linkerErr.isEmpty()) {
+                return linkerErr;
+            }
+            int code = proc.exitValue();
+            if (code != 0) {
+                return "llama-server --version exited with code " + code
+                        + (out.isEmpty() ? "" : (": " + (out.length() > 200 ? out.substring(0, 200) : out)));
+            }
+            return "";
+        } catch (Exception e) {
+            return e.getMessage() != null ? e.getMessage() : "Failed to execute llama-server --version";
+        } finally {
+            if (proc != null && isAlive(proc)) {
+                try {
+                    proc.destroyForcibly();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     public static JSONObject getAvailableBackends(Context ctx) {
         JSONObject out = new JSONObject();
         File libDir = new File(getPrefixDir(ctx), "lib");
@@ -552,6 +707,16 @@ public final class LocalLlmManager {
             runtime.put("backends", getAvailableBackends(ctx));
 
             String recentLog = readRecentLogTail(ctx, RECENT_LOG_TAIL_BYTES);
+            String activeLinkerErr = "error".equals(serverState) ? extractLinkerError(lastError) : "";
+            if ("error".equals(serverState)
+                    && activeLinkerErr.isEmpty()
+                    && lastError != null
+                    && lastError.contains("llama-server exited with code")) {
+                activeLinkerErr = extractLinkerError(recentLog);
+            }
+            runtime.put("linkerError", activeLinkerErr);
+            runtime.put("needsRepair", !activeLinkerErr.isEmpty());
+
             JSONObject serverObj = getStatusJsonObject();
             serverObj.put("recentLog", recentLog);
 
@@ -575,86 +740,121 @@ public final class LocalLlmManager {
         return state;
     }
 
+    private static void runPkgRuntimeInstall(Context ctx,
+                                             String normBackend,
+                                             EventEmitter emitter,
+                                             long timeoutMs) throws IOException, InterruptedException {
+        File homeDir = ctx.getFilesDir();
+        File prefixDir = getPrefixDir(ctx);
+        File pkgBin = getPkgBinary(ctx);
+        if (!pkgBin.isFile()) {
+            throw new IOException("Package manager binary not found at " + pkgBin.getAbsolutePath());
+        }
+        String installCmd = buildRuntimeInstallCommand(normBackend);
+        emitEvent(emitter, "install_start", "Running: " + installCmd);
+
+        ProcessBuilder pb = new ProcessBuilder(
+                new File(new File(prefixDir, "bin"), "bash").getAbsolutePath(),
+                "-c",
+                installCmd);
+        Map<String, String> env = pb.environment();
+        env.put("HOME", homeDir.getAbsolutePath());
+        env.put("PREFIX", prefixDir.getAbsolutePath());
+        env.put("PATH", new File(prefixDir, "bin").getAbsolutePath() + ":/system/bin");
+        env.put("LD_LIBRARY_PATH", new File(prefixDir, "lib").getAbsolutePath());
+        pb.directory(homeDir);
+        pb.redirectErrorStream(true);
+
+        final Process proc = pb.start();
+        final AtomicBoolean timedOut = new AtomicBoolean(false);
+        Thread watchdog = null;
+        if (timeoutMs > 0L) {
+            final long waitMs = timeoutMs;
+            watchdog = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (!proc.waitFor(waitMs, TimeUnit.MILLISECONDS)) {
+                            timedOut.set(true);
+                            proc.destroyForcibly();
+                        }
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            }, "AgyLlamaInstallTimeout");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        }
+
+        BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), UTF_8));
+        StringBuilder logBatch = new StringBuilder();
+        long lastEmitMs = 0L;
+        try {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (emitter == null) {
+                    continue;
+                }
+                if (logBatch.length() > 0) {
+                    logBatch.append('\n');
+                }
+                logBatch.append(line);
+                long now = System.currentTimeMillis();
+                if (logBatch.length() >= INSTALL_LOG_BATCH_MAX_CHARS
+                        || (now - lastEmitMs) >= INSTALL_LOG_THROTTLE_MS) {
+                    emitEvent(emitter, "install_log", logBatch.toString());
+                    logBatch.setLength(0);
+                    lastEmitMs = now;
+                }
+            }
+            if (emitter != null && logBatch.length() > 0) {
+                emitEvent(emitter, "install_log", logBatch.toString());
+                logBatch.setLength(0);
+            }
+        } finally {
+            try {
+                br.close();
+            } catch (IOException ignored) {
+            }
+        }
+        int exitCode = proc.waitFor();
+        if (watchdog != null) {
+            watchdog.interrupt();
+        }
+        if (timedOut.get()) {
+            throw new IOException("pkg install timed out after " + (timeoutMs / 1000L) + "s.");
+        }
+        if (exitCode != 0) {
+            throw new IOException("pkg install exited with code " + exitCode);
+        }
+        if (!isRuntimeInstalled(ctx)) {
+            throw new IOException("llama-server binary not found after installation.");
+        }
+        String probeErr = probeRuntimeExecutable(ctx, 10_000);
+        if (!probeErr.isEmpty()) {
+            throw new IOException("llama-server linkage check failed: " + probeErr);
+        }
+    }
+
     public static void installRuntimeAsync(final Context ctx, final String backend, final EventEmitter emitter) {
         if (!INSTALLING.compareAndSet(false, true)) {
             emitEvent(emitter, "install_error", "Runtime installation is already in progress.");
             return;
         }
         final String normBackend = backend != null ? backend.trim().toLowerCase(Locale.US) : "cpu";
-        final String extraPkg;
-        if ("vulkan".equals(normBackend)) {
-            extraPkg = "llama-cpp-backend-vulkan";
-        } else if ("opencl".equals(normBackend)) {
-            extraPkg = "llama-cpp-backend-opencl";
-        } else {
-            extraPkg = "";
-        }
 
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    File homeDir = ctx.getFilesDir();
-                    File prefixDir = getPrefixDir(ctx);
-                    File pkgBin = getPkgBinary(ctx);
-                    if (!pkgBin.isFile()) {
-                        throw new IOException("Package manager binary not found at " + pkgBin.getAbsolutePath());
-                    }
                     if (isProcessAlive()) {
                         emitEvent(emitter, "install_log", "Stopping running llama-server before install/upgrade...");
                         stopServer();
                     }
-                    String installCmd = "pkg update && pkg install llama-cpp"
-                            + (extraPkg.isEmpty() ? "" : " " + extraPkg);
-                    emitEvent(emitter, "install_start", "Running: " + installCmd);
-
-                    ProcessBuilder pb = new ProcessBuilder(
-                            new File(new File(prefixDir, "bin"), "bash").getAbsolutePath(),
-                            "-c",
-                            installCmd);
-                    Map<String, String> env = pb.environment();
-                    env.put("HOME", homeDir.getAbsolutePath());
-                    env.put("PREFIX", prefixDir.getAbsolutePath());
-                    env.put("PATH", new File(prefixDir, "bin").getAbsolutePath() + ":/system/bin");
-                    env.put("LD_LIBRARY_PATH", new File(prefixDir, "lib").getAbsolutePath());
-                    pb.directory(homeDir);
-                    pb.redirectErrorStream(true);
-
-                    Process proc = pb.start();
-                    BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), UTF_8));
-                    StringBuilder logBatch = new StringBuilder();
-                    long lastEmitMs = 0L;
-                    try {
-                        String line;
-                        while ((line = br.readLine()) != null) {
-                            if (logBatch.length() > 0) {
-                                logBatch.append('\n');
-                            }
-                            logBatch.append(line);
-                            long now = System.currentTimeMillis();
-                            if (logBatch.length() >= INSTALL_LOG_BATCH_MAX_CHARS
-                                    || (now - lastEmitMs) >= INSTALL_LOG_THROTTLE_MS) {
-                                emitEvent(emitter, "install_log", logBatch.toString());
-                                logBatch.setLength(0);
-                                lastEmitMs = now;
-                            }
-                        }
-                        if (logBatch.length() > 0) {
-                            emitEvent(emitter, "install_log", logBatch.toString());
-                            logBatch.setLength(0);
-                        }
-                    } finally {
-                        try {
-                            br.close();
-                        } catch (IOException ignored) {
-                        }
-                    }
-                    int exitCode = proc.waitFor();
-                    if (exitCode != 0) {
-                        throw new IOException("pkg install exited with code " + exitCode);
-                    }
-                    if (!isRuntimeInstalled(ctx)) {
-                        throw new IOException("llama-server binary not found after installation.");
+                    runPkgRuntimeInstall(ctx, normBackend, emitter, 0L);
+                    if ("error".equals(serverState) && !extractLinkerError(lastError).isEmpty()) {
+                        lastError = "";
+                        serverState = "stopped";
                     }
                     JSONObject done = new JSONObject();
                     done.put("type", "install_done");
@@ -1039,7 +1239,28 @@ public final class LocalLlmManager {
                         requestedBackend, reasoningBudget, timeoutMs);
                 String usedBackend = requestedBackend;
 
-                if (!started && isGpuBackend(requestedBackend)) {
+                if (!started && !extractLinkerError(lastError).isEmpty()) {
+                    String originalLinkerErr = extractLinkerError(lastError);
+                    if (INSTALLING.compareAndSet(false, true)) {
+                        try {
+                            safeLogW("Detected llama-server linker failure; attempting automatic pkg runtime repair...");
+                            stopServerLocked();
+                            runPkgRuntimeInstall(ctx, requestedBackend, null, 120_000L);
+                            lastError = "";
+                            started = launchAndWaitHealthyLocked(
+                                    ctx, modelFile, targetId, port, ctxSize, threads, kvQuant,
+                                    requestedBackend, reasoningBudget, timeoutMs);
+                        } catch (Exception repairErr) {
+                            safeLogW("Automatic llama-server runtime repair failed: " + repairErr.getMessage());
+                            lastError = "llama-server missing shared library (" + originalLinkerErr
+                                    + "). Connect to the internet and tap Repair / Update Runtime in Local HF.";
+                        } finally {
+                            INSTALLING.set(false);
+                        }
+                    }
+                }
+
+                if (!started && extractLinkerError(lastError).isEmpty() && isGpuBackend(requestedBackend)) {
                     safeLogW("llama-server failed to start with backend=" + requestedBackend + ", falling back to cpu");
                     stopServerLocked();
                     usedBackend = "cpu";
@@ -1130,6 +1351,7 @@ public final class LocalLlmManager {
 
         File logFile = getLogFile(ctx);
         rotateLogIfNeeded(logFile);
+        long logOffsetBefore = logFile.isFile() ? logFile.length() : 0L;
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         Map<String, String> env = pb.environment();
@@ -1151,7 +1373,13 @@ public final class LocalLlmManager {
                     exitCode = proc.exitValue();
                 } catch (Exception ignored) {
                 }
-                lastError = "llama-server exited with code " + exitCode + " (backend=" + backend + "). Check logs/llama-server.log.";
+                String runLog = readLogFromOffset(logFile, logOffsetBefore, 8192);
+                String linkerErr = extractLinkerError(runLog);
+                if (!linkerErr.isEmpty()) {
+                    lastError = "llama-server linker error: " + linkerErr;
+                } else {
+                    lastError = "llama-server exited with code " + exitCode + " (backend=" + backend + "). Check logs/llama-server.log.";
+                }
                 return false;
             }
             if (probeHealth(port)) {

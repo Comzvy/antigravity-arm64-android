@@ -237,8 +237,27 @@ function getRuntimeInfo(data) {
   return {
     installed: installed,
     installing: installing,
-    availableBackends: availableBackends
+    availableBackends: availableBackends,
+    needsRepair: Boolean(rt.needsRepair),
+    linkerError: String(rt.linkerError || '')
   };
+}
+
+function triggerRuntimeInstall(chosenBackend, isRepair) {
+  var chosen = String(chosenBackend || localHfState.selectedBackend || 'cpu').trim().toLowerCase() || 'cpu';
+  localHfState.selectedBackend = chosen;
+  localHfState.runtimeInstalling = true;
+  localHfState.runtimeStatusMsg = (isRepair ? 'Repairing / updating llama.cpp (' : 'Starting llama.cpp (') + chosen + ')...';
+  localHfState.runtimeStatusErr = false;
+  var call = callLocalBridge('installLocalLlmRuntime', chosen);
+  if (!call.available) {
+    localHfState.runtimeInstalling = false;
+    setLocalStatus('err', 'Native Android bridge unavailable.');
+  } else if (call.error) {
+    localHfState.runtimeInstalling = false;
+    setLocalStatus('err', 'Install failed: ' + call.error);
+  }
+  rerenderLocalHf();
 }
 
 function getDownloadedModels(data) {
@@ -1141,19 +1160,7 @@ function renderEngineSection(body, data) {
     installBtn.disabled = localHfState.runtimeInstalling;
     installBtn.textContent = localHfState.runtimeInstalling ? 'Installing...' : 'Install llama.cpp';
     installBtn.addEventListener('click', function () {
-      var chosen = localHfState.selectedBackend || 'cpu';
-      localHfState.runtimeInstalling = true;
-      localHfState.runtimeStatusMsg = 'Starting llama.cpp (' + chosen + ') installation...';
-      localHfState.runtimeStatusErr = false;
-      var call = callLocalBridge('installLocalLlmRuntime', chosen);
-      if (!call.available) {
-        localHfState.runtimeInstalling = false;
-        setLocalStatus('err', 'Native Android bridge unavailable.');
-      } else if (call.error) {
-        localHfState.runtimeInstalling = false;
-        setLocalStatus('err', 'Install failed: ' + call.error);
-      }
-      rerenderLocalHf();
+      triggerRuntimeInstall(localHfState.selectedBackend || 'cpu', false);
     });
     installRow.appendChild(installBtn);
     card.appendChild(installRow);
@@ -1243,6 +1250,62 @@ function renderEngineSection(body, data) {
     var recentLog = (data && data.recentLog)
       ? String(data.recentLog)
       : (data && data.server && data.server.recentLog ? String(data.server.recentLog) : '');
+    var needsRepair = Boolean(rt.needsRepair)
+      || (serverStatus === 'error'
+        && /CANNOT LINK EXECUTABLE|dlopen failed:/i.test(String(srv.lastError || '') + '\n' + String(recentLog || '')));
+
+    if (needsRepair || localHfState.runtimeInstalling || localHfState.runtimeStatusMsg) {
+      if (needsRepair) {
+        var repairHint = document.createElement('div');
+        repairHint.className = 'agy-ai-hint';
+        repairHint.textContent = 'Missing shared library detected for llama-server. Repair / update runtime dependencies (openssl, libcurl, llama-cpp) below.';
+        card.appendChild(repairHint);
+      }
+
+      var repairRow = document.createElement('div');
+      repairRow.className = 'agy-ai-row';
+
+      var repairBackendSel = document.createElement('select');
+      repairBackendSel.className = 'agy-ai-select agy-hf-backend-select';
+      repairBackendSel.setAttribute('aria-label', 'Repair Backend');
+      var availRepairBackends = rt.availableBackends;
+      ['cpu', 'vulkan', 'opencl'].forEach(function (b) {
+        var opt = makeSelectOption(b, b.toUpperCase() + (availRepairBackends.indexOf(b) === -1 && b !== 'cpu' ? ' (optional)' : ''), localHfState.selectedBackend === b);
+        repairBackendSel.appendChild(opt);
+      });
+      repairBackendSel.addEventListener('change', function (ev) {
+        localHfState.selectedBackend = String(ev.target.value || 'cpu');
+      });
+      repairRow.appendChild(repairBackendSel);
+
+      var repairBtn = document.createElement('button');
+      repairBtn.type = 'button';
+      repairBtn.className = 'agy-ai-btn agy-ai-btn-primary';
+      repairBtn.setAttribute('data-agy-hf-repair-runtime', '1');
+      repairBtn.disabled = localHfState.runtimeInstalling;
+      repairBtn.textContent = localHfState.runtimeInstalling ? 'Repairing...' : 'Repair / Update Runtime';
+      repairBtn.addEventListener('click', function () {
+        triggerRuntimeInstall(localHfState.selectedBackend || 'cpu', true);
+      });
+      repairRow.appendChild(repairBtn);
+      card.appendChild(repairRow);
+
+      if (localHfState.runtimeStatusMsg) {
+        var repMsg = document.createElement('div');
+        repMsg.className = 'agy-ai-status ' + (localHfState.runtimeStatusErr ? 'err' : 'ok');
+        repMsg.setAttribute('data-agy-hf-install-status', '1');
+        repMsg.textContent = localHfState.runtimeStatusMsg;
+        card.appendChild(repMsg);
+      }
+      if (localHfState.runtimeLog) {
+        var repLogPre = document.createElement('pre');
+        repLogPre.className = 'agy-hf-log';
+        repLogPre.setAttribute('data-agy-hf-install-log', '1');
+        repLogPre.textContent = localHfState.runtimeLog;
+        card.appendChild(repLogPre);
+      }
+    }
+
     if (recentLog.trim()) {
       var logToggle = document.createElement('button');
       logToggle.type = 'button';
@@ -2012,7 +2075,37 @@ function renderSettingsSection(body, data) {
     { value: 'cpu', label: 'CPU' },
     { value: 'vulkan', label: 'Vulkan' },
     { value: 'opencl', label: 'OpenCL' }
-  ], draft.backend, function (v) { draft.backend = v; });
+  ], draft.backend, function (v) {
+    draft.backend = v;
+    rerenderLocalHf();
+  });
+
+  if (getRuntimeInfo(data).installed) {
+    var rtPkgWrap = document.createElement('div');
+    rtPkgWrap.className = 'agy-hf-field';
+    var rtPkgLbl = document.createElement('label');
+    rtPkgLbl.className = 'agy-ai-hint';
+    rtPkgLbl.textContent = 'Runtime Package & Backends';
+    rtPkgWrap.appendChild(rtPkgLbl);
+
+    var rtPkgRow = document.createElement('div');
+    rtPkgRow.className = 'agy-ai-row';
+    var reinstallBtn = document.createElement('button');
+    reinstallBtn.type = 'button';
+    reinstallBtn.className = 'agy-ai-btn agy-ai-btn-sm';
+    reinstallBtn.setAttribute('data-agy-hf-reinstall-runtime', '1');
+    reinstallBtn.disabled = localHfState.runtimeInstalling;
+    var targetBackendLabel = String(draft.backend || 'cpu').toUpperCase();
+    reinstallBtn.textContent = localHfState.runtimeInstalling
+      ? 'Updating Runtime...'
+      : ('Update / Install ' + targetBackendLabel + ' Runtime');
+    reinstallBtn.addEventListener('click', function () {
+      triggerRuntimeInstall(draft.backend || 'cpu', true);
+    });
+    rtPkgRow.appendChild(reinstallBtn);
+    rtPkgWrap.appendChild(rtPkgRow);
+    card.appendChild(rtPkgWrap);
+  }
 
   addSelectField('Auto-Unload Idle', 'data-agy-hf-idle', [
     { value: 120, label: '2 minutes (120s)' },

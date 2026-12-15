@@ -77,17 +77,11 @@ cmd_update() {
 }
 
 # ---------------------------------------------------------------- install
-install_one() {
-    local name="$1" idx="${2:-1}" entry base line ver arch ess deps pdeps prov fn sha sz url cache
+fetch_one() {
+    local name="$1" idx="${2:-1}" entry base line fn sha sz url cache
     entry="$(index_lookup "$name")"
     [ -n "$entry" ] || die "unknown package: $name"
     base="${entry%%	*}"; line="${entry#*	}"
-    ver="$(printf '%s' "$line" | cut -f2)"
-    arch="$(printf '%s' "$line" | cut -f3)"
-    ess="$(printf '%s' "$line" | cut -f4)"
-    deps="$(printf '%s' "$line" | cut -f5)"
-    pdeps="$(printf '%s' "$line" | cut -f6)"
-    prov="$(printf '%s' "$line" | cut -f7)"
     fn="$(printf '%s' "$line" | cut -f9)"
     sz="$(printf '%s' "$line" | cut -f10)"
     sha="$(printf '%s' "$line" | cut -f11)"
@@ -95,11 +89,35 @@ install_one() {
     url="$(cat "$PKG_INDEX/$base.url")/$fn"
     cache="$PKG_CACHE/$(basename "$fn")"
     fetch "$url" "$sha" "$cache" "$sz" "$idx" || die "$name: fetch failed"
-    local cver; cver="$(deb_field "$cache" Version)"
+    deb_validate_data "$cache" || die "$name: invalid archive data"
+}
+
+unpack_one() {
+    local name="$1" entry line ver arch ess deps pdeps prov fn cache cver old_ver
+    entry="$(index_lookup "$name")"
+    [ -n "$entry" ] || die "unknown package: $name"
+    line="${entry#*	}"
+    ver="$(printf '%s' "$line" | cut -f2)"
+    arch="$(printf '%s' "$line" | cut -f3)"
+    ess="$(printf '%s' "$line" | cut -f4)"
+    deps="$(printf '%s' "$line" | cut -f5)"
+    pdeps="$(printf '%s' "$line" | cut -f6)"
+    prov="$(printf '%s' "$line" | cut -f7)"
+    fn="$(printf '%s' "$line" | cut -f9)"
+    [ -n "$fn" ] || die "$name: no Filename in index"
+    cache="$PKG_CACHE/$(basename "$fn")"
+    [ -f "$cache" ] || die "$name: missing cached archive $cache"
+    cver="$(deb_field "$cache" Version)"
     [ -n "$cver" ] && ver="$cver"
-    printf 'Selecting previously unselected package %s.\n' "$name"
-    printf 'Preparing to unpack .../%s ...\n' "$(basename "$fn")"
-    printf 'Unpacking %s (%s) ...\n' "$name" "$ver"
+    if db_exists "$name"; then
+        old_ver="$(db_get "$name" version)"
+        printf 'Preparing to unpack .../%s ...\n' "$(basename "$fn")"
+        printf 'Unpacking %s (%s) over (%s) ...\n' "$name" "$ver" "${old_ver:-unknown}"
+    else
+        printf 'Selecting previously unselected package %s.\n' "$name"
+        printf 'Preparing to unpack .../%s ...\n' "$(basename "$fn")"
+        printf 'Unpacking %s (%s) ...\n' "$name" "$ver"
+    fi
     deb_extract_data "$cache" "$PREFIX" "${PKG_DEB_STRIP:-6}" || die "$name: extract failed"
     local pkg_files
     pkg_files="$(deb_files "$cache")"
@@ -115,6 +133,10 @@ install_one() {
     # Auto-generate runtime bridge only for newly installed binaries in this package
     pkg_bridge_create "$pkg_files"
     printf 'Setting up %s (%s) ...\n' "$name" "$ver"
+}
+
+install_one() {
+    fetch_one "$1" "${2:-1}" && unpack_one "$1"
 }
 
 cmd_install() {
@@ -138,64 +160,74 @@ cmd_install() {
     printf 'Reading package lists... Done\n'
     printf 'Building dependency tree... Done\n'
 
-    local to_install=() already_installed=()
+    local requested=()
     for name in "${pkgs[@]}"; do
-        if db_exists "$name"; then
-            already_installed+=("$name")
-        else
-            [ -n "$(index_lookup "$name")" ] || [ -n "$(index_provider "$name")" ] \
-                || die "E: Unable to locate package $name"
-            to_install+=("$name")
-        fi
+        [ -n "$(index_lookup "$name")" ] || [ -n "$(index_provider "$name")" ] || db_exists "$name" \
+            || die "E: Unable to locate package $name"
+        requested+=("$name")
     done
-
-    for name in "${already_installed[@]}"; do
-        local cur_ver; cur_ver="$(db_get "$name" version)"
-        printf '%s is already the newest version (%s).\n' "$name" "${cur_ver:-unknown}"
-    done
-
-    if [ "${#to_install[@]}" -eq 0 ]; then
-        printf '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n'
-        return 0
-    fi
 
     local order
-    order="$(resolve "${to_install[@]}")" || die "dependency resolution failed; no packages were installed"
+    order="$(resolve "${requested[@]}")" || die "dependency resolution failed; no packages were installed"
 
-    local new_pkgs=() total_bytes=0
+    local new_pkgs=() upgraded_pkgs=() total_bytes=0 n
     while IFS= read -r n; do
         [ -n "$n" ] || continue
-        if ! db_exists "$n"; then
+        if db_exists "$n"; then
+            upgraded_pkgs+=("$n")
+        else
             new_pkgs+=("$n")
-            local entry line sz
-            entry="$(index_lookup "$n")"
-            if [ -n "$entry" ]; then
-                line="${entry#*	}"
-                sz="$(printf '%s' "$line" | cut -f10)"
-                [ -n "$sz" ] && total_bytes=$((total_bytes + sz))
-            fi
+        fi
+        local entry line sz
+        entry="$(index_lookup "$n")"
+        if [ -n "$entry" ]; then
+            line="${entry#*	}"
+            sz="$(printf '%s' "$line" | cut -f10)"
+            [ -n "$sz" ] && total_bytes=$((total_bytes + sz))
         fi
     done <<EOF
 $order
 EOF
 
-    if [ "${#new_pkgs[@]}" -eq 0 ]; then
+    for name in "${requested[@]}"; do
+        if db_exists "$name" && ! printf '%s\n' "$order" | grep -qxF "$name"; then
+            local cur_ver; cur_ver="$(db_get "$name" version)"
+            printf '%s is already the newest version (%s).\n' "$name" "${cur_ver:-unknown}"
+        fi
+    done
+
+    if [ "${#new_pkgs[@]}" -eq 0 ] && [ "${#upgraded_pkgs[@]}" -eq 0 ]; then
         printf '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n'
         return 0
     fi
 
-    printf 'The following NEW packages will be installed:\n'
-    printf '  %s\n' "${new_pkgs[*]}"
+    if [ "${#new_pkgs[@]}" -gt 0 ]; then
+        printf 'The following NEW packages will be installed:\n'
+        printf '  %s\n' "${new_pkgs[*]}"
+    fi
+    if [ "${#upgraded_pkgs[@]}" -gt 0 ]; then
+        printf 'The following packages will be upgraded:\n'
+        printf '  %s\n' "${upgraded_pkgs[*]}"
+    fi
     if [ "$total_bytes" -gt 0 ]; then
         printf 'Need to get %s of archives.\n' "$(human_size "$total_bytes")"
     fi
 
+    # Phase 1: fetch and validate all archives before unpacking any package so
+    # curl/libcurl/openssl remain untouched while network downloads are active.
     local fetch_idx=0
     while IFS= read -r n; do
         [ -n "$n" ] || continue
-        if db_exists "$n"; then continue; fi
         fetch_idx=$((fetch_idx + 1))
-        install_one "$n" "$fetch_idx"
+        fetch_one "$n" "$fetch_idx"
+    done <<EOF
+$order
+EOF
+
+    # Phase 2: unpack all verified archives in topological dependency order.
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        unpack_one "$n"
     done <<EOF
 $order
 EOF
@@ -254,7 +286,13 @@ EOF
     while IFS= read -r n; do
         [ -n "$n" ] || continue
         idx=$((idx + 1))
-        install_one "$n" "$idx"
+        fetch_one "$n" "$idx"
+    done <<EOF
+$order
+EOF
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        unpack_one "$n"
     done <<EOF
 $order
 EOF

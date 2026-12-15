@@ -1021,5 +1021,66 @@ function makeBaseState(overrides) {
   assert.strictEqual(logNodeBefore, logNodeAfter, 'install_log must update <pre> in-place without tearing down modal DOM');
   assert.ok(logNodeAfter.textContent.includes('Downloading llama-cpp 90%'), 'In-place install log must contain latest line');
 }
+
+// --- 10. Installed runtime linker-error Repair button + Settings backend update button ---
+{
+  const repairCalls = [];
+  const state = {
+    ok: true,
+    runtime: {
+      installed: true,
+      installing: false,
+      needsRepair: true,
+      linkerError: 'CANNOT LINK EXECUTABLE "/usr/bin/llama-server": library "libssl.so.4" not found',
+      backends: { cpu: true, vulkan: false, opencl: false },
+    },
+    server: {
+      state: 'error',
+      running: false,
+      loadedModelId: '',
+      lastError: 'llama-server linker error: CANNOT LINK EXECUTABLE "/usr/bin/llama-server": library "libssl.so.4" not found',
+      recentLog: 'CANNOT LINK EXECUTABLE "/usr/bin/llama-server": library "libssl.so.4" not found',
+    },
+    device: { totalRamMb: 7577, availRamMb: 1945, freeStorageMb: 15155 },
+    settings: { contextSize: 8192, kvCacheQuant: 'q4_0', backend: 'cpu', idleTimeoutSec: 300, compactLocalPrompt: true },
+    catalog: [],
+    models: [],
+    activeDownloads: [],
+  };
+
+  const h = createHarness({
+    getLocalLlmState: () => JSON.stringify(state),
+    installLocalLlmRuntime: (tok, backend) => {
+      repairCalls.push(backend);
+      return JSON.stringify({ ok: true, installing: true });
+    },
+  });
+
+  h.win.__agAiModels.openModal(null, 'local');
+
+  const repairBtn = h.body.querySelector('[data-agy-hf-repair-runtime="1"]');
+  assert.ok(repairBtn && !repairBtn.disabled, 'Repair / Update Runtime button must render when installed runtime has linker error');
+  repairBtn.click();
+  assert.deepStrictEqual(repairCalls, ['cpu'], 'Repair button must invoke installLocalLlmRuntime with selected backend');
+
+  // Complete repair -> button clears and Settings exposes Update / Install Runtime
+  state.runtime.needsRepair = false;
+  state.runtime.linkerError = '';
+  state.server.state = 'stopped';
+  state.server.lastError = '';
+  state.server.recentLog = '';
+  h.win.__onAgLocalLlmEvent({ type: 'install_done', ok: true, backend: 'cpu' });
+
+  h.body.querySelector('.agy-hf-settings-toggle').click();
+  const backendSel = h.body.querySelector('[data-agy-hf-backend="1"]');
+  backendSel.value = 'vulkan';
+  backendSel.dispatchEvent({ type: 'change', target: backendSel });
+  const reinstallBtn = h.body.querySelector('[data-agy-hf-reinstall-runtime="1"]');
+  assert.ok(reinstallBtn && reinstallBtn.textContent.includes('VULKAN'),
+    'Settings must render Update / Install VULKAN Runtime button when runtime is installed');
+  reinstallBtn.click();
+  assert.deepStrictEqual(repairCalls, ['cpu', 'vulkan'],
+    'Settings Update / Install Runtime button must invoke installLocalLlmRuntime for chosen draft backend');
+}
 EOF
 echo "test_local_hf_ui: ALL TESTS PASSED"

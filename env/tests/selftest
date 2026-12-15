@@ -156,6 +156,75 @@ else
 fi
 db_remove brokenupg
 
+# Rolling ABI dependency closure: outdated transitive deps (openssl 3 -> 4 + Pre-Depends openssl3)
+# and strict `(= ver)` reverse-dep lockstep (curl <-> libcurl) are resolved automatically.
+cat >> "$PKG_INDEX/repo.1.Packages" <<'EOF'
+
+Package: ssl3compat
+Version: 3.6.5
+Architecture: aarch64
+Filename: pool/main/s/ssl3compat/ssl3compat_3.6.5_aarch64.deb
+Size: 100
+SHA256: 4444444444444444444444444444444444444444444444444444444444444444
+
+Package: ssl4
+Version: 1:4.1.1
+Architecture: aarch64
+Depends: ssl3compat
+Pre-Depends: ssl3compat
+Filename: pool/main/s/ssl4/ssl4_1:4.1.1_aarch64.deb
+Size: 100
+SHA256: 5555555555555555555555555555555555555555555555555555555555555555
+
+Package: curllib
+Version: 8.24.0-1
+Architecture: aarch64
+Depends: ssl4 (>= 1:4.1.1)
+Pre-Depends: ssl4 (>= 1:4.1.1)
+Filename: pool/main/c/curllib/curllib_8.24.0-1_aarch64.deb
+Size: 100
+SHA256: 6666666666666666666666666666666666666666666666666666666666666666
+
+Package: curlcli
+Version: 8.24.0-1
+Architecture: aarch64
+Depends: curllib (= 8.24.0-1)
+Filename: pool/main/c/curlcli/curlcli_8.24.0-1_aarch64.deb
+Size: 100
+SHA256: 7777777777777777777777777777777777777777777777777777777777777777
+
+Package: llamapp
+Version: 1.1.1-4
+Architecture: aarch64
+Depends: curllib
+Filename: pool/main/l/llamapp/llamapp_1.1.1-4_aarch64.deb
+Size: 100
+SHA256: 8888888888888888888888888888888888888888888888888888888888888888
+EOF
+index_rebuild_all
+printf '' | db_put ssl4 1:3.6.5 aarch64
+printf '' | db_put curllib 8.23.0 aarch64 "" "ssl4 (>= 1:3.2.1-1)"
+printf '' | db_put curlcli 8.23.0 aarch64 "" "curllib (= 8.23.0)"
+printf '' | db_put llamapp 1.1.1-4 aarch64 "" "curllib"
+
+# Already-installed llamapp (1.1.1-4) heals outdated transitive deps + lockstep curlcli without re-unpacking llamapp
+heal_resolved="$(resolve llamapp 2>/dev/null)"
+[ "$heal_resolved" = $'ssl3compat\nssl4\ncurllib\ncurlcli' ] \
+    && ok "resolve heals outdated transitive deps + lockstep reverse-deps for current target" \
+    || bad "resolve heals outdated transitive deps + lockstep reverse-deps for current target ($heal_resolved)"
+
+# Once all deps are current, resolve returns empty (no-op)
+printf '' | db_put ssl3compat 3.6.5 aarch64
+printf '' | db_put ssl4 1:4.1.1 aarch64 "" "ssl3compat" "ssl3compat"
+printf '' | db_put curllib 8.24.0-1 aarch64 "" "ssl4 (>= 1:4.1.1)" "ssl4 (>= 1:4.1.1)"
+printf '' | db_put curlcli 8.24.0-1 aarch64 "" "curllib (= 8.24.0-1)"
+noop_resolved="$(resolve llamapp 2>/dev/null)"
+[ -z "$noop_resolved" ] \
+    && ok "resolve returns empty no-op when target and transitive deps are current" \
+    || bad "resolve returns empty no-op when target and transitive deps are current ($noop_resolved)"
+
+db_remove llamapp; db_remove curlcli; db_remove curllib; db_remove ssl4; db_remove ssl3compat
+
 # ---- .deb (ar + tar + security validation) ----------------------------------
 DEB="$SELF/fixtures/hello.deb"
 if [ -f "$DEB" ]; then
@@ -259,6 +328,15 @@ PYEOF
 deb_validate_data "$MAL_DIR/valid.deb" \
     && ok "deb_validate_data accepts safe synthetic deb" \
     || bad "deb_validate_data accepts safe synthetic deb"
+# Prefix rewriting deb.sh must NOT corrupt allowed_app AWK expression
+DEB_SH_COPY="$TEST_ROOT/deb_rewritten.sh"
+cp "$PKG_LIB/deb.sh" "$DEB_SH_COPY"
+rewrite_prefix "$DEB_SH_COPY"
+if grep -Fq 'app_id' "$DEB_SH_COPY" && ( . "$DEB_SH_COPY"; deb_validate_data "$MAL_DIR/valid.deb" ); then
+    ok "rewrite_prefix preserves deb.sh allowed_app validation for Termux absolute symlinks"
+else
+    bad "rewrite_prefix preserves deb.sh allowed_app validation for Termux absolute symlinks"
+fi
 for bad_deb in sym_escape_home.deb sym_escape_rel.deb sym_parent.deb sym_chain_rel.deb sym_chain_abs.deb dev_node.deb fifo.deb hardlink_escape.deb; do
     if deb_validate_data "$MAL_DIR/$bad_deb"; then
         bad "deb_validate_data rejects $bad_deb"

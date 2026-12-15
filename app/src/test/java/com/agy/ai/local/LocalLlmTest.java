@@ -952,6 +952,51 @@ public final class LocalLlmTest {
                 restoredHealth.isHardBlocked(LocalLlmManager.LOCAL_PROFILE_ID, now));
     }
 
+    private static void testRuntimeInstallCommandLinkerParsingAndLogOffset() throws Exception {
+        String cpuCmd = LocalLlmManager.buildRuntimeInstallCommand("cpu");
+        assertTrue("cpu install command updates pkg and installs openssl+libcurl+curl+libc+++llama-cpp",
+                cpuCmd.equals("pkg update && pkg install openssl libcurl curl libc++ llama-cpp"));
+
+        String vkCmd = LocalLlmManager.buildRuntimeInstallCommand("vulkan");
+        assertTrue("vulkan install command includes vulkan backend and android loader",
+                vkCmd.contains("llama-cpp-backend-vulkan") && vkCmd.contains("vulkan-loader-android")
+                        && vkCmd.contains("openssl"));
+
+        String clCmd = LocalLlmManager.buildRuntimeInstallCommand("opencl");
+        assertTrue("opencl install command includes opencl backend and ocl-icd",
+                clCmd.contains("llama-cpp-backend-opencl") && clCmd.contains("ocl-icd")
+                        && clCmd.contains("openssl"));
+
+        String linkerLog = "starting...\n"
+                + "CANNOT LINK EXECUTABLE \"/data/user/0/com.agy/files/usr/bin/llama-server\": "
+                + "library \"libssl.so.4\" not found: needed by /data/user/0/com.agy/files/usr/lib/libllama-server-impl.so in namespace (default)\n";
+        String extracted = LocalLlmManager.extractLinkerError(linkerLog);
+        assertTrue("extractLinkerError finds CANNOT LINK EXECUTABLE libssl.so.4",
+                extracted.contains("CANNOT LINK EXECUTABLE") && extracted.contains("libssl.so.4"));
+        assertEquals("extractLinkerError returns empty on healthy log",
+                "", LocalLlmManager.extractLinkerError("llama-server listening on 127.0.0.1:45172\n"));
+
+        File dir = createTempDir("agy-log-offset");
+        try {
+            File logFile = new File(dir, "llama-server.log");
+            String oldPart = "CANNOT LINK EXECUTABLE \"/usr/bin/llama-server\": library \"libssl.so.4\" not found\n";
+            try (FileOutputStream fos = new FileOutputStream(logFile)) {
+                fos.write(oldPart.getBytes(UTF_8));
+            }
+            long offset = logFile.length();
+            String newPart = "main: server is listening on http://127.0.0.1:45172\n";
+            try (FileOutputStream fos = new FileOutputStream(logFile, true)) {
+                fos.write(newPart.getBytes(UTF_8));
+            }
+            String tailFromOffset = LocalLlmManager.readLogFromOffset(logFile, offset, 4096);
+            assertEquals("readLogFromOffset reads only newly appended run output", newPart, tailFromOffset);
+            assertEquals("stale historical linker error ignored via readLogFromOffset",
+                    "", LocalLlmManager.extractLinkerError(tailFromOffset));
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testCatalogAndValidation();
         testGgufMagicAndModelSlug();
@@ -964,6 +1009,7 @@ public final class LocalLlmTest {
         testHubRedirectValidationAndAuthStripping();
         testPropsCapAndBridgeJsEscaping();
         testPreflightRamGuardReuseAndProfileDurability();
+        testRuntimeInstallCommandLinkerParsingAndLogOffset();
         System.out.println("LocalLlmTest: " + passed + " assertions passed.");
     }
 }

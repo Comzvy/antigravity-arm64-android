@@ -26,7 +26,7 @@ public final class EnvPaths {
 
     /** Termux and AGY prefixes occur in both legacy /data/data and modern /data/user/N paths. */
     private static final String ANDROID_PREFIX_REGEX =
-            "/data/(?:data|user/[0-9]+)/[^/]+/files/usr";
+            "/data/(?:data|user/[0-9]+)/[A-Za-z0-9._-]+/files/usr";
 
     public static final String TERMUX_PREFIX = "/data/data/com.termux/files/usr";
     public static final Pattern TERMUX_SHEBANG =
