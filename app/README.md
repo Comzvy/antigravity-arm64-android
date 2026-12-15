@@ -51,6 +51,8 @@ Native Android host shell (`com.agy`, `minSdk 24`, `targetSdk 28`, ARM64) for ru
 #### Published Token Limits (BYOK)
 
 - Published/stored `maxOutputTokens` is hard-capped at `32768` (`AiModelManager.capPublishedMaxOutputTokens`, never above the paired `maxTokens`, `16384` fallback when unset): `language_server` requires `maxOutputTokens <= 40000`, because `MaxTokenLimit = contextWindow - 40000` must fit under `contextWindow - maxOutputTokens`.
+- Model catalog discovery (`AiModelManager.parseOpenAiOrAnthropicModelArray`) reads `context_window` / `contextWindow` / `max_context_window` (plus legacy `context_length`, `max_context_length`, `max_input_tokens`, `maxTokens`) from `/v1/models` responses so gateways advertising a large window (e.g. OpenGateway `context_window: 1000000`) publish the real context window (effective `960000 = 1000000 - 40000`) instead of falling back to `128000`. Loopback live-server context (`liveServerCtx`, `n_ctx`, `meta.n_ctx_train`) still takes precedence.
+- Per-model `maxTokens` can also be overridden manually in the AI Models modal (`Edit Profile` tab → `Max ctx` input per model, validated positive integer, persisted via `Android.saveAiConfig`).
 - Applied on all four publish paths: catalog builder (`CloudCodeHybridProxy.buildCatalogModelEntry` + the synthetic Hybrid Orchestrator entry), Gemini `/v1beta/models` discovery into the stored profile, the `~/.antigravity/settings.json` / gateway `/v1/models` list (`appendProfileModels` / `buildGatewayModelEntry`), and `/v1beta/models` served by `SystemGatewayServer` (`buildLocalGenAiModelsListJson`).
 - Request-time `max_tokens` selection (`clampLocalMaxTokens`, `convertOpenAiToAnthropicRequest`) is intentionally uncapped here; it only reads the capped values above.
 

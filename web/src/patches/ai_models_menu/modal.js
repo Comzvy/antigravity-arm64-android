@@ -672,6 +672,14 @@ function openAiModelsModal(initialProvider, initialTab) {
     return n + ' ctx';
   }
 
+  function parseMaxCtxInput(raw) {
+    var s = String(raw == null ? '' : raw).trim().replace(/[,_\s]/g, '');
+    if (!/^\d+$/.test(s)) return 0;
+    var n = Number(s);
+    if (!isFinite(n) || !Number.isInteger(n) || n <= 0 || n > 100000000) return 0;
+    return n;
+  }
+
   function getEditedProfile() {
     for (var i = 0; i < cfg.profiles.length; i++) {
       if (cfg.profiles[i] && cfg.profiles[i].id === editingProfileId) {
@@ -780,10 +788,22 @@ function openAiModelsModal(initialProvider, initialTab) {
           ex.supportedEfforts = m.supportedEfforts;
           profilesDirty = true;
         }
-        if (m.defaultEffort) ex.defaultEffort = m.defaultEffort;
-        if (typeof m.supportsThinking === 'boolean') ex.supportsThinking = m.supportsThinking;
-        if (m.maxTokens > 0) ex.maxTokens = m.maxTokens;
-        if (m.maxOutputTokens > 0) ex.maxOutputTokens = m.maxOutputTokens;
+        if (m.defaultEffort && ex.defaultEffort !== m.defaultEffort) {
+          ex.defaultEffort = m.defaultEffort;
+          profilesDirty = true;
+        }
+        if (typeof m.supportsThinking === 'boolean' && ex.supportsThinking !== m.supportsThinking) {
+          ex.supportsThinking = m.supportsThinking;
+          profilesDirty = true;
+        }
+        if (m.maxTokens > 0 && ex.maxTokens !== m.maxTokens) {
+          ex.maxTokens = m.maxTokens;
+          profilesDirty = true;
+        }
+        if (m.maxOutputTokens > 0 && ex.maxOutputTokens !== m.maxOutputTokens) {
+          ex.maxOutputTokens = m.maxOutputTokens;
+          profilesDirty = true;
+        }
       }
     });
     if (added > 0) profilesDirty = true;
@@ -2431,14 +2451,60 @@ function openAiModelsModal(initialProvider, initialTab) {
       mId.title = m.modelId || '';
       info.appendChild(mName);
       info.appendChild(mId);
+      var mMeta = document.createElement('div');
+      mMeta.className = 'agy-ai-model-meta';
       var mMetaText = [ctxLabel, effortsText].filter(Boolean).join(' • ');
-      if (mMetaText) {
-        var mMeta = document.createElement('div');
-        mMeta.className = 'agy-ai-model-meta';
-        mMeta.textContent = mMetaText;
-        mMeta.title = mMetaText;
-        info.appendChild(mMeta);
-      }
+      mMeta.textContent = mMetaText;
+      mMeta.title = mMetaText;
+      info.appendChild(mMeta);
+
+      var ctxEditor = document.createElement('div');
+      ctxEditor.className = 'agy-ai-ctx-editor';
+      var ctxLbl = document.createElement('span');
+      ctxLbl.className = 'agy-ai-ctx-label';
+      ctxLbl.textContent = 'Max ctx';
+      var ctxInput = document.createElement('input');
+      ctxInput.type = 'text';
+      ctxInput.inputMode = 'numeric';
+      ctxInput.className = 'agy-ai-ctx-input';
+      ctxInput.placeholder = 'e.g. 128000';
+      ctxInput.value = m.maxTokens > 0 ? String(m.maxTokens) : '';
+      var updateCtxHint = function (val) {
+        var eff = val > 40000 ? (val - 40000) : 0;
+        ctxInput.title = 'Manual maxTokens / context window (effective limit = maxTokens - 40000' +
+          (eff > 0 ? ': ' + eff : '') + ')';
+      };
+      updateCtxHint(m.maxTokens);
+      ctxInput.addEventListener('input', function (e) {
+        var rawVal = e.target.value;
+        var parsed = parseMaxCtxInput(rawVal);
+        if (parsed > 0) {
+          if (m.maxTokens !== parsed) {
+            m.maxTokens = parsed;
+            profilesDirty = true;
+          }
+          ctxInput.className = 'agy-ai-ctx-input';
+          updateCtxHint(parsed);
+          var liveMeta = [formatTokenCount(m.maxTokens), effortsText].filter(Boolean).join(' • ');
+          mMeta.textContent = liveMeta;
+          mMeta.title = liveMeta;
+        } else {
+          ctxInput.className = 'agy-ai-ctx-input invalid';
+        }
+      });
+      var restoreCtxInput = function () {
+        var cur = parseMaxCtxInput(ctxInput.value);
+        if (!cur) {
+          ctxInput.value = m.maxTokens > 0 ? String(m.maxTokens) : '';
+          ctxInput.className = 'agy-ai-ctx-input';
+          updateCtxHint(m.maxTokens);
+        }
+      };
+      ctxInput.addEventListener('blur', restoreCtxInput);
+      ctxInput.addEventListener('change', restoreCtxInput);
+      ctxEditor.appendChild(ctxLbl);
+      ctxEditor.appendChild(ctxInput);
+      info.appendChild(ctxEditor);
 
       left.appendChild(cb);
       left.appendChild(info);

@@ -1497,6 +1497,38 @@ public final class HybridProxyTest {
         AiModelManager.parseOpenAiOrAnthropicModelArray(arr, discoveredLive, false, true, 6144L);
         assertEq("liveServerCtx takes top priority", 6144L,
                 discoveredLive.getJSONObject(0).getLong("maxTokens"));
+
+        // OpenGateway-style non-loopback /v1/models: context_window (snake_case) & contextWindow (camelCase)
+        org.json.JSONArray gwArr = new org.json.JSONArray()
+                .put(new org.json.JSONObject().put("id", "deepseek/deepseek-v4.1-flash-eco")
+                        .put("context_window", 1000000L)
+                        .put("max_output_tokens", 65536L))
+                .put(new org.json.JSONObject().put("id", "vendor/camel-ctx")
+                        .put("contextWindow", 1048576L)
+                        .put("max_output_tokens", 65536L))
+                .put(new org.json.JSONObject().put("id", "vendor/legacy-ctx")
+                        .put("context_length", 200000L))
+                .put(new org.json.JSONObject().put("id", "vendor/no-ctx"));
+        org.json.JSONArray gwDiscovered = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(gwArr, gwDiscovered, false, false, 0L);
+        assertEq("context_window parsed for non-loopback catalog", 1000000L,
+                gwDiscovered.getJSONObject(0).getLong("maxTokens"));
+        assertEq("context_window max_output_tokens capped at 32768", 32768L,
+                gwDiscovered.getJSONObject(0).getLong("maxOutputTokens"));
+        assertEq("contextWindow camelCase parsed", 1048576L,
+                gwDiscovered.getJSONObject(1).getLong("maxTokens"));
+        assertEq("contextWindow max_output_tokens capped at 32768", 32768L,
+                gwDiscovered.getJSONObject(1).getLong("maxOutputTokens"));
+        assertEq("legacy context_length still parsed", 200000L,
+                gwDiscovered.getJSONObject(2).getLong("maxTokens"));
+        assertEq("missing context fields fall back to 128000", 128000L,
+                gwDiscovered.getJSONObject(3).getLong("maxTokens"));
+
+        // liveServerCtx still wins over context_window on loopback
+        org.json.JSONArray gwLive = new org.json.JSONArray();
+        AiModelManager.parseOpenAiOrAnthropicModelArray(gwArr, gwLive, false, true, 6144L);
+        assertEq("liveServerCtx overrides context_window", 6144L,
+                gwLive.getJSONObject(0).getLong("maxTokens"));
     }
 
     private static void testLocalModelLoaderHook() {

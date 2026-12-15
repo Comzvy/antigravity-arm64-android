@@ -1891,6 +1891,7 @@ function createFakeClock(startMs = 10000) {
       createElement: makeAiEl,
     };
     let saveAiCalls = 0;
+    let lastSavedAiConfig = null;
     let gaInvalidateCalls = 0;
     const aiWin = {
       __APP_CONFIG__: {},
@@ -1914,13 +1915,22 @@ function createFakeClock(startMs = 10000) {
             baseUrl: 'https://api.openai.com/v1',
             wireProtocol: 'openai',
             enabled: true,
-            models: [{ id: 'gpt-4o', label: 'GPT-4o', enabled: true }],
+            models: [{
+              modelId: 'gpt-4o',
+              displayName: 'GPT-4o',
+              supportsThinking: false,
+              supportsImages: true,
+              enabled: true,
+              maxTokens: 128000,
+              maxOutputTokens: 32768,
+            }],
           }],
           providers: {},
         }),
-        saveAiConfig: (tok) => {
+        saveAiConfig: (tok, jsonStr) => {
           assert.strictEqual(tok, 'tok-ai-save');
           saveAiCalls++;
+          if (typeof jsonStr === 'string') lastSavedAiConfig = JSON.parse(jsonStr);
           return true;
         },
         getAiProfileHealth: () => '{"ok":true,"profiles":{}}',
@@ -1951,6 +1961,53 @@ function createFakeClock(startMs = 10000) {
     saveBtn.listeners.click();
     assert.strictEqual(saveAiCalls, 1, 'clicking Save & Apply must call Android.saveAiConfig');
     assert.strictEqual(gaInvalidateCalls, 1, 'saveAiConfigToBridge must invalidate google_accounts cache');
+
+    // Manual per-model Max ctx (maxTokens) input in Edit Profile tab
+    function findByClass(node, cls) {
+      if (!node) return null;
+      if (String(node.className || '').split(/\s+/).includes(cls)) return node;
+      for (const c of (node.children || [])) {
+        const found = findByClass(c, cls);
+        if (found) return found;
+      }
+      return null;
+    }
+    aiWin.__agAiModels.openModal(null, 'edit');
+    const ctxInput = findByClass(aiBody, 'agy-ai-ctx-input');
+    assert.ok(ctxInput, 'Edit Profile must render per-model Max ctx input');
+    assert.strictEqual(ctxInput.value, '128000', 'Max ctx input prefilled with model maxTokens');
+    const metaEl = findByClass(aiBody, 'agy-ai-model-meta');
+    assert.ok(metaEl && metaEl.textContent.indexOf('128K ctx') !== -1, 'model meta shows initial context window');
+
+    // Invalid inputs: mark invalid without mutating model, restore on blur
+    ctxInput.value = 'abc';
+    ctxInput.listeners.input({ target: ctxInput });
+    assert.ok(String(ctxInput.className).split(/\s+/).includes('invalid'), 'non-numeric Max ctx input marked invalid');
+    ctxInput.listeners.blur();
+    assert.strictEqual(ctxInput.value, '128000', 'blur restores last valid maxTokens');
+    assert.strictEqual(ctxInput.className, 'agy-ai-ctx-input', 'blur clears invalid state');
+    for (const badVal of ['0', '-5', '12.5']) {
+      ctxInput.value = badVal;
+      ctxInput.listeners.input({ target: ctxInput });
+      assert.ok(String(ctxInput.className).split(/\s+/).includes('invalid'), badVal + ' must be rejected as invalid maxTokens');
+    }
+    ctxInput.value = '128000';
+    ctxInput.listeners.input({ target: ctxInput });
+    assert.strictEqual(ctxInput.className, 'agy-ai-ctx-input', 'valid input clears invalid state');
+
+    // Valid manual override updates live meta and persists via Save & Apply
+    ctxInput.value = '1,000,000';
+    ctxInput.listeners.input({ target: ctxInput });
+    assert.strictEqual(ctxInput.className, 'agy-ai-ctx-input', 'comma-formatted positive integer accepted');
+    assert.ok(metaEl.textContent.indexOf('1.0M ctx') !== -1, 'meta updates live to manual maxTokens');
+    const editSaveBtn = findButtonByText(aiBody, 'Save & Apply');
+    assert.ok(editSaveBtn && typeof editSaveBtn.listeners.click === 'function', 'Edit Profile should expose Save & Apply');
+    editSaveBtn.listeners.click();
+    assert.ok(lastSavedAiConfig, 'Save & Apply should pass JSON config as second bridge argument');
+    assert.strictEqual(lastSavedAiConfig.profiles[0].models[0].maxTokens, 1000000,
+      'manual Max ctx persists as numeric maxTokens in saveAiConfig payload');
+    assert.strictEqual(lastSavedAiConfig.profiles[0].models[0].maxOutputTokens, 32768,
+      'maxOutputTokens remains unchanged/capped at 32768');
   }
 }
 

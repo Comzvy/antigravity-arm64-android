@@ -1335,6 +1335,7 @@ public final class AiModelManager {
                 maxTokens = meta.optLong("n_ctx_train", 0L);
             } else {
                 maxTokens = firstPositiveLong(item,
+                        "context_window", "contextWindow", "max_context_window",
                         "context_length", "max_context_length", "max_input_tokens", "maxTokens");
             }
             long effectiveMaxTokens = maxTokens > 0L ? maxTokens : defaultCtx;
