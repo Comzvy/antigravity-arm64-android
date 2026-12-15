@@ -250,6 +250,74 @@ public final class CloudCodeHybridProxy {
                 || "gemini-pro-orchestrator".equals(k)
                 || (k != null && k.startsWith("gemini-pro-orchestrator-"));
     }
+
+    /**
+     * Returns true when a catalog model entry reports an exhausted quota with no past reset.
+     * Mirrors isCatalogQuotaExhausted() in the JS BYOK proxies so all three implementations
+     * agree on when a native Google Orchestrator/model should stop counting as usable.
+     */
+    static boolean isCatalogQuotaExhausted(JSONObject entry, long nowMs) {
+        if (entry == null) return false;
+        JSONObject quota = entry.optJSONObject("quotaInfo");
+        if (quota == null) return false;
+        double rem = quota.optDouble("remainingFraction", Double.NaN);
+        if (Double.isNaN(rem) || rem > 0.0) return false;
+        long resetMs = parseCatalogResetTimeMs(quota.opt("resetTime"));
+        return !(resetMs > 0L && resetMs <= nowMs);
+    }
+
+    private static long parseCatalogResetTimeMs(Object rt) {
+        if (rt == null) return 0L;
+        if (rt instanceof JSONObject) {
+            JSONObject t = (JSONObject) rt;
+            double sec = t.optDouble("seconds", 0.0);
+            double nanos = t.optDouble("nanos", 0.0);
+            if (Double.isFinite(sec) && sec > 0.0) {
+                return (long) (sec * 1000.0) + (long) (nanos / 1e6);
+            }
+            return 0L;
+        }
+        if (rt instanceof Number) {
+            double d = ((Number) rt).doubleValue();
+            if (!Double.isFinite(d) || d <= 0.0) return 0L;
+            return d > 1e12 ? (long) d : (long) (d * 1000.0);
+        }
+        if (rt instanceof String) {
+            String s = ((String) rt).trim();
+            if (s.isEmpty()) return 0L;
+            try {
+                double d = Double.parseDouble(s);
+                if (Double.isFinite(d) && d > 0.0) {
+                    return d > 1e12 ? (long) d : (long) (d * 1000.0);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+            try {
+                return parseCatalogIsoTimeMs(s, "yyyy-MM-dd'T'HH:mm:ss'Z'");
+            } catch (Exception ignored) {
+            }
+            try {
+                return parseCatalogIsoTimeMs(s, "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
+            } catch (Exception ignored) {
+            }
+            try {
+                return parseCatalogIsoTimeMs(s, "yyyy-MM-dd'T'HH:mm:ssXXX");
+            } catch (Exception ignored) {
+            }
+            try {
+                return parseCatalogIsoTimeMs(s, "yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
+            } catch (Exception ignored) {
+            }
+        }
+        return 0L;
+    }
+
+    private static long parseCatalogIsoTimeMs(String s, String pattern) throws Exception {
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(pattern, Locale.US);
+        fmt.setLenient(false);
+        fmt.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        return fmt.parse(s).getTime();
+    }
     private static volatile SSLSocketFactory loopbackSslFactory;
     private static volatile SSLSocketFactory keepAliveSslFactory;
     private static volatile long lastCatalogInvalidationMs = 0L;
@@ -1185,7 +1253,9 @@ public final class CloudCodeHybridProxy {
                 }
             }
 
+            long nowMs = System.currentTimeMillis();
             boolean hasEnabledOrchestrator = false;
+            boolean hadNativeOrchestrator = false;
             String firstEnabledGoogleModelId = null;
             Iterator<String> existingKeys = modelsObj.keys();
             while (existingKeys.hasNext()) {
@@ -1195,11 +1265,15 @@ public final class CloudCodeHybridProxy {
                 boolean entryDisabled = entry != null && entry.optBoolean("disabled", false);
                 if (isOrchestratorModelKey(k)) {
                     if (!entryDisabled && (sortedIds.isEmpty() || sortedIds.contains(k))) {
-                        hasEnabledOrchestrator = true;
+                        hadNativeOrchestrator = true;
+                        if (!isCatalogQuotaExhausted(entry, nowMs)) {
+                            hasEnabledOrchestrator = true;
+                        }
                     }
                     continue;
                 }
-                if (!k.startsWith(AiProfileStore.BYOK_MODEL_PREFIX) && !entryDisabled) {
+                if (!k.startsWith(AiProfileStore.BYOK_MODEL_PREFIX) && !entryDisabled
+                        && !isCatalogQuotaExhausted(entry, nowMs)) {
                     if (firstEnabledGoogleModelId == null) {
                         firstEnabledGoogleModelId = k;
                     } else {
@@ -1219,7 +1293,6 @@ public final class CloudCodeHybridProxy {
                     || "multi".equals(cfg.optString("activeProvider", ""));
             boolean autoFailover = cfg.optBoolean("autoFailover", true);
             AiProfileHealth health = AiProfileHealth.getInstance();
-            long nowMs = System.currentTimeMillis();
 
             List<AiProfileStore.ProfileSpec> profiles = AiModelManager.getUsableProfilesForHybrid(app);
             if (profiles.isEmpty()) {
@@ -1367,9 +1440,11 @@ public final class CloudCodeHybridProxy {
                 );
                 modelsObj.put(orchKey, orchInfo);
                 injectedIds.add(0, orchKey);
-                orchState.syntheticOrchestratorFallbackModel = (firstEnabledGoogleModelId != null && !firstEnabledGoogleModelId.isEmpty())
-                        ? firstEnabledGoogleModelId
-                        : firstByokKey;
+                orchState.syntheticOrchestratorFallbackModel = hadNativeOrchestrator
+                        ? firstByokKey
+                        : ((firstEnabledGoogleModelId != null && !firstEnabledGoogleModelId.isEmpty())
+                                ? firstEnabledGoogleModelId
+                                : firstByokKey);
             } else {
                 orchState.syntheticOrchestratorFallbackModel = null;
             }

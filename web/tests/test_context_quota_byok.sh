@@ -975,6 +975,69 @@ async function run() {
   assert.equal(dispatches, 1, 'Replay must not resurrect a pair after Hybrid was turned OFF');
 }
 
+
+// ---------------------------------------------------------------------------
+// G. Hybrid Orchestrator quota/send-guard bypass for BYOK planner+executor
+// ---------------------------------------------------------------------------
+{
+  const patchedMain = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
+  assert.ok(patchedMain.includes('_agQS=S;if(_agHybOn&&D){'),
+    'QQd must compute effective Hybrid quota option (_agQS) for planner/executor');
+  assert.ok(patchedMain.includes('Wke=(0,F.useMemo)(()=>{if(q&&(be||r))return!0;try{var _hc=null;'),
+    'pWd send guard must evaluate Hybrid planner/executor BYOK bypass');
+  assert.ok(patchedMain.includes('_agOrchOpt=(function(){if(_agHybOn){'),
+    'Hybrid orchestrator option must prefer synthetic Hybrid option when available');
+
+  // Behavioral model of QQd effective quota target selection.
+  const isByokOpt = o => !!(o && (
+    (typeof o.modelId === 'string' && o.modelId.indexOf('agy-byok::') === 0) ||
+    (typeof o.value === 'number' && o.value >= 2500 && o.value <= 2650)
+  ));
+  const pickQuotaTarget = (selected, hybridOn, hasExecutor, planner, executor) => {
+    let qs = selected;
+    if (hybridOn && hasExecutor) {
+      const q = [planner, executor].filter(Boolean);
+      if (q.length) {
+        const nonByok = q.find(o => !isByokOpt(o));
+        qs = nonByok || q[0] || selected;
+      }
+    }
+    return qs;
+  };
+  const exhaustedOrch = { value: 1, modelId: 'gemini-pro-orchestrator', quotaInfo: { remainingFraction: 0 } };
+  const byokPlanner = { value: 2501, modelId: 'agy-byok::p::gpt-4.1' };
+  const byokExec = { value: 2502, modelId: 'agy-byok::p::claude' };
+  assert.equal(
+    pickQuotaTarget(exhaustedOrch, true, true, byokPlanner, byokExec),
+    byokPlanner,
+    'Hybrid BYOK planner/executor must use BYOK option as quota target (not exhausted orchestrator)'
+  );
+  // The real assertion for mixed pair uses the non-BYOK option object.
+  const googlePlanner = { value: 20, modelId: 'gemini-2.5-pro-high' };
+  assert.equal(
+    pickQuotaTarget(exhaustedOrch, true, true, googlePlanner, byokExec),
+    googlePlanner,
+    'Mixed Google planner + BYOK executor keeps Google quota target'
+  );
+  assert.equal(
+    pickQuotaTarget(exhaustedOrch, false, true, byokPlanner, byokExec),
+    exhaustedOrch,
+    'Hybrid OFF keeps selected model quota target'
+  );
+
+  // Behavioral model of pWd Wke hybrid bypass decision.
+  const hybridBypass = ({ hybridOn, plannerIsOrch, selectedHybridOrModel, bothByok, quotaCode }) => {
+    if (hybridOn && plannerIsOrch && (selectedHybridOrModel || bothByok)) return true;
+    return !quotaCode;
+  };
+  assert.equal(hybridBypass({
+    hybridOn: true, plannerIsOrch: true, selectedHybridOrModel: true, bothByok: true, quotaCode: 'QUOTA_EXCEEDED',
+  }), true, 'Hybrid ON + BYOK pair + exhausted native quota must bypass send guard');
+  assert.equal(hybridBypass({
+    hybridOn: false, plannerIsOrch: false, selectedHybridOrModel: false, bothByok: true, quotaCode: 'QUOTA_EXCEEDED',
+  }), false, 'Hybrid OFF must still enforce exhausted quota');
+}
+
 run().then(() => {
   console.log('context_quota_byok selftest: OK');
 }).catch(err => {

@@ -2,6 +2,10 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## Unreleased
+
+- **Hybrid Orchestrator Text Send Fix (Exhausted Native Orchestrator Quota):** Fixed the composer send button/quota indicator staying disabled when Hybrid Orchestrator was active with BYOK Planner/Executor while the native Google Orchestrator quota was exhausted. `CloudCodeHybridProxy` and both JS BYOK proxy mirrors (`app/src/main/assets/remote/byok-proxy.mjs`, `tools/desktop-byok-proxy/lib/proxy-server.mjs`) now detect exhausted native Orchestrator/Google catalog entries (`quotaInfo.remainingFraction <= 0` with future `resetTime`) and inject the synthetic `gemini-pro-orchestrator-hybrid` (`M1650`) entry, routing synthetic Hybrid fallback to BYOK when a native Orchestrator existed but was exhausted. Web patches (`web/patch_main.py`) now prefer the synthetic Hybrid option when injecting, compute the composer quota icon from the effective Hybrid Planner/Executor pair, and let the `pWd` send guard bypass exhausted Orchestrator quota for BYOK Planner+Executor pairs while still honoring Google quota for mixed pairs. Added regression coverage in `HybridProxyTest`, `tools/desktop-byok-proxy/test.mjs`, and `web/tests/test_context_quota_byok.sh`; rebuilt `web/generated`.
+
 ## v2.40.5
 
 App release `v2.40.5` (`versionCode 49`, upstream `language_server` `v2.40.0`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.40.5` directly.

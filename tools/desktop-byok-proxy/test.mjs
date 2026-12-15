@@ -638,6 +638,96 @@ async function run() {
     }
   });
 
+  await test('Catalog synthetic Hybrid Orchestrator replaces quota-exhausted native orchestrator (desktop + shipped)', async () => {
+    const shippedProxyPath = path.resolve(__dirname, '../../app/src/main/assets/remote/byok-proxy.mjs');
+    const shipped = await import(pathToFileURL(shippedProxyPath).href);
+    const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+    const mkConfig = () => ({
+      schemaVersion: 2,
+      enabled: true,
+      multiProviderMode: false,
+      activeProfileId: 'prof_oai',
+      autoFailover: true,
+      profiles: [
+        {
+          id: 'prof_oai',
+          name: 'OpenAI',
+          providerId: 'openai',
+          apiKey: 'sk-test',
+          baseUrl: 'https://api.openai.com/v1',
+          wireProtocol: 'openai',
+          enabled: true,
+          priority: 0,
+          models: [{ modelId: 'gpt-4.1', displayName: 'GPT-4.1', enabled: true }],
+        },
+      ],
+    });
+
+    for (const [label, inject] of [
+      ['desktop-lib', injectHybridModelsIntoCatalog],
+      ['byok-proxy.mjs', shipped.injectHybridModelsIntoCatalog],
+    ]) {
+      // Native orchestrator exists and is enabled but quota is exhausted until the future.
+      const exhaustedState = {};
+      const exhaustedRoot = {
+        models: {
+          'gemini-2.5-pro-high': {
+            displayName: 'Gemini 2.5 Pro (High)',
+            model: 'MODEL_PLACEHOLDER_M26',
+            quotaInfo: { remainingFraction: 1, resetTime: new Date(now + 3600_000).toISOString() },
+          },
+          'gemini-pro-orchestrator': {
+            displayName: 'Gemini Pro Orchestrator',
+            model: 'MODEL_PLACEHOLDER_M27',
+            quotaInfo: { remainingFraction: 0, resetTime: new Date(now + 3600_000).toISOString() },
+          },
+        },
+        agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: ['gemini-2.5-pro-high', 'gemini-pro-orchestrator'] }] }],
+      };
+      inject(exhaustedRoot, { config: mkConfig(), slotMap: {}, health: new AiProfileHealth(), runtimeState: exhaustedState }, now);
+      assert.ok(exhaustedRoot.models[BYOK_ORCHESTRATOR_MODEL_ID], `${label}: synthetic Orchestrator injected for exhausted native orchestrator`);
+      assert.equal(exhaustedState.hasNativeEnabledOrchestrator, false, `${label}: exhausted native orchestrator not counted as enabled`);
+      assert.ok(
+        String(exhaustedState.syntheticOrchestratorFallbackModel || '').startsWith('agy-byok::'),
+        `${label}: exhausted native orchestrator routes synthetic fallback to BYOK, got ${exhaustedState.syntheticOrchestratorFallbackModel}`,
+      );
+
+      // Healthy native orchestrator: synthetic entry must not be injected and fallback stays null.
+      const healthyState = {};
+      const healthyRoot = {
+        models: {
+          'gemini-2.5-pro-high': { displayName: 'Gemini 2.5 Pro (High)', model: 'MODEL_PLACEHOLDER_M26' },
+          'gemini-pro-orchestrator': {
+            displayName: 'Gemini Pro Orchestrator',
+            model: 'MODEL_PLACEHOLDER_M27',
+            quotaInfo: { remainingFraction: 1, resetTime: new Date(now + 3600_000).toISOString() },
+          },
+        },
+        agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: ['gemini-2.5-pro-high', 'gemini-pro-orchestrator'] }] }],
+      };
+      inject(healthyRoot, { config: mkConfig(), slotMap: {}, health: new AiProfileHealth(), runtimeState: healthyState }, now);
+      assert.equal(healthyRoot.models[BYOK_ORCHESTRATOR_MODEL_ID], undefined, `${label}: synthetic Orchestrator not injected when native is healthy`);
+      assert.equal(healthyState.hasNativeEnabledOrchestrator, true, `${label}: healthy native orchestrator counted as enabled`);
+      assert.equal(healthyState.syntheticOrchestratorFallbackModel, null, `${label}: healthy native orchestrator keeps fallback null`);
+
+      // Past reset time: native quota is eligible again, so it must count as healthy.
+      const pastResetState = {};
+      const pastResetRoot = {
+        models: {
+          'gemini-pro-orchestrator': {
+            displayName: 'Gemini Pro Orchestrator',
+            model: 'MODEL_PLACEHOLDER_M27',
+            quotaInfo: { remainingFraction: 0, resetTime: new Date(now - 60_000).toISOString() },
+          },
+        },
+        agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: ['gemini-pro-orchestrator'] }] }],
+      };
+      inject(pastResetRoot, { config: mkConfig(), slotMap: {}, health: new AiProfileHealth(), runtimeState: pastResetState }, now);
+      assert.equal(pastResetRoot.models[BYOK_ORCHESTRATOR_MODEL_ID], undefined, `${label}: past reset time counts as non-exhausted`);
+      assert.equal(pastResetState.hasNativeEnabledOrchestrator, true, `${label}: past reset native orchestrator enabled`);
+    }
+  });
+
   await test('AiProfileHealth failure classification, reset parsing, and candidate chain failover order', async () => {
     const now = Date.UTC(2026, 11, 8, 12, 0, 0);
     assert.equal(classifyHttpFailure(401, '{"error":{"message":"bad key"}}', '', 300000, now).category, STATUS_AUTH_ERROR);

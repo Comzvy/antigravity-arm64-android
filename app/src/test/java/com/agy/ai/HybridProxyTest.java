@@ -1393,6 +1393,53 @@ public final class HybridProxyTest {
         CloudCodeHybridProxy.setOrchestratorStateForTest(true, false, null);
     }
 
+    private static void testCatalogExhaustedOrchestratorQuota() throws Exception {
+        long now = 1800000000000L; // fixed reference time
+        String futureIso = java.time.Instant.ofEpochMilli(now + 3600000L).toString();
+        String pastIso = java.time.Instant.ofEpochMilli(now - 60000L).toString();
+
+        org.json.JSONObject healthy = new org.json.JSONObject()
+                .put("quotaInfo", new org.json.JSONObject()
+                        .put("remainingFraction", 1.0)
+                        .put("resetTime", futureIso));
+        assertEq("healthy quota not exhausted", Boolean.FALSE,
+                CloudCodeHybridProxy.isCatalogQuotaExhausted(healthy, now));
+
+        org.json.JSONObject exhaustedFuture = new org.json.JSONObject()
+                .put("quotaInfo", new org.json.JSONObject()
+                        .put("remainingFraction", 0.0)
+                        .put("resetTime", futureIso));
+        assertEq("exhausted future reset is exhausted", Boolean.TRUE,
+                CloudCodeHybridProxy.isCatalogQuotaExhausted(exhaustedFuture, now));
+
+        org.json.JSONObject exhaustedPast = new org.json.JSONObject()
+                .put("quotaInfo", new org.json.JSONObject()
+                        .put("remainingFraction", 0.0)
+                        .put("resetTime", pastIso));
+        assertEq("exhausted past reset no longer exhausted", Boolean.FALSE,
+                CloudCodeHybridProxy.isCatalogQuotaExhausted(exhaustedPast, now));
+
+        org.json.JSONObject protoReset = new org.json.JSONObject()
+                .put("quotaInfo", new org.json.JSONObject()
+                        .put("remainingFraction", 0.0)
+                        .put("resetTime", new org.json.JSONObject()
+                                .put("seconds", (now + 3600000L) / 1000L)
+                                .put("nanos", 0)));
+        assertEq("proto timestamp future reset is exhausted", Boolean.TRUE,
+                CloudCodeHybridProxy.isCatalogQuotaExhausted(protoReset, now));
+
+        org.json.JSONObject numericReset = new org.json.JSONObject()
+                .put("quotaInfo", new org.json.JSONObject()
+                        .put("remainingFraction", 0.0)
+                        .put("resetTime", (now + 3600000L) / 1000L));
+        assertEq("numeric seconds future reset is exhausted", Boolean.TRUE,
+                CloudCodeHybridProxy.isCatalogQuotaExhausted(numericReset, now));
+
+        org.json.JSONObject noQuota = new org.json.JSONObject().put("displayName", "No quota");
+        assertEq("missing quotaInfo not exhausted", Boolean.FALSE,
+                CloudCodeHybridProxy.isCatalogQuotaExhausted(noQuota, now));
+    }
+
     private static void testLocalModelCatalogEntryAndThinkingBudget() throws Exception {
         org.json.JSONObject localTextOnly = CloudCodeHybridProxy.buildCatalogModelEntry(
                 "Qwen 2.5 Coder 7B", "MODEL_PLACEHOLDER_M200", true, false,
@@ -2251,6 +2298,7 @@ public final class HybridProxyTest {
         testStrictOAuthPassthroughContract();
         testGunzipDecompressionBombCapAndHttp413();
         testStrictOAuthOrchestratorStateIsolation();
+        testCatalogExhaustedOrchestratorQuota();
         testLocalModelCatalogEntryAndThinkingBudget();
         testLoopbackContextDetectionAndModelParsing();
         testLocalModelLoaderHook();

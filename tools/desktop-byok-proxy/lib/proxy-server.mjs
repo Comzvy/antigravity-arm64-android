@@ -283,6 +283,25 @@ function isOrchestratorModelKey(k) {
   );
 }
 
+function isCatalogQuotaExhausted(entry, nowMs = Date.now()) {
+  if (!isPlainObject(entry) || !isPlainObject(entry.quotaInfo)) return false;
+  const rem = Number(entry.quotaInfo.remainingFraction);
+  if (!Number.isFinite(rem) || rem > 0) return false;
+  const rt = entry.quotaInfo.resetTime;
+  let resetMs = 0;
+  if (typeof rt === 'string' && rt.trim()) {
+    const parsed = Date.parse(rt.trim());
+    if (Number.isFinite(parsed)) resetMs = parsed;
+  } else if (typeof rt === 'number' && Number.isFinite(rt)) {
+    resetMs = rt > 1e12 ? rt : rt * 1000;
+  } else if (isPlainObject(rt)) {
+    const sec = Number(rt.seconds || 0);
+    const nanos = Number(rt.nanos || 0);
+    if (Number.isFinite(sec) && sec > 0) resetMs = sec * 1000 + Math.floor(nanos / 1e6);
+  }
+  return !(resetMs > 0 && resetMs <= nowMs);
+}
+
 function isStreamingPath(subPath) {
   return (
     typeof subPath === 'string' &&
@@ -487,16 +506,20 @@ export function injectHybridModelsIntoCatalog(root, { config, slotMap, health, r
   }
 
   let hasEnabledOrchestrator = false;
+  let hadNativeOrchestrator = false;
   let firstEnabledGoogleModelId = null;
   for (const [k, entry] of Object.entries(modelsObj)) {
     const entryDisabled = isPlainObject(entry) && entry.disabled === true;
     if (isOrchestratorModelKey(k)) {
       if (!entryDisabled && (sortedIds.size === 0 || sortedIds.has(k))) {
-        hasEnabledOrchestrator = true;
+        hadNativeOrchestrator = true;
+        if (!isCatalogQuotaExhausted(entry, nowMs)) {
+          hasEnabledOrchestrator = true;
+        }
       }
       continue;
     }
-    if (!k.startsWith(BYOK_MODEL_PREFIX) && !entryDisabled) {
+    if (!k.startsWith(BYOK_MODEL_PREFIX) && !entryDisabled && !isCatalogQuotaExhausted(entry, nowMs)) {
       if (firstEnabledGoogleModelId === null) {
         firstEnabledGoogleModelId = k;
       } else {
@@ -534,7 +557,8 @@ export function injectHybridModelsIntoCatalog(root, { config, slotMap, health, r
     injectedIds.push(entry.modelKey);
   }
 
-  // Inject synthetic Hybrid Orchestrator when Google didn't expose a native enabled one
+  // Inject synthetic Hybrid Orchestrator when Google didn't expose a healthy native one
+  // (missing, disabled, or quota-exhausted).
   if (!hasEnabledOrchestrator) {
     const firstByokKey = injectedIds[0];
     const orchEnum = `MODEL_PLACEHOLDER_M${BYOK_ORCHESTRATOR_SLOT}`;
@@ -549,7 +573,7 @@ export function injectHybridModelsIntoCatalog(root, { config, slotMap, health, r
     });
     injectedIds.unshift(BYOK_ORCHESTRATOR_MODEL_ID);
     if (runtimeState) {
-      runtimeState.syntheticOrchestratorFallbackModel = firstEnabledGoogleModelId || firstByokKey;
+      runtimeState.syntheticOrchestratorFallbackModel = hadNativeOrchestrator ? firstByokKey : (firstEnabledGoogleModelId || firstByokKey);
     }
   } else if (runtimeState) {
     runtimeState.syntheticOrchestratorFallbackModel = null;
