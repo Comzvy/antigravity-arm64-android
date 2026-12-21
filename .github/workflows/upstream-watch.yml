@@ -243,7 +243,6 @@ jobs:
 
           git checkout -B "$BRANCH"
           git add \
-            .github/workflows/build-and-release.yml \
             modules/core/spec/version.env \
             modules/core/spec/checksums.json \
             config/app.env
@@ -257,7 +256,7 @@ jobs:
           git push --force-with-lease -u origin "$BRANCH"
 
           PR_TITLE="chore(upstream): sync Antigravity core to v${CAND_VER}"
-          PR_BODY="Automated upstream sync to official Google Antigravity \`v${CAND_VER}\` (\`${CAND_BID}\`).\n\n- Updated \`LANGUAGE_SERVER_URL\` in \`build-and-release.yml\`\n- Updated \`CORE_VERSION\` in \`modules/core/spec/version.env\`\n- Updated SHA-256 & size in \`modules/core/spec/checksums.json\`\n- Bumped app version to \`${TAG}\` in \`config/app.env\`\n\nTriggered by: ${RUN_URL}"
+          PR_BODY="Automated upstream sync to official Google Antigravity \`v${CAND_VER}\` (\`${CAND_BID}\`).\n\n- Updated \`CORE_VERSION\`, \`CORE_BUILD_ID\`, and \`LANGUAGE_SERVER_URL\` in \`modules/core/spec/version.env\`\n- Updated SHA-256 & size in \`modules/core/spec/checksums.json\`\n- Bumped app version to \`${TAG}\` in \`config/app.env\`\n\nTriggered by: ${RUN_URL}"
 
           EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING_PR" ]; then

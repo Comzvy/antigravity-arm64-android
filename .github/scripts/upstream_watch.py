@@ -120,28 +120,38 @@ def is_newer_build(cand_ver: str, cand_num: int, cur_ver: str, cur_num: int) -> 
 
 
 def read_current_pinned(root: Path):
-    workflow = root / ".github" / "workflows" / "build-and-release.yml"
-    cur_build_id = ""
-    cur_url = ""
-    if workflow.is_file():
-        text = workflow.read_text(encoding="utf-8")
-        m_url = re.search(
-            r"LANGUAGE_SERVER_URL:\s*['\"]?(https://storage\.googleapis\.com/antigravity-public/antigravity-hub/[^'\"\s]+)['\"]?",
-            text,
-        )
-        if m_url:
-            cur_url = m_url.group(1)
-            m_bid = RE_HUB_BUILD_ID.search(cur_url)
-            if m_bid:
-                cur_build_id = m_bid.group(1)
-
     ver_env = root / "modules" / "core" / "spec" / "version.env"
     cur_ver = ""
+    cur_build_id = ""
+    cur_url = ""
     if ver_env.is_file():
         for line in ver_env.read_text(encoding="utf-8").splitlines():
             if line.startswith("CORE_VERSION="):
                 cur_ver = line.split("=", 1)[1].strip()
-                break
+            elif line.startswith("CORE_BUILD_ID="):
+                cur_build_id = line.split("=", 1)[1].strip()
+            elif line.startswith("LANGUAGE_SERVER_URL="):
+                cur_url = line.split("=", 1)[1].strip()
+
+    if not cur_build_id and cur_url:
+        m_bid = RE_HUB_BUILD_ID.search(cur_url)
+        if m_bid:
+            cur_build_id = m_bid.group(1)
+
+    if not cur_build_id:
+        workflow = root / ".github" / "workflows" / "build-and-release.yml"
+        if workflow.is_file():
+            text = workflow.read_text(encoding="utf-8")
+            m_url = re.search(
+                r"LANGUAGE_SERVER_URL:\s*['\"]?(https://storage\.googleapis\.com/antigravity-public/antigravity-hub/[^'\"\s]+)['\"]?",
+                text,
+            )
+            if m_url:
+                cur_url = m_url.group(1)
+                m_bid = RE_HUB_BUILD_ID.search(cur_url)
+                if m_bid:
+                    cur_build_id = m_bid.group(1)
+
     if not cur_ver and cur_build_id:
         parsed_ver, _ = parse_build_id(cur_build_id)
         if parsed_ver:
@@ -271,32 +281,30 @@ def cmd_apply(args) -> int:
         print(f"ERROR: invalid build_id: {args.build_id}", file=sys.stderr)
         return 1
 
-    # 1. Update build-and-release.yml LANGUAGE_SERVER_URL
-    wf_path = root / ".github" / "workflows" / "build-and-release.yml"
-    wf_text = wf_path.read_text(encoding="utf-8")
-    new_wf, count = re.subn(
-        r"(LANGUAGE_SERVER_URL:\s*)'[^']*'",
-        rf"\1'{args.url}'",
-        wf_text,
-        count=1,
-    )
-    if count != 1:
-        print("ERROR: failed to update LANGUAGE_SERVER_URL in build-and-release.yml", file=sys.stderr)
-        return 1
-    wf_path.write_text(new_wf, encoding="utf-8")
-
-    # 2. Update modules/core/spec/version.env
+    # 1. Update modules/core/spec/version.env (kept outside .github/workflows/ so GITHUB_TOKEN can push)
     ver_env_path = root / "modules" / "core" / "spec" / "version.env"
     ver_lines = ver_env_path.read_text(encoding="utf-8").splitlines()
     out_ver = []
+    seen_bid = False
+    seen_url = False
     for line in ver_lines:
         if line.startswith("CORE_VERSION="):
             out_ver.append(f"CORE_VERSION={cand_ver}")
+        elif line.startswith("CORE_BUILD_ID="):
+            out_ver.append(f"CORE_BUILD_ID={args.build_id}")
+            seen_bid = True
+        elif line.startswith("LANGUAGE_SERVER_URL="):
+            out_ver.append(f"LANGUAGE_SERVER_URL={args.url}")
+            seen_url = True
         else:
             out_ver.append(line)
+    if not seen_bid:
+        out_ver.append(f"CORE_BUILD_ID={args.build_id}")
+    if not seen_url:
+        out_ver.append(f"LANGUAGE_SERVER_URL={args.url}")
     ver_env_path.write_text("\n".join(out_ver) + "\n", encoding="utf-8")
 
-    # 3. Update modules/core/spec/checksums.json
+    # 2. Update modules/core/spec/checksums.json
     ck_path = root / "modules" / "core" / "spec" / "checksums.json"
     ck_data = {
         "archive": {

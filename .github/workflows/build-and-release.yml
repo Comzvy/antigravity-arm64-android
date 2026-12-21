@@ -127,7 +127,8 @@ jobs:
               exit 1
             fi
             echo "[CI] Downloading Antigravity Linux ARM64 language_server..."
-            curl -fsSL --retry 3 -o /tmp/language_server "$LANGUAGE_SERVER_URL"
+            LS_URL="$(grep '^LANGUAGE_SERVER_URL=' modules/core/spec/version.env | cut -d= -f2- || echo "$LANGUAGE_SERVER_URL")"
+            curl -fsSL --retry 3 -o /tmp/language_server "$LS_URL"
             echo "${LANGUAGE_SERVER_SHA256}  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
             tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
@@ -450,7 +451,8 @@ jobs:
               exit 1
             fi
             echo "[CI] Downloading Antigravity Linux ARM64 language_server..."
-            curl -fsSL --retry 3 -o /tmp/language_server "$LANGUAGE_SERVER_URL"
+            LS_URL="$(grep '^LANGUAGE_SERVER_URL=' modules/core/spec/version.env | cut -d= -f2- || echo "$LANGUAGE_SERVER_URL")"
+            curl -fsSL --retry 3 -o /tmp/language_server "$LS_URL"
             echo "${LANGUAGE_SERVER_SHA256}  /tmp/language_server" | sha256sum -c -
             chmod 0755 /tmp/language_server
             tar -C /tmp -czf modules/core/pristine/language_server.tar.gz language_server
