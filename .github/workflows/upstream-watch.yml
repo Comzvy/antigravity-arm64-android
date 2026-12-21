@@ -1,9 +1,9 @@
-name: Upstream Antigravity Watch & Auto-Release
+name: Upstream Antigravity Watch & Auto-Release (Disabled)
+
+# Automated upstream updates have been stopped.
+# Further development has moved to: https://github.com/Comzvy/Paragrav
 
 on:
-  schedule:
-    # Check official Google Antigravity Hub auto-updater feed every 6 hours.
-    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       force_check:

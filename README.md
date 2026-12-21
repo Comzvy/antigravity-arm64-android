@@ -11,6 +11,14 @@
   <p><strong><a href="#download--install">Download</a></strong> · <a href="#quick-start">Quick Start</a> · <a href="#architecture">Architecture</a> · <a href="#build-from-source">Build</a> · <a href=".github/SECURITY.md">Security</a> · <a href="RELEASE_NOTES.md">Release Notes</a></p>
 </div>
 
+> [!IMPORTANT]
+> **Development Has Moved to [Paragrav](https://github.com/Comzvy/Paragrav)**
+>
+> Further updates, automated upstream syncs, and new releases for **Antigravity for Android** (`antigravity-arm64-android`) have been **stopped**.
+> All future development continues at **[https://github.com/Comzvy/Paragrav](https://github.com/Comzvy/Paragrav)**.
+>
+> Existing releases and source code remain available here for reference.
+
 <a id="download"></a><a id="requirements"></a>
 ## Download & Install
 
