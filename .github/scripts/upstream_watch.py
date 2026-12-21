@@ -40,6 +40,7 @@ from pathlib import Path
 
 DEFAULT_UPDATER_BASE = "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest"
 DEFAULT_DOWNLOAD_PAGE = "https://antigravity.google/download"
+DEFAULT_CHANGELOG_URL = "https://antigravity.google/docs/changelog/?tab=hub"
 DEFAULT_BUCKET_BASE = "https://storage.googleapis.com/antigravity-public/antigravity-hub"
 
 ALLOWED_HOSTS = {
@@ -593,6 +594,65 @@ def _collect_git_changes(root: Path, prev_ver: str) -> list:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _strip_html(raw: str) -> str:
+    import html as html_mod
+    cleaned = re.sub(r"<[^>]+>", " ", raw)
+    cleaned = html_mod.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _fetch_official_changelog_summary(core_version: str):
+    """Best-effort fetch of the official Google Antigravity Hub changelog for core_version."""
+    ver = (core_version or "").strip().lstrip("vV")
+    if not ver:
+        return "", []
+    try:
+        page = fetch_text(DEFAULT_CHANGELOG_URL, max_bytes=4 * 1024 * 1024)
+    except Exception:
+        return "", []
+
+    # Locate the Hub release block for this exact version.
+    marker = re.search(
+        rf'data-product="hub"[^>]*data-version="{re.escape(ver)}"|data-version="{re.escape(ver)}"[^>]*data-product="hub"',
+        page,
+    )
+    if not marker:
+        return "", []
+
+    # Grab summary paragraph shortly before the version's <div class="rn-categories"> block.
+    pre_window = page[max(0, marker.start() - 2500):marker.start()]
+    summary = ""
+    p_matches = re.findall(r"<p[^>]*>(.*?)</p>", pre_window, flags=re.DOTALL | re.IGNORECASE)
+    for raw_p in reversed(p_matches):
+        txt = _strip_html(raw_p)
+        if len(txt) >= 24:
+            summary = txt
+            break
+
+    # Grab concise headline bullets inside the matching version block (before next data-version).
+    post_start = marker.start()
+    next_ver = re.search(r'data-version="(?!' + re.escape(ver) + r'")[0-9]+\.[0-9]+', page[post_start + 10:])
+    post_end = post_start + 10 + next_ver.start() if next_ver else min(len(page), post_start + 8000)
+    block = page[post_start:post_end]
+
+    bullets = []
+    seen = set()
+    for m_title in re.findall(r'data-item-title="([^"]+)"', block):
+        t = _strip_html(m_title)
+        if t and t not in seen:
+            seen.add(t)
+            bullets.append(t)
+    for m_li in re.findall(r"<li[^>]*>(.*?)</li>", block, flags=re.DOTALL | re.IGNORECASE):
+        t = _strip_html(m_li)
+        if 12 <= len(t) <= 220 and t not in seen:
+            seen.add(t)
+            bullets.append(t)
+        if len(bullets) >= 10:
+            break
+
+    return summary, bullets[:10]
+
+
 def cmd_prepend_release_notes(args) -> int:
     root = Path(args.root).resolve()
     notes_path = root / "RELEASE_NOTES.md"
@@ -603,6 +663,8 @@ def cmd_prepend_release_notes(args) -> int:
         print(json.dumps({"ok": True, "skipped": True, "reason": "section-exists", "version": ver}))
         return 0
 
+    official_summary, official_bullets = _fetch_official_changelog_summary(args.core_version)
+
     lines = [
         heading,
         "",
@@ -611,8 +673,19 @@ def cmd_prepend_release_notes(args) -> int:
             f"`v{args.core_version}` / `{args.build_id}`). Upgrades seamlessly in place over `v2.38.3+`."
         ),
         "",
-        f"- **Official Upstream Core Sync (`v{args.core_version}`):** Bundled Linux ARM64 `language_server` updated to `{args.build_id}` with all official upstream improvements, model updates, and bugfixes, plus Android compatibility ELF patches verified.",
+        f"### Official Google Antigravity v{args.core_version} Highlights",
+        f"Source: [Official Google Antigravity Changelog]({DEFAULT_CHANGELOG_URL})",
     ]
+    if official_summary:
+        lines.append(f"> {official_summary}")
+    if official_bullets:
+        for b in official_bullets:
+            lines.append(f"- {b}")
+    lines.extend([
+        "",
+        "### Android Build & Sync Details",
+        f"- **Upstream Core Sync (`v{args.core_version}`):** Bundled Linux ARM64 `language_server` updated to `{args.build_id}` with Android compatibility ELF patches verified.",
+    ])
     if args.web_files > 0:
         mb = args.web_bytes / (1024 * 1024)
         lines.append(
