@@ -2,6 +2,15 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.42.3
+
+App release `v2.42.3` (`versionCode 54`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Upgrades seamlessly in place over `v2.38.3+`.
+
+### Fixes
+- **Fixed `TypeError: a.onDidChange is not a function` crash on startup / new conversation:** The fallback provider stub inside `K8d` (context usage indicator patch in `web/patch_main.py` / `web/generated/main.js`) exposed `subscribe` instead of `onDidChange`, causing `Gl()` to throw when `conversationId` was undefined. Updated the stub to `{getState:()=>void 0,onDidChange:()=>({dispose:()=>{}})}` and guarded `VI(a)` against falsy return values.
+
+---
+
 ## v2.42.2
 
 App release `v2.42.2` (`versionCode 53`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Upgrades seamlessly in place over `v2.38.3+`.

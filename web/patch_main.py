@@ -2242,7 +2242,7 @@ def patch_context_quota_indicator(content):
 
     # 1. Safe K8d subscription when conversationId === undefined so new conversations never crash.
     jyd_target = 'function K8d(a){a=VI(a);return Gl(a,{selector:F8d,equalityFn:G8d})};'
-    jyd_repl = 'function K8d(a){/*__agContextIndicatorPatch*/var b=a?VI(a):{getState:()=>void 0,subscribe:()=>()=>{}};return Gl(b,{selector:F8d,equalityFn:G8d})};'
+    jyd_repl = 'function K8d(a){/*__agContextIndicatorPatch*/var b=(a&&VI(a))||{getState:()=>void 0,onDidChange:()=>({dispose:()=>{}})};return Gl(b,{selector:F8d,equalityFn:G8d})};'
 
     # 2. Render P8d whenever contextUsageIndicatorEnabled is ON (including new chats & before 1st turn).
     ehd_target = 'contextUsageIndicator:xcb&&d?H.createElement(P8d,{conversationId:d}):void 0,'
