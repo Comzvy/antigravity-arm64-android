@@ -635,11 +635,35 @@ public final class CloudCodeHybridProxy {
 
     private static boolean postSetCloudCodeUrl(Context context, int port, String csrf,
                                                String cloudCodeUrl, boolean wantProxy) {
+        HttpURLConnection conn = null;
         try {
-            return postSetCloudCodeUrl(port, csrf, cloudCodeUrl, wantProxy, getLoopbackSslFactory(context));
+            URL url = new URL("http://127.0.0.1:" + port
+                    + "/exa.language_server_pb.LanguageServerService/SetCloudCodeURL");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(5000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Connect-Protocol-Version", "1");
+            conn.setRequestProperty("X-Codeium-Csrf-Token", csrf);
+
+            JSONObject body = new JSONObject();
+            body.put("url", cloudCodeUrl);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            logInfo("SetCloudCodeURL (" + (wantProxy ? "proxy" : "direct") + ") -> HTTP " + code);
+            return code >= 200 && code < 300;
         } catch (Exception e) {
-            logWarn("SetCloudCodeURL SSL pinning setup failed: " + e.getMessage());
+            logWarn("SetCloudCodeURL cache invalidation failed: " + e.getMessage());
             return false;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 

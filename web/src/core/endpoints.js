@@ -150,9 +150,9 @@ function baseOrigin() {
   if (CONFIG.apiPrefix && isLoopbackHttpUrl(CONFIG.apiPrefix)) return String(CONFIG.apiPrefix).replace(/\/$/, '');
   if (ENDPOINTS.core_http && isLoopbackHttpUrl(ENDPOINTS.core_http)) return String(ENDPOINTS.core_http).replace(/\/$/, '');
   var cfgPort = parseValidPort(CONFIG.enginePort);
-  if (cfgPort) return 'https://127.0.0.1:' + cfgPort;
+  if (cfgPort) return 'http://127.0.0.1:' + cfgPort;
   var epPort = parseValidPort(ENDPOINTS.enginePort);
-  if (epPort) return 'https://127.0.0.1:' + epPort;
+  if (epPort) return 'http://127.0.0.1:' + epPort;
   return '';
 }
 
@@ -162,7 +162,7 @@ function coreBase() {
     || parseValidPort(global.__APP_CONFIG__ && global.__APP_CONFIG__.enginePort)
     || parseValidPort(global.__AG_ENDPOINTS__ && global.__AG_ENDPOINTS__.enginePort)
     || '45157';
-  return (baseOrigin() || ('https://127.0.0.1:' + p)).replace(/\/$/, '');
+  return (baseOrigin() || ('http://127.0.0.1:' + p)).replace(/\/$/, '');
 }
 
 function ensureCsrf(headers) {

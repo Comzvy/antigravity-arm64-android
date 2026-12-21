@@ -143,7 +143,7 @@ CMD+=(
     --subclient_type "hub"
     --override_ide_version "$CORE_VERSION"
     --override_user_agent_name "antigravity"
-    --https_server_port "$PORT"
+    --http_server_port "$PORT"
     --app_data_dir "antigravity-app-standalone"
     --enable_sidecars
 )

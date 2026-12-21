@@ -178,7 +178,7 @@ public final class AgyWebChromeClient extends WebChromeClient {
                                                int port, int expectedPort) {
         return expectedPort > 0
                 && expectedPort <= 65535
-                && "https".equalsIgnoreCase(scheme)
+                && "http".equalsIgnoreCase(scheme)
                 && "127.0.0.1".equals(host)
                 && userInfo == null
                 && port == expectedPort;

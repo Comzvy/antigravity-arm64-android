@@ -255,7 +255,7 @@ public final class RemoteAuthClient {
             return cachedSelfInstanceId != null ? cachedSelfInstanceId : "";
         }
         try {
-            String url = "https://127.0.0.1:" + port
+            String url = "http://127.0.0.1:" + port
                     + "/exa.language_server_pb.LanguageServerService/GetRemoteControlInfo";
             HttpResult res = postLocalCore(url, csrf, "{}", null, null);
             if (res.status >= 200 && res.status < 300 && res.body != null) {
@@ -678,7 +678,7 @@ public final class RemoteAuthClient {
         if (port <= 0 || csrf == null || csrf.isEmpty()) {
             return;
         }
-        String base = "https://127.0.0.1:" + port + "/exa.language_server_pb.LanguageServerService/";
+        String base = "http://127.0.0.1:" + port + "/exa.language_server_pb.LanguageServerService/";
         try {
             postLocalCore(base + "GetUserStatus", csrf, "{}", null, null);
         } catch (Throwable t) {
@@ -699,11 +699,11 @@ public final class RemoteAuthClient {
             return null;
         }
         try {
-            String url = "https://127.0.0.1:" + port
+            String url = "http://127.0.0.1:" + port
                     + "/exa.language_server_pb.LanguageServerService/GetHubOAuthAccessToken";
             HttpResult res = postLocalCore(url, csrf, "{}", null, hubSecret);
             if (res.status == 403) {
-                res = postLocalCore(url, csrf, "{}", "https://127.0.0.1:" + port, hubSecret);
+                res = postLocalCore(url, csrf, "{}", "http://127.0.0.1:" + port, hubSecret);
             }
             if (res.status >= 200 && res.status < 300 && res.body != null) {
                 JSONObject obj = new JSONObject(res.body);

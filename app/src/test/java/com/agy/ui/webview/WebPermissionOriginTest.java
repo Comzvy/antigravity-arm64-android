@@ -23,16 +23,16 @@ public final class WebPermissionOriginTest {
     }
 
     private static void testTrustedLoopbackOriginsAllowed() {
-        assertTrue("exact https 127.0.0.1:45157",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:45157", 45157));
-        assertTrue("exact https 127.0.0.1:45157 with slash",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:45157/", 45157));
-        assertTrue("case-insensitive HTTPS scheme",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("HTTPS://127.0.0.1:45157/", 45157));
+        assertTrue("exact http 127.0.0.1:45157",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45157", 45157));
+        assertTrue("exact http 127.0.0.1:45157 with slash",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45157/", 45157));
+        assertTrue("case-insensitive HTTP scheme",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("HTTP://127.0.0.1:45157/", 45157));
         assertTrue("dev port 45158 matches expected 45158",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:45158/", 45158));
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45158/", 45158));
         assertTrue("origin parts exact match",
-                AgyWebChromeClient.isTrustedOriginParts("https", "127.0.0.1", null, 45157, 45157));
+                AgyWebChromeClient.isTrustedOriginParts("http", "127.0.0.1", null, 45157, 45157));
     }
 
     private static void testUntrustedOriginsDenied() {
@@ -61,16 +61,16 @@ public final class WebPermissionOriginTest {
                 AgyWebChromeClient.isTrustedPermissionOriginUrl("https://[::1]:45157/", 45157));
 
         // Wrong scheme or wrong port
-        assertFalse("http://127.0.0.1:9999 wrong scheme & port",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:9999", 45157));
-        assertFalse("http://127.0.0.1:45157 cleartext http",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45157/", 45157));
-        assertFalse("https://127.0.0.1:9999 wrong port",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:9999/", 45157));
-        assertFalse("https://127.0.0.1:45158 wrong port",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:45158/", 45157));
+        assertFalse("https://127.0.0.1:9999 wrong scheme & port",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:9999", 45157));
+        assertFalse("https://127.0.0.1:45157 unexpected https scheme",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:45157/", 45157));
+        assertFalse("http://127.0.0.1:9999 wrong port",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:9999/", 45157));
+        assertFalse("http://127.0.0.1:45158 wrong port",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45158/", 45157));
         assertFalse("missing explicit port",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1/", 45157));
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1/", 45157));
 
         // UserInfo / authority tricks
         assertFalse("userInfo present",
@@ -122,11 +122,11 @@ public final class WebPermissionOriginTest {
         assertTrue("remote relay parts exact match",
                 AgyWebChromeClient.isTrustedRemoteRelayOriginParts("http", "127.0.0.1", null, 45162, 45162));
 
-        // Core HTTPS validator MUST still reject remote relay HTTP origin
-        assertFalse("core HTTPS validator rejects http://127.0.0.1:45162/",
+        // Core validator MUST still reject remote relay port (45162 != 45157)
+        assertFalse("core validator rejects http://127.0.0.1:45162/",
                 AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45162/", 45157));
-        assertFalse("core HTTPS validator rejects http://127.0.0.1:45162/ even with port 45162",
-                AgyWebChromeClient.isTrustedPermissionOriginUrl("http://127.0.0.1:45162/", 45162));
+        assertFalse("core validator rejects https://127.0.0.1:45162/",
+                AgyWebChromeClient.isTrustedPermissionOriginUrl("https://127.0.0.1:45162/", 45162));
 
         // Remote relay validator MUST reject wrong scheme, wrong port, non-127.0.0.1, userInfo, opaque/null
         assertFalse("relay rejects null url",
@@ -160,11 +160,11 @@ public final class WebPermissionOriginTest {
 
         // Combined MainActivity validator: relay origin only allowed while active
         assertTrue("app allows core when relay inactive",
-                AgyWebChromeClient.isTrustedAppPermissionOriginUrl("https://127.0.0.1:45157/", 45157, -1));
+                AgyWebChromeClient.isTrustedAppPermissionOriginUrl("http://127.0.0.1:45157/", 45157, -1));
         assertFalse("app denies relay when relay inactive (-1)",
                 AgyWebChromeClient.isTrustedAppPermissionOriginUrl("http://127.0.0.1:45162/", 45157, -1));
         assertTrue("app allows core when relay active",
-                AgyWebChromeClient.isTrustedAppPermissionOriginUrl("https://127.0.0.1:45157/", 45157, 45162));
+                AgyWebChromeClient.isTrustedAppPermissionOriginUrl("http://127.0.0.1:45157/", 45157, 45162));
         assertTrue("app allows exact active relay port",
                 AgyWebChromeClient.isTrustedAppPermissionOriginUrl("http://127.0.0.1:45162/", 45157, 45162));
         assertFalse("app denies different relay port when relay active",

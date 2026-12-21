@@ -112,7 +112,7 @@ public final class LocalAssetServer {
      */
     static String resolveAllowedOrigin(int enginePort) {
         if (enginePort > 0 && enginePort <= 65535) {
-            return "https://127.0.0.1:" + enginePort;
+            return "http://127.0.0.1:" + enginePort;
         }
         return null;
     }

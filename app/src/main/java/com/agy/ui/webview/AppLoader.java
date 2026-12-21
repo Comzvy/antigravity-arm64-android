@@ -43,7 +43,7 @@ public final class AppLoader {
         } else {
             hostTheme = "system";
         }
-        String origin = "https://127.0.0.1:" + port + "/";
+        String origin = "http://127.0.0.1:" + port + "/";
         String appUrl = origin + "?hostTheme=" + hostTheme + "&wsTransport=3";
         String assetVersion = LocalAssetServer.computeAssetVersion(context);
         webView.stopLoading();

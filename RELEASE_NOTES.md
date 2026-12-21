@@ -2,6 +2,16 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.42.2
+
+App release `v2.42.2` (`versionCode 53`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Upgrades seamlessly in place over `v2.38.3+`.
+
+### Fixes
+- **Fixed splash screen hang (`core did not become ready within 60000ms`) on `v2.42.1`:** Google Antigravity `v2.42.0` removed the static bundled `localhost` TLS certificate (`CN=localhost, O=ENABLES HTTP2, OU=bundled on purpose`) and replaced it with `generateEphemeralSelfSignedCert`, generating a random self-signed certificate on every startup. Because Android WebView's `fetch()`/`XHR` subresources cannot dynamically trust an ephemeral self-signed certificate at runtime, the pinned TLS handshake always failed with `remote error: tls: unknown certificate`.
+- **Switched loopback core transport to HTTP (`--http_server_port`):** `RuntimeManager`, `CoreUrl`, `CoreReadyProbe`, `CloudCodeHybridProxy`, `RemoteAuthClient`, `AppLoader`, `LocalAssetServer`, `TrustedCoreOrigin`, `AgyWebChromeClient`, `web/src/core/endpoints.js`, and `modules/runner/start_core.sh` now communicate with `language_server` over loopback `http://127.0.0.1:<port>` (still protected by CSRF token and hub auth secret). This **permanently prevents** certificate-rotation breakages across all future automated Google Antigravity updates.
+
+---
+
 ## v2.42.1
 
 App release `v2.42.1` (`versionCode 52`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Completes the full **backend + Web UI `v2.42.0` sync** and closes tracking Issue [#6](https://github.com/Comzvy/antigravity-arm64-android/issues/6). Upgrades seamlessly in place over `v2.38.3+`.

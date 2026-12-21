@@ -1,39 +1,39 @@
 package com.agy.core;
 
 import android.content.Context;
-import android.util.Log;
 
 import com.agy.util.CoreUrl;
 import com.agy.util.ProcessUtils;
 
-import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URL;
-import java.security.MessageDigest;
-import java.security.cert.Certificate;
-import java.security.cert.CertificateFactory;
-import java.security.cert.X509Certificate;
-import javax.net.ssl.HttpsURLConnection;
 
-/** One-shot HTTPS and certificate-pin probe of the embedded core origin. */
+/**
+ * One-shot HTTP loopback readiness probe of the embedded core origin.
+ *
+ * <p>Google Antigravity v2.42.0+ replaced the static bundled localhost TLS cert
+ * with an ephemeral self-signed cert generated per launch
+ * ({@code generateEphemeralSelfSignedCert}), which Android WebView cannot trust
+ * dynamically for fetch()/XHR subresources. The core therefore listens on a
+ * fixed loopback HTTP port ({@code --http_server_port}).
+ */
 public final class CoreReadyProbe {
 
-    private static final String TAG = "CoreReadyProbe";
     public static final long READY_TIMEOUT_MS = 60000;
     /** Re-probe gap while the core boots. */
     private static final long RETRY_SLEEP_MS = 60;
-    private static volatile byte[] expectedCertDigest;
 
     private CoreReadyProbe() {
     }
 
     public static boolean probeOnce(Context context, int port) {
-        HttpsURLConnection connection = null;
+        HttpURLConnection connection = null;
         try {
-            if (context == null) {
+            if (context == null || port <= 0 || port > 65535) {
                 return false;
             }
             URL url = new URL(CoreUrl.startUrl(port));
-            connection = (HttpsURLConnection) url.openConnection();
+            connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(800);
             connection.setReadTimeout(800);
             connection.setUseCaches(false);
@@ -42,17 +42,8 @@ public final class CoreReadyProbe {
             connection.connect();
 
             int responseCode = connection.getResponseCode();
-            if (responseCode < 100 || responseCode > 599) {
-                return false;
-            }
-            Certificate[] chain = connection.getServerCertificates();
-            if (chain.length == 0 || !(chain[0] instanceof X509Certificate)) {
-                return false;
-            }
-            byte[] expected = expectedCertDigest(context);
-            byte[] actual = sha256(chain[0].getEncoded());
-            return expected != null && MessageDigest.isEqual(expected, actual);
-        } catch (Exception notReadyOrUntrusted) {
+            return responseCode >= 100 && responseCode <= 599;
+        } catch (Exception notReady) {
             ProcessUtils.sleep(RETRY_SLEEP_MS);
             return false;
         } finally {
@@ -60,38 +51,5 @@ public final class CoreReadyProbe {
                 connection.disconnect();
             }
         }
-    }
-
-    private static byte[] expectedCertDigest(Context context) throws Exception {
-        byte[] cached = expectedCertDigest;
-        if (cached != null) {
-            return cached;
-        }
-        synchronized (CoreReadyProbe.class) {
-            cached = expectedCertDigest;
-            if (cached != null) {
-                return cached;
-            }
-            int resourceId = context.getResources().getIdentifier(
-                    "agy_core_cert", "raw", context.getPackageName());
-            if (resourceId == 0) {
-                Log.e(TAG, "bundled core certificate resource is missing");
-                return null;
-            }
-            try (InputStream input = context.getResources().openRawResource(resourceId)) {
-                Certificate certificate = CertificateFactory.getInstance("X.509")
-                        .generateCertificate(input);
-                if (!(certificate instanceof X509Certificate)) {
-                    return null;
-                }
-                cached = sha256(certificate.getEncoded());
-                expectedCertDigest = cached;
-                return cached;
-            }
-        }
-    }
-
-    private static byte[] sha256(byte[] input) throws Exception {
-        return MessageDigest.getInstance("SHA-256").digest(input);
     }
 }
