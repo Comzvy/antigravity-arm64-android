@@ -1,0 +1,311 @@
+name: Upstream Antigravity Watch & Auto-Release
+
+on:
+  schedule:
+    # Check official Google Antigravity Hub auto-updater feed every 6 hours.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_check:
+        description: 'Run sync even if the pinned build_id matches the latest discovered'
+        type: boolean
+        default: false
+      build_id:
+        description: 'Optional explicit Google Antigravity build_id (e.g. 2.42.0-6194469217894400)'
+        required: false
+        default: ''
+      auto_release:
+        description: 'Automatically merge PR and publish a new GitHub Release when checks pass'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Watch Official Google Antigravity Feed
+    runs-on: ubuntu-24.04
+    outputs:
+      update_available: ${{ steps.poll.outputs.update_available }}
+      should_sync: ${{ steps.poll.outputs.should_sync }}
+      current_version: ${{ steps.poll.outputs.current_version }}
+      current_build_id: ${{ steps.poll.outputs.current_build_id }}
+      candidate_version: ${{ steps.poll.outputs.candidate_version }}
+      candidate_build_id: ${{ steps.poll.outputs.candidate_build_id }}
+      candidate_url: ${{ steps.poll.outputs.candidate_url }}
+      source: ${{ steps.poll.outputs.source }}
+      reason: ${{ steps.poll.outputs.reason }}
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Poll Official Google Antigravity Auto-Updater Feed
+        id: poll
+        env:
+          INPUT_FORCE: ${{ github.event.inputs.force_check }}
+          INPUT_BUILD_ID: ${{ github.event.inputs.build_id }}
+        run: |
+          set -euo pipefail
+          WATCH_JSON="$RUNNER_TEMP/upstream-watch.json"
+          ARGS=(watch --json-out "$WATCH_JSON")
+          if [ -n "$INPUT_BUILD_ID" ]; then
+            ARGS+=(--build-id "$INPUT_BUILD_ID")
+          fi
+          python3 .github/scripts/upstream_watch.py "${ARGS[@]}"
+
+          CUR_VER="$(jq -r '.current_version' "$WATCH_JSON")"
+          CUR_BID="$(jq -r '.current_build_id' "$WATCH_JSON")"
+          CAND_VER="$(jq -r '.latest.core_version' "$WATCH_JSON")"
+          CAND_BID="$(jq -r '.latest.build_id' "$WATCH_JSON")"
+          CAND_URL="$(jq -r '.latest.linux_arm64_url' "$WATCH_JSON")"
+          SOURCE="$(jq -r '.latest.source' "$WATCH_JSON")"
+          REASON="$(jq -r '.reason' "$WATCH_JSON")"
+          UPDATE_AVAIL="$(jq -r '.update_available' "$WATCH_JSON")"
+
+          SHOULD_SYNC="false"
+          if [ "$UPDATE_AVAIL" = "true" ] || [ "$INPUT_FORCE" = "true" ]; then
+            SHOULD_SYNC="true"
+          fi
+
+          {
+            echo "update_available=$UPDATE_AVAIL"
+            echo "should_sync=$SHOULD_SYNC"
+            echo "current_version=$CUR_VER"
+            echo "current_build_id=$CUR_BID"
+            echo "candidate_version=$CAND_VER"
+            echo "candidate_build_id=$CAND_BID"
+            echo "candidate_url=$CAND_URL"
+            echo "source=$SOURCE"
+            echo "reason=$REASON"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Upstream Antigravity Feed Check"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Pinned Core | \`v${CUR_VER}\` (\`${CUR_BID}\`) |"
+            echo "| Discovered Latest | \`v${CAND_VER}\` (\`${CAND_BID}\`) |"
+            echo "| Discovery Source | \`${SOURCE}\` |"
+            echo "| Status | \`${REASON}\` (update_available=\`${UPDATE_AVAIL}\`, sync=\`${SHOULD_SYNC}\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sync_and_release:
+    name: Sync, Verify & Auto-Release
+    needs: watch
+    if: needs.watch.outputs.should_sync == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Download & Validate Upstream language_server-linux-arm64
+        id: download
+        env:
+          CAND_URL: ${{ needs.watch.outputs.candidate_url }}
+          CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/upstream"
+          BIN="$RUNNER_TEMP/upstream/language_server"
+          TAR="$RUNNER_TEMP/upstream/language_server.tar.gz"
+
+          echo "[CI] Downloading ${CAND_URL}..."
+          curl -fsSL --retry 3 -o "$BIN" "$CAND_URL"
+          chmod 0755 "$BIN"
+
+          FILE_INFO="$(file "$BIN")"
+          echo "[CI] Binary info: $FILE_INFO"
+          if ! echo "$FILE_INFO" | grep -qiE 'ELF.*(ARM aarch64|ARM64)'; then
+            echo "::error::Downloaded binary is not an ARM64 ELF executable: $FILE_INFO" >&2
+            exit 1
+          fi
+
+          BIN_SIZE="$(stat -c%s "$BIN")"
+          BIN_SHA="$(sha256sum "$BIN" | awk '{print $1}')"
+          tar -C "$RUNNER_TEMP/upstream" -czf "$TAR" language_server
+          TAR_SHA="$(sha256sum "$TAR" | awk '{print $1}')"
+
+          echo "bin_size=$BIN_SIZE" >> "$GITHUB_OUTPUT"
+          echo "bin_sha=$BIN_SHA" >> "$GITHUB_OUTPUT"
+          echo "tar_sha=$TAR_SHA" >> "$GITHUB_OUTPUT"
+
+          mkdir -p modules/core/pristine
+          cp "$TAR" modules/core/pristine/language_server.tar.gz
+
+      - name: Apply Upstream Version & Checksums
+        id: apply
+        env:
+          CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
+          CAND_URL: ${{ needs.watch.outputs.candidate_url }}
+          BIN_SHA: ${{ steps.download.outputs.bin_sha }}
+          TAR_SHA: ${{ steps.download.outputs.tar_sha }}
+          BIN_SIZE: ${{ steps.download.outputs.bin_size }}
+        run: |
+          set -euo pipefail
+          OUT="$(python3 .github/scripts/upstream_watch.py apply \
+            --build-id "$CAND_BID" \
+            --url "$CAND_URL" \
+            --bin-sha256 "$BIN_SHA" \
+            --tar-sha256 "$TAR_SHA" \
+            --bin-size "$BIN_SIZE")"
+          echo "$OUT"
+          APP_VER="$(echo "$OUT" | jq -r '.app_version_name')"
+          echo "app_version=$APP_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Run Verification Checks
+        id: verify
+        run: |
+          set -euo pipefail
+          FAILED=""
+          check_step() {
+            local name="$1"
+            shift
+            echo "=== Check: $name ==="
+            if ! "$@"; then
+              echo "[FAIL] $name" >&2
+              FAILED="${FAILED}${FAILED:+, }${name}"
+            else
+              echo "[PASS] $name"
+            fi
+          }
+
+          check_step "web-js-syntax" bash -c '
+            set -euo pipefail
+            while IFS= read -r -d "" f; do
+              node --check "$f"
+            done < <(find web/generated -name "*.js" -print0)
+          '
+          check_step "python-scripts-syntax" bash -c '
+            python3 -m py_compile .github/scripts/upstream_watch.py
+          '
+          check_step "manifest-core-checks" bash -c '
+            set -euo pipefail
+            grep -q "^CORE_VERSION=" modules/core/spec/version.env
+            jq -e ".binary.sha256 and .archive.sha256 and (.binary.size > 0)" modules/core/spec/checksums.json >/dev/null
+          '
+
+          if [ -z "$FAILED" ]; then
+            echo "tests_passed=true" >> "$GITHUB_OUTPUT"
+            echo "failed_gates=" >> "$GITHUB_OUTPUT"
+          else
+            echo "tests_passed=false" >> "$GITHUB_OUTPUT"
+            echo "failed_gates=$FAILED" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open Sync PR & Auto-Release
+        id: release
+        if: steps.verify.outputs.tests_passed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CAND_VER: ${{ needs.watch.outputs.candidate_version }}
+          CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
+          APP_VER: ${{ steps.apply.outputs.app_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_AUTO_RELEASE: ${{ github.event.inputs.auto_release }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          BRANCH="upstream/antigravity-${CAND_VER}"
+          TAG="v${APP_VER}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add \
+            .github/workflows/build-and-release.yml \
+            modules/core/spec/version.env \
+            modules/core/spec/checksums.json \
+            config/app.env
+
+          if git diff --cached --quiet; then
+            echo "[OK] No repository diff to commit for ${TAG}."
+            exit 0
+          fi
+
+          git commit -m "chore(upstream): sync Antigravity core to v${CAND_VER} (${CAND_BID})"
+          git push --force-with-lease -u origin "$BRANCH"
+
+          PR_TITLE="chore(upstream): sync Antigravity core to v${CAND_VER}"
+          PR_BODY="Automated upstream sync to official Google Antigravity \`v${CAND_VER}\` (\`${CAND_BID}\`).\n\n- Updated \`LANGUAGE_SERVER_URL\` in \`build-and-release.yml\`\n- Updated \`CORE_VERSION\` in \`modules/core/spec/version.env\`\n- Updated SHA-256 & size in \`modules/core/spec/checksums.json\`\n- Bumped app version to \`${TAG}\` in \`config/app.env\`\n\nTriggered by: ${RUN_URL}"
+
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING_PR" ]; then
+            PR_NUMBER="$EXISTING_PR"
+            gh pr edit "$PR_NUMBER" --title "$PR_TITLE" --body "$PR_BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$PR_TITLE" --body "$PR_BODY"
+            PR_NUMBER="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          fi
+
+          SHOULD_AUTO_RELEASE="false"
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$INPUT_AUTO_RELEASE" = "true" ]; then
+            SHOULD_AUTO_RELEASE="true"
+          fi
+
+          if [ "$SHOULD_AUTO_RELEASE" = "true" ] && [ -n "$PR_NUMBER" ]; then
+            echo "[CI] Merging PR #${PR_NUMBER} into main..."
+            if gh pr merge "$PR_NUMBER" --merge --delete-branch; then
+              echo "[OK] Merged PR #${PR_NUMBER}."
+              echo "[CI] Triggering Build and Release workflow for ${TAG}..."
+              gh workflow run build-and-release.yml \
+                --ref main \
+                -f tag_name="$TAG" \
+                -f draft=false \
+                -f prerelease=false
+              echo "[OK] Auto-release dispatched for ${TAG}."
+            else
+              echo "::warning::Could not auto-merge PR #${PR_NUMBER} (check branch protection/Actions permissions). Skipping release dispatch."
+            fi
+          fi
+
+      - name: Open Tracking Issue on Verification Failure
+        if: steps.verify.outputs.tests_passed == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CAND_VER: ${{ needs.watch.outputs.candidate_version }}
+          CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
+          FAILED_GATES: ${{ steps.verify.outputs.failed_gates }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          LABEL="upstream-update"
+          gh label create "$LABEL" --color "d93f0b" --description "Automated upstream Google Antigravity tracking" 2>/dev/null || true
+          TITLE="Upstream Antigravity v${CAND_VER} (${CAND_BID}) failed verification"
+          BODY="Automated sync for \`v${CAND_VER}\` (\`${CAND_BID}\`) failed verification gates: \`${FAILED_GATES}\`.\n\nNo release was published. See run logs: ${RUN_URL}"
+          EXISTING="$(gh issue list --label "$LABEL" --state open --search "Upstream Antigravity v${CAND_VER}" --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --title "$TITLE" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --label "$LABEL" --body "$BODY"
+          fi

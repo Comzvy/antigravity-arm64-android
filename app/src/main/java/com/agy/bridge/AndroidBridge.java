@@ -38,6 +38,15 @@ public final class AndroidBridge {
     private volatile android.os.Handler mainHandler;
     private volatile WeakReference<MainActivity> activityRef;
     private volatile boolean terminalContextActive = false;
+    private final com.agy.update.AppUpdateManager.StateListener appUpdateListener =
+            new com.agy.update.AppUpdateManager.StateListener() {
+                @Override
+                public void onStateChanged(String stateJson) {
+                    String safeJson = escapeJsonForEvaluateJavascript(stateJson);
+                    dispatchLocalLlmJs(
+                            "window.__onAgAppUpdateState && window.__onAgAppUpdateState(" + safeJson + ");");
+                }
+            };
 
     public AndroidBridge(Context context, RuntimeManager runtime,
                          ShizukuBridge shizuku, ThemeManager theme) {
@@ -88,6 +97,11 @@ public final class AndroidBridge {
     public void setActivity(MainActivity activity) {
         this.activityRef = activity != null ? new WeakReference<MainActivity>(activity) : null;
         ui.setActivity(activity);
+        if (activity != null) {
+            com.agy.update.AppUpdateManager.addStateListener(appUpdateListener);
+        } else {
+            com.agy.update.AppUpdateManager.removeStateListener(appUpdateListener);
+        }
     }
 
     @JavascriptInterface
@@ -1709,6 +1723,60 @@ public final class AndroidBridge {
             return false;
         }
         return MainActivity.isLocalWorkspaceForeground();
+    }
+
+    /** Returns current in-app GitHub Releases updater state JSON (token-gated). */
+    @JavascriptInterface
+    public String getAppUpdateState(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return "{\"ok\":false,\"lastError\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.update.AppUpdateManager.getStateJson(appContext);
+    }
+
+    /** Starts an asynchronous check against GitHub Releases (token-gated). */
+    @JavascriptInterface
+    public String checkForAppUpdates(String token, boolean force) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return "{\"ok\":false,\"lastError\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.update.AppUpdateManager.checkForUpdatesAsync(appContext, force);
+    }
+
+    /** Starts a resumable download of the available verified APK asset (token-gated). */
+    @JavascriptInterface
+    public String downloadAppUpdate(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return "{\"ok\":false,\"lastError\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.update.AppUpdateManager.startDownloadAsync(appContext);
+    }
+
+    /** Cancels an active update APK download, keeping the .part file for resume (token-gated). */
+    @JavascriptInterface
+    public String cancelAppUpdateDownload(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"lastError\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.update.AppUpdateManager.cancelDownload();
+    }
+
+    /** Hands a verified downloaded APK to the Android system installer (token-gated). */
+    @JavascriptInterface
+    public String installAppUpdate(String token) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return "{\"ok\":false,\"lastError\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.update.AppUpdateManager.installReadyUpdate(appContext);
+    }
+
+    /** Persists updater preferences JSON (autoCheck, includePrereleases) (token-gated). */
+    @JavascriptInterface
+    public String setAppUpdatePrefs(String token, String prefsJson) {
+        if (!matchesNativeBridgeToken(token) || appContext == null) {
+            return "{\"ok\":false,\"lastError\":\"Unauthorized bridge call\"}";
+        }
+        return com.agy.update.AppUpdateManager.updatePreferences(appContext, prefsJson);
     }
 
     // Native-only helpers used while preparing the trusted app document.

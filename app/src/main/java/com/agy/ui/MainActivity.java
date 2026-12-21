@@ -251,6 +251,7 @@ public class MainActivity extends Activity
         splashDeadline = WakeLockHolder.monotonicNowMs() + SPLASH_TIMEOUT_MS;
         captureNotificationIntent(getIntent());
         requestStoragePermissions();
+        com.agy.update.AppUpdateManager.onAppStartup(this);
 
         startCoreService();
     }
@@ -957,6 +958,7 @@ public class MainActivity extends Activity
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
         com.agy.oauth.GoogleAccountManager.syncActiveTokenFromDisk(this);
+        com.agy.update.AppUpdateManager.onHostResumed(this);
         syncRemoteDesktopShowingOnUiThread();
         if (webViewHost != null) {
             if (!remoteDesktopShowing) {
