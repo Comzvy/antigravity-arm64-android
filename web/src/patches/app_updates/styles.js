@@ -58,7 +58,7 @@ function ensureAppUpdatesStyles() {
     '.agy-upd-checkbox { width: 16px; height: 16px; flex-shrink: 0; cursor: pointer; accent-color: #0284c7; }',
     '.agy-upd-meta { font-size: 11px; color: var(--muted-foreground, #8e9299); }',
     '.agy-upd-modal-backdrop {',
-    '  position: fixed; inset: 0; z-index: 2147483000;',
+    '  position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 2147483000;',
     '  background: rgba(0, 0, 0, 0.58); backdrop-filter: blur(4px);',
     '  display: flex; align-items: center; justify-content: center; padding: 16px;',
     '}',

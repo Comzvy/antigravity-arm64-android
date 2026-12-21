@@ -22,7 +22,7 @@ import manifest_verifier
 import pipeline
 
 TARGET_SHA_FULL = "a5622e57a0577683ad059bd611de3ae787451f3404c89e9dfc7829d6fb9237b8"
-TARGET_SHA_NO_BYPASS = "7d40d09a338470ae18aaceb733f72cae217c121288264399c13188524f2270fd"
+TARGET_SHA_NO_BYPASS = "4c417ca253584d3d579d885693dc13efa6272e0c50baa0556cf56b884acdddcc"
 DEFAULT_DEST = "/data/user/0/com.agy/files/standalone_runtime"
 
 
