@@ -2,6 +2,17 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.42.1
+
+App release `v2.42.1` (`versionCode 52`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Completes the full **backend + Web UI `v2.42.0` sync** and closes tracking Issue [#6](https://github.com/Comzvy/antigravity-arm64-android/issues/6). Upgrades seamlessly in place over `v2.38.3+`.
+
+### Upstream Google Antigravity v2.42.0 Web UI Sync (Now Complete!)
+- **Full `v2.42.0` Web Workbench Extracted & Patched:** All 566 official `v2.42.0` Web UI assets synced (`main.js`, `compiled_tailwind.css`, `i18n/`, `prism/`, `symbols-icons/`, `voices/`, `workers/`), delivering upstream's sectioned Settings layout, Browser Picker **"Add to Chat"**, image pinch zoom, interactive automation cards, 16 new partner plugins, and custom plugin themes.
+- **`web/patch_main.py` Re-Anchored (26/26 Patches, 0 Warnings, 0 Fatal Failures):** Re-anchored all 70 shifted Closure-minified identifiers for `v2.42.0` — including Appearance Desktop Mode (`wqd`), Android Voice-to-Text (`__agVoiceBridge`), remote startup (`spa`/`mMe`), mobile Project Settings (`Dzd`), Google Accounts quota hooks (`$1`/`bmb`), Hybrid Models & Cloud Remote BYOK filter (`ice`/`Xbe`/`Ube`/`Sbe`/`tbe`), Hybrid Orchestrator (`sYc`/`d_`/`o_`/`t_`/`Avd`/`zvd`/`Ecb`), Side Question insert (`$3d`), Desktop Swipe (`QBe`/`RBe`), Settings drawer swipe (`vBd`), Terminal mobile resize (`dFc`/`eFc`), Context & quota indicator (`K8d`/`P8d`), Agent notifications (`Anb`/`P2e`), Overview Browser launcher (`MBc`/`I0`), and i18n catalog path normalization (`r7e`).
+- **Tests:** `bash web/build.sh` (18/18 bundles, `node --check` OK) and the full `bash web/tests/selftest.sh` suite (`plugin_layout`, `media_zoom`, `dom observer perf`, `test_touch_model_menu`, `test_terminal_mobile`, 8/8 fail-closed checks, `context_quota_byok`, `test_remote_byok`, `test_agent_notifications`, `test_catalogue`, `test_local_hf_ui`) all pass 100%.
+
+---
+
 ## v2.42.0
 
 App release `v2.42.0` (`versionCode 51`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Upgrades seamlessly in place over `v2.38.3+`.

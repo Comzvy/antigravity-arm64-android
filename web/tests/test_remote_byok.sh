@@ -46,10 +46,10 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("us_target", "let {userStatus:q}=m(await l(k?a.getUserStatus({forceRefresh:!0}):a.getUserStatus()));if(!f()){if(q){",
-                  "let {userStatus:q}=m(await l(k?a.getUserStatus_BROKEN({forceRefresh:!0}):a.getUserStatus()));if(!f()){if(q){"),
-    ("spd_target", "var XZd=({upgrade:a}={})=>{var {groups:b,refreshModels:c,",
-                   "var XZd_BROKEN=({upgrade:a}={})=>{var {groups:b,refreshModels:c,"),
+    ("us_target", "let {userStatus:B}=n(await m(k?a.getUserStatus({forceRefresh:!0}):a.getUserStatus()));if(!(f()||x<t.minValidFetchSeq||x<t.latestAppliedSeq)){if(B){/*__agGoogleAccountsPatch*/",
+                  "let {userStatus:B}=n(await m(k?a.getUserStatus_BROKEN({forceRefresh:!0}):a.getUserStatus()));if(!(f()||x<t.minValidFetchSeq||x<t.latestAppliedSeq)){if(B){"),
+    ("spd_target", "var Xbe=({upgrade:a}={})=>{var {groups:b,refreshModels:c,customModels:d,onAddCustomModel:f,onEditCustomModel:g,showCustomModelHeader:h,bestOfNConfig:k,isModelListLoading:l,emptyMessage:m,isCloudRemote:_agCloud}=p2(),n=k?.isBestOfNEnabled??!1,p=a!==void 0&&!n,{available:q,locked:r}=H.useMemo(()=>p?Ube(b):{available:b,locked:[]},[p,b]);if(l)return H.createElement(vbe,{refreshModels:c});/*__agHybridModelsPatch*/",
+                   "var Xbe_BROKEN=({upgrade:a}={})=>{var {groups:b,refreshModels:c,"),
 ]
 for name, old, new in cases:
     assert old in raw, f"Missing anchor {name}"
@@ -327,10 +327,11 @@ async function run() {
   // B. Verify generated/main.js XZd Remote Desktop + Local + Cloud Remote behavior
   // -------------------------------------------------------------------------
   {
-    const startIdx = mainJs.indexOf('var XZd=({upgrade:a}={})=>{');
-    assert.ok(startIdx !== -1, 'Patched XZd must exist in generated/main.js');
-    const endIdx = mainJs.indexOf('};var YZd=', startIdx);
-    assert.ok(endIdx !== -1, 'End of XZd must exist in generated/main.js');
+    const isV242X = mainJs.includes('var Xbe=({upgrade:a}={})=>{');
+    const startIdx = isV242X ? mainJs.indexOf('var Xbe=({upgrade:a}={})=>{') : mainJs.indexOf('var XZd=({upgrade:a}={})=>{');
+    assert.ok(startIdx !== -1, 'Patched Xbe/XZd must exist in generated/main.js');
+    const endIdx = isV242X ? mainJs.indexOf('};var Ybe=', startIdx) : mainJs.indexOf('};var YZd=', startIdx);
+    assert.ok(endIdx !== -1, 'End of Xbe/XZd must exist in generated/main.js');
     const spdCode = mainJs.slice(startIdx, endIdx + 1);
 
     function collectNodes(tree, predicate, out = []) {
@@ -391,17 +392,30 @@ async function run() {
           isCloudRemote
         }),
         UZd: (g) => ({ available: g, locked: [] }),
-        vZd: 'vZd',
-        TZd: 'TZd',
-        uZd: 'uZd',
-        WZd: 'WZd',
-        yZd: 'yZd',
-        GZd: 'GZd',
-        OZd: 'OZd',
-        QK: 'QK',
-        MK: 'MK'
+        Ube: (g) => ({ available: g, locked: [] }),
+        vZd: 'vZd', vbe: 'vbe',
+        TZd: 'TZd', Tbe: 'Tbe',
+        uZd: 'uZd', ube: 'ube',
+        WZd: 'WZd', Wbe: 'Wbe',
+        yZd: 'yZd', ybe: 'ybe',
+        GZd: 'GZd', Gbe: 'Gbe',
+        OZd: 'OZd', Obe: 'Obe',
+        QK: 'QK', oM: 'oM',
+        MK: 'MK', kM: 'kM',
+        p2: () => ({
+          groups,
+          refreshModels: () => {},
+          customModels: [],
+          onAddCustomModel: () => {},
+          onEditCustomModel: () => {},
+          showCustomModelHeader: false,
+          bestOfNConfig: { isBestOfNEnabled: isBestOfN },
+          isModelListLoading: false,
+          emptyMessage: 'Empty',
+          isCloudRemote
+        }),
       };
-      const tree = vm.runInNewContext(`${spdCode}; XZd({});`, sandbox, { filename: 'XZd_eval.js' });
+      const tree = vm.runInNewContext(`${spdCode}; (typeof Xbe!=="undefined"?Xbe:XZd)({});`, sandbox, { filename: 'Xbe_eval.js' });
       return { tree, getLocalOpened: () => localModalOpened, getRemoteOpened: () => remoteByokOpened };
     }
 
@@ -438,7 +452,7 @@ async function run() {
     // B2: Remote Desktop with populated BYOK models renders oPd BYOK group + Android Keys header button
     {
       const res = renderSpd({ groups: mixed, isRemoteControl: true, hasLocalAi: false, hasOpenByok: true });
-      const byokOpds = collectNodes(res.tree, (n) => n.type === 'TZd' && n.props.group && n.props.group.groupName === 'Custom API Key');
+      const byokOpds = collectNodes(res.tree, (n) => (n.type === 'Tbe' || n.type === 'TZd') && n.props.group && n.props.group.groupName === 'Custom API Key');
       assert.equal(byokOpds.length, 1, 'Remote Desktop must render injected BYOK models via oRd');
       assert.equal(byokOpds[0].props.group.options.length, 2);
       const ctaRows = collectNodes(res.tree, (n) => n.props && n.props['data-testid'] === 'byok-remote-enable-row');

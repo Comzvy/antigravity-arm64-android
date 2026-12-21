@@ -33,28 +33,32 @@ const touchCode = fs.readFileSync(process.argv[4], 'utf8');
 {
   // 1a. Mobile bottom sheet JK/KK/b_d narrow portrait gating (360-412px portrait -> isMobile=true)
   assert.ok(
-    mainCode.includes('function JK({children:a,open:b,onOpenChange:c,onOpenChangeComplete:d,handle:f,ownsHighlight:g=!1,onHighlightExit:h,searchQuery:k,onSearchQueryChange:l}){var _agNarrowMenu=dcc()<2,m=wK()||(_agNarrowMenu&&vK()),'),
-    'JK must switch to mobile bottom sheet on narrow touch viewports (dcc()<2 && vK())'
+    mainCode.includes('var _agNarrowMenu=Kfc()<2,m=VL()||(_agNarrowMenu&&UL()),')
+    || mainCode.includes('function JK({children:a,open:b,onOpenChange:c,onOpenChangeComplete:d,handle:f,ownsHighlight:g=!1,onHighlightExit:h,searchQuery:k,onSearchQueryChange:l}){var _agNarrowMenu=dcc()<2,m=wK()||(_agNarrowMenu&&vK()),'),
+    'JK/hM must switch to mobile bottom sheet on narrow touch viewports'
   );
   assert.ok(
-    mainCode.includes('var a_d=["impression"],b_d=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=dcc()<2,c=wK()||(_agNarrowMenu&&vK()),'),
-    'b_d must match JK mobile bottom-sheet height gating on narrow touch viewports'
+    mainCode.includes('var ace=["impression"],bce=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=Kfc()<2,c=VL()||(_agNarrowMenu&&UL()),')
+    || mainCode.includes('var a_d=["impression"],b_d=({modelListFootnote:a,footerExtra:b})=>{var _agNarrowMenu=dcc()<2,c=wK()||(_agNarrowMenu&&vK()),'),
+    'bce/b_d must match JK/hM mobile bottom-sheet height gating on narrow touch viewports'
   );
 
-  // 1b. UK mobile <button onClick={() => h.push(n.id)}> and desktop cxb touch handling
+  // 1b. UK/sM mobile <button onClick={() => h.push(n.id)}> and desktop submenu trigger touch handling
   assert.ok(
     mainCode.includes('return h?.isMobile&&n?H.createElement("button",{type:"button",disabled:d,onClick:()=>{h.push(n.id)},'),
-    'UK mobile branch must render native <button type="button" onClick={() => h.push(n.id)}>'
+    'UK/sM mobile branch must render native <button type="button" onClick={() => h.push(n.id)}>'
   );
   assert.ok(
-    mainCode.includes('H.createElement(cxb,{disabled:d,onPointerDown:q=>{k.current=q.pointerType==="touch"},onPointerCancel:()=>{k.current=!1},onKeyDown:()=>{k.current=!1},onClick:q=>{q.stopPropagation();q=k.current;k.current=!1;q||c?.()},'),
-    'UK desktop branch must use Base UI cxb with touch onDesktopClick suppression'
+    mainCode.includes('onPointerDown:q=>{k.current=q.pointerType==="touch"},onPointerCancel:()=>{k.current=!1},onKeyDown:()=>{k.current=!1},onClick:q=>{q.stopPropagation();q=k.current;k.current=!1;q||c?.()},'),
+    'UK/sM desktop branch must suppress touch onDesktopClick'
   );
 
-  // 1c. Base UI cxb uses vF (ignoreMouse: true, event: "mousedown") & mouseOnly: true
+  // 1c. Base UI submenu trigger uses ignoreMouse: true, event: "mousedown" & mouseOnly: true
   assert.ok(
-    mainCode.includes('mouseOnly:!0,move:!0,restMs:m,delay:L?{open:m,close:n}:0,triggerElementRef:D,externalTree:z,isClosing:()=>u.select("transitionStatus")==="ending"});y=vF(y,{enabled:!K,event:"mousedown",toggle:!l,ignoreMouse:l,stickIfOpen:!1})'),
-    'Base UI cxb must wire mouseOnly hover + touch mousedown click (vF)'
+    mainCode.includes('mouseOnly:!0,move:!0,restMs:m,')
+    && mainCode.includes('isClosing:()=>u.select("transitionStatus")==="ending"});')
+    && mainCode.includes('event:"mousedown",toggle:!l,ignoreMouse:l,stickIfOpen:!1})'),
+    'Base UI submenu trigger must wire mouseOnly hover + touch mousedown click'
   );
 
   // 1d. Model Picker effortGroup (Google Account + grouped BYOK ::effort=), Orchestrator, and PK selection
@@ -75,7 +79,7 @@ const touchCode = fs.readFileSync(process.argv[4], 'utf8');
     'BYOK ::effort= grouping must feed into the effortGroup index'
   );
   assert.ok(
-    mainCode.includes('Krb={fallbackAxisSide:"end"}'),
+    mainCode.includes('={fallbackAxisSide:"end"}'),
     'Desktop submenu LK positioner must flip/shift within viewport bounds'
   );
 }

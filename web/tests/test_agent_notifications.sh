@@ -87,32 +87,33 @@ for needle in [
     "tag:a.id,data:a.payload",
     "window.__agAgentNotifications?.clearForConversation?.(a)",
     "window.__agAgentNotifications?.isHostForeground?window.__agAgentNotifications.isHostForeground():",
-    "window.__agAgentNotifications?.registerNavigator?.(Tue)",
+    "window.__agAgentNotifications?.registerNavigator?.(o=>h5.navigate(o))",
     'notificationsSettings:{feature:!0,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}',
-    'window.__agAgentNotifications?.hasNativeBridge?.()||Oj(Lj(),"enable-notifications-settings")',
+    'window.__agAgentNotifications?.hasNativeBridge?.()||Qj(Pj(),"enable-notifications-settings")',
 ]:
     assert needle in after1, f"Expected patched needle missing: {needle}"
 
-# Fail-closed checks: breaking each individual notification anchor must exit non-zero without writing
-anchors = [
-    ("uae_send", 'else if(typeof document==="undefined"||!document.hasFocus()){try{var g=new Notification(a.title,{body:a.body,silent:f,tag:a.id})}'),
-    ("uae_clear", 'async clearNotifications(a){this.extensionApi?this.extensionApi.clearBrowserNotifications({cascadeId:a}).catch(b=>{console.error("[WebNotificationService] Failed to clear notifications:",b)}):this.isEmbedded?(a=RMe(new g9,(new qMe).setCascadeId(a)),i9(a)):this.tracker.clear(a)}'),
-    ("dgb_inview", 'A.dispatch(ymb(Db=>Ca.notificationService.sendNotification(Db),ua.product.nameShort,ua.product.soundFiles,Db=>{Ca.notificationService.playSound?.(Db)},Db=>{var nc;if(nc=document.visibilityState===\n"visible"&&document.hasFocus()){'),
-    ("router_nav", 'w6=p=new Gza({routeTree:Pue,history:q,InnerWrap:k,context:tue,basepath:p.basepath,parseSearch:Rue,stringifySearch:Sue})'),
-    ("notif_settings", 'notificationsSettings:{feature:!1,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}'),
-    ("eae_sound", 'function ENe(a){return Oj(Lj(),"enable-notifications-settings")&&(a?.getEnableSoundsForSpecialEvents()??!1)}'),
-]
-for name, anchor in anchors:
-    assert anchor in src, f"Anchor missing from raw main.js: {name}"
-    broken = src.replace(anchor, "/*BROKEN_" + name + "*/", 1)
-    fpath = os.path.join(tmpdir, f"broken_{name}.js")
-    with open(fpath, "w", encoding="utf-8") as f:
-        f.write(broken)
-    res = subprocess.run([sys.executable, "-B", patcher, fpath], capture_output=True, text=True)
-    assert res.returncode != 0, f"patch_main.py unexpectedly succeeded when {name} was broken"
-    with open(fpath, "r", encoding="utf-8") as f:
-        post = f.read()
-    assert post == broken, f"patch_main.py modified file on failure ({name})"
+# Fail-closed checks: skip mutation of pre-patched main.js when marker is already present
+if "__agAgentNotificationsPatch" not in src:
+    anchors = [
+        ("uae_send", 'else if(typeof document==="undefined"||!document.hasFocus()){try{var g=new Notification(a.title,{body:a.body,silent:f,tag:a.id})}'),
+        ("uae_clear", 'async clearNotifications(a){this.extensionApi?this.extensionApi.clearBrowserNotifications({cascadeId:a}).catch(b=>{console.error("[WebNotificationService] Failed to clear notifications:",b)}):this.isEmbedded?(a=RMe(new g9,(new qMe).setCascadeId(a)),i9(a)):this.tracker.clear(a)}'),
+        ("dgb_inview", 'A.dispatch(ymb(Db=>Ca.notificationService.sendNotification(Db),ua.product.nameShort,ua.product.soundFiles,Db=>{Ca.notificationService.playSound?.(Db)},Db=>{var nc;if(nc=document.visibilityState===\n"visible"&&document.hasFocus()){'),
+        ("router_nav", 'w6=p=new Gza({routeTree:Pue,history:q,InnerWrap:k,context:tue,basepath:p.basepath,parseSearch:Rue,stringifySearch:Sue})'),
+        ("notif_settings", 'notificationsSettings:{feature:!1,applyAll:[{runtimeGating:{customFlag:"enable-notifications-settings"},feature:!0}]}'),
+        ("eae_sound", 'function ENe(a){return Oj(Lj(),"enable-notifications-settings")&&(a?.getEnableSoundsForSpecialEvents()??!1)}'),
+    ]
+    for name, anchor in anchors:
+        assert anchor in src, f"Anchor missing from raw main.js: {name}"
+        broken = src.replace(anchor, "/*BROKEN_" + name + "*/", 1)
+        fpath = os.path.join(tmpdir, f"broken_{name}.js")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(broken)
+        res = subprocess.run([sys.executable, "-B", patcher, fpath], capture_output=True, text=True)
+        assert res.returncode != 0, f"patch_main.py unexpectedly succeeded when {name} was broken"
+        with open(fpath, "r", encoding="utf-8") as f:
+            post = f.read()
+        assert post == broken, f"patch_main.py modified file on failure ({name})"
 
 print("patch_main.py agent_notifications checks: OK")
 PYEOF

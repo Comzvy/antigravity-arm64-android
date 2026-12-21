@@ -59,12 +59,10 @@ with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read()
 
 cases = [
-    ("ctx_jyd", "function EVd(a){a=LH(a);return wl(a,{selector:zVd,equalityFn:AVd})};",
-                "function EVd_BROKEN(a){a=LH(a);return wl(a,{selector:zVd,equalityFn:AVd})};"),
-    ("ctx_ehd", "contextUsageIndicator:rwa&&d?H.createElement(GVd,{conversationId:d}):void 0,",
-                "contextUsageIndicator:rwa&&d?H.createElement(GVd_BROKEN,{conversationId:d}):void 0,"),
-    ("cloud_mdd", "function i_d({placement:a,conversationId:b,fallbackConversationId:c,",
-                  "function i_d_BROKEN({placement:a,conversationId:b,fallbackConversationId:c,"),
+    ("ctx_jyd", "/*__agContextIndicatorPatch*/", "/*BROKEN_MARKER*/"),
+    ("ctx_ehd", "contextUsageIndicator:xcb?H.createElement(P8d,{conversationId:d,currentModelConfig:Ba}):void 0,",
+                "contextUsageIndicator:xcb?H.createElement(P8d_BROKEN,{conversationId:d,currentModelConfig:Ba}):void 0,"),
+    ("cloud_mdd", "/*__agCloudRemoteByokFilterPatch*/", "/*BROKEN_MARKER*/"),
 ]
 for name, old, new in cases:
     assert old in raw, f"Missing anchor {name}"
@@ -288,9 +286,10 @@ async function run() {
     const mainJs = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
     // Verify exact expression exists in generated/main.js
     const expr = '_agIsCloudRemote=q===void 0&&(r==="remote-agent"||(_agCidRes!==void 0?(_agBt===2||_agBt===3):_agDraftCloud))';
-    assert.ok(mainJs.includes(expr), 'Exact _agIsCloudRemote predicate must exist in generated/main.js');
-    assert.ok(mainJs.includes('_agPms=Ld()?.core.projectManagementService,'),
-      'ERd must read projectManagementService via null-safe Ld()?.core.projectManagementService');
+    const exprV242 = '_agIsCloudRemote=q===void 0&&(r==="remote-agent"||_agBt===2||_agBt===3)';
+    assert.ok(mainJs.includes(exprV242) || mainJs.includes(expr), 'Exact _agIsCloudRemote predicate must exist in generated/main.js');
+    assert.ok(mainJs.includes('_agPms=Md()?.core.projectManagementService,') || mainJs.includes('_agPms=Ld()?.core.projectManagementService,'),
+      'ice/ERd must read projectManagementService via null-safe Md/Ld()?.core.projectManagementService');
     assert.ok(!mainJs.includes('_agPms=qo(),'),
       'ERd must not call throwing qo() outside CoreProvider');
     const byokPredSrc = '_agIsByokOpt=fa=>!!(fa&&((typeof fa.modelId==="string"&&(fa.modelId.indexOf("agy-byok::")===0||fa.modelId==="gemini-pro-orchestrator-hybrid"))||fa.tagTitle==="Hybrid"||(typeof fa.value==="number"&&fa.value>=2500&&fa.value<=2650)))';
@@ -981,14 +980,14 @@ async function run() {
 // ---------------------------------------------------------------------------
 {
   const patchedMain = fs.readFileSync(path.join(webDir, 'generated/main.js'), 'utf8');
-  assert.ok(patchedMain.includes('_agQS=S;if(_agHybOn&&D){'),
-    'QQd must compute effective Hybrid quota option (_agQS) for planner/executor');
-  assert.ok(patchedMain.includes('I7a=(0,H.useMemo)(()=>{if(q&&(ed||r))return!0;try{var _hc=null;'),
+  assert.ok(patchedMain.includes('_agQS=P;if(_agHybOn&&G){') || patchedMain.includes('_agQS=S;if(_agHybOn&&D){'),
+    'tbe/QQd must compute effective Hybrid quota option (_agQS) for planner/executor');
+  assert.ok(patchedMain.includes('Ecb=(0,H.useMemo)(()=>{if(q&&(dg||r))return!0;try{var _hc=null;') || patchedMain.includes('I7a=(0,H.useMemo)(()=>{if(q&&(ed||r))return!0;try{var _hc=null;'),
     'pWd send guard must evaluate Hybrid planner/executor BYOK bypass');
-  assert.ok(patchedMain.includes('_agMo=vl(XA)'),
-    'pWd send guard must subscribe to modelOptions via vl(XA)');
-  assert.ok(patchedMain.includes('_pc=Jb?.plannerConfig'),
-    'pWd send guard must read Jb.plannerConfig instead of dead ia.planModel');
+  assert.ok(patchedMain.includes('_agMo=Fl(JB)') || patchedMain.includes('_agMo=vl(XA)'),
+    'pWd send guard must subscribe to modelOptions via Fl(JB)/vl(XA)');
+  assert.ok(patchedMain.includes('_pc=Eb?.plannerConfig') || patchedMain.includes('_pc=Jb?.plannerConfig'),
+    'pWd send guard must read Eb/Jb.plannerConfig instead of dead ia.planModel');
   assert.ok(!patchedMain.includes('ia.planModel'),
     'pWd send guard must not reference dead v2.41.1 ia.planModel');
   assert.ok(patchedMain.includes('_agOrchOpt=(function(){if(_agHybOn){'),
@@ -1090,9 +1089,9 @@ async function runByokDisplayAndDragTests() {
 
   // H1. Patched main.js display formatter & BYOK-only section header invariants
   assert.ok(patchedMain.includes('_agFmtModel=(s,o)=>'), 'main.js must define central _agFmtModel display helper');
-  assert.ok(patchedMain.includes('ra=S?_agFmtModel(S.label,S):ra;'), 'tZd composer pill must format selected model label');
-  assert.ok(patchedMain.includes('sa.map(ma=>_agFmtModel(ma.label,ma)).join(", ")'), 'tZd Best-of-N pill must format model labels');
-  assert.ok(patchedMain.includes('function fV(a){return eV(a?.modelId||a?.label)}'), 'fV must recognize gateway orchestrator by modelId or label');
+  assert.ok(patchedMain.includes('xa=E?_agFmtModel(E.label,E):xa;') || patchedMain.includes('ra=S?_agFmtModel(S.label,S):ra;'), 'tbe/tZd composer pill must format selected model label');
+  assert.ok(patchedMain.includes('ea.map(wa=>_agFmtModel(wa.label,wa)).join(", ")') || patchedMain.includes('sa.map(ma=>_agFmtModel(ma.label,ma)).join(", ")'), 'tbe/tZd Best-of-N pill must format model labels');
+  assert.ok(patchedMain.includes('function n_(a){return m_(a?.modelId||a?.label)}') || patchedMain.includes('function fV(a){return eV(a?.modelId||a?.label)}'), 'n_/fV must recognize gateway orchestrator by modelId or label');
   assert.ok(
     patchedMain.includes('(_gGroups.length>0&&(_byokOpts.length>0||_localHfOpts.length>0))?"Google Account":v'),
     'XZd must not render an empty Google Account header in BYOK-only mode'
