@@ -2,6 +2,23 @@
 
 > Official `v2.38.3+` APKs are signed with the RSA-4096 production release key ([Security & Signing](.github/SECURITY.md#apk-signing--provenance-v2383)) and published on [GitHub Releases](https://github.com/Comzvy/antigravity-arm64-android/releases); upgrading from `<= v2.38.2` requires a one-time clean install (`agy-upgrade backup` → uninstall → install `v2.38.4+` → `agy-upgrade restore`).
 
+## v2.42.0
+
+App release `v2.42.0` (`versionCode 51`, upstream Google Antigravity `v2.42.0` / `2.42.0-6194469217894400`). Upgrades seamlessly in place over `v2.38.3+`.
+
+### Upstream Google Antigravity v2.42.0 Highlights (Backend Core)
+Source: [Official Google Antigravity Changelog](https://antigravity.google/docs/changelog/?tab=hub) (released December 17, 2026 — **17 improvements & 21 bug fixes**):
+- **Core Engine Upgrade:** Bundled Linux ARM64 `language_server` upgraded to `2.42.0-6194469217894400` with all 9 Android compatibility ELF patches verified (`faccessat`, `fchmodat`, `pidfd`, `sigill_handler`, `resolv_redirect`, `crash_suppressor`, `pty_shell`, `nosandbox`, `plugin_cli`).
+- **Performance & Safety:** Faster execution in **Review Changes** and conversation/thread switching, hardened built-in browser safety policies (blocking agent access across 16 password manager vault domains), and enhanced enterprise permission / URL allowlist enforcement.
+- **Note on Web UI Frontend:** `v2.42.0` also ships a re-minified Web UI (sectioned Settings layout, Browser Picker "Add to Chat", image pinch zoom, interactive automation cards, 16 new partner plugins, custom plugin themes). Tracking Issue [#6](https://github.com/Comzvy/antigravity-arm64-android/issues/6) tracks re-anchoring `web/patch_main.py` before syncing the `v2.42.0` frontend assets.
+
+### Android App Additions
+- **In-App GitHub Releases Auto-Updater (`AppUpdateManager.java` + `web/src/patches/app_updates/`):** Zero-dependency updater checking `Comzvy/antigravity-arm64-android` Releases with ETag caching, resumable HTTP `Range` downloads, fail-closed SHA-256 checksum & signing certificate verification, Settings → **App Updates** card, update modal with safe Markdown notes, and floating update pill.
+- **Upstream Watch & Auto-Release Pipeline (`.github/workflows/upstream-watch.yml` + `.github/scripts/upstream_watch.py`):** Polls the official Google Antigravity Hub auto-updater feed every 6 hours, downloads & validates `language_server-linux-arm64`, extracts embedded Web UI assets (gated by `web/build.sh` & `web/tests/selftest.sh`), recomputes patched SHA-256 digests, prepends release notes, and opens a sync PR (or tracking issue if web patch anchors drift).
+- **Android WebView Compatibility:** Added `top/right/bottom/left` fallback alongside `inset: 0;` in `app_updates/styles.js` (V19 regression check).
+
+---
+
 ## v2.41.1
 
 App release `v2.41.1` (`versionCode 50`, upstream `language_server` `v2.41.1` / `2.41.1-6030960702128128`). Upgrades seamlessly in place over `v2.38.3+`; users migrating from `<= v2.38.2` should clean-install `v2.41.1` directly.
