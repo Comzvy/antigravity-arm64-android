@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       force_check:
-        description: 'Run sync even if the pinned build_id matches the latest discovered'
+        description: 'Run full backend + frontend sync even if build_id matches pinned version'
         type: boolean
         default: false
       build_id:
@@ -53,7 +53,7 @@ jobs:
       - name: Poll Official Google Antigravity Auto-Updater Feed
         id: poll
         env:
-          INPUT_FORCE: ${{ github.event.inputs.force_check }}
+          INPUT_FORCE: ${{ github.event.inputs.force_evaluate || github.event.inputs.force_check }}
           INPUT_BUILD_ID: ${{ github.event.inputs.build_id }}
         run: |
           set -euo pipefail
@@ -102,7 +102,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   sync_and_release:
-    name: Sync, Verify & Auto-Release
+    name: Sync Core + Web UI, Verify & Auto-Release
     needs: watch
     if: needs.watch.outputs.should_sync == 'true'
     runs-on: ubuntu-24.04
@@ -132,7 +132,6 @@ jobs:
         id: download
         env:
           CAND_URL: ${{ needs.watch.outputs.candidate_url }}
-          CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/upstream"
@@ -162,14 +161,62 @@ jobs:
           mkdir -p modules/core/pristine
           cp "$TAR" modules/core/pristine/language_server.tar.gz
 
-      - name: Apply Upstream Version & Checksums
+      - name: Extract & Sync Embedded Web UI Assets from Upstream Core
+        id: web_sync
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/upstream/language_server"
+          WEB_JSON="$(python3 .github/scripts/upstream_watch.py extract-web --binary "$BIN" --dest web)"
+          echo "$WEB_JSON"
+          FILES="$(echo "$WEB_JSON" | jq -r '.files_extracted')"
+          BYTES="$(echo "$WEB_JSON" | jq -r '.total_bytes')"
+          echo "files_extracted=$FILES" >> "$GITHUB_OUTPUT"
+          echo "total_bytes=$BYTES" >> "$GITHUB_OUTPUT"
+
+      - name: Compute New Patched Core SHA-256 Digests (Full + No-Bypass)
+        id: patch_sha
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/upstream/language_server"
+          cp "$SRC" "$RUNNER_TEMP/upstream/ls_full"
+          cp "$SRC" "$RUNNER_TEMP/upstream/ls_nobypass"
+
+          python3 -c '
+          import sys, hashlib
+          sys.path.insert(0, "modules/patches")
+          import pipeline
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for b in iter(lambda: f.read(1024*1024), b""):
+                      h.update(b)
+              return h.hexdigest()
+          assert pipeline.run_pipeline("'"$RUNNER_TEMP"'/upstream/ls_full", dry_run=False, verify=False, allow_missing=False, skip_gates=False)
+          assert pipeline.run_pipeline("'"$RUNNER_TEMP"'/upstream/ls_nobypass", dry_run=False, verify=False, allow_missing=False, skip_gates=True)
+          print("FULL_SHA=" + sha("'"$RUNNER_TEMP"'/upstream/ls_full"))
+          print("NOBYPASS_SHA=" + sha("'"$RUNNER_TEMP"'/upstream/ls_nobypass"))
+          ' > "$RUNNER_TEMP/patched_shas.env"
+
+          cat "$RUNNER_TEMP/patched_shas.env"
+          FULL_SHA="$(grep '^FULL_SHA=' "$RUNNER_TEMP/patched_shas.env" | cut -d= -f2)"
+          NOBYPASS_SHA="$(grep '^NOBYPASS_SHA=' "$RUNNER_TEMP/patched_shas.env" | cut -d= -f2)"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+          echo "no_bypass_sha=$NOBYPASS_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Apply Upstream Version, Checksums, Patched Digests & Changelog
         id: apply
         env:
           CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
           CAND_URL: ${{ needs.watch.outputs.candidate_url }}
+          CAND_VER: ${{ needs.watch.outputs.candidate_version }}
+          CUR_VER: ${{ needs.watch.outputs.current_version }}
           BIN_SHA: ${{ steps.download.outputs.bin_sha }}
           TAR_SHA: ${{ steps.download.outputs.tar_sha }}
           BIN_SIZE: ${{ steps.download.outputs.bin_size }}
+          FULL_SHA: ${{ steps.patch_sha.outputs.full_sha }}
+          NOBYPASS_SHA: ${{ steps.patch_sha.outputs.no_bypass_sha }}
+          WEB_FILES: ${{ steps.web_sync.outputs.files_extracted }}
+          WEB_BYTES: ${{ steps.web_sync.outputs.total_bytes }}
         run: |
           set -euo pipefail
           OUT="$(python3 .github/scripts/upstream_watch.py apply \
@@ -180,9 +227,25 @@ jobs:
             --bin-size "$BIN_SIZE")"
           echo "$OUT"
           APP_VER="$(echo "$OUT" | jq -r '.app_version_name')"
+          APP_CODE="$(echo "$OUT" | jq -r '.app_version_code')"
           echo "app_version=$APP_VER" >> "$GITHUB_OUTPUT"
 
-      - name: Run Verification Checks
+          python3 .github/scripts/upstream_watch.py update-patched-sha \
+            --full-sha "$FULL_SHA" \
+            --no-bypass-sha "$NOBYPASS_SHA"
+
+          python3 .github/scripts/upstream_watch.py prepend-release-notes \
+            --version "$APP_VER" \
+            --version-code "$APP_CODE" \
+            --core-version "$CAND_VER" \
+            --build-id "$CAND_BID" \
+            --prev-version "$CUR_VER" \
+            --web-files "$WEB_FILES" \
+            --web-bytes "$WEB_BYTES" \
+            --no-bypass-sha "$NOBYPASS_SHA" \
+            --full-sha "$FULL_SHA"
+
+      - name: Run Full Web Build & Verification Checks
         id: verify
         run: |
           set -euo pipefail
@@ -199,14 +262,13 @@ jobs:
             fi
           }
 
-          check_step "web-js-syntax" bash -c '
-            set -euo pipefail
-            while IFS= read -r -d "" f; do
-              node --check "$f"
-            done < <(find web/generated -name "*.js" -print0)
-          '
           check_step "python-scripts-syntax" bash -c '
             python3 -m py_compile .github/scripts/upstream_watch.py
+          '
+          check_step "web-build-and-selftests" bash -c '
+            set -euo pipefail
+            bash web/build.sh
+            bash web/tests/selftest.sh
           '
           check_step "manifest-core-checks" bash -c '
             set -euo pipefail
@@ -230,33 +292,38 @@ jobs:
           CAND_VER: ${{ needs.watch.outputs.candidate_version }}
           CAND_BID: ${{ needs.watch.outputs.candidate_build_id }}
           APP_VER: ${{ steps.apply.outputs.app_version }}
+          WEB_FILES: ${{ steps.web_sync.outputs.files_extracted }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_AUTO_RELEASE: ${{ github.event.inputs.auto_release }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          BRANCH="upstream/antigravity-${CAND_VER}"
+          BRANCH="upstream/antigravity-${APP_VER}"
           TAG="v${APP_VER}"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git checkout -B "$BRANCH"
-          git add \
+          git add -A -- \
             modules/core/spec/version.env \
             modules/core/spec/checksums.json \
-            config/app.env
+            modules/runner/prepare_runtime.py \
+            modules/patches/tests/test_full_pipeline.py \
+            config/app.env \
+            RELEASE_NOTES.md \
+            web/
 
           if git diff --cached --quiet; then
             echo "[OK] No repository diff to commit for ${TAG}."
             exit 0
           fi
 
-          git commit -m "chore(upstream): sync Antigravity core to v${CAND_VER} (${CAND_BID})"
+          git commit -m "chore(upstream): sync Antigravity core & web UI to v${CAND_VER} (${CAND_BID})"
           git push --force-with-lease -u origin "$BRANCH"
 
-          PR_TITLE="chore(upstream): sync Antigravity core to v${CAND_VER}"
-          PR_BODY="Automated upstream sync to official Google Antigravity \`v${CAND_VER}\` (\`${CAND_BID}\`).\n\n- Updated \`CORE_VERSION\`, \`CORE_BUILD_ID\`, and \`LANGUAGE_SERVER_URL\` in \`modules/core/spec/version.env\`\n- Updated SHA-256 & size in \`modules/core/spec/checksums.json\`\n- Bumped app version to \`${TAG}\` in \`config/app.env\`\n\nTriggered by: ${RUN_URL}"
+          PR_TITLE="chore(upstream): sync Antigravity core & web UI to v${CAND_VER}"
+          PR_BODY="Automated full-parity upstream sync to official Google Antigravity \`v${CAND_VER}\` (\`${CAND_BID}\`).\n\n- Updated \`CORE_VERSION\`, \`CORE_BUILD_ID\`, and \`LANGUAGE_SERVER_URL\` in \`modules/core/spec/version.env\`\n- Extracted & synced **${WEB_FILES}** embedded Web UI assets into \`web/\`\n- Recomputed & updated patched core SHA-256 digests in \`prepare_runtime.py\` and \`test_full_pipeline.py\`\n- Added \`${TAG}\` changelog section to \`RELEASE_NOTES.md\`\n- Verified \`web/build.sh\` and \`web/tests/selftest.sh\`\n\nTriggered by: ${RUN_URL}"
 
           EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING_PR" ]; then
@@ -301,7 +368,7 @@ jobs:
           LABEL="upstream-update"
           gh label create "$LABEL" --color "d93f0b" --description "Automated upstream Google Antigravity tracking" 2>/dev/null || true
           TITLE="Upstream Antigravity v${CAND_VER} (${CAND_BID}) failed verification"
-          BODY="Automated sync for \`v${CAND_VER}\` (\`${CAND_BID}\`) failed verification gates: \`${FAILED_GATES}\`.\n\nNo release was published. See run logs: ${RUN_URL}"
+          BODY="Automated full sync (core + Web UI) for \`v${CAND_VER}\` (\`${CAND_BID}\`) failed verification gates: \`${FAILED_GATES}\`.\n\nNo release was published. See run logs: ${RUN_URL}"
           EXISTING="$(gh issue list --label "$LABEL" --state open --search "Upstream Antigravity v${CAND_VER}" --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING" ]; then
             gh issue edit "$EXISTING" --title "$TITLE" --body "$BODY"
