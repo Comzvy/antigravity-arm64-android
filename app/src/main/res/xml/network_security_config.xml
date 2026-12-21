@@ -5,7 +5,7 @@
       self-signed TLS certificate per launch (generateEphemeralSelfSignedCert),
       which WebView fetch()/XHR cannot trust dynamically at runtime. The core
       therefore serves loopback ConnectRPC/WebUI over cleartext HTTP on
-      127.0.0.1 (--http_server_port), protected by CSRF token and hub auth
+      127.0.0.1 (http_server_port flag), protected by CSRF token and hub auth
       secret. res/raw/agy_core_cert.pem is retained for legacy HTTPS tests.
     -->
     <domain-config cleartextTrafficPermitted="true">
